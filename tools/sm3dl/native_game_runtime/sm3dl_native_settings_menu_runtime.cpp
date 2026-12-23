@@ -2,6 +2,7 @@
 
 #if defined(__SWITCH__)
 #include "fast/backends/gfx_deko3d_shader_pack.h"
+#include "sm3dl_switch_loading_screen.h"
 #endif
 
 #include "ctr_game_font.h"
@@ -44,56 +45,12 @@ using namespace SettingsMenu;
 using namespace Detail;
 namespace Ab = Fast::PicaAbCycle;
 
-#if defined(__SWITCH__)
-// Single-scan cache of sdmc:/switch/<slug>/config/ filenames so Init() skips
-// ~45 sequential missing-file SD open() syscalls (~100-200 ms on Switch FAT32).
-struct SwitchSettingsConfigDirIndex {
-    std::mutex Mutex;
-    std::unordered_set<std::string> Entries;
-    bool Populated = false;
-    bool Valid = false;
-
-    bool Contains(const char* filename) {
-        if (filename == nullptr || filename[0] == '\0') return false;
-        std::lock_guard<std::mutex> lock(Mutex);
-        if (!Populated) {
-            Populated = true;
-            std::error_code ec;
-            const std::filesystem::path dir(
-                StarboardCtr::GetTitleHooks().Identity.SwitchConfigDirNoSlash());
-            for (std::filesystem::directory_iterator it(dir, ec), end;
-                 !ec && it != end; it.increment(ec)) {
-                Entries.insert(it->path().filename().string());
-            }
-            Valid = !ec;
-        }
-        return !Valid || Entries.contains(std::string(filename));
-    }
-
-    void NotePathChange(const std::string& path, bool exists) {
-        std::lock_guard<std::mutex> lock(Mutex);
-        if (!Populated || !Valid) return;
-        const std::string name = std::filesystem::path(path).filename().string();
-        if (exists) {
-            Entries.insert(name);
-        } else {
-            Entries.erase(name);
-        }
-    }
-};
-
-SwitchSettingsConfigDirIndex& SettingsConfigDirIndex() noexcept {
-    static SwitchSettingsConfigDirIndex index;
-    return index;
-}
-#endif
-
 // What a switch's file (console) or environment variable (desktop) says:
 // the first line, or nullopt when there is none.
 std::optional<std::string> ReadSetting(const char* file, const char* env) {
 #if defined(__SWITCH__)
     (void)env;
-    if (!SettingsConfigDirIndex().Contains(file)) {
+    if (file == nullptr || !Sm3dlNativeGame::SwitchBootConfigFilePresent(file)) {
         return std::nullopt;
     }
     std::ifstream in(
@@ -114,7 +71,7 @@ std::optional<std::string> ReadSetting(const char* file, const char* env) {
 std::optional<std::string> ReadMultilineSetting(const char* file, const char* env) {
 #if defined(__SWITCH__)
     (void)env;
-    if (!SettingsConfigDirIndex().Contains(file)) {
+    if (file == nullptr || !Sm3dlNativeGame::SwitchBootConfigFilePresent(file)) {
         return std::nullopt;
     }
     std::ifstream in(
@@ -223,7 +180,7 @@ void WriteSettingFile(const std::string& path, const std::optional<std::string>&
         std::remove(path.c_str());
     }
 #if defined(__SWITCH__)
-    SettingsConfigDirIndex().NotePathChange(path, text.has_value());
+    Sm3dlNativeGame::NoteSwitchBootConfigFileChange(path, text.has_value());
 #endif
 }
 
@@ -428,7 +385,7 @@ void SetButtonMapFeedback(State& state, std::string message, bool showCornerToas
         std::chrono::steady_clock::now() +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<float>(kButtonMapFeedbackDurationSeconds));
-    if (showCornerToast && !message.empty()) {
+    if (showCornerToast && !state.TheMenu.Open() && !message.empty()) {
         SetStatusToast(state, std::move(message), 2.4F);
     }
 }
@@ -961,6 +918,39 @@ std::vector<Row> MakeRows() {
             if (c == 'x' || c == 'X' || c == '1') value = 1;
             else if (c == 'y' || c == 'Y' || c == '2') value = 2;
             else if (c == 'b' || c == 'B' || c == '3') value = 3;
+        }
+        row.Configured = row.Current = value;
+        row.DefaultValue = 0;
+        rows.push_back(std::move(row));
+    }
+    {
+        // Invert right-stick / first-person aim axes: off / X / Y / both
+        // (independent of physical gyro; falls back to legacy invert_aim_x/y).
+        Row row;
+        row.Key = row.File = "invert_aim";
+        row.Label = "Invert aim";
+        row.When = Applies::Now;
+        row.Values = {
+            {"Off", std::nullopt, 0U},
+            {"X", std::string("x"), 0U},
+            {"Y", std::string("y"), 0U},
+            {"Both", std::string("both"), 0U},
+        };
+        int value = 0;
+        const auto text = ReadSetting("invert_aim", "SM3DL_INVERT_AIM");
+        if (text.has_value() && !text->empty()) {
+            const char c = (*text)[0];
+            if (c == 'x' || c == 'X' || c == '1') value = 1;
+            else if (c == 'y' || c == 'Y' || c == '2') value = 2;
+            else if (c == 'b' || c == 'B' || c == '3') value = 3;
+        } else {
+            const auto textX = ReadSetting("invert_aim_x", "SM3DL_INVERT_AIM_X");
+            const auto textY = ReadSetting("invert_aim_y", "SM3DL_INVERT_AIM_Y");
+            const bool onX = textX.has_value() && !IsExplicitOff(textX);
+            const bool onY = textY.has_value() && !IsExplicitOff(textY);
+            if (onX && onY) value = 3;
+            else if (onX) value = 1;
+            else if (onY) value = 2;
         }
         row.Configured = row.Current = value;
         row.DefaultValue = 0;
@@ -1616,6 +1606,9 @@ std::vector<Row> MakeRows() {
         placements.push_back({"camera_zoom", "Camera", "Adjust how far back the camera sits"});
         placements.push_back({"invert_camera", "Camera", "Flip the right-stick camera axes"});
     }
+    if (ShowRightStickAimInvertRows(profile.RightStickTurnsCamera, titleHooks.ShowMotionSettings)) {
+        placements.push_back({"invert_aim", "Camera", "Flip the right-stick aiming axes"});
+    }
     if (titleHooks.ShowMotionSettings) {
         placements.push_back({"motion_controls", "Camera", "Use motion controls for aiming"});
         placements.push_back({"gyro_sensitivity", "Camera", "Adjust motion aiming speed"});
@@ -1860,16 +1853,39 @@ void AddTitleTranslatedGlyphs(ImFontGlyphRangesBuilder& builder, std::string_vie
 // ChineseTraditional when active or present in RomFS), read from the console at
 // run time; on the desktop a system font of the PC (SM3DL_SETTINGS_MENU_FONT).
 // Null when there is none: the rows then keep the game's message font.
-void AddSystemBodyFonts(GameFonts& fonts) {
-    fonts.Body = nullptr;
-    fonts.BodySmall = nullptr;
+struct PreloadedGameFontCache {
+    bool Attempted = false;
+    std::string Archive;
+    std::optional<CtrFont> Title;
+    std::optional<CtrFont> Text;
+    std::optional<CtrFont> Small;
+    std::string Error;
+};
+
+PreloadedGameFontCache& PreloadedGameFonts() {
+    static PreloadedGameFontCache cache;
+    return cache;
+}
+
+bool& PreloadedBodyFontsReady() noexcept {
+    static bool ready = false;
+    return ready;
+}
+
+const char*& PreloadedBodyFontSource() noexcept {
+    static const char* source = "none";
+    return source;
+}
+
+void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKorean,
+                          bool& needZhHans, bool& needZhHant, const char*& source) {
     const auto& langState = Get();
-    bool needJapanese = (langState.ActiveBootLanguageCode == "ja" || langState.SelectedUiLanguageCode == "ja");
-    bool needCyrillic = (langState.ActiveBootLanguageCode == "ru" || langState.SelectedUiLanguageCode == "ru");
-    bool needKorean = (langState.ActiveBootLanguageCode == "ko" || langState.SelectedUiLanguageCode == "ko");
-    bool needZhHans =
+    needJapanese = (langState.ActiveBootLanguageCode == "ja" || langState.SelectedUiLanguageCode == "ja");
+    needCyrillic = (langState.ActiveBootLanguageCode == "ru" || langState.SelectedUiLanguageCode == "ru");
+    needKorean = (langState.ActiveBootLanguageCode == "ko" || langState.SelectedUiLanguageCode == "ko");
+    needZhHans =
         (langState.ActiveBootLanguageCode == "zh-Hans" || langState.SelectedUiLanguageCode == "zh-Hans");
-    bool needZhHant =
+    needZhHant =
         (langState.ActiveBootLanguageCode == "zh-Hant" || langState.SelectedUiLanguageCode == "zh-Hant");
     for (const auto& avail : langState.AvailableLanguages) {
         if (avail.Code == "ja") needJapanese = true;
@@ -1883,10 +1899,14 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     auto& koData = BodyFontDataKo();
     auto& zhHansData = BodyFontDataZhHans();
     auto& zhHantData = BodyFontDataZhHant();
+    if (PreloadedBodyFontsReady()) {
+        source = PreloadedBodyFontSource();
+        return;
+    }
     koData.clear();
     zhHansData.clear();
     zhHantData.clear();
-    const char* source = "none";
+    source = "none";
     const bool requireSystemScriptFont =
         needKorean || needZhHans || needZhHant ||
         (needCyrillic && langState.ActiveBootLanguageCode != "ru") ||
@@ -1899,14 +1919,16 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     const auto& hooks = StarboardCtr::GetTitleHooks();
     bool wanted = !hooks.MenuTheme.PreferGameBodyFont || requireSystemScriptFont;
     const auto& titleId = hooks.Identity;
-    if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_system_font").c_str(), "rb")) {
-        wanted = std::fgetc(file) != '0';
-        std::fclose(file);
+    if (Sm3dlNativeGame::SwitchBootConfigFilePresent("menu_system_font")) {
+        if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_system_font").c_str(), "rb")) {
+            wanted = std::fgetc(file) != '0';
+            std::fclose(file);
+        }
     }
     // Prefer an explicit user/emulator TTF on the SD card (config/menu_font.ttf)
     // before touching pl:u so custom fonts work on console and firmware-less
     // emulators never fault on missing FontStandard archives.
-    if (wanted) {
+    if (wanted && Sm3dlNativeGame::SwitchBootConfigFilePresent("menu_font.ttf")) {
         if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_font.ttf").c_str(), "rb")) {
             unsigned char buffer[16384];
             size_t got = 0;
@@ -1946,7 +1968,8 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         wanted = wantedText[0] != '0';
     }
     if (!wanted) {
-        std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: off (the game's message font)\n");
+        PreloadedBodyFontSource() = "none";
+        PreloadedBodyFontsReady() = true;
         return;
     }
     const char* candidates[] = {std::getenv("SM3DL_SETTINGS_MENU_FONT"),
@@ -1963,6 +1986,24 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         }
     }
 #endif
+    PreloadedBodyFontSource() = source;
+    PreloadedBodyFontsReady() = true;
+}
+
+void AddSystemBodyFonts(GameFonts& fonts) {
+    fonts.Body = nullptr;
+    fonts.BodySmall = nullptr;
+    bool needJapanese = false;
+    bool needCyrillic = false;
+    bool needKorean = false;
+    bool needZhHans = false;
+    bool needZhHant = false;
+    const char* source = "none";
+    PreloadBodyFontBytes(needJapanese, needCyrillic, needKorean, needZhHans, needZhHant, source);
+    auto& data = BodyFontData();
+    auto& koData = BodyFontDataKo();
+    auto& zhHansData = BodyFontDataZhHans();
+    auto& zhHantData = BodyFontDataZhHant();
     if (data.empty()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: none (the game's message font)\n");
         return;
@@ -2068,8 +2109,13 @@ void AddSystemBodyFonts(GameFonts& fonts) {
 
     ImFontConfig largeConfig;
     largeConfig.FontDataOwnedByAtlas = false;
+#if defined(__SWITCH__)
+    largeConfig.OversampleH = 1;
+    largeConfig.OversampleV = 1;
+#else
     largeConfig.OversampleH = anyCjk ? 1 : 2;
     largeConfig.OversampleV = anyCjk ? 1 : 2;
+#endif
     largeConfig.PixelSnapH = true;
     std::snprintf(largeConfig.Name, sizeof(largeConfig.Name), "%s", "MenuBody");
     fonts.Body = atlas->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
@@ -2110,6 +2156,59 @@ void ReleaseBodyFontTempData(ImFontAtlas* atlas) noexcept {
     release(BodyFontDataKo());
     release(BodyFontDataZhHans());
     release(BodyFontDataZhHant());
+    PreloadedBodyFontsReady() = false;
+    PreloadedBodyFontSource() = "none";
+}
+
+void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offset, uint64_t size) {
+    auto& cache = PreloadedGameFonts();
+    if (cache.Attempted) {
+        return;
+    }
+    cache.Attempted = true;
+    const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    const std::vector<std::string_view> archives = titleId.GameFontArchives();
+    if (image.empty() || archives.empty() || titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
+        return;
+    }
+    const std::string titleFontName(titleId.TitleFontName);
+    const std::string textFontName(titleId.TextFontName);
+    const std::string smallFontName(titleId.SmallFontName);
+    // Read and Yaz0-decompress the winning font archive once instead of
+    // re-reading RomFS tables and re-decompressing the same SARC 2-3 times.
+    std::optional<std::vector<uint8_t>> decompressedArchive;
+    const auto parseFromArchive = [&](std::span<const uint8_t> sarc, std::string_view fontName) {
+        const auto file = FindCtrSarcFile(sarc, fontName);
+        if (!file.has_value()) {
+            cache.Error = "font not in the archive";
+            return std::optional<CtrFont>{};
+        }
+        return ParseCtrFont(*file, &cache.Error);
+    };
+    for (const std::string_view candidate : archives) {
+        cache.Archive.assign(candidate);
+        const auto packed = ReadCtrRomFsFile(image, offset, size, cache.Archive, &cache.Error);
+        if (!packed.has_value()) {
+            continue;
+        }
+        auto sarc = DecompressCtrYaz0(*packed);
+        if (!sarc.has_value()) {
+            cache.Error = "bad Yaz0 data";
+            continue;
+        }
+        cache.Title = parseFromArchive(*sarc, titleFontName);
+        if (cache.Title.has_value()) {
+            decompressedArchive = std::move(sarc);
+            break;
+        }
+    }
+    if (!cache.Title.has_value() || !decompressedArchive.has_value()) {
+        return;
+    }
+    cache.Text = parseFromArchive(*decompressedArchive, textFontName);
+    if (!smallFontName.empty()) {
+        cache.Small = parseFromArchive(*decompressedArchive, smallFontName);
+    }
 }
 
 void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t size) {
@@ -2131,19 +2230,14 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     }
     const std::string titleFontName(titleId.TitleFontName);
     const std::string textFontName(titleId.TextFontName);
-    const std::string smallFontName(titleId.SmallFontName);
-    std::string error;
-    // The first archive the RomFS has (the other releases keep the same fonts
-    // under their own LocalizedData folder).
-    std::string archive;
-    std::optional<CtrFont> title;
-    for (const std::string_view candidate : archives) {
-        archive.assign(candidate);
-        title = LoadCtrGameFont(image, offset, size, archive, titleFontName, &error);
-        if (title.has_value()) {
-            break;
-        }
-    }
+    PreloadGameFontsFromRomFs(image, offset, size);
+    auto& cache = PreloadedGameFonts();
+    std::string archive = std::move(cache.Archive);
+    std::optional<CtrFont> title = std::move(cache.Title);
+    std::optional<CtrFont> text = std::move(cache.Text);
+    std::optional<CtrFont> small = std::move(cache.Small);
+    const std::string error = std::move(cache.Error);
+    cache = {};
     if (!title.has_value()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s\n", titleFontName.c_str(), error.c_str());
         return;
@@ -2151,10 +2245,6 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     if (archive != titleId.GameFontArchive) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font archive %s\n", archive.c_str());
     }
-    const auto text = LoadCtrGameFont(image, offset, size, archive, textFontName, &error);
-    const auto small = smallFontName.empty()
-                           ? std::optional<CtrFont>{}
-                           : LoadCtrGameFont(image, offset, size, archive, smallFontName, &error);
     if (!text.has_value()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s\n", textFontName.c_str(), error.c_str());
         return;
@@ -2665,6 +2755,10 @@ void Apply(State& state, const Change& change) {
         state.InvertCameraX = (row.Current == 1 || row.Current == 3);
         state.InvertCameraY = (row.Current == 2 || row.Current == 3);
     }
+    if (row.Key == "invert_aim") {
+        state.InvertAimX = (row.Current == 1 || row.Current == 3);
+        state.InvertAimY = (row.Current == 2 || row.Current == 3);
+    }
     if (row.Key == "gyro_sensitivity") {
         constexpr std::array<float, 3> kGyro{0.65F, 1.0F, 1.45F};
         state.GyroSensitivity = kGyro[static_cast<size_t>(std::clamp(row.Current, 0, 2))];
@@ -2960,6 +3054,23 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 
 CtrGatewayCheats& GatewayCheats() { return Get().GatewayCheats; }
 
+void PreloadBeforeWindow(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_t romfsSize) {
+    if (!romfsImage.empty()) {
+        try {
+            PreloadGameFontsFromRomFs(romfsImage, romfsOffset, romfsSize);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "SM3DL_SETTINGS_MENU font preload failed: %s\n", error.what());
+        }
+    }
+    bool needJapanese = false;
+    bool needCyrillic = false;
+    bool needKorean = false;
+    bool needZhHans = false;
+    bool needZhHant = false;
+    const char* source = "none";
+    PreloadBodyFontBytes(needJapanese, needCyrillic, needKorean, needZhHans, needZhHant, source);
+}
+
 void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_t romfsSize) {
     State& state = Get();
     if (state.Initialised) return;
@@ -3023,7 +3134,12 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         state.FpsCounterPosition = std::clamp(row->Current, 0, 2);
     }
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;
-    if (const Row* row = state.TheMenu.Find("motion_controls")) state.MotionControls = row->Current == 1;
+    const auto& titleHooks = StarboardCtr::GetTitleHooks();
+    if (titleHooks.ShowMotionSettings) {
+        if (const Row* row = state.TheMenu.Find("motion_controls")) state.MotionControls = row->Current == 1;
+    } else {
+        state.MotionControls = false;
+    }
     if (const Row* row = state.TheMenu.Find("camera_zoom")) {
         constexpr std::array<float, 4> kZooms{1.15F, 1.0F, 0.88F, 0.78F};
         state.CameraZoom = kZooms[static_cast<size_t>(std::clamp(row->Current, 0, 3))];
@@ -3032,6 +3148,21 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const Row* row = state.TheMenu.Find("invert_camera")) {
         state.InvertCameraX = (row->Current == 1 || row->Current == 3);
         state.InvertCameraY = (row->Current == 2 || row->Current == 3);
+    }
+    {
+        const auto initProfile = titleHooks.SelectProfile != nullptr
+                                     ? titleHooks.SelectProfile(std::nullopt)
+                                     : SelectCtrTitleProfile(std::nullopt);
+        if (ShowRightStickAimInvertRows(initProfile.RightStickTurnsCamera,
+                                        titleHooks.ShowMotionSettings)) {
+            if (const Row* row = state.TheMenu.Find("invert_aim")) {
+                state.InvertAimX = (row->Current == 1 || row->Current == 3);
+                state.InvertAimY = (row->Current == 2 || row->Current == 3);
+            }
+        } else {
+            state.InvertAimX = false;
+            state.InvertAimY = false;
+        }
     }
     if (const Row* row = state.TheMenu.Find("gyro_sensitivity")) {
         constexpr std::array<float, 3> kGyro{0.65F, 1.0F, 1.45F};
@@ -3048,9 +3179,14 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     if (const Row* row = state.TheMenu.Find("hud_overlay")) state.HudOverlay = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("hide_hud")) state.HideHud = row->Current == 1;
-    if (const Row* row = state.TheMenu.Find("distance_fog")) {
-        state.DistanceFog = row->Current == 1;
-        Sm3dlNativeGame::SetPicaDistanceFogEnabled(state.DistanceFog);
+    if (titleHooks.ShowDistanceFogSetting) {
+        if (const Row* row = state.TheMenu.Find("distance_fog")) {
+            state.DistanceFog = row->Current == 1;
+            Sm3dlNativeGame::SetPicaDistanceFogEnabled(state.DistanceFog);
+        }
+    } else {
+        state.DistanceFog = true;
+        Sm3dlNativeGame::SetPicaDistanceFogEnabled(true);
     }
     if (const Row* row = state.TheMenu.Find("hd_textures")) {
         const uint8_t shift = (row->Current == 1) ? 1U : 0U;
@@ -3112,7 +3248,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         }
     }
     state.ConfigDirectory = titleId.SwitchConfigDir();
-    if (SettingsConfigDirIndex().Contains("settings_menu_script")) {
+    if (Sm3dlNativeGame::SwitchBootConfigFilePresent("settings_menu_script")) {
         if (std::ifstream script(titleId.SwitchConfigPath("settings_menu_script")); script) {
             std::stringstream text;
             text << script.rdbuf();
@@ -4156,6 +4292,8 @@ float CameraZoomFactor() { return Get().CameraZoom; }
 bool CameraPitchOn() { return Get().CameraPitch; }
 bool InvertCameraX() { return Get().InvertCameraX; }
 bool InvertCameraY() { return Get().InvertCameraY; }
+bool InvertAimX() { return Get().InvertAimX; }
+bool InvertAimY() { return Get().InvertAimY; }
 float GyroSensitivityScale() { return Get().GyroSensitivity; }
 bool InvertGyroX() { return Get().InvertGyroX; }
 bool InvertGyroY() { return Get().InvertGyroY; }

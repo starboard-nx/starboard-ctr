@@ -330,6 +330,10 @@ struct TitleHooks {
     // Show motion/gyro aiming rows in Settings -> Camera (hide for titles that
     // never read 3DS gyroscope/accelerometer input).
     bool ShowMotionSettings = true;
+    // Default config/depth_prepass to Off instead of Auto when the user has not
+    // created a config/depth_prepass override file (for low-overdraw titles
+    // where doubling opaque draws for a depth prepass always costs CPU time).
+    bool DefaultDepthPrepassOff = false;
     // Optional per-title save-file Mii slot layout (SlotCount == 0 disables save-slot scraping).
     MiiSaveSlotLayout MiiSaveSlots{};
     // Show "Active Mii" and "Switch Mii Editor" rows in Settings -> System.
@@ -378,6 +382,14 @@ struct TitleHooks {
     // read-only access to the user's base RomFS image (user mods override these).
     void (*BuildVirtualRomFsFiles)(const TitleRomFsReader& reader,
                                    std::vector<TitleVirtualRomFsFile>& outFiles) = nullptr;
+    // Optional on-demand legacy virtual RomFS builder invoked ONLY when loading
+    // a savestate whose recorded virtual RomFS size differs from the active
+    // overlay and unmodified base RomFS. Called with candidateIndex = 0, 1, ...
+    // until it returns false; the runtime picks the candidate whose built
+    // layered RomFS size matches the savestate. Zero cost on normal boot.
+    bool (*BuildLegacyVirtualRomFsFiles)(const TitleRomFsReader& reader,
+                                         uint32_t candidateIndex,
+                                         std::vector<TitleVirtualRomFsFile>& outFiles) = nullptr;
     // Optional minimum 3DS application FCRAM size in bytes (e.g. 96 MiB =
     // 0x06000000U, standard CTR Memory Mode 2). When larger than the process
     // manifest's default 64 MiB linear heap, Starboard expands LinearHeapSize,

@@ -1411,6 +1411,55 @@ void CollectCodeBinFragmentRegs(std::span<const uint8_t> codeBytes,
     }
 }
 
+void EmitSingleVertexJob(const Sm3dlPicaDrawPacket& packet,
+                         const Sm3dlPicaDecodedDrawState& state,
+                         bool canonicalizeNormquat,
+                         std::unordered_set<uint64_t>& seenVertexKeys,
+                         std::vector<StaticPrecompileShaderJob>& outJobs,
+                         StaticPrecompileExtractionStats& stats) {
+    Sm3dlPicaGeneratedVertexShader generated;
+    std::string err;
+    if (!GenerateSm3dlPicaVertexShader(
+            packet, state, generated, &err, false, true, true,
+            canonicalizeNormquat)) {
+        return;
+    }
+    std::string translated;
+    if (!Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(
+            generated.Source, translated, &err)) {
+        ++stats.GenerationFailures;
+        return;
+    }
+    const uint64_t key =
+        Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Vertex, translated);
+    if (seenVertexKeys.insert(key).second) {
+        outJobs.push_back(
+            {Fast::Deko3d::ShaderStage::Vertex, key, 1000000U,
+             std::move(translated)});
+        ++stats.UniqueVertexJobs;
+    }
+}
+
+void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
+                           const Sm3dlPicaDecodedDrawState& state,
+                           std::unordered_set<uint64_t>& seenVertexKeys,
+                           std::vector<StaticPrecompileShaderJob>& outJobs,
+                           StaticPrecompileExtractionStats& stats) {
+#if defined(__SWITCH__)
+    const bool canonicalize =
+        StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
+    EmitSingleVertexJob(packet, state, canonicalize, seenVertexKeys, outJobs,
+                        stats);
+#else
+    // Host shader-pack builds cover titles with and without vertex normquat
+    // canonicalization: emit standard v6 VS plus the canonicalized VS variant
+    // (automatically deduped by ShaderTextKey when the VS does not output
+    // normquat semantics).
+    EmitSingleVertexJob(packet, state, false, seenVertexKeys, outJobs, stats);
+    EmitSingleVertexJob(packet, state, true, seenVertexKeys, outJobs, stats);
+#endif
+}
+
 void EmitVertexJobsFromBytes(std::span<const uint8_t> raw,
                              std::unordered_set<uint64_t>& seenVertexKeys,
                              std::vector<StaticPrecompileShaderJob>& outJobs,
@@ -1418,21 +1467,8 @@ void EmitVertexJobsFromBytes(std::span<const uint8_t> raw,
     if (!ContainsAscii4(raw, "DVLB")) return;
     const auto extracted = ExtractPicaDvlbVertexPrograms(raw, true);
     for (const auto& entry : extracted) {
-        Sm3dlPicaGeneratedVertexShader generated;
-        std::string err;
-        if (!GenerateSm3dlPicaVertexShader(entry.Packet, entry.State, generated, &err)) {
-            continue;
-        }
-        std::string translated;
-        if (!Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &err)) {
-            ++stats.GenerationFailures;
-            continue;
-        }
-        const uint64_t key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Vertex, translated);
-        if (seenVertexKeys.insert(key).second) {
-            outJobs.push_back({Fast::Deko3d::ShaderStage::Vertex, key, 1000000U, std::move(translated)});
-            ++stats.UniqueVertexJobs;
-        }
+        EmitVertexJobVariants(entry.Packet, entry.State, seenVertexKeys,
+                              outJobs, stats);
     }
 }
 
@@ -1578,21 +1614,8 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
         packet.Registers[0x02BDU] = outMask;
         packet.Registers[0x0280U] = 0U;
 
-        Sm3dlPicaGeneratedVertexShader generated;
-        std::string err;
-        if (!GenerateSm3dlPicaVertexShader(packet, state, generated, &err)) {
-            continue;
-        }
-        std::string translated;
-        if (!Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &err)) {
-            ++stats.GenerationFailures;
-            continue;
-        }
-        const uint64_t key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Vertex, translated);
-        if (seenVertexKeys.insert(key).second) {
-            outVertexJobs.push_back({Fast::Deko3d::ShaderStage::Vertex, key, 1000000U, std::move(translated)});
-            ++stats.UniqueVertexJobs;
-        }
+        EmitVertexJobVariants(packet, state, seenVertexKeys, outVertexJobs,
+                              stats);
     }
 
     // 2. Pre-baked particle fragment TEV + MATC blocks starting with 0x804F00C0.

@@ -493,6 +493,74 @@ void RunSyntheticTests() {
         }
     }
 
+    // 7. Host extraction emits both v6 and canonicalized VS variants for normquat
+    //    vertex shaders (deduped to 1 when no normquat semantics are output), and
+    //    keeps kSwitchShaderPrecompileRecipeVersion == 6U.
+    {
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 6U,
+                "kSwitchShaderPrecompileRecipeVersion must remain 6U");
+        const auto pushLe32Local = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>(v & 0xFFU));
+            out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+            out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+            out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+        };
+        const auto makeSpbdVs = [&](bool withNormquat) {
+            std::vector<uint8_t> spbd(0x40U, 0U);
+            std::memcpy(spbd.data(), "SPBD", 4U);
+            pushLe32Local(spbd, 0U); pushLe32Local(spbd, 0x000F02CBU);
+            pushLe32Local(spbd, 0x88000000U); pushLe32Local(spbd, 0x000F02CCU);
+            pushLe32Local(spbd, 0U); pushLe32Local(spbd, 0x000F02D5U);
+            pushLe32Local(spbd, 0U); pushLe32Local(spbd, 0x000F02D6U);
+            pushLe32Local(spbd, 0x7FFF0000U); pushLe32Local(spbd, 0x000F02BAU);
+            pushLe32Local(spbd, withNormquat ? 3U : 1U); pushLe32Local(spbd, 0x000F02BDU);
+            pushLe32Local(spbd, withNormquat ? 2U : 1U); pushLe32Local(spbd, 0x000F004FU);
+            pushLe32Local(spbd, 0x03020100U); pushLe32Local(spbd, 0x000F0050U);
+            if (withNormquat) {
+                pushLe32Local(spbd, 0x07060504U); pushLe32Local(spbd, 0x000F0051U);
+            }
+            pushLe32Local(spbd, 0xEAD0FEADU); pushLe32Local(spbd, 0xEAD0FEADU);
+            return spbd;
+        };
+
+        const std::filesystem::path nqDir = tmpDir / "normquat_vs_romfs";
+        std::filesystem::create_directories(nqDir, ec);
+        {
+            const auto blob = makeSpbdVs(false);
+            std::ofstream out(nqDir / "plain.szs", std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+        }
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> plainJobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats plainStats;
+        std::string nqErr;
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(nqDir, {}, plainJobs, &plainStats, &nqErr),
+                ("ExtractStaticSm3dlShaders failed on plain SPBD VS: " + nqErr).c_str());
+        Require(plainStats.UniqueVertexJobs == 1U,
+                "VS without normquat semantics must emit exactly 1 deduplicated v6 vertex job");
+
+        {
+            const auto blob = makeSpbdVs(true);
+            std::ofstream out(nqDir / "normquat.szs", std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+        }
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> bothJobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats bothStats;
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(nqDir, {}, bothJobs, &bothStats, &nqErr),
+                ("ExtractStaticSm3dlShaders failed on normquat SPBD VS: " + nqErr).c_str());
+        size_t canonicalizedVertCount = 0U;
+        size_t plainVertCount = 0U;
+        for (const auto& j : bothJobs) {
+            if (j.Stage != Fast::Deko3d::ShaderStage::Vertex) continue;
+            if (j.Glsl.find("canonicalize_normquat") != std::string::npos) {
+                ++canonicalizedVertCount;
+            } else {
+                ++plainVertCount;
+            }
+        }
+        Require(bothStats.UniqueVertexJobs == 3U && plainVertCount == 2U && canonicalizedVertCount == 1U,
+                "host extraction must emit both v6 and canonicalized variants for normquat VS");
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 

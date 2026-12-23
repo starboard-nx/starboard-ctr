@@ -79,8 +79,22 @@ struct TitleOverlayInput {
     // gameplay HUD (or when the title does not configure lower HUD regions).
     // False on boot, title, and loading screens where gameplay HUD is absent.
     bool LowerHudPresent = true;
+    // True while Starboard's own Settings menu is open (regardless of whether
+    // the guest is halted or paused natively in-guest).
+    bool SettingsMenuOpen = false;
     // The player turned the gameplay HUD off in the settings menu.
     bool HideHud = false;
+    // Smooth binocular/scope HUD hide progress (0 = visible, 1 = fully tucked).
+    float ScopeHudHideProgress = 0.0F;
+    // Full-screen upper-screen transition fade alpha (0 = clear, 1 = opaque fade).
+    float UpperFadeAlpha = 0.0F;
+    // Exact presented screen-normalised bounds (0..1) of the primary Lives
+    // character face icon on Course, Pause, and World Map so a secondary co-op
+    // partner face icon docks directly beside it at identical visual size.
+    bool LivesIconValid = false;
+    float LivesIconRightFrac = 0.0F;
+    float LivesIconCenterYFrac = 0.0F;
+    float LivesIconHeightFrac = 0.0F;
     // The left stick after its dead zone, -1..1 (X to the right, Y up).
     float StickX = 0.0F;
     float StickY = 0.0F;
@@ -120,6 +134,10 @@ struct TitleOverlayInputResult {
     // Guest frames are not run while true (the picture under the overlay
     // stays, audio fades out, the guest sees no input).
     bool HoldsGuest = false;
+    // True when the title is safely freezing gameplay in-guest (e.g. via its
+    // native pause/duck path while keeping BGM streaming), so Starboard's
+    // Settings menu does not need to halt the guest or mute BGM.
+    bool NativeWorldPauseActive = false;
     // TitleOverlayButton bits the guest must not see this frame. A swallowed
     // button stays hidden from the guest until it is released.
     uint32_t SwallowButtons = 0U;
@@ -154,6 +172,11 @@ struct TitleOverlayInputResult {
     bool OpenSettingsMenu = false;
     // Suppress LowerPopupTransform when the title knows no lower popup is open.
     bool SuppressLowerPopupTransform = false;
+    // Optional horizontal offset (in 3DS upper-screen pixels, >= 0) applied to
+    // the value glyphs of the top-left Lives counter while keeping the primary
+    // character icon pinned at the left edge, reserving space for a secondary
+    // player badge alongside it.
+    float CourseLivesValueOffsetX = 0.0F;
     // Suppress lower-screen HUD extraction and RequireLowerHudPresent upper HUD
     // relocation during non-gameplay states where the lower HUD stays resident
     // (such as a Game Over screen whose own buttons overlap upper HUD bounds).
@@ -165,6 +188,10 @@ struct TitleOverlayInputResult {
     // native overlay is presenting its own prompt (such as a cutscene skip pill)
     // so raw lower-screen button text is not duplicated at bottom-center.
     bool SuppressSubtitleStrip = false;
+    // Temporarily hide relocated gameplay HUD pieces (without suppressing
+    // lower-screen HUD detection or feeding back into TitleOverlayInput::HideHud)
+    // while a native title menu covers the viewport.
+    bool HideHud = false;
     // Optional bottom-left horizontal clearance (logical pixels at 720p) when
     // the title draws a persistent bottom-left widget (e.g. minimap) so host
     // bottom-edge status toasts sit cleanly beside it without overlapping.
@@ -387,6 +414,11 @@ struct TitleNativeOverlayProvider {
     // Optional teardown hook called when the game window closes, before host
     // context or filesystem shutdown (null: none).
     void (*Shutdown)() noexcept = nullptr;
+
+    // Optional hook invoked on the game thread each time PresentVisualFrame
+    // commits a completed guest visual frame into the presentation pipeline.
+    // `delayedPipeline` is true when visual interpolation renders 1 step behind.
+    void (*OnVisualFrameCommitted)(bool delayedPipeline) noexcept = nullptr;
 
     // Set to false when the overlay draws only over the top screen (never calls
     // ScreenRegion or reads lower-screen content), avoiding unnecessary lower

@@ -239,6 +239,26 @@ class SwitchLoadingScreen {
 // Convenience hook called right before renderer swapchain creation.
 void StopSwitchLoadingScreenFramebuffer() noexcept;
 
+// Process-wide in-memory boot stage timeline (zero SD writes). Appends
+// " <stage>:<ms>" on the first occurrence of each stage so boot-status.txt
+// captures exact sub-stage timings (including host-init sub-stages) for free.
+uint64_t RecordBootTimelineStage(std::string_view stage);
+[[nodiscard]] std::string SnapshotBootTimeline();
+void ResetBootTimelineForTest();
+
+#if defined(__SWITCH__)
+// Reads sdmc:/switch/<slug>/version.txt at most once per process, falling back
+// to `fallbackVersion` when missing or empty.
+[[nodiscard]] std::string ReadCachedSwitchAppVersion(std::string_view fallbackVersion = {});
+
+// Process-wide single-scan index of sdmc:/switch/<slug>/config/ filenames so
+// main(), window setup, demo host, and settings menu share one directory scan
+// instead of scanning config/ three times during cold boot.
+[[nodiscard]] bool SwitchBootConfigFilePresent(std::string_view name);
+void NoteSwitchBootConfigFileChange(std::string_view path, bool exists);
+void InvalidateSwitchBootConfigDirIndex();
+#endif
+
 // RAII guard guaranteeing the framebuffer thread is stopped and closed on any
 // early return or thrown exception.
 class SwitchLoadingScreenScope {

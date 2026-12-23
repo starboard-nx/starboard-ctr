@@ -1945,7 +1945,7 @@ void DrawMenuImpl(State& state, float width, float height) {
             const size_t idx = static_cast<size_t>(std::strtoull(rows[selected].Key.c_str() + 9U, nullptr, 10));
             const auto& entries = state.GatewayCheats.Entries();
             if (idx < entries.size() && (entries[idx].StaticCodePatch || entries[idx].HitCodePatch)) {
-                note = "Requires ARM32 code patching";
+                note = "Requires ARM32 code patching (not supported yet)";
             }
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)

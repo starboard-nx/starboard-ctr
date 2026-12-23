@@ -50,6 +50,11 @@ struct TitleIdentity {
     // re-scanning RomFS on OTA updates. 0 requires an exact match to
     // kSwitchShaderPrecompileRecipeVersion.
     uint32_t MinCompatibleShaderRecipeVersion = 0U;
+    // Canonicalize vertex-shader pica_normquat into a single-hemisphere
+    // normal-only quaternion when lighting does not use bump mapping or
+    // tangent input, avoiding antipodal quaternion interpolation seams
+    // without modifying fragment shaders.
+    bool CanonicalizeVertexNormalQuaternion = false;
 
     // GameFontArchive, then each non-empty fallback.
     [[nodiscard]] std::vector<std::string_view> GameFontArchives() const {

@@ -7,8 +7,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
@@ -623,14 +625,16 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
     // starting with '0' skips pl:u (needed on Ryujinx without console firmware).
     bool systemFontWanted = true;
     const auto& titleId = StarboardCtr::GetTitleIdentity();
-    if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_system_font").c_str(), "rb")) {
-        systemFontWanted = std::fgetc(file) != '0';
-        std::fclose(file);
+    if (SwitchBootConfigFilePresent("menu_system_font")) {
+        if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_system_font").c_str(), "rb")) {
+            systemFontWanted = std::fgetc(file) != '0';
+            std::fclose(file);
+        }
     }
     const std::string earlyLang = DetectEarlySwitchUiLanguage();
     // Prefer an explicit user/emulator TTF on the SD card before pl:u so
     // custom fonts work and firmware-less emulators never fault on FontStandard.
-    if (systemFontWanted) {
+    if (systemFontWanted && SwitchBootConfigFilePresent("menu_font.ttf")) {
         LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
     }
     if (systemFontWanted && !mImpl->HasTtf && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
@@ -1288,5 +1292,166 @@ std::string SwitchLoadingScreen::FontSource() const {
 void StopSwitchLoadingScreenFramebuffer() noexcept {
     SwitchLoadingScreen::Instance().StopAndClose();
 }
+
+namespace {
+
+#if defined(__SWITCH__)
+// Static initialization right after nx-hbloader maps the NRO.
+const uint64_t gBootTimelineStartTick = armGetSystemTick();
+#else
+const std::chrono::steady_clock::time_point gBootTimelineStartTime =
+    std::chrono::steady_clock::now();
+#endif
+
+struct BootTimelineStore {
+    std::mutex Mutex;
+    std::string Timeline;
+};
+
+BootTimelineStore& GetBootTimelineStore() noexcept {
+    static BootTimelineStore store;
+    return store;
+}
+
+#if defined(__SWITCH__)
+struct SwitchAppVersionCache {
+    std::mutex Mutex;
+    bool Loaded = false;
+    std::string RawVersion;
+};
+
+SwitchAppVersionCache& GetSwitchAppVersionCache() noexcept {
+    static SwitchAppVersionCache cache;
+    return cache;
+}
+
+struct SharedSwitchConfigDirIndex {
+    std::mutex Mutex;
+    std::unordered_set<std::string> Entries;
+    bool Populated = false;
+    bool Valid = false;
+};
+
+SharedSwitchConfigDirIndex& GetSharedSwitchConfigDirIndex() noexcept {
+    static SharedSwitchConfigDirIndex index;
+    return index;
+}
+#endif
+
+} // namespace
+
+uint64_t RecordBootTimelineStage(std::string_view stage) {
+    if (stage.empty()) {
+        return 0U;
+    }
+    std::string key;
+    key.reserve(stage.size() + 2U);
+    key.push_back(' ');
+    key.append(stage.data(), stage.size());
+    key.push_back(':');
+
+    auto& store = GetBootTimelineStore();
+    bool added = false;
+    uint64_t milliseconds = 0U;
+    {
+        std::lock_guard<std::mutex> lock(store.Mutex);
+        if (store.Timeline.find(key) == std::string::npos) {
+#if defined(__SWITCH__)
+            milliseconds = armTicksToNs(armGetSystemTick() - gBootTimelineStartTick) / 1000000U;
+#else
+            milliseconds = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - gBootTimelineStartTime)
+                    .count());
+#endif
+            store.Timeline += key;
+            store.Timeline += std::to_string(milliseconds);
+            added = true;
+        }
+    }
+#if defined(__SWITCH__)
+    if (added) {
+        std::fprintf(stderr, "SM3DL_BOOT stage=%.*s ms=%llu\n",
+                     static_cast<int>(stage.size()), stage.data(),
+                     static_cast<unsigned long long>(milliseconds));
+    }
+#else
+    (void)added;
+#endif
+    return milliseconds;
+}
+
+std::string SnapshotBootTimeline() {
+    auto& store = GetBootTimelineStore();
+    std::lock_guard<std::mutex> lock(store.Mutex);
+    return store.Timeline;
+}
+
+void ResetBootTimelineForTest() {
+    auto& store = GetBootTimelineStore();
+    std::lock_guard<std::mutex> lock(store.Mutex);
+    store.Timeline.clear();
+}
+
+#if defined(__SWITCH__)
+std::string ReadCachedSwitchAppVersion(std::string_view fallbackVersion) {
+    auto& cache = GetSwitchAppVersionCache();
+    std::lock_guard<std::mutex> lock(cache.Mutex);
+    if (!cache.Loaded) {
+        cache.Loaded = true;
+        const auto& titleId = StarboardCtr::GetTitleIdentity();
+        std::ifstream file(titleId.SwitchPath("version.txt"));
+        std::string line;
+        std::getline(file, line);
+        while (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        cache.RawVersion = std::move(line);
+    }
+    return !cache.RawVersion.empty() ? cache.RawVersion : std::string(fallbackVersion);
+}
+
+bool SwitchBootConfigFilePresent(std::string_view name) {
+    if (name.empty()) {
+        return false;
+    }
+    auto& index = GetSharedSwitchConfigDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    if (!index.Populated) {
+        index.Populated = true;
+        std::error_code ec;
+        const std::filesystem::path dir(
+            StarboardCtr::GetTitleIdentity().SwitchConfigDirNoSlash());
+        for (std::filesystem::directory_iterator it(dir, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            index.Entries.insert(it->path().filename().string());
+        }
+        index.Valid = !ec;
+    }
+    return !index.Valid || index.Entries.contains(std::string(name));
+}
+
+void NoteSwitchBootConfigFileChange(std::string_view path, bool exists) {
+    auto& index = GetSharedSwitchConfigDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    if (!index.Populated || !index.Valid) {
+        return;
+    }
+    const std::string name = std::filesystem::path(path).filename().string();
+    if (exists) {
+        index.Entries.insert(name);
+    } else {
+        index.Entries.erase(name);
+    }
+}
+
+void InvalidateSwitchBootConfigDirIndex() {
+    auto& index = GetSharedSwitchConfigDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    index.Populated = false;
+    index.Valid = false;
+    index.Entries.clear();
+}
+#endif
 
 } // namespace Sm3dlNativeGame

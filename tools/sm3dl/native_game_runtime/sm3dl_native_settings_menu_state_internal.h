@@ -286,6 +286,8 @@ struct State {
     bool CameraPitch = true;
     bool InvertCameraX = false;
     bool InvertCameraY = false;
+    bool InvertAimX = false;
+    bool InvertAimY = false;
     float GyroSensitivity = 1.0F;
     bool InvertGyroX = false;
     bool InvertGyroY = false;

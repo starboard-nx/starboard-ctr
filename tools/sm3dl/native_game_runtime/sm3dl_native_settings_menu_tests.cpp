@@ -1950,6 +1950,69 @@ int main() {
                     "Null title TranslateText falls back to shared table");
             StarboardCtr::SetTitleHooks(savedHooks);
         }
+
+        // 6. Camera -> Invert aim (Off / X / Y / Both) visibility gating, persistence, and reset.
+        {
+            Require(ShowRightStickAimInvertRows(true, true) &&
+                        ShowRightStickAimInvertRows(true, false) &&
+                        ShowRightStickAimInvertRows(false, true) &&
+                        !ShowRightStickAimInvertRows(false, false),
+                    "ShowRightStickAimInvertRows must hide row on titles without right-stick/motion aim");
+
+            auto makeAimRow = []() {
+                Row r;
+                r.Key = r.File = "invert_aim";
+                r.Label = "Invert aim";
+                r.When = Applies::Now;
+                r.Values = {
+                    {"Off", std::nullopt, 0U},
+                    {"X", std::string("x"), 0U},
+                    {"Y", std::string("y"), 0U},
+                    {"Both", std::string("both"), 0U},
+                };
+                r.Configured = r.Current = 0;
+                r.DefaultValue = 0;
+                r.Resettable = true;
+                return r;
+            };
+            auto buildMenuForAim = [&](bool rightStickCamera, bool motionAim) {
+                std::vector<Row> raw;
+                raw.push_back(BuildDeadzoneSliderRow("left_stick_deadzone", "Left stick deadzone", 0));
+                raw.push_back(makeAimRow());
+                std::vector<RowPlacement> placements;
+                placements.push_back({"left_stick_deadzone", "Controls", "Left deadzone"});
+                if (ShowRightStickAimInvertRows(rightStickCamera, motionAim)) {
+                    placements.push_back({"invert_aim", "Camera", "Flip the right-stick aiming axes"});
+                }
+                return Menu(ApplyRowPlacements(std::move(raw), placements, false));
+            };
+
+            // Title without right-stick camera or motion aim: row stays hidden.
+            Menu hiddenMenu = buildMenuForAim(false, false);
+            Require(hiddenMenu.Find("invert_aim") != nullptr && hiddenMenu.Find("invert_aim")->Hidden,
+                    "Invert aim must stay hidden on titles without right-stick/motion aim");
+
+            // Title with right-stick/motion aim: visible under Camera, default Off, persists x/y/both, resets cleanly.
+            Menu aimMenu = buildMenuForAim(false, true);
+            const Row* aim = aimMenu.Find("invert_aim");
+            Require(aim != nullptr && !aim->Hidden && aim->Category == "Camera" && aim->Current == 0,
+                    "Invert aim must be visible under Camera with default Off");
+            const auto chX = aimMenu.SetRowValue("invert_aim", 1);
+            Require(chX.has_value() && aimMenu.FileText(chX->RowIndex) == std::optional<std::string>("x"),
+                    "Setting Invert aim to X must persist 'x'");
+            const auto chY = aimMenu.SetRowValue("invert_aim", 2);
+            Require(chY.has_value() && aimMenu.FileText(chY->RowIndex) == std::optional<std::string>("y"),
+                    "Setting Invert aim to Y must persist 'y'");
+            const auto chBoth = aimMenu.SetRowValue("invert_aim", 3);
+            Require(chBoth.has_value() && aimMenu.FileText(chBoth->RowIndex) == std::optional<std::string>("both"),
+                    "Setting Invert aim to Both must persist 'both'");
+            aimMenu.SelectCategory(1U); // Camera
+            const auto resetRes = aimMenu.ResetActiveCategory();
+            Require(resetRes.size() == 1U &&
+                        aimMenu.Find("invert_aim")->Current == 0 &&
+                        !aimMenu.FileText(chBoth->RowIndex).has_value(),
+                    "ResetActiveCategory must reset Invert aim to Off and remove config file");
+        }
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

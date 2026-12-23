@@ -206,13 +206,45 @@ std::optional<TitleOverlayPixels> ReadTitleFontGlyph(std::string_view archivePat
     if (!file.has_value()) {
         return std::nullopt;
     }
+    if (maxExtent > 0U) {
+        if (const auto sheetInfo = Sm3dlNativeGame::ParseCtrFontGlyphSheet(*file, charCode);
+            sheetInfo.has_value()) {
+            const auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+            if (pack.IsIndexReady() && pack.HasIndexedTextures() &&
+                sheetInfo->SheetDataOffset + sheetInfo->SheetByteSize <= file->size()) {
+                ::Sm3dl::Renderer::AzaharTextureRequest req{};
+                req.Width = static_cast<uint16_t>(sheetInfo->SheetWidth);
+                req.Height = static_cast<uint16_t>(sheetInfo->SheetHeight);
+                req.NativeFormat = sheetInfo->PicaFormat;
+                req.NativeBytes = std::span<const uint8_t>(
+                    file->data() + sheetInfo->SheetDataOffset, sheetInfo->SheetByteSize);
+                if (const auto rep = pack.ResolveOverlayRgba8(req);
+                    rep != nullptr && rep->Width > 0U && rep->Height > 0U &&
+                    rep->Rgba8 != nullptr && !rep->Rgba8->empty()) {
+                    if (auto extracted = Sm3dlNativeGame::ExtractCtrFontGlyphFromSheetRgba8(
+                            *sheetInfo, *rep->Rgba8, rep->Width, rep->Height);
+                        extracted.has_value()) {
+                        TitleOverlayPixels pixels;
+                        pixels.Width = extracted->Width;
+                        pixels.Height = extracted->Height;
+                        pixels.Rgba8 = std::move(extracted->Rgba8);
+                        return pixels;
+                    }
+                }
+            }
+        }
+    }
     auto image = Sm3dlNativeGame::DecodeCtrFontGlyphRgba8(*file, charCode);
     if (!image.has_value()) {
         return std::nullopt;
     }
-    if (maxExtent > 0U && Fast::Sm3dl::PicaUiUpscaleConfigured()) {
+    if (maxExtent > 0U) {
         const uint32_t maxDim = std::max(image->Width, image->Height);
-        if (maxDim < maxExtent && maxDim <= 128U) {
+        // Always upscale tiny native font icons (<= 32 px, e.g. PictureFont20)
+        // cleanly so partner HUD icons stay crisp at 1080p even when global 3D
+        // UI upscaling is disabled or an HD pack omits the font sheet.
+        if (maxDim < maxExtent && maxDim <= 128U &&
+            (Fast::Sm3dl::PicaUiUpscaleConfigured() || maxDim <= 32U)) {
             const uint32_t scale = (maxDim * 4U <= maxExtent * 2U && maxDim <= 64U) ? 4U : 2U;
             Fast::Sm3dl::PicaUiUpscaleResult upscaled;
             if (Fast::Sm3dl::UpscalePicaUiRgba8(image->Rgba8, image->Width, image->Height,

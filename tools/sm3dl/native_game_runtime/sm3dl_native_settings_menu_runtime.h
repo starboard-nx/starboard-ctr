@@ -61,6 +61,11 @@ struct CornerHudPillMetrics {
     return m;
 }
 
+// Preloads RomFS game fonts and platform shared-font bytes before the renderer
+// tears down the pre-window software splash screen, eliminating mid-splash
+// black gaps during font/RomFS I/O. Safe to call without an ImGui context.
+void PreloadBeforeWindow(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_t romfsSize);
+
 // Once, before the first ImGui frame: rows and their configured values, and
 // the game's fonts from its RomFS (the menu falls back to ImGui's font when
 // they cannot be read).
@@ -128,6 +133,10 @@ void NoteButtonHintButtons(uint32_t heldKinds);
 [[nodiscard]] bool CameraPitchOn();
 [[nodiscard]] bool InvertCameraX();
 [[nodiscard]] bool InvertCameraY();
+// Live right-stick / first-person aim axis inversion (config/invert_aim,
+// with legacy fallback to invert_aim_x/y; independent of physical gyro).
+[[nodiscard]] bool InvertAimX();
+[[nodiscard]] bool InvertAimY();
 // Live gyroscope sensitivity multiplier (low = 0.65, normal = 1.0, high = 1.45) and axis inversion.
 [[nodiscard]] float GyroSensitivityScale();
 [[nodiscard]] bool InvertGyroX();

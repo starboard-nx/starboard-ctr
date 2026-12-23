@@ -134,17 +134,21 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
             break;
         }
         case CtrButtonHintKind::DpadUp: {
-            // A D-pad with its upper arm lit.
+            // A crisp D-pad badge with its upper arm lit and a recessed center
+            // dimple for immediate handheld readability.
             const float radius = size * 0.5F;
+            const float badgeLine = std::max(1.25F, size * 0.095F);
             list->AddCircleFilled(ImVec2(cx + drop.x, cy + drop.y), radius, shadow);
             list->AddCircleFilled(ImVec2(cx, cy), radius, fill);
-            list->AddCircle(ImVec2(cx, cy), radius, edge, 0, line);
-            const float arm = radius * 0.24F;
-            const float reach = radius * 0.72F;
-            const ImU32 dim = faded(mix(140, 120, press), mix(140, 120, press), mix(150, 128, press), 255);
-            list->AddRectFilled(ImVec2(cx - reach, cy - arm), ImVec2(cx + reach, cy + arm), dim, arm * 0.4F);
-            list->AddRectFilled(ImVec2(cx - arm, cy - reach), ImVec2(cx + arm, cy + reach), dim, arm * 0.4F);
-            list->AddRectFilled(ImVec2(cx - arm, cy - reach), ImVec2(cx + arm, cy - arm * 0.4F), ink, arm * 0.4F);
+            list->AddCircle(ImVec2(cx, cy), radius, edge, 0, badgeLine);
+            const float arm = radius * 0.26F;
+            const float reach = radius * 0.74F;
+            const float rounding = arm * 0.35F;
+            const ImU32 dim = faded(mix(125, 135, press), mix(125, 135, press), mix(136, 145, press), 255);
+            list->AddRectFilled(ImVec2(cx - reach, cy - arm), ImVec2(cx + reach, cy + arm), dim, rounding);
+            list->AddRectFilled(ImVec2(cx - arm, cy - reach), ImVec2(cx + arm, cy + reach), dim, rounding);
+            list->AddRectFilled(ImVec2(cx - arm, cy - reach), ImVec2(cx + arm, cy - arm * 0.20F), ink, rounding);
+            list->AddCircleFilled(ImVec2(cx, cy), arm * 0.42F, fill);
             break;
         }
         }

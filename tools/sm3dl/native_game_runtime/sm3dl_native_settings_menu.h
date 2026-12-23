@@ -1093,4 +1093,11 @@ template <typename ButtonT, size_t N>
     return swappedWith;
 }
 
+// Show Camera -> Invert aim (Off / X / Y / Both) only on titles whose profile
+// uses right-stick camera/aiming or motion aiming.
+[[nodiscard]] constexpr bool ShowRightStickAimInvertRows(
+    bool rightStickTurnsCamera, bool showMotionSettings) noexcept {
+    return rightStickTurnsCamera || showMotionSettings;
+}
+
 } // namespace Sm3dlNativeGame::SettingsMenu

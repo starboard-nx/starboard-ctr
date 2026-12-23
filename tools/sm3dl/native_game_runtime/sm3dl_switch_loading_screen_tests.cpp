@@ -305,6 +305,32 @@ int main() {
     }
 
     TestConcurrentStageUpdatesAndSnapshots();
+
+    // In-memory boot timeline recording (shared across host init and window stages).
+    {
+        using namespace Sm3dlNativeGame;
+        ResetBootTimelineForTest();
+        Require(SnapshotBootTimeline().empty(), "reset boot timeline starts empty");
+        (void)RecordBootTimelineStage("manifest_loaded");
+        (void)RecordBootTimelineStage("host_create_context");
+        (void)RecordBootTimelineStage("host_window");
+        (void)RecordBootTimelineStage("host_audio");
+        const std::string firstSnap = SnapshotBootTimeline();
+        Require(firstSnap.find(" manifest_loaded:") != std::string::npos &&
+                    firstSnap.find(" host_create_context:") != std::string::npos &&
+                    firstSnap.find(" host_window:") != std::string::npos &&
+                    firstSnap.find(" host_audio:") != std::string::npos,
+                "boot timeline records main and host-init sub-stages");
+        // Duplicate stages are ignored (first timestamp kept).
+        (void)RecordBootTimelineStage("host_window");
+        Require(SnapshotBootTimeline() == firstSnap,
+                "boot timeline deduplicates repeated stage keys");
+        // Empty stage is ignored.
+        (void)RecordBootTimelineStage("");
+        Require(SnapshotBootTimeline() == firstSnap,
+                "boot timeline ignores empty stage keys");
+    }
+
     std::cout << "sm3dl_switch_loading_screen_tests: ok (ttf="
               << (testedTtf ? "tested" : "fallback-only") << ")\n";
     return 0;
