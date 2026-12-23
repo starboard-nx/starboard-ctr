@@ -163,32 +163,59 @@ void TestSettleAfterChange() {
 }
 
 // Up only with sustained room: UpAfter results in a row whose predicted
-// pair at the scale above fits UpFraction; one result over breaks the run.
+// pair at the scale above fits UpFraction (inside the normal 1x band above the
+// ampleRoom threshold); one mild spike is averaged away, three break the run.
 void TestUpNeedsSustainedRoom() {
   auto c = Make();
   Run(c, 40.0, 200);
   CHECK(Near(c.Scale(), 2.25));
-  // The scene gets light: 18 ms at 3.0.
-  const double light = 18.0;
-  Run(c, light, 30);
+  // Moderate room (26 ms at 3.0 -> predicted ~20.84 ms at 2.5, above the
+  // ampleRoom 20.67 ms threshold and <= 26.67 ms UpFraction -> 1x recovery).
+  const double moderate = 26.0;
+  Run(c, moderate, 30);
   CHECK(Near(c.Scale(), 2.25));
-  // One slow result is averaged away and does not break the run...
+  // One mild slow result is averaged away and does not break the run...
   {
     auto spiked = c;
-    (void)spiked.ObservePair(40.0);
-    Run(spiked, light, 31);
+    (void)spiked.ObservePair(30.0);
+    Run(spiked, moderate, 33);
     CHECK(Near(spiked.Scale(), 2.5));
   }
-  // ...but three in a row lift the predicted pair over 80% and do.
+  // ...but three heavy results in a row lift the predicted pair over 80% and do.
   for (int i = 0; i < 3; ++i)
     (void)c.ObservePair(40.0);
   CHECK(Near(c.Scale(), 2.25));
-  Run(c, light, 59);
+  Run(c, moderate, 59);
   CHECK(Near(c.Scale(), 2.25));
-  Run(c, light, 30);
+  Run(c, moderate, 30);
   CHECK(Near(c.Scale(), 2.5));
   // Then the rest of the way up (each level settles and waits again).
-  Run(c, light, 400);
+  Run(c, moderate, 400);
+  CHECK(Near(c.Scale(), 3.0));
+}
+
+// Ample headroom (predicted <= (UpFraction - 0.18) * budget, e.g. light World
+// Map after a spike): recovers 2x faster and decays tail-late hold-up 3x faster.
+void TestAmpleRoomFastRecovery() {
+  auto c = Make();
+  Run(c, 40.0, 200);
+  CHECK(Near(c.Scale(), 2.25));
+  const double light = 18.0; // predicted ~14.85 ms <= 20.67 ms (ampleRoom)
+  Run(c, light, 25);
+  CHECK(Near(c.Scale(), 2.25));
+  // 2x under-budget accumulation crosses UpAfter (60) well before 60 steps.
+  Run(c, light, 15);
+  CHECK(Near(c.Scale(), 2.5));
+  // Three consecutive spikes still break an ample-room run.
+  Run(c, light, 20);
+  for (int i = 0; i < 3; ++i)
+    (void)c.ObservePair(40.0);
+  CHECK(Near(c.Scale(), 2.5));
+  Run(c, light, 25);
+  CHECK(Near(c.Scale(), 2.5));
+  Run(c, light, 20);
+  CHECK(Near(c.Scale(), 2.75));
+  Run(c, light, 120);
   CHECK(Near(c.Scale(), 3.0));
 }
 
@@ -445,6 +472,16 @@ void TestFastAttackEmergencyAndSevereDrops() {
   }
 }
 
+void TestSampleSuppressionGuards() {
+  using Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample;
+  CHECK(ShouldSuppressDynamicResolutionSample(true, true, "TitleStage"));
+  CHECK(ShouldSuppressDynamicResolutionSample(true, false, nullptr));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, nullptr));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, ""));
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "TitleStage"));
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, false, nullptr));
+}
+
 } // namespace
 
 int main() {
@@ -454,6 +491,7 @@ int main() {
   TestNoUpWhileShedding();
   TestNative60HzSporadicTailLate();
   TestFastAttackEmergencyAndSevereDrops();
+  TestSampleSuppressionGuards();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();
@@ -463,6 +501,7 @@ int main() {
   TestMinimumLimit();
   TestSettleAfterChange();
   TestUpNeedsSustainedRoom();
+  TestAmpleRoomFastRecovery();
   TestHysteresisBand();
   TestBounceBackoff();
   TestInvalidSamples();

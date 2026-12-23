@@ -109,6 +109,19 @@ struct DynamicResolutionConfig {
 // Default lowest scale: three steps below the configured one (3 -> 2.25).
 inline constexpr float kDynamicResolutionDefaultSteps = 3.0F;
 
+// Suppresses dynamic resolution sampling while FastLoad GPU throttling (76.8 MHz)
+// or its post-release clock-ramp grace window is active, or during stage=none
+// loading screens on titles that publish CurrentStageName.
+[[nodiscard]] inline bool ShouldSuppressDynamicResolutionSample(
+    bool fastLoadActive, bool hasStageNameHook,
+    const char *stageName) noexcept {
+  if (fastLoadActive)
+    return true;
+  if (hasStageNameHook && (stageName == nullptr || stageName[0] == '\0'))
+    return true;
+  return false;
+}
+
 [[nodiscard]] inline bool
 ParseDynamicResolutionPinMinScale(std::string_view text) noexcept {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
@@ -325,11 +338,22 @@ public:
       mUnder = 0U;
       return false;
     }
+    const double predictedUp = PredictedUpPairMs();
+    // When GPU load is far below budget (e.g. returning to a light World Map
+    // after a transient loading-frame spike), decay stale tail-late hold-up
+    // and recover crisp native resolution 3x faster instead of sitting blurry.
+    const bool ampleRoom =
+        !governorShedding && !tailLateOver &&
+        predictedUp <= std::max(0.0, mConfig.UpFraction - 0.18) * mBudgetMs;
+    if (ampleRoom && mTailLateHoldUp > 0U) {
+      mTailLateHoldUp = mTailLateHoldUp > 2U ? (mTailLateHoldUp - 2U) : 0U;
+    }
     if (!governorShedding && mTailLateHoldUp == 0U &&
-        PredictedUpPairMs() <= mConfig.UpFraction * mBudgetMs) {
+        predictedUp <= mConfig.UpFraction * mBudgetMs) {
       const uint32_t wait = std::max<uint32_t>(1U, mConfig.UpAfter) *
                             std::max<uint32_t>(1U, mBackoff[mLevel - 1U]);
-      if (++mUnder >= wait) {
+      mUnder += ampleRoom ? 2U : 1U;
+      if (mUnder >= wait) {
         ++mStats.Ups;
         mLastWasUp = true;
         mSinceUp = 0U;

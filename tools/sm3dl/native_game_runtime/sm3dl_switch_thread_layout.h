@@ -50,7 +50,8 @@ enum class SwitchThreadRole : uint8_t {
 };
 
 inline constexpr int kSwitchGamePriority = 0x2C;
-inline constexpr int kSwitchRenderPriority = 0x2D;
+inline constexpr int kSwitchRenderPriority = 0x2C;
+inline constexpr int kSwitchPicaFrontendPriority = 0x2D;
 inline constexpr int kSwitchPicaPlanPriority = 0x2E;
 inline constexpr int kSwitchAudioPriority = 0x2B;
 // The only priority with time slicing; below all the others.
@@ -194,20 +195,20 @@ struct SwitchThreadLayoutConfig {
                               : SwitchThreadPlacement{kSwitchPicaPlanPriority, 2, 0x6U};
         break;
     case SwitchThreadRole::PicaFrontend:
-        // As much work per frame as the render thread has: its priority,
-        // above the plan worker it shares core 1 with, and free to move to
-        // core 2 while the render thread waits for the display.
+        // Runs at 0x2D: strictly below Render (0x2C) so it can never starve
+        // Core 2 when preempted off Core 1 by audio, above the plan worker
+        // (0x2E), and free to move to core 2 while the render thread waits.
         placement = legacy ? SwitchThreadPlacement{kSwitchGamePriority, -2, 0U}
-                           : SwitchThreadPlacement{kSwitchRenderPriority, 1, 0x6U};
+                           : SwitchThreadPlacement{kSwitchPicaFrontendPriority, 1, 0x6U};
         break;
     case SwitchThreadRole::StepPrePrepare:
-        // Async visual transition worker (Resolve + Prepare + Sample): prefers
-        // core 0 (strictly below Game 0x2C so Game preempts it immediately,
-        // running in Core 0's 55-65% idle gaps without blocking behind
-        // non-timesliced GxWorker at 0x2D on core 1), can migrate to core 1,
-        // and stays excluded from Render core 2.
+        // Async visual transition worker (Resolve + Prepare + Sample): runs at
+        // 0x2E (strictly below Audio 0x2B, Game/Render 0x2C, GX 0x2D) across
+        // cores 0|1|2 (ideal core 0) so Render always preempts it immediately,
+        // while StepPrePrepare can run on Core 2 during Render's idle pacer
+        // wait and immediately finish when Render blocks on prePrepareDoneCv.
         placement = legacy ? SwitchThreadPlacement{kSwitchGamePriority, -2, 0U}
-                           : SwitchThreadPlacement{kSwitchRenderPriority, 0, 0x3U};
+                           : SwitchThreadPlacement{kSwitchPicaPlanPriority, 0, 0x7U};
         break;
     case SwitchThreadRole::HostAudio:
         placement = {kSwitchAudioPriority, 1, 0x2U};

@@ -539,8 +539,11 @@ bool NativeA32WindowSession::RunFrame() {
     switchWasInFocus = true;
     resumeDiscontinuity = true;
     focusRestoredDiscontinuity = true;
-    const bool menuPaused =
-        Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() || titleOverlayHoldsGuest;
+    const bool settingsMenuHolds =
+        Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() &&
+        !(titleOverlayNativeWorldPause &&
+          !Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen());
+    const bool menuPaused = settingsMenuHolds || titleOverlayHoldsGuest;
     StarboardCtr::HdRumble::NotifySwitchResume();
     StarboardCtr::HdRumble::SetPaused(menuPaused);
     Sm3dlNativeGame::SetHostAudioMenuPaused(menuPaused);
@@ -704,7 +707,8 @@ bool NativeA32WindowSession::RunFrame() {
       steadyPacedEligible
           ? Sm3dlNativeGame::PlanSteadyPacedRefreshes(
                 presentationPacingPolicy.TargetRateHz, elapsedGuestRefreshes,
-                presentationStateBeforeFrame.GuestRefreshPhase)
+                presentationStateBeforeFrame.GuestRefreshPhase,
+                /*allowDoubleCatchUp=*/visualInterpolationEnabled)
           : Sm3dlNativeGame::SteadyPacedRefreshPlan{};
   auto presentationStep =
       pairPlan.Active
@@ -738,8 +742,12 @@ bool NativeA32WindowSession::RunFrame() {
       std::chrono::duration<double>(presentationTime.time_since_epoch()).count();
   {
     static double heldAlpha = 0.0;
+    const bool settingsMenuHolds =
+        Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() &&
+        !(titleOverlayNativeWorldPause &&
+          !Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen());
     const bool menuHoldsGame =
-        (Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() || titleOverlayHoldsGuest) &&
+        (settingsMenuHolds || titleOverlayHoldsGuest) &&
         !guestRefreshInterrupted;
     Sm3dlNativeGame::SetHostAudioMenuPaused(menuHoldsGame);
     if (menuHoldsGame && hostAudioStream == nullptr && !launch.DisableAudio &&
@@ -808,10 +816,13 @@ bool NativeA32WindowSession::RunFrame() {
       appletGetOperationMode() == AppletOperationMode_Console);
 #endif
   const float hudScaleNow = Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
-  const bool hideHudNow = Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn();
+  const bool userHideHudNow = Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn();
+  const bool hideHudNow = userHideHudNow || titleOverlayLastResult.HideHud;
   if (singleScreenComposerStorage.has_value()) {
     singleScreenComposerStorage->SetHudScale(hudScaleNow);
     singleScreenComposerStorage->SetHideHud(hideHudNow);
+    singleScreenComposerStorage->SetLivesSecondaryIconShift(
+        titleOverlayLastResult.CourseLivesValueOffsetX);
     singleScreenComposerStorage->SetSuppressFileSelectCursor(
         dockedTouchNav.ShouldSuppressFileSelectCursor());
   }
@@ -826,38 +837,58 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
   }
-  std::vector<Sm3dlNativeGame::CtrButtonHint> buttonHints;
-  bool hasVisibleButtonHints = false;
-  float buttonHintWideFactor = 1.0F;
-  float buttonHintStrength = 0.0F;
-  if (singleScreenComposerStorage.has_value() && titleProfile.MapWorldTabShortcut &&
-      !hideHudNow &&
-      !singleScreenComposerStorage->CutsceneBarsShown() &&
-      !singleScreenComposerStorage->ScopeOverlayShown() &&
-      singleScreenComposerStorage->PiecesPlaced() &&
-      Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsOn() &&
-      !settingsMenuOpen && !miiPickerOpen &&
-      singleScreenComposerStorage->HintStrength() > 0.01F) {
-    const auto &composer = *singleScreenComposerStorage;
-    buttonHintWideFactor = composer.WidescreenFactor();
-    buttonHintStrength = composer.HintStrength();
-    buttonHints = Sm3dlNativeGame::CtrSingleScreenButtonHints(
-        composer.MapFadeActive() ? Sm3dlNativeGame::CtrSingleScreenScene::Map : composer.Scene(),
-        composer.SelectedWorldTab(), composer.CharacterButtonShown(),
-        buttonHintWideFactor, composer.UnlockedWorldTabMask(), hudScaleNow);
-    const float scopeReserveSlideY =
-        composer.Scene() == Sm3dlNativeGame::CtrSingleScreenScene::Course
-            ? composer.ScopeHudReserveSlideOffsetY()
-            : 0.0F;
-    if (scopeReserveSlideY > 0.01F) {
-      for (auto &hint : buttonHints) {
-        if (hint.Kind == Sm3dlNativeGame::CtrButtonHintKind::DpadUp) {
-          hint.Center.Y += scopeReserveSlideY;
+  struct ComputedButtonHints {
+    std::vector<Sm3dlNativeGame::CtrButtonHint> Hints;
+    bool HasVisible = false;
+    float WideFactor = 1.0F;
+    float Strength = 0.0F;
+  };
+  const auto computeButtonHints = [&](bool hideHudVal, bool menuOpenVal,
+                                      bool pickerOpenVal,
+                                      float hudScaleVal) -> ComputedButtonHints {
+    ComputedButtonHints out;
+    if (singleScreenComposerStorage.has_value() && titleProfile.MapWorldTabShortcut &&
+        !hideHudVal &&
+        !singleScreenComposerStorage->CutsceneBarsShown() &&
+        !singleScreenComposerStorage->ScopeOverlayShown() &&
+        singleScreenComposerStorage->PiecesPlaced() &&
+        Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsOn() &&
+        !menuOpenVal && !pickerOpenVal &&
+        singleScreenComposerStorage->HintStrength() > 0.01F) {
+      const auto &composer = *singleScreenComposerStorage;
+      out.WideFactor = composer.WidescreenFactor();
+      out.Strength = composer.HintStrength();
+      out.Hints = Sm3dlNativeGame::CtrSingleScreenButtonHints(
+          composer.MapFadeActive() ? Sm3dlNativeGame::CtrSingleScreenScene::Map : composer.Scene(),
+          composer.SelectedWorldTab(), composer.CharacterButtonShown(),
+          out.WideFactor, composer.UnlockedWorldTabMask(), hudScaleVal);
+      out.Hints.erase(
+          std::remove_if(out.Hints.begin(), out.Hints.end(),
+                         [&](const Sm3dlNativeGame::CtrButtonHint &hint) {
+                           return composer.UpperCurtainCovers(hint.Center.X);
+                         }),
+          out.Hints.end());
+      const float scopeReserveSlideY =
+          composer.Scene() == Sm3dlNativeGame::CtrSingleScreenScene::Course
+              ? composer.ScopeHudReserveSlideOffsetY()
+              : 0.0F;
+      if (scopeReserveSlideY > 0.01F) {
+        for (auto &hint : out.Hints) {
+          if (hint.Kind == Sm3dlNativeGame::CtrButtonHintKind::DpadUp) {
+            hint.Center.Y += scopeReserveSlideY;
+          }
         }
       }
+      out.HasVisible = !out.Hints.empty();
     }
-    hasVisibleButtonHints = !buttonHints.empty();
-  }
+    return out;
+  };
+  const auto preButtonHints =
+      computeButtonHints(hideHudNow, settingsMenuOpen, miiPickerOpen, hudScaleNow);
+  const auto &buttonHints = preButtonHints.Hints;
+  const bool hasVisibleButtonHints = preButtonHints.HasVisible;
+  const float buttonHintWideFactor = preButtonHints.WideFactor;
+  const float buttonHintStrength = preButtonHints.Strength;
   const int bottomScreenStyleNow =
       Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle();
   const bool hudOverlayOnNow =
@@ -877,7 +908,8 @@ bool NativeA32WindowSession::RunFrame() {
     return ComputeDualScreenOverlayState(
         titleProfile, bottomScreenOverlayTabs, widescreenFilterStorage,
         bottomScreenStyleNow, bottomScreenPictureInPictureVisible,
-        bottomScreenAutoHiddenAfterBoot, hideHudNow);
+        bottomScreenAutoHiddenAfterBoot,
+        userHideHudNow || titleOverlayLastResult.HideHud);
   };
   if (titleProfile.BottomScreenPictureInPicture) {
     if (bottomScreenStyleLast < 0) {
@@ -1163,8 +1195,12 @@ bool NativeA32WindowSession::RunFrame() {
       titleOverlayVisible ||
       hostGuiVisiblePre;
   prevShowMenuShortcutHint = showMenuShortcutHint;
+  const bool buttonHintsInTransition =
+      singleScreenComposerStorage.has_value() &&
+      (singleScreenComposerStorage->MapFadeActive() ||
+       singleScreenComposerStorage->UpperCurtainActive());
   const bool staticHintsCandidate =
-      !otherGuiNeeded && hasVisibleButtonHints &&
+      !otherGuiNeeded && hasVisibleButtonHints && !buttonHintsInTransition &&
       !Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsAnimating();
   auto buttonHintsEqual = [](const std::vector<Sm3dlNativeGame::CtrButtonHint> &a,
                              const std::vector<Sm3dlNativeGame::CtrButtonHint> &b) {
@@ -1292,11 +1328,6 @@ bool NativeA32WindowSession::RunFrame() {
   // level), at the strength the lower screen's fade leaves, and through the
   // map's fade at a world change.
   const auto uiOverlayStart = FastClockNow();
-  if (guiFrameActive && hasVisibleButtonHints) {
-    const auto &composer = *singleScreenComposerStorage;
-    Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
-        width, height, 400.0F * composer.WidescreenFactor(), buttonHints, composer.HintStrength());
-  }
   if (guiFrameActive && showMenuShortcutHint) {
     const auto ovShortcutPre = computeOverlayVisibility();
     if (!(ovShortcutPre.ModalOpen && titleProfile.OverlayStyledModalChrome)) {
@@ -1781,7 +1812,24 @@ bool NativeA32WindowSession::RunFrame() {
         (!widescreenFilterStorage.has_value() || !titleProfile.HasLowerHudRegions())
             ? true
             : widescreenFilterStorage->LowerHudPresent();
-    overlayInput.HideHud = hideHudNow;
+    overlayInput.SettingsMenuOpen =
+        Sm3dlNativeGame::SettingsMenuRuntime::IsOpen();
+    overlayInput.HideHud = userHideHudNow;
+    overlayInput.ScopeHudHideProgress =
+        singleScreenComposerStorage.has_value()
+            ? singleScreenComposerStorage->ScopeHudHideProgress()
+            : 0.0F;
+    overlayInput.UpperFadeAlpha =
+        singleScreenComposerStorage.has_value()
+            ? singleScreenComposerStorage->UpperFadeAlpha()
+            : 0.0F;
+    if (singleScreenComposerStorage.has_value()) {
+      const auto livesSlot = singleScreenComposerStorage->PublishedLivesPrimaryIconSlot();
+      overlayInput.LivesIconValid = livesSlot.Valid;
+      overlayInput.LivesIconRightFrac = livesSlot.RightFrac;
+      overlayInput.LivesIconCenterYFrac = livesSlot.CenterYFrac;
+      overlayInput.LivesIconHeightFrac = livesSlot.HeightFrac;
+    }
     if (widescreenFilterStorage.has_value()) {
       std::array<Sm3dlNativeGame::CtrTitleProfile::LowerProbeQuad,
                  StarboardCtr::TitleOverlayInput::kMaxLowerMarks> probeQuads{};
@@ -1823,7 +1871,10 @@ bool NativeA32WindowSession::RunFrame() {
     if (overlayResult.OpenSettingsMenu) {
       Sm3dlNativeGame::SettingsMenuRuntime::RequestOpen();
     }
-    titleOverlayHoldsGuest = overlayResult.HoldsGuest || overlayResult.OpenSettingsMenu;
+    titleOverlayHoldsGuest = overlayResult.HoldsGuest ||
+                             (overlayResult.OpenSettingsMenu &&
+                              !overlayResult.NativeWorldPauseActive);
+    titleOverlayNativeWorldPause = overlayResult.NativeWorldPauseActive;
     titleOverlayActiveForMarkers.store(titleOverlayHoldsGuest, std::memory_order_relaxed);
     titleOverlayToggleLowerScreen = overlayResult.ToggleLowerScreen;
     titleOverlaySwallowLatch.Release(overlayResult.ReleaseButtons);
@@ -1856,6 +1907,19 @@ bool NativeA32WindowSession::RunFrame() {
     }
   } else {
     titleOverlayLastResult = {};
+  }
+  const bool hideHudPostInput = userHideHudNow || titleOverlayLastResult.HideHud;
+  if (singleScreenComposerStorage.has_value()) {
+    singleScreenComposerStorage->SetHideHud(hideHudPostInput);
+    singleScreenComposerStorage->SetLivesSecondaryIconShift(
+        titleOverlayLastResult.CourseLivesValueOffsetX);
+  }
+  if (widescreenFilterStorage.has_value()) {
+    const auto ovOverlay = computeOverlayVisibility();
+    widescreenFilterStorage->SetHideHud(hideHudPostInput && !ovOverlay.ModalOpen);
+    if (hideHudPostInput) {
+      widescreenFilterStorage->SetLowerHudComposeEnabled(false);
+    }
   }
   bottomScreenOverlayInputActive = false;
   bottomScreenOverlayConsumeB = false;
@@ -2036,7 +2100,7 @@ bool NativeA32WindowSession::RunFrame() {
           ovPostInput.ModalOpen && !ovPostInput.BootPhase && !ovPostInput.AutoModalActive;
       const uint8_t activeModalTabPost =
           hideUpperHudForGameplayModalPost ? bottomScreenOverlayTabs.DisplayActiveTab() : 0xFFU;
-      widescreenFilterStorage->SetHideHud(hideHudNow && !ovPostInput.ModalOpen);
+      widescreenFilterStorage->SetHideHud(hideHudPostInput && !ovPostInput.ModalOpen);
       widescreenFilterStorage->SetHideUpperHudForModal(hideUpperHudForGameplayModalPost);
       widescreenFilterStorage->SetActiveModalTab(activeModalTabPost);
       if (!hideUpperHudForGameplayModalPost || activeModalTabPost == 0U) {
@@ -2048,7 +2112,7 @@ bool NativeA32WindowSession::RunFrame() {
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
-          !hideHudNow &&
+          !hideHudPostInput &&
           (!titleProfile.BottomScreenAutoHideAfterBoot ||
            bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
           !ovPostInput.ModalOpen &&
@@ -2178,7 +2242,8 @@ bool NativeA32WindowSession::RunFrame() {
     const uint32_t start = Sm3dlNativeGame::NativeA32HidButtonMask(
         Sm3dlNativeGame::NativeA32HidButton::Start);
     const bool physicalStartHeld =
-        (physicalInputFrame.Hid.Buttons & start) != 0U;
+        ((physicalInputFrame.Hid.Buttons & start) != 0U) ||
+        StarboardCtr::AnyJoinedCoopPortTriggersPause();
     Sm3dlNativeGame::ObserveNativeA32PolledButton(
         physicalStartHeld, nativeCandidateDispatch.StartButtonLatch);
   }
@@ -2434,6 +2499,7 @@ bool NativeA32WindowSession::RunFrame() {
       lastRefreshCompletedStep = completionAfter != 0U && completionAfter != completionBefore;
       if (lastRefreshCompletedStep) {
         ++stepsCompletedThisPass;
+        Sm3dlA32Window::CommitCoopExtraPortSteps();
         if (edgeLatchActiveThisPass) {
           auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
           const uint32_t commitDelivered =
@@ -2452,6 +2518,7 @@ bool NativeA32WindowSession::RunFrame() {
         // static/loading screens with >= 4 consecutive non-step refreshes do
         // we commit so latched taps do not stick across long blackouts.
         if (edgeRuntime.ConsecutiveNonStepRefreshes >= 4U) {
+          Sm3dlA32Window::CommitCoopExtraPortSteps();
           const uint32_t commitDelivered =
               edgeRuntime.LastDeliveredButtons |
               edgeRuntime.LastSubStepRePressMask;
@@ -2550,6 +2617,7 @@ bool NativeA32WindowSession::RunFrame() {
 #endif
   }
   if (edgeLatchActiveThisPass && hostFrameCompletedStep && !committedEdgeStepThisPass) {
+    Sm3dlA32Window::CommitCoopExtraPortSteps();
     auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
     const uint32_t commitDelivered =
         edgeRuntime.LastDeliveredButtons | edgeRuntime.LastSubStepRePressMask;
@@ -2872,15 +2940,77 @@ bool NativeA32WindowSession::RunFrame() {
       subtitleStripBackdropAlpha = 0.0F;
     }
   }
+  // Recompute and draw button hints AFTER PresentVisualFrame so they match the
+  // guest frame just submitted (zero 1-guest-frame lag during wipes/fades).
+  const auto postButtonHints = computeButtonHints(
+      hideHudPostInput, Sm3dlNativeGame::SettingsMenuRuntime::IsOpen(),
+      Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen(),
+      Sm3dlNativeGame::SettingsMenuRuntime::HudScale());
   // The first frames render under the preparation screen.
   if (guiFrameActive) {
+    if (postButtonHints.HasVisible) {
+      Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
+          width, height, 400.0F * postButtonHints.WideFactor,
+          postButtonHints.Hints, postButtonHints.Strength);
+    }
+#if defined(__SWITCH__)
+    const bool postHintsTransition =
+        singleScreenComposerStorage.has_value() &&
+        (singleScreenComposerStorage->MapFadeActive() ||
+         singleScreenComposerStorage->UpperCurtainActive());
+    if (staticHintsCandidate && !postHintsTransition && postButtonHints.HasVisible &&
+        !Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsAnimating()) {
+      cachedStaticButtonHints.Valid = true;
+      cachedStaticButtonHints.Width = width;
+      cachedStaticButtonHints.Height = height;
+      cachedStaticButtonHints.WideFactor = postButtonHints.WideFactor;
+      cachedStaticButtonHints.Strength = postButtonHints.Strength;
+      cachedStaticButtonHints.Hints = postButtonHints.Hints;
+    } else {
+      cachedStaticButtonHints.Valid = false;
+    }
+#endif
     preparationScreen.Draw(preparationStatus);
     gui->EndDraw();
   } else {
+#if defined(__SWITCH__)
+    const bool postHintsTransition =
+        singleScreenComposerStorage.has_value() &&
+        (singleScreenComposerStorage->MapFadeActive() ||
+         singleScreenComposerStorage->UpperCurtainActive());
+    const bool postMatchesCached =
+        reuseDeferredButtonHints && !postHintsTransition &&
+        postButtonHints.HasVisible && cachedStaticButtonHints.Valid &&
+        cachedStaticButtonHints.Width == width &&
+        cachedStaticButtonHints.Height == height &&
+        cachedStaticButtonHints.WideFactor == postButtonHints.WideFactor &&
+        cachedStaticButtonHints.Strength == postButtonHints.Strength &&
+        buttonHintsEqual(cachedStaticButtonHints.Hints, postButtonHints.Hints);
+    if (postMatchesCached) {
+      renderStream.Submit([] { Fast::ReplayDeferredGui(); });
+      gui->CheckSaveCvars();
+    } else if (postButtonHints.HasVisible) {
+      cachedStaticButtonHints.Valid = false;
+      lastGuiWidth = width;
+      lastGuiHeight = height;
+      gui->StartDraw();
+      Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
+          width, height, 400.0F * postButtonHints.WideFactor,
+          postButtonHints.Hints, postButtonHints.Strength);
+      gui->EndDraw();
+    } else {
+      if (reuseDeferredButtonHints) {
+        cachedStaticButtonHints.Valid = false;
+        renderStream.Submit([] { Fast::ResetDeferredGuiReplay(); });
+      }
+      gui->CheckSaveCvars();
+    }
+#else
     if (reuseDeferredButtonHints) {
       renderStream.Submit([] { Fast::ReplayDeferredGui(); });
     }
     gui->CheckSaveCvars();
+#endif
   }
   presentSteps.Mark("gui_end_draw");
   const double passStepWorkMs = FastSecondsSince(hostFrameGuestStart) * 1000.0;
@@ -2999,7 +3129,9 @@ bool NativeA32WindowSession::RunFrame() {
         if (!thirtyStep &&
             ThreadSwapchainBacklogDrainTracker().Observe(
                 vsyncSnap.Valid, vsyncClock.Source(), swapImages,
-                Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs)) {
+                Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs,
+                Fast::Deko3dLastGpuAcquireWaitMs(),
+                Fast::Deko3dLastTailFinishedBeforeSwap())) {
           realtimePacer.RequestSwapchainBacklogDrain();
         }
       } else {

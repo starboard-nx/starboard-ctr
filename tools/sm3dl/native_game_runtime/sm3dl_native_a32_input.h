@@ -88,6 +88,16 @@ NativeA32InputFrame MapNativeControlInput(
     bool advanceRightStickState = true,
     ThreeDsRecomp::Input::VirtualMotionState* virtualMotion = nullptr) noexcept;
 
+// Applies independent right-stick / first-person aim axis inversion without
+// disturbing physical gyroscope/accelerometer axes (InvertGyroX/Y) or a
+// southpaw right-stick movement axis.
+void ApplyNativeRightStickAimInvert(
+    const NativeControlConfig& config,
+    bool invertAimX,
+    bool invertAimY,
+    NativeControlHostInputState& host,
+    NativeAimProfileTransform& aimTransform) noexcept;
+
 using NativeA32TouchMapping = ThreeDsRecomp::Input::TouchMapping;
 
 enum class NativeA32TouchPresentation : uint8_t {

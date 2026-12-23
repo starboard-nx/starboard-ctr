@@ -157,6 +157,7 @@ inline uint64_t gSwitchPicaGeometryRegistryEntries = 0U;
 inline bool gSwitchPicaGeometryCacheObserved = false;
 
 void WriteSwitchBootStage(const char* stage);
+void DrainSwitchBootStatusWriter() noexcept;
 #endif
 
 // CtrTitleProfile::ForegroundSpinSlices of the running title (RunUntilGuestWait).
@@ -320,6 +321,12 @@ private:
   void RequireStoppedGuest();
   std::vector<Fast::Renderer3ds::PicaTextureCopyReference> CollectGuestCopyReferences();
   void PinGpuCopyResources(const Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample& sample);
+  struct DrainSubmittedPicaWorkResult {
+    bool HadWork = false;
+    bool SignaledPicaCompletion = false;
+  };
+  bool DrainSubmittedPicaWork(std::string *errorOut,
+                              DrainSubmittedPicaWorkResult *resultOut = nullptr);
   bool FlushNativeDependencies();
   // Render thread: configures the paced interpolation once the backend and
   // the pacer rate are known (and again if the rate changes).
@@ -701,6 +708,8 @@ private:
   // governor that sheds with this above the GPU is CPU-bound and fewer
   // pixels do not help (dynamic resolution ignores that shedding).
   double drsRenderBusyAverageMs = 0.0;
+  uint64_t lastFastLoadReleaseCount = 0U;
+  uint32_t fastLoadDrsGraceFrames = 0U;
   // Presentation cadence (render thread): counters and the locked 30.
   Sm3dlNativeGame::NativeCadenceGovernor cadenceGovernor;
   bool cadenceGovernorConfigured = false;
@@ -878,6 +887,17 @@ private:
       drainedDisplayTransfers;
   std::vector<Sm3dlNativeGame::Sm3dlPicaMemoryFillSubmission>
       drainedMemoryFills;
+  bool drainingSubmittedPicaWork = false;
+  bool activeGuestRefreshDrainTracking = false;
+  size_t activeRefreshDrainPasses = 0;
+  bool activeRefreshHadNativeDraws = false;
+  size_t activeRefreshTraceDraws = 0;
+  size_t activeRefreshTraceTransfers = 0;
+  size_t activeRefreshTraceFills = 0;
+  const void *hudTagSourcePtr = nullptr;
+  uint64_t hudTagSourceEpoch = 0U;
+  uint64_t hudTagConsumedOrdinal = 0U;
+  std::deque<Sm3dlNativeGame::CtrHudViewportTag> pendingHudTags;
   bool quickSaveKeyWasDown = false;
   bool quickLoadKeyWasDown = false;
   // F7 / Minus hides/shows a generic title's lower-screen overlay or PiP.
@@ -898,6 +918,7 @@ private:
   // The title's native overlay (starboard_title_overlay.h): what its
   // HandleInput answered on the latest host frame.
   bool titleOverlayHoldsGuest = false;
+  bool titleOverlayNativeWorldPause = false;
   uint32_t titleOverlaySwallowHidMask = 0U;
   uint32_t titleOverlayPrevHeld = 0U;
   uint32_t titleOverlayPrevGuestHeld = 0U;

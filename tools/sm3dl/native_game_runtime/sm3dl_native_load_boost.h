@@ -46,10 +46,12 @@ class NativeLoadBoost {
     // idle Core 0 time without adding render or input latency.
     static constexpr double kDefaultNative60HzPostPresentBudgetMilliseconds = 10.5;
     static constexpr double kDefaultActiveDrawBudgetMilliseconds = 9.0;
-    // 30 Hz pair-mode loading/transition budget (33.33 ms step window): lets
-    // light-draw loading cards and dark post-death screens drain background
-    // loaders rapidly while checking the wall-clock deadline each slice.
+    // 30 Hz pair-mode loading/transition budgets (33.33 ms step window):
+    // dark 0-draw loading screens spend up to 20 ms draining background loaders,
+    // while light animated cards with draws (<= 32 draws, e.g. World Info) cap
+    // at 9 ms so 60 Hz presentation is not starved into 21-29 ms hitches.
     static constexpr double kDefault30HzLoadScreenBudgetMilliseconds = 20.0;
+    static constexpr double kDefault30HzLightDrawLoadBudgetMilliseconds = 9.0;
     static constexpr uint32_t kNative60HzForegroundResumeBackgroundQuantum = 256U;
     static constexpr uint32_t kActiveDrawForegroundResumeBackgroundQuantum = 2048U;
     static constexpr uint32_t kNative60HzActiveDrawBlockBudget = 2048U;
@@ -112,6 +114,10 @@ class NativeLoadBoost {
                                                 bool pair30HzLightLoad = false) const noexcept {
         if (!Enabled()) return 0.0;
         if (pair30HzLightLoad) {
+            if (hadDraws) {
+                return std::max(DrawBudgetSeconds(),
+                                kDefault30HzLightDrawLoadBudgetMilliseconds / 1000.0);
+            }
             return std::max(mBudgetSeconds, kDefault30HzLoadScreenBudgetMilliseconds / 1000.0);
         }
         return hadDraws ? DrawBudgetSeconds() : mBudgetSeconds;

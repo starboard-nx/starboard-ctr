@@ -13,7 +13,7 @@ namespace Sm3dlNativeGame {
 // 1. Sub-millisecond vsync / 59.94 Hz drift across the 0.0 / 1.0 phase cliff:
 //    Holding phase centered at 0.5 within the normal 1-refresh deadband
 //    ([0.75, 1.85) refreshes, re-centering when elapsed is within 0.85..1.20
-//    refreshes) prevents 59.94 Hz TVs and ±2 ms swapchain jitter from ever
+//    refreshes) prevents 59.94 Hz TVs and +/-2 ms swapchain jitter from ever
 //    causing due=0 (duplicate freeze) or spurious due=2 cadence glitches.
 // 2. Odd-parity due=2 step splits:
 //    In 30 Hz gameplay (2 refreshes per step), running due=2 when the very
@@ -28,11 +28,11 @@ namespace Sm3dlNativeGame {
 //    a clean, refresh-conserving return to (1, 1, 1, 1) at mid-bucket phase 0.5.
 class NativePairCadenceController {
 public:
-    static constexpr double kDefaultFastStepMs = 13.5;
+    static constexpr double kDefaultFastStepMs = 16.5;
     static constexpr uint32_t kDefaultFastStreakToExit = 15U;
-    static constexpr double kDefaultSlowStepMs = 16.5;
-    static constexpr double kDefaultSlowSingleRefreshMs = 14.5;
-    static constexpr uint32_t kDefaultSlowStreakToEnter = 2U;
+    static constexpr double kDefaultSlowStepMs = 20.5;
+    static constexpr double kDefaultSlowSingleRefreshMs = 16.0;
+    static constexpr uint32_t kDefaultSlowStreakToEnter = 3U;
     static constexpr double kMidBucketPhase = 0.5;
     static constexpr double kCatchUpThreshold = 1.85;
     static constexpr double kMinSteadyElapsed = 0.85;
@@ -161,10 +161,12 @@ public:
             mInPairMode = false;
             mExitPending = false;
             mFastStreak = 0U;
-            // Proactive slow-step entry: in 30 Hz single mode, a heavy stage
-            // whose 2-refresh step exceeds one display period (wholeStepMs >=
-            // SlowStepMs) cannot finish within a 16.67 ms single-refresh window
-            // even after frame delay backs off to 0. Returning true on this
+            // Proactive slow-step entry: in 30 Hz single mode, the two refreshes
+            // of a step run in separate 16.67 ms host frames, so only enter pair
+            // mode when the step-completing refresh itself threatens 16.67 ms
+            // (stepRefreshMs >= SlowSingleRefreshMs) or the combined 2-refresh
+            // work is genuinely heavy (wholeStepMs >= SlowStepMs) for
+            // SlowStreakToEnter consecutive steps. Returning true on this
             // step-completing refresh presents both pictures of the step (Step
             // + In-Between, zero skip/dup) and moves the next pass cleanly onto
             // even-parity due=2 pair mode (33.33 ms budget).
@@ -261,7 +263,8 @@ struct SteadyPacedRefreshPlan {
 // microsecond VSync slew jitter, 59.94 Hz TVs, and post-hitch recovery.
 [[nodiscard]] inline SteadyPacedRefreshPlan
 PlanSteadyPacedRefreshes(uint32_t targetRateHz, double elapsedRefreshes,
-                         double currentPhase) noexcept {
+                         double currentPhase,
+                         bool allowDoubleCatchUp = true) noexcept {
     const double clampedElapsed = std::max(0.0, elapsedRefreshes);
     const double clampedPhase = std::max(0.0, currentPhase);
     constexpr double kMid = NativePairCadenceController::kMidBucketPhase;
@@ -285,6 +288,15 @@ PlanSteadyPacedRefreshes(uint32_t targetRateHz, double elapsedRefreshes,
         }
         const uint32_t owed =
             static_cast<uint32_t>(std::floor(total + 1.0e-9));
+        if (!allowDoubleCatchUp) {
+            // Native 60 Hz titles run 1 full guest+GX frame per refresh. Running
+            // 2 refreshes inside one 16.67 ms host frame after a stage-load hitch
+            // takes 20-30 ms, misses the next VBlank, and triggers a multi-frame
+            // catch-up death spiral. Drop excess catch-up debt cleanly and return
+            // immediately to a single 60 Hz refresh centered at mid-bucket.
+            const uint32_t dropped = owed > 1U ? (owed - 1U) : 0U;
+            return {true, 1U, dropped, kMid};
+        }
         const uint32_t consumed = std::max<uint32_t>(owed, 2U);
         const uint32_t dropped = consumed > 2U ? (consumed - 2U) : 0U;
         const double nextPhase =

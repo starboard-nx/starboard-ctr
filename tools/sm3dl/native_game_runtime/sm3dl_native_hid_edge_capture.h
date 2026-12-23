@@ -279,6 +279,108 @@ struct FifoEdgeCursor {
     return mask;
 }
 
+enum class SwitchNpadStyleKind : uint8_t {
+    None = 0,
+    Handheld,
+    FullKey,
+    JoyDual,
+    JoyLeft,
+    JoyRight,
+};
+
+struct SwitchNpadMappedStick {
+    int16_t LeftX = 0;
+    int16_t LeftY = 0;
+    int16_t RightX = 0;
+    int16_t RightY = 0;
+};
+
+[[nodiscard]] constexpr bool IsSwitchNpadSidewaysStyle(SwitchNpadStyleKind style) noexcept {
+    return style == SwitchNpadStyleKind::JoyLeft || style == SwitchNpadStyleKind::JoyRight;
+}
+
+// Maps Switch libnx HidNpadButton bits for upright (Handheld/FullKey/JoyDual)
+// and single sideways Joy-Con (JoyLeft/JoyRight) styles into the 17-bit
+// GamepadButton mask (0..16). Single sideways Joy-Cons map SL/SR to L/R
+// shoulders and stick click (StickL/StickR) to LeftStick | DpadUp (reserve item).
+[[nodiscard]] constexpr uint32_t MapSwitchNpadStyleButtonsToGamepadMask(
+    uint64_t npadButtons,
+    SwitchNpadStyleKind style,
+    bool crossShoulders = true,
+    bool horizonHorizontalHold = false) noexcept {
+    if (style == SwitchNpadStyleKind::None) {
+        return 0U;
+    }
+    if (!IsSwitchNpadSidewaysStyle(style)) {
+        return MapSwitchNpadButtonsToGamepadMask(npadButtons, crossShoulders);
+    }
+    uint32_t mask = 0U;
+    if (horizonHorizontalHold) {
+        if ((npadButtons & (uint64_t{1U} << 0U)) != 0U) mask |= (uint32_t{1U} << 0U);   // A
+        if ((npadButtons & (uint64_t{1U} << 1U)) != 0U) mask |= (uint32_t{1U} << 1U);   // B
+        if ((npadButtons & (uint64_t{1U} << 2U)) != 0U) mask |= (uint32_t{1U} << 2U);   // X
+        if ((npadButtons & (uint64_t{1U} << 3U)) != 0U) mask |= (uint32_t{1U} << 3U);   // Y
+    } else if (style == SwitchNpadStyleKind::JoyLeft) {
+        // Quarter-turn counter-clockwise (rail on top):
+        // Down -> A (right), Left -> B (bottom), Right -> X (top), Up -> Y (left).
+        if ((npadButtons & (uint64_t{1U} << 15U)) != 0U) mask |= (uint32_t{1U} << 0U);  // Down -> A
+        if ((npadButtons & (uint64_t{1U} << 12U)) != 0U) mask |= (uint32_t{1U} << 1U);  // Left -> B
+        if ((npadButtons & (uint64_t{1U} << 14U)) != 0U) mask |= (uint32_t{1U} << 2U);  // Right -> X
+        if ((npadButtons & (uint64_t{1U} << 13U)) != 0U) mask |= (uint32_t{1U} << 3U);  // Up -> Y
+    } else {
+        // JoyRight quarter-turn clockwise (rail on top):
+        // X -> A (right), A -> B (bottom), Y -> X (top), B -> Y (left).
+        if ((npadButtons & (uint64_t{1U} << 2U)) != 0U) mask |= (uint32_t{1U} << 0U);   // X -> A
+        if ((npadButtons & (uint64_t{1U} << 0U)) != 0U) mask |= (uint32_t{1U} << 1U);   // A -> B
+        if ((npadButtons & (uint64_t{1U} << 3U)) != 0U) mask |= (uint32_t{1U} << 2U);   // Y -> X
+        if ((npadButtons & (uint64_t{1U} << 1U)) != 0U) mask |= (uint32_t{1U} << 3U);   // B -> Y
+    }
+    const bool sl = (style == SwitchNpadStyleKind::JoyLeft)
+                        ? ((npadButtons & (uint64_t{1U} << 24U)) != 0U)
+                        : ((npadButtons & (uint64_t{1U} << 26U)) != 0U);
+    const bool sr = (style == SwitchNpadStyleKind::JoyLeft)
+                        ? ((npadButtons & (uint64_t{1U} << 25U)) != 0U)
+                        : ((npadButtons & (uint64_t{1U} << 27U)) != 0U);
+    if (sl) mask |= (uint32_t{1U} << 9U);   // LeftShoulder
+    if (sr) mask |= (uint32_t{1U} << 10U);  // RightShoulder
+    if (style == SwitchNpadStyleKind::JoyLeft) {
+        if ((npadButtons & (uint64_t{1U} << 11U)) != 0U) mask |= (uint32_t{1U} << 4U);  // Minus -> Back
+        if ((npadButtons & (uint64_t{1U} << 4U)) != 0U) {
+            mask |= (uint32_t{1U} << 7U) | (uint32_t{1U} << 11U);  // StickL -> LeftStick + DpadUp (reserve)
+        }
+    } else {
+        if ((npadButtons & (uint64_t{1U} << 10U)) != 0U) mask |= (uint32_t{1U} << 6U);  // Plus -> Start
+        if ((npadButtons & (uint64_t{1U} << 5U)) != 0U) {
+            mask |= (uint32_t{1U} << 7U) | (uint32_t{1U} << 11U);  // StickR -> LeftStick + DpadUp (reserve)
+        }
+    }
+    return mask;
+}
+
+[[nodiscard]] constexpr SwitchNpadMappedStick MapSwitchNpadStyleSticks(
+    int32_t lx, int32_t ly, int32_t rx, int32_t ry,
+    SwitchNpadStyleKind style,
+    bool horizonHorizontalHold = false) noexcept {
+    const auto clampAxis = [](int32_t v) noexcept -> int16_t {
+        if (v < -32767) return -32767;
+        if (v > 32767) return 32767;
+        return static_cast<int16_t>(v);
+    };
+    if (style == SwitchNpadStyleKind::JoyLeft) {
+        if (horizonHorizontalHold) {
+            return {clampAxis(lx), clampAxis(ly), 0, 0};
+        }
+        return {clampAxis(-ly), clampAxis(lx), 0, 0};
+    }
+    if (style == SwitchNpadStyleKind::JoyRight) {
+        if (horizonHorizontalHold) {
+            return {clampAxis(rx), clampAxis(ry), 0, 0};
+        }
+        return {clampAxis(ry), clampAxis(-rx), 0, 0};
+    }
+    return {clampAxis(lx), clampAxis(ly), clampAxis(rx), clampAxis(ry)};
+}
+
 // Game-thread-only runtime state bridging window_input.cpp and window_frame.cpp.
 struct HidEdgeCaptureRuntime {
     StepButtonEdgeLatch Latch;

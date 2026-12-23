@@ -34,14 +34,6 @@ namespace Sm3dlA32Window {
 
 #if defined(__SWITCH__)
 namespace {
-// The program's own start: static initialization, right after the homebrew
-// loader has read the NRO from the card and mapped it (the time that loader
-// takes is before this and is not measured here).
-const uint64_t gSwitchBootStartTick = armGetSystemTick();
-// " stage:ms" for each stage the first time it is written (the owner,
-// 2026-12-06: a long black screen before the preparation screen).
-std::string gSwitchBootTimeline;
-
 bool IsCoalescedIntermediateBootStage(std::string_view stage) noexcept {
   return stage == "process_image_mounted" ||
          stage == "host_context_initialized" ||
@@ -55,74 +47,111 @@ bool IsCoalescedIntermediateBootStage(std::string_view stage) noexcept {
          stage == "runtime_loop";
 }
 
-struct SwitchConfigDirIndex {
-  std::unordered_set<std::string> Entries;
-  bool Valid = false;
+struct BootStatusAsyncWriter {
+  std::mutex Mutex;
+  std::condition_variable Wake;
+  std::condition_variable Idle;
+  std::string PendingPath;
+  std::string PendingBody;
+  bool HasPending = false;
+  bool Busy = false;
+  bool Stop = false;
+  std::thread Thread;
 
-  SwitchConfigDirIndex() {
-    std::error_code ec;
-    const auto dir = std::filesystem::path(
-        StarboardCtr::GetTitleHooks().Identity.SwitchConfigDirNoSlash());
-    for (std::filesystem::directory_iterator it(dir, ec), end;
-         !ec && it != end; it.increment(ec)) {
-      Entries.insert(it->path().filename().string());
+  ~BootStatusAsyncWriter() {
+    {
+      std::lock_guard lock(Mutex);
+      Stop = true;
     }
-    Valid = !ec;
+    Wake.notify_all();
+    if (Thread.joinable()) {
+      Thread.join();
+    }
+  }
+
+  void Enqueue(std::string path, std::string content) {
+    {
+      std::lock_guard lock(Mutex);
+      PendingPath = std::move(path);
+      PendingBody = std::move(content);
+      HasPending = true;
+      if (!Thread.joinable()) {
+        Thread = std::thread([this] { Loop(); });
+      }
+    }
+    Wake.notify_one();
+  }
+
+  void Drain() {
+    std::unique_lock lock(Mutex);
+    Idle.wait(lock, [this] { return !HasPending && !Busy; });
+  }
+
+  void Loop() {
+    std::unique_lock lock(Mutex);
+    for (;;) {
+      Wake.wait(lock, [this] { return Stop || HasPending; });
+      if (!HasPending) {
+        return;
+      }
+      std::string path = std::move(PendingPath);
+      std::string content = std::move(PendingBody);
+      HasPending = false;
+      Busy = true;
+      lock.unlock();
+      if (std::ofstream out(path, std::ios::trunc); out) {
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+      }
+      lock.lock();
+      Busy = false;
+      Idle.notify_all();
+    }
   }
 };
+
+BootStatusAsyncWriter& SwitchBootStatusAsyncWriter() noexcept {
+  static BootStatusAsyncWriter writer;
+  return writer;
+}
 } // namespace
 
 bool SwitchConfigFilePresent(std::string_view name) {
-  static const SwitchConfigDirIndex index;
-  return !index.Valid || index.Entries.contains(std::string(name));
+  return Sm3dlNativeGame::SwitchBootConfigFilePresent(name);
+}
+
+void DrainSwitchBootStatusWriter() noexcept {
+  SwitchBootStatusAsyncWriter().Drain();
 }
 
 void WriteSwitchBootStage(const char* stage) {
   const std::string_view stageView = stage != nullptr ? std::string_view(stage) : std::string_view{};
-  Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stage != nullptr ? stage : "");
-  const std::string key = std::string(" ") + (stage != nullptr ? stage : "") + ":";
-  if (gSwitchBootTimeline.find(key) == std::string::npos) {
-    const uint64_t milliseconds =
-        armTicksToNs(armGetSystemTick() - gSwitchBootStartTick) / 1000000U;
-    gSwitchBootTimeline += key + std::to_string(milliseconds);
-    std::fprintf(stderr, "SM3DL_BOOT stage=%s ms=%llu\n",
-                 stage != nullptr ? stage : "",
-                 static_cast<unsigned long long>(milliseconds));
-  }
-  // Coalesce SD truncates: record every milestone in gSwitchBootTimeline and
-  // stderr immediately, but only flush boot-status.txt to SD at key milestones
-  // (manifest_loaded, runtime_running, preparation_done, and exit/error) so
-  // cold boot avoids ~10 synchronous microSD truncates.
+  Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stageView);
+  (void)Sm3dlNativeGame::RecordBootTimelineStage(stageView);
+  // Coalesce SD truncates: record every milestone in the in-memory boot timeline
+  // and stderr immediately, and only flush boot-status.txt to SD at key
+  // milestones (manifest_loaded, runtime_running, preparation_done, and
+  // exit/error) so cold boot avoids ~10 synchronous microSD truncates.
   if (IsCoalescedIntermediateBootStage(stageView)) {
     return;
   }
   const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
-  static const std::string version = [&titleId] {
-    std::ifstream file(titleId.SwitchPath("version.txt"));
-    std::string line;
-    std::getline(file, line);
-    while (!line.empty() && line.back() == '\r') {
-      line.pop_back();
-    }
+  const std::string version = Sm3dlNativeGame::ReadCachedSwitchAppVersion(
 #if defined(SM3DL_SWITCH_APP_VERSION)
-    if (line.empty()) {
-      line = SM3DL_SWITCH_APP_VERSION;
-    }
+      SM3DL_SWITCH_APP_VERSION
 #endif
-    return line;
-  }();
+  );
   std::ostringstream payload;
   payload << "status=launching\n";
   if (!version.empty()) {
     payload << "version=" << version << '\n';
   }
-  payload << "stage=" << (stage != nullptr ? stage : "") << '\n';
+  payload << "stage=" << stageView << '\n';
   char plugin[96];
   Sm3dlNativeGame::HangWatch::Text pluginText(plugin, sizeof(plugin));
   if (Sm3dlNativeGame::HangWatch::AppendTitlePluginRange(pluginText)) {
     payload << "plugin=" << pluginText.Data() << '\n';
   }
-  payload << "timeline_ms=" << gSwitchBootTimeline << '\n'
+  payload << "timeline_ms=" << Sm3dlNativeGame::SnapshotBootTimeline() << '\n'
           << "whole_aot_functions="
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
           << Sm3dlNativeGame::SwitchTitlePluginFunctionCount()
@@ -161,73 +190,16 @@ void WriteSwitchBootStage(const char* stage) {
 
   const std::string statusPath = titleId.SwitchPath("boot-status.txt");
   std::string body = payload.str();
-  // Live-loop receipts ("runtime_running", "preparation_done") write off Core 0
-  // on a service-priority background thread so microSD truncates never spike a
-  // rendered frame; cold-boot and exit/error stages still flush synchronously.
-  struct BootStatusAsyncWriter {
-    std::mutex Mutex;
-    std::condition_variable Wake;
-    std::condition_variable Idle;
-    std::string PendingPath;
-    std::string PendingBody;
-    bool HasPending = false;
-    bool Busy = false;
-    bool Stop = false;
-    std::thread Thread;
-
-    ~BootStatusAsyncWriter() {
-      {
-        std::lock_guard lock(Mutex);
-        Stop = true;
-      }
-      Wake.notify_all();
-      if (Thread.joinable()) {
-        Thread.join();
-      }
-    }
-
-    void Enqueue(std::string path, std::string content) {
-      {
-        std::lock_guard lock(Mutex);
-        PendingPath = std::move(path);
-        PendingBody = std::move(content);
-        HasPending = true;
-        if (!Thread.joinable()) {
-          Thread = std::thread([this] { Loop(); });
-        }
-      }
-      Wake.notify_one();
-    }
-
-    void Drain() {
-      std::unique_lock lock(Mutex);
-      Idle.wait(lock, [this] { return !HasPending && !Busy; });
-    }
-
-    void Loop() {
-      std::unique_lock lock(Mutex);
-      for (;;) {
-        Wake.wait(lock, [this] { return Stop || HasPending; });
-        if (!HasPending) {
-          return;
-        }
-        std::string path = std::move(PendingPath);
-        std::string content = std::move(PendingBody);
-        HasPending = false;
-        Busy = true;
-        lock.unlock();
-        if (std::ofstream out(path, std::ios::trunc); out) {
-          out.write(content.data(), static_cast<std::streamsize>(content.size()));
-        }
-        lock.lock();
-        Busy = false;
-        Idle.notify_all();
-      }
-    }
-  };
-  static BootStatusAsyncWriter asyncWriter;
+  // Cold-boot manifest_loaded (right after main() already synced status=launching
+  // + plugin range) and live-loop receipts ("runtime_running", "preparation_done")
+  // write off Core 0 on a background thread so microSD truncates never stall
+  // cold boot or spike a rendered frame; exit/error stages drain and flush
+  // synchronously, and ~NativeA32WindowSession() drains before returning to main().
+  auto& asyncWriter = SwitchBootStatusAsyncWriter();
   const bool asyncStage =
-      stageView == "runtime_running" || stageView == "preparation_done";
+      stageView == "manifest_loaded" ||
+      stageView == "runtime_running" ||
+      stageView == "preparation_done";
   if (asyncStage) {
     asyncWriter.Enqueue(statusPath, std::move(body));
     return;
@@ -488,6 +460,7 @@ NativeA32WindowSession::~NativeA32WindowSession() {
   }
   Sm3dlNativeGame::EndSwitchBootFastLoad();
   Sm3dlNativeGame::HangWatch::Stop();
+  DrainSwitchBootStatusWriter();
 #endif
   StopRendering();
 }

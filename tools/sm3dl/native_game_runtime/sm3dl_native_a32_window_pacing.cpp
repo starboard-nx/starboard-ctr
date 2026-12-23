@@ -3,6 +3,7 @@
 #include "sm3dl_native_a32_window_frame_shared.h"
 #include "sm3dl_native_gpu_frame_timer.h"
 #include "sm3dl_native_a32_window_session.h"
+#include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_threads.h"
 #include "starboard_title_hooks.h"
 #include "fast/backends/gfx_deko3d.h"
@@ -148,11 +149,12 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
     }
     drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
         options.DynamicResolutionText);
+    const bool deko3dTiming = Fast::Deko3dRendererSelected();
     if (!visualInterpolationEnabled) {
-      drsConfig.HiddenGpuMs = 1.5;
+      drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 1.5;
       // Native 60 Hz titles: leave ~4.8 ms headroom for guest + present by
-      // stepping down at 80% budget (13.33 ms incl. HiddenGpuMs = ~11.8 ms GPU)
-      // and reacting immediately to sudden boss/cutscene GPU spikes.
+      // stepping down at 80% budget (13.33 ms incl. HiddenGpuMs) and reacting
+      // immediately to sudden boss/cutscene GPU spikes.
       drsConfig.GpuBoundFraction = 0.52;
       drsConfig.DownFraction = 0.80;
       drsConfig.UpFraction = 0.72;
@@ -162,15 +164,16 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
       drsConfig.SevereDownFraction = 1.05;
       drsConfig.TailLateImmediateAboveDown = true;
     } else {
-      // Interpolated 30->60 Hz titles: allow GPU-bound late-tail feedback down
-      // to ~10.0 ms/frame (60% of the 33.3 ms pair budget) and fast-attack peak
-      // protection so heavy stages step down cleanly before crossing 16.7 ms
-      // while pure CPU stalls stay at MaxScale.
-      drsConfig.GpuBoundFraction = 0.60;
+      // Interpolated 30->60 Hz titles: Deko3D already times the full scene +
+      // scanout tail (no 3 ms hidden GL swap overhead). Require sustained or
+      // repeated GPU-bound frames before dropping handheld 720p (3x) to a
+      // non-integer scale so single stage-entry frames never blur the HUD.
+      drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 3.0;
+      drsConfig.GpuBoundFraction = 0.65;
       drsConfig.DownSettleSteps = 3U;
       drsConfig.EmergencyDownFraction = 0.96;
       drsConfig.SevereDownFraction = 1.08;
-      drsConfig.TailLateImmediateAboveDown = true;
+      drsConfig.TailLateImmediateAboveDown = false;
     }
     dynamicResolutionActive = options.DynamicResolution &&
                               backendScale.Supported &&
@@ -223,6 +226,10 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
     skipNativeReplay =
         !options.ForceNativeReplay && !api.PicaNativeNamespaceObservable();
     if (hostServicesStorage.has_value()) {
+      // On Deko3D (skipNativeReplay == true), raw TextureCopy surfaces stay
+      // GPU-resident with lazy readback on guest CPU read, so holding the async
+      // GX worker for 30 refreshes on every wipe/stage-start TextureCopy only
+      // dumps 13+ ms of synchronous cmdlist work onto Core 0.
       hostServicesStorage->SetHoldPicaAsyncOnTextureCopy(!skipNativeReplay);
     }
     std::fprintf(stderr,
@@ -319,10 +326,33 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
 #else
   const bool deko3dTiming = false;
 #endif
+  constexpr uint8_t kDeko3dVariantDepthPrepass = 1U << 0U;
+  constexpr uint8_t kDeko3dVariantSuppressDrs = 1U << 1U;
+  const uint64_t fastLoadReleaseNow = Sm3dlNativeGame::SwitchFastLoadReleaseCount();
+  if (fastLoadReleaseNow != lastFastLoadReleaseCount) {
+    lastFastLoadReleaseCount = fastLoadReleaseNow;
+    fastLoadDrsGraceFrames = 6U;
+  }
+  const bool fastLoadActiveOrGrace =
+      Sm3dlNativeGame::IsSwitchFastLoadBoostActive() || fastLoadDrsGraceFrames > 0U;
+  if (fastLoadDrsGraceFrames > 0U) {
+    --fastLoadDrsGraceFrames;
+  }
+  const auto &drsStageHooks = StarboardCtr::GetTitleHooks().Cheats;
+  const char *drsStageName =
+      drsStageHooks.CurrentStageName != nullptr ? drsStageHooks.CurrentStageName()
+                                                : nullptr;
+  const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
+      fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr, drsStageName);
   const bool gpuAvailable = timer.Available() || deko3dTiming;
-  if (deko3dTiming)
-    Fast::Deko3dTagFrame(kind, costCpuMs,
-                         Sm3dlNativeGame::Sm3dlPicaLastPictureUsedDepthPrepass() ? 1U : 0U);
+  if (deko3dTiming) {
+    const uint8_t variant =
+        (Sm3dlNativeGame::Sm3dlPicaLastPictureUsedDepthPrepass()
+             ? kDeko3dVariantDepthPrepass
+             : 0U) |
+        (suppressDrsNow ? kDeko3dVariantSuppressDrs : 0U);
+    Fast::Deko3dTagFrame(kind, costCpuMs, variant);
+  }
   timer.EndFrame(kind, costCpuMs);
 #if defined(__SWITCH__)
   // The frame's last commands (scanout, UI) and its end timestamp / TailFence
@@ -337,7 +367,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   }
 #endif
   const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result,
-                               bool tailLate) {
+                               bool tailLate, bool suppressDrsSample) {
     if (result.Kind >= gpuMs.size()) return;
     spikeGpuMs = result.Milliseconds; // newest GPU result (logs/spikes.txt)
     gpuMs[result.Kind] += result.Milliseconds;
@@ -348,7 +378,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     // tour19: on the governor's terms (sm3dl_native_dynamic_resolution.h):
     // its shedding of in-between frames counts when the GPU, not the render
     // thread's own work, is the larger side of the pair.
-    if (dynamicResolutionActive &&
+    if (dynamicResolutionActive && !suppressDrsSample &&
         result.Kind ==
             static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step)) {
       const double pairMs = visualInterpolationEnabled
@@ -370,16 +400,21 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     observe(result.Kind, std::max(result.Milliseconds, result.CpuMilliseconds));
   };
   timer.Poll([&](const Sm3dlNativeGame::NativeGpuFrameTime &result) {
-    onGpuResult(result, false);
+    onGpuResult(result, false, suppressDrsNow);
   });
   for (Fast::Deko3dGpuFrame frame; deko3dTiming && Fast::Deko3dTakeGpuFrame(frame);) {
-    // config/depth_prepass = auto: feed pure GPU time so step-frame
-    // Prepare+Sample CPU time never masks a GPU depth-prepass win.
-    if ((frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step) ||
+    const bool frameSuppressDrs =
+        suppressDrsNow || (frame.Variant & kDeko3dVariantSuppressDrs) != 0U;
+    // config/depth_prepass = auto: feed max(gpu_ms, rt_ms) so a GPU prepass
+    // win never locks prepass ON when doubling draws pushes Core-2 render CPU
+    // time past the 16.67 ms budget (e.g. 528-draw DesertRuinStage / co-op).
+    if (!frameSuppressDrs &&
+        (frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step) ||
          frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full)) &&
         frame.Milliseconds > 0.0) {
       Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(
-          frame.Variant != 0U, frame.Milliseconds);
+          (frame.Variant & kDeko3dVariantDepthPrepass) != 0U,
+          std::max(frame.Milliseconds, frame.CpuMilliseconds));
     }
     Sm3dlNativeGame::NativeGpuFrameTime result;
     result.Kind = frame.Kind;
@@ -391,7 +426,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
         hitchPendingTailLateGpuMs = frame.Milliseconds;
       }
     }
-    onGpuResult(result, frame.TailLate);
+    onGpuResult(result, frame.TailLate, frameSuppressDrs);
   }
   if (!gpuAvailable) {
     // No GPU clock (yet): render-thread time only. The swap is left out:
@@ -903,6 +938,9 @@ void NativeA32WindowSession::PublishAsyncLatestFrame(
   {
     std::lock_guard lock(prePrepareMutex);
     asyncPrePrepareLatestFrame = frame;
+    if (!asyncPrePrepareRunning) {
+      asyncPreparedTransition.SyncTemporalHistoryFrom(preparedVisualTransition);
+    }
   }
   if (frame != nullptr && asyncPrePrepareThread.joinable()) {
     prePrepareCv.notify_one();
@@ -958,6 +996,7 @@ bool NativeA32WindowSession::ConsumeAsyncPrePreparedStep(
     asyncCompletedStep = {};
     outStep.Frame.reset();
     std::swap(preparedVisualTransition, asyncPreparedTransition);
+    asyncPreparedTransition.SyncTemporalHistoryFrom(preparedVisualTransition);
     if (outStep.Sampled) {
       std::swap(visualFrameSampleScratch, asyncSampleScratch);
     }

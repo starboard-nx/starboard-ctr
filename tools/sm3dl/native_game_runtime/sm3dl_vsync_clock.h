@@ -370,10 +370,13 @@ enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 
 
 // Detects a sustained 2-deep swapchain FIFO backlog while already anchored on
 // a hardware or acquire vsync source (e.g. after a brief mid-gameplay hitch
-// queues an extra frame into a 3-image swapchain). When GPU acquire-fence waits
-// stay elevated for kConsecutiveFrames while GPU busy time is well within
-// budget, requests a single +1 period drain with a cooldown so FIFO depth
-// returns to 1 instead of staying stuck with sustained late-scene jitter.
+// queues an extra frame into a 3-image swapchain).
+// - On Acquire clock: checks CPU acquire-fence wait (>= 1.6 ms) for 16 frames.
+// - On DisplayEvent clock: checks GPU-side acquire-fence wait (>= 2.5 ms)
+//   paired with !tailFinishedBeforeSwap (early_tail_late) and GPU busy
+//   (< 13.5 ms) for 30 consecutive frames, proving NVFlinger is stuck at FIFO
+//   depth 2 rather than healthy 2-deep docked pipelining, and fires a single
+//   +1 period drain with a 240-frame cooldown to recover -12 ms input lag.
 class SwapchainBacklogDrainTracker {
 public:
   static constexpr double kMinAcquireWaitMs = 1.6;
@@ -382,15 +385,18 @@ public:
   static constexpr uint32_t kConsecutiveFrames = 16U;
   static constexpr uint32_t kCooldownFrames = 120U;
 
+  static constexpr double kDisplayEventMinGpuAcquireWaitMs = 2.5;
+  static constexpr double kDisplayEventMaxGpuBusyMs = 13.5;
+  static constexpr uint32_t kDisplayEventConsecutiveFrames = 30U;
+  static constexpr uint32_t kDisplayEventCooldownFrames = 240U;
+
   [[nodiscard]] bool Observe(bool anchored, VsyncClockSource source,
                              uint32_t swapchainImages,
-                             double gpuAcquireWaitMs,
-                             double gpuBusyMs) noexcept {
-    // Only drain an Acquire-clock backlog: DisplayEvent hardware vsync
-    // already locks presentation to the display refresh, and healthy 2-deep
-    // pipelining on high-scale docked frames naturally shows 2-10 ms GPU
-    // acquire-fence waits with zero CPU stall.
-    if (!anchored || source != VsyncClockSource::Acquire ||
+                             double cpuAcquireWaitMs,
+                             double gpuBusyMs,
+                             double gpuAcquireWaitMs = 0.0,
+                             bool tailFinishedBeforeSwap = true) noexcept {
+    if (!anchored || source == VsyncClockSource::None ||
         swapchainImages < 3U) {
       mStreak = 0U;
       mCooldown = 0U;
@@ -401,10 +407,31 @@ public:
       mStreak = 0U;
       return false;
     }
+    if (source == VsyncClockSource::DisplayEvent) {
+      const bool validGpuAcquire =
+          !tailFinishedBeforeSwap &&
+          std::isfinite(gpuAcquireWaitMs) &&
+          gpuAcquireWaitMs >= kDisplayEventMinGpuAcquireWaitMs &&
+          gpuAcquireWaitMs <= kMaxAcquireWaitMs;
+      const bool gpuLight =
+          std::isfinite(gpuBusyMs) && gpuBusyMs >= 0.0 &&
+          gpuBusyMs < kDisplayEventMaxGpuBusyMs;
+      if (validGpuAcquire && gpuLight) {
+        ++mStreak;
+        if (mStreak >= kDisplayEventConsecutiveFrames) {
+          mStreak = 0U;
+          mCooldown = kDisplayEventCooldownFrames;
+          return true;
+        }
+        return false;
+      }
+      mStreak = 0U;
+      return false;
+    }
     const bool validAcquire =
-        std::isfinite(gpuAcquireWaitMs) &&
-        gpuAcquireWaitMs >= kMinAcquireWaitMs &&
-        gpuAcquireWaitMs <= kMaxAcquireWaitMs;
+        std::isfinite(cpuAcquireWaitMs) &&
+        cpuAcquireWaitMs >= kMinAcquireWaitMs &&
+        cpuAcquireWaitMs <= kMaxAcquireWaitMs;
     const bool gpuWithinBudget =
         std::isfinite(gpuBusyMs) && gpuBusyMs >= 0.0 &&
         gpuBusyMs < kMaxGpuBusyMs;

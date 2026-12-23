@@ -79,11 +79,30 @@ inline std::atomic<bool>& SwitchBootFastLoadHeld() noexcept {
     return held;
 }
 
+inline std::atomic<bool>& SwitchFastLoadActiveFlag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
+
+inline std::atomic<uint64_t>& SwitchFastLoadReleaseGeneration() noexcept {
+    static std::atomic<uint64_t> generation{0U};
+    return generation;
+}
+
 } // namespace Detail
+
+[[nodiscard]] inline bool IsSwitchFastLoadBoostActive() noexcept {
+    return Detail::SwitchFastLoadActiveFlag().load(std::memory_order_acquire);
+}
+
+[[nodiscard]] inline uint64_t SwitchFastLoadReleaseCount() noexcept {
+    return Detail::SwitchFastLoadReleaseGeneration().load(std::memory_order_acquire);
+}
 
 inline void AcquireSwitchFastLoadBoost() noexcept {
     std::scoped_lock lock(Detail::SwitchFastLoadMutex());
     if (Detail::SwitchFastLoadTracker().Acquire()) {
+        Detail::SwitchFastLoadActiveFlag().store(true, std::memory_order_release);
 #if defined(__SWITCH__)
         appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
 #endif
@@ -96,6 +115,8 @@ inline void ReleaseSwitchFastLoadBoost() noexcept {
 #if defined(__SWITCH__)
         appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
 #endif
+        Detail::SwitchFastLoadActiveFlag().store(false, std::memory_order_release);
+        Detail::SwitchFastLoadReleaseGeneration().fetch_add(1U, std::memory_order_release);
     }
 }
 
@@ -109,6 +130,9 @@ inline void BeginSwitchBootFastLoad(bool enabled) noexcept {
 }
 
 inline void EndSwitchBootFastLoad() noexcept {
+    if (!Detail::SwitchBootFastLoadHeld().load(std::memory_order_relaxed)) {
+        return;
+    }
     if (Detail::SwitchBootFastLoadHeld().exchange(false, std::memory_order_acq_rel)) {
         ReleaseSwitchFastLoadBoost();
     }

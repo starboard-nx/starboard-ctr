@@ -421,6 +421,7 @@ void ApplyNativeWidescreenProjectionPolicy(
     sm3dl::recomp::a32::MemoryBus &memory, void *user);
 
 void ShutdownNativeA32WindowInput() noexcept;
+void CommitCoopExtraPortSteps() noexcept;
 
 Sm3dlNativeGame::NativeA32InputFrame
 PollNativeA32Input(Fast::Fast3dWindow &window,
@@ -456,6 +457,7 @@ Sm3dlNativeGame::NativeA32InputFrame ResolveNativeA32GuestInput(
     Sm3dlNativeGame::NativeA32PolledButtonLatch &startButtonLatch,
     const Sm3dlNativeGame::CtrTitleTouchShortcut *touchShortcut = nullptr,
     bool touchShortcutAllowed = false,
-    Sm3dlNativeGame::CtrTouchShortcutState *touchShortcutState = nullptr);
+    Sm3dlNativeGame::CtrTouchShortcutState *touchShortcutState = nullptr,
+    bool shareMenuControlsWithCoop = false);
 
 } // namespace Sm3dlA32Window

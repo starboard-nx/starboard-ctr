@@ -331,7 +331,7 @@ void TestSingleScreenInput() {
         // vs hard two-tier backoff, and 16-pass cooldown isolation.
         using Bucket = InputFrameDelay::CadenceBucket;
         using Headroom = InputFrameDelay::RenderHeadroomSample;
-        Require(InputFrameDelay::kWindow == 24U &&
+        Require(InputFrameDelay::kWindow == 12U &&
                     InputFrameDelay::kMarginMs == 2.0 &&
                     InputFrameDelay::kCapMs == 12.5 &&
                     InputFrameDelay::kSingleStepCapMs == 12.5 &&
@@ -339,14 +339,15 @@ void TestSingleScreenInput() {
                     InputFrameDelay::kPairTotalDelayCapMs == 28.0 &&
                     InputFrameDelay::kHardNearMissMs == 0.25 &&
                     InputFrameDelay::kSoftNearMissMs == 1.50 &&
-                    InputFrameDelay::kCooldownPasses == 16U &&
+                    InputFrameDelay::kCooldownPasses == 6U &&
                     InputFrameDelay::kRenderMarginMs == 2.5 &&
                     InputFrameDelay::kRenderMinSafeSlackMs == 1.0 &&
                     InputFrameDelay::kMaxCrossBoundaryMs == 6.0 &&
-                    InputFrameDelay::kRenderCooldownPasses == 30U &&
+                    InputFrameDelay::kRenderCooldownPasses == 12U &&
+                    InputFrameDelay::kSoftRenderCooldownPasses == 6U &&
                     InputFrameDelay::kStage1RenderStepDownMs == 1.0 &&
-                    InputFrameDelay::kStage1RenderRecoveryStepMs == 0.5 &&
-                    InputFrameDelay::kStage1RenderRecoveryPasses == 16U,
+                    InputFrameDelay::kStage1RenderRecoveryStepMs == 1.0 &&
+                    InputFrameDelay::kStage1RenderRecoveryPasses == 6U,
                 "InputFrameDelay Stage 1/2 constants mismatch");
         InputFrameDelay multi;
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
@@ -488,22 +489,37 @@ void TestSingleScreenInput() {
             Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
                     "SetCrossBoundaryEnabled(true) restores Stage 2");
 
-            // Each unsafe render condition must zero Stage 2 in 1 frame while
-            // preserving Stage 1 intact.
-            const std::array<Headroom, 4> unsafeSamples{{
+            // Late GPU tail or missed deadline must zero Stage 2 in 1 frame
+            // while preserving Stage 1 intact.
+            const std::array<Headroom, 2> hardUnsafeSamples{{
                 {1.5, 6.5, 5.5, false, false}, // TailFence late (!GpuFinishedBeforeSwap)
                 {1.5, 6.5, 5.5, true, true},   // DeadlineMissed
-                {1.5, 0.9, 5.5, true, false},  // PacerWaitMs < 1.0
-                {1.5, 6.5, 0.9, true, false},  // GpuWallSlackMs < 1.0
             }};
-            for (const auto& bad : unsafeSamples) {
+            for (const auto& bad : hardUnsafeSamples) {
                 InputFrameDelay testCross = cross;
                 testCross.ObserveRenderHeadroom(Bucket::SingleStep, bad);
                 Require(testCross.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
-                        "unsafe render headroom sample must instantly zero Stage 2");
+                        "late GPU/deadline sample must instantly zero Stage 2");
                 Require(std::fabs(testCross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
                             std::fabs(testCross.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "Stage 2 backoff must preserve Stage 1 intact for zero stutter");
+            }
+            // Tight (but on-time) render slack steps Stage 2 down proportionally
+            // without sawtoothing to 0 when totalHeadroom > kRenderMarginMs, and
+            // zeroes Stage 2 cleanly when totalHeadroom <= kRenderMarginMs.
+            {
+                InputFrameDelay tightSoft = cross;
+                tightSoft.ObserveRenderHeadroom(Bucket::SingleStep, {4.5, 0.9, 5.5, true, false});
+                // totalHeadroom = 0.9 + 4.5 = 5.4 -> Stage 2 steps down to 5.4 - 2.5 = 2.9 ms.
+                Require(std::fabs(tightSoft.CrossBoundaryDelayMs(Bucket::SingleStep) - 2.9) < 1e-9 &&
+                            std::fabs(tightSoft.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                        "tight on-time slack steps Stage 2 down proportionally without sawtoothing to zero");
+                InputFrameDelay tightZero = cross;
+                tightZero.ObserveRenderHeadroom(Bucket::SingleStep, {1.5, 6.5, 0.9, true, false});
+                // totalHeadroom = 0.9 + 1.5 = 2.4 <= 2.5 -> Stage 2 clamps to 0.0 ms.
+                Require(tightZero.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(tightZero.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                        "tight slack below render margin clamps Stage 2 to 0 while keeping Stage 1");
             }
 
             // ComputeRenderGpuWallSlackMs must subtract render-thread CPU lead
@@ -553,22 +569,45 @@ void TestSingleScreenInput() {
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9,
                         "causal deadline miss with render idle while Stage 2 is off steps Stage 1 down smoothly");
-                // Clean passes recover Stage 1 by 0.5 ms every kStage1RenderRecoveryPasses,
+                // Clean passes recover Stage 1 by 1.0 ms every kStage1RenderRecoveryPasses (6),
                 // keeping Stage 2 disabled until penalty fully clears.
                 for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
                     backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.5) < 1e-9 &&
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9 &&
                             backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
-                        "16 clean passes recover 0.5 ms of Stage 1 while keeping Stage 2 off");
-                for (uint32_t step = 0U; step < 3U; ++step) {
-                    for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
-                        backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
-                    }
+                        "6 clean passes recover 1.0 ms of Stage 1 while keeping Stage 2 off");
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
                             backoff.CrossBoundaryDelayMs(Bucket::SingleStep) > 0.0,
                         "full recovery restores Stage 1 and allows Stage 2 to resume");
+
+                // Regression: Stage 1 penalty must recover smoothly under repeated
+                // non-causal !GpuFinishedBeforeSwap && !DeadlineMissed && RenderIdleMs <= 0.25
+                // frames (e.g. pure GPU-bound or transient FIFO-2 lock) while Stage 2 stays off.
+                InputFrameDelay fifo2Recovery = cross;
+                fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
+                fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
+                fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
+                Require(std::fabs(fifo2Recovery.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9 &&
+                            fifo2Recovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "causal misses establish 2.0 ms Stage 1 penalty before GPU-bound recovery test");
+                const Headroom gpuLateBoundaryIdle{0.25, 5.0, 4.0, false, false};
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep,
+                                                        (i % 2U == 0U) ? gpuOnlyNoIdle : gpuLateBoundaryIdle);
+                }
+                Require(std::fabs(fifo2Recovery.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9 &&
+                            fifo2Recovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "6 non-causal !GpuFinishedBeforeSwap frames unwind 1.0 ms of Stage 1 while Stage 2 stays off");
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
+                }
+                Require(std::fabs(fifo2Recovery.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
+                            fifo2Recovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "Stage 1 penalty fully unwinds under sustained non-causal GPU-bound frames while Stage 2 stays off");
             }
         }
 
@@ -2518,6 +2557,33 @@ int main(int argc, char** argv) {
                         MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 8U, false) == gb(GB::LeftTrigger) &&
                         MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 9U, false) == gb(GB::RightTrigger),
                     "Uncrossed Switch Npad shoulder mapping must map L/R and ZL/ZR 1:1 by label");
+            // 6b. Switch single sideways Joy-Con (JoyLeft / JoyRight) button & stick rotation
+            //     for lock-free 200 Hz Horizon Npad FIFO co-op input.
+            Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 15U, SwitchNpadStyleKind::JoyLeft) == gb(GB::A) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 12U, SwitchNpadStyleKind::JoyLeft) == gb(GB::B) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 14U, SwitchNpadStyleKind::JoyLeft) == gb(GB::X) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 13U, SwitchNpadStyleKind::JoyLeft) == gb(GB::Y) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 24U, SwitchNpadStyleKind::JoyLeft) == gb(GB::LeftShoulder) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 25U, SwitchNpadStyleKind::JoyLeft) == gb(GB::RightShoulder) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 11U, SwitchNpadStyleKind::JoyLeft) == gb(GB::Back) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 4U, SwitchNpadStyleKind::JoyLeft) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
+                    "Switch JoyLeft sideways button rotation mismatch");
+            Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 2U, SwitchNpadStyleKind::JoyRight) == gb(GB::A) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 0U, SwitchNpadStyleKind::JoyRight) == gb(GB::B) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 3U, SwitchNpadStyleKind::JoyRight) == gb(GB::X) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 1U, SwitchNpadStyleKind::JoyRight) == gb(GB::Y) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 26U, SwitchNpadStyleKind::JoyRight) == gb(GB::LeftShoulder) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 27U, SwitchNpadStyleKind::JoyRight) == gb(GB::RightShoulder) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 10U, SwitchNpadStyleKind::JoyRight) == gb(GB::Start) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 5U, SwitchNpadStyleKind::JoyRight) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
+                    "Switch JoyRight sideways button rotation mismatch");
+            const auto leftStickRot = MapSwitchNpadStyleSticks(10000, 20000, 0, 0, SwitchNpadStyleKind::JoyLeft, false);
+            const auto rightStickRot = MapSwitchNpadStyleSticks(0, 0, 10000, 20000, SwitchNpadStyleKind::JoyRight, false);
+            const auto leftStickHoriz = MapSwitchNpadStyleSticks(10000, 20000, 0, 0, SwitchNpadStyleKind::JoyLeft, true);
+            Require(leftStickRot.LeftX == -20000 && leftStickRot.LeftY == 10000 &&
+                        rightStickRot.LeftX == 20000 && rightStickRot.LeftY == -10000 &&
+                        leftStickHoriz.LeftX == 10000 && leftStickHoriz.LeftY == 20000,
+                    "Switch sideways Joy-Con stick rotation mismatch");
         }
 
         // 7. ReconcileLateCrouchJumpBuffer: late mid-refresh crouch+jump edges
@@ -2640,6 +2706,82 @@ int main(int argc, char** argv) {
             Require(!s2.Joined && !s2.Connected, "out-of-range co-op sample must read unjoined");
             std::error_code ec;
             std::filesystem::remove(coopPath, ec);
+        }
+
+        // 10. Independent right-stick / first-person aim invert X & Y must flip
+        //     right-stick C-Stick and virtual-gyro aim axes without interfering
+        //     with physical gyroscope (InvertGyroX/Y) or southpaw movement.
+        {
+            auto cfg = NativeControlPreset(NativeControlProfile::Controller);
+            cfg.MovementStick = NativeAnalogStick::Left;
+            cfg.NativeAimSource = NativeMotionSource::RightStick;
+            cfg.FreeCameraSource = NativeMotionSource::RightStick;
+            cfg.LookStickDeadZonePercent = 0;
+            cfg.RightStickAimMaximumDegreesPerSecond = 180.0F;
+
+            NativeControlHostInputState baseHost;
+            baseHost.LeftStickX = 16000;
+            baseHost.LeftStickY = -12000;
+            baseHost.RightStickX = 24000;
+            baseHost.RightStickY = -32768; // verify INT16_MIN safe negation clamp
+            baseHost.ControllerMotion.GyroscopeValid = true;
+            baseHost.ControllerMotion.GyroscopeDegreesPerSecond = {12.0F, 24.0F, -36.0F};
+            baseHost.ControllerMotion.AccelerometerValid = true;
+            baseHost.ControllerMotion.Accelerometer = {0.2F, -0.9F, 0.1F};
+
+            const auto uninverted = MapNativeControlInput(cfg, baseHost);
+
+            // Invert Aim X only: flips CStick.X and yaw gyro, leaves Y and physical gyro untouched.
+            auto hostX = baseHost;
+            NativeAimProfileTransform xformX{};
+            ApplyNativeRightStickAimInvert(cfg, true, false, hostX, xformX);
+            const auto invX = MapNativeControlInput(cfg, hostX, xformX);
+            Require(invX.CStick.X == -uninverted.CStick.X &&
+                        invX.CStick.Y == uninverted.CStick.Y &&
+                        invX.Hid.GyroscopeDegreesPerSecond[1] * uninverted.Hid.GyroscopeDegreesPerSecond[1] < 0.0F &&
+                        std::abs(invX.Hid.GyroscopeDegreesPerSecond[0] - uninverted.Hid.GyroscopeDegreesPerSecond[0]) < 0.001F &&
+                        hostX.ControllerMotion.GyroscopeDegreesPerSecond == baseHost.ControllerMotion.GyroscopeDegreesPerSecond &&
+                        hostX.ControllerMotion.Accelerometer == baseHost.ControllerMotion.Accelerometer,
+                    "Invert Aim X must flip horizontal right-stick aim only and leave physical gyro untouched");
+
+            // Invert Aim Y only: flips CStick.Y (safely clamping -32768 -> 32767) and pitch gyro.
+            auto hostY = baseHost;
+            NativeAimProfileTransform xformY{};
+            ApplyNativeRightStickAimInvert(cfg, false, true, hostY, xformY);
+            const auto invY = MapNativeControlInput(cfg, hostY, xformY);
+            Require(hostY.RightStickY == 32767 &&
+                        invY.CStick.X == uninverted.CStick.X &&
+                        invY.CStick.Y == -uninverted.CStick.Y &&
+                        invY.Hid.GyroscopeDegreesPerSecond[0] * uninverted.Hid.GyroscopeDegreesPerSecond[0] < 0.0F &&
+                        hostY.ControllerMotion.GyroscopeDegreesPerSecond == baseHost.ControllerMotion.GyroscopeDegreesPerSecond,
+                    "Invert Aim Y must flip vertical right-stick aim only with safe INT16_MIN clamping");
+
+            // Physical gyro mode (ControllerMotion) must remain completely unaffected by Invert Aim X/Y.
+            auto physCfg = cfg;
+            physCfg.NativeAimSource = NativeMotionSource::ControllerMotion;
+            auto physHost = baseHost;
+            NativeAimProfileTransform physXform{};
+            ApplyNativeRightStickAimInvert(physCfg, true, true, physHost, physXform);
+            const auto physUninv = MapNativeControlInput(physCfg, baseHost);
+            const auto physInv = MapNativeControlInput(physCfg, physHost, physXform);
+            Require(physInv.Hid.GyroscopeDegreesPerSecond == physUninv.Hid.GyroscopeDegreesPerSecond &&
+                        physInv.Hid.Accelerometer == physUninv.Hid.Accelerometer,
+                    "Invert Aim X/Y must never interfere with physical gyroscope/accelerometer aiming");
+
+            // Southpaw (MovementStick == Right): movement CirclePad stays un-inverted while
+            // right-stick virtual-gyro aiming is inverted via aimTransform.
+            auto southpawCfg = cfg;
+            southpawCfg.MovementStick = NativeAnalogStick::Right;
+            auto spHost = baseHost;
+            NativeAimProfileTransform spXform{};
+            ApplyNativeRightStickAimInvert(southpawCfg, true, true, spHost, spXform);
+            const auto spBase = MapNativeControlInput(southpawCfg, baseHost);
+            const auto spInv = MapNativeControlInput(southpawCfg, spHost, spXform);
+            Require(spInv.Hid.CirclePadX == spBase.Hid.CirclePadX &&
+                        spInv.Hid.CirclePadY == spBase.Hid.CirclePadY &&
+                        spXform.RightStickInvertX && spXform.RightStickInvertY &&
+                        spInv.Hid.GyroscopeDegreesPerSecond[0] * spBase.Hid.GyroscopeDegreesPerSecond[0] < 0.0F,
+                    "Southpaw right-stick movement must stay un-inverted while virtual aim inverts");
         }
     }
 

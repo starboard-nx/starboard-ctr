@@ -159,6 +159,8 @@ int main() {
                 "30 Hz active draw budget default mismatch");
         Require(NativeLoadBoost::kDefault30HzLoadScreenBudgetMilliseconds == 20.0,
                 "30 Hz pair load-screen budget default mismatch");
+        Require(NativeLoadBoost::kDefault30HzLightDrawLoadBudgetMilliseconds == 9.0,
+                "30 Hz pair light-draw load budget default mismatch");
         Require(NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum == 2048U,
                 "30 Hz foreground resume background quantum mismatch");
         Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/true) == 2048U,
@@ -170,12 +172,21 @@ int main() {
         Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false,
                                                /*pair30HzLightLoad=*/true) == 12'000U,
                 "30 Hz pair light-load slice was not bounded to 12,000");
-        Require(native60Boost.Allows(true, 0.018, /*catchingUp=*/false, /*hadDraws=*/true,
+        // Dark 0-draw 30 Hz loading screens keep the full 20 ms budget.
+        Require(native60Boost.Allows(true, 0.018, /*catchingUp=*/false, /*hadDraws=*/false,
                                      /*pair30HzLightLoad=*/true),
-                "30 Hz pair light-load inside 20 ms budget was blocked");
-        Require(!native60Boost.Allows(true, 0.021, /*catchingUp=*/false, /*hadDraws=*/true,
+                "30 Hz pair 0-draw load inside 20 ms budget was blocked");
+        Require(!native60Boost.Allows(true, 0.021, /*catchingUp=*/false, /*hadDraws=*/false,
                                       /*pair30HzLightLoad=*/true),
-                "30 Hz pair light-load past 20 ms budget was allowed");
+                "30 Hz pair 0-draw load past 20 ms budget was allowed");
+        // Light animated 30 Hz cards with draws (<= 32 draws, e.g. World Info)
+        // cap at 9 ms so 60 Hz presentation is not starved into 21-29 ms hitches.
+        Require(native60Boost.Allows(true, 0.0085, /*catchingUp=*/false, /*hadDraws=*/true,
+                                     /*pair30HzLightLoad=*/true),
+                "30 Hz pair light-draw load inside 9 ms budget was blocked");
+        Require(!native60Boost.Allows(true, 0.0095, /*catchingUp=*/false, /*hadDraws=*/true,
+                                      /*pair30HzLightLoad=*/true),
+                "30 Hz pair light-draw load past 9 ms budget was allowed");
         Require(!native60Boost.Allows(true, 0.005, /*catchingUp=*/true, /*hadDraws=*/true,
                                       /*pair30HzLightLoad=*/true),
                 "30 Hz pair light-load was allowed during catch-up");
@@ -251,6 +262,21 @@ int main() {
         }
         Require(cpuBoost.Observe(true), "cpu boost did not activate at threshold");
         Require(!cpuBoost.Observe(false), "cpu boost did not turn off immediately on gameplay refresh");
+
+        // Boot FastLoad lease publishes active state and release generation for DRS suppression.
+        const uint64_t relBefore = Sm3dlNativeGame::SwitchFastLoadReleaseCount();
+        Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive(), "fast load must start inactive");
+        Sm3dlNativeGame::BeginSwitchBootFastLoad(true);
+        Require(Sm3dlNativeGame::IsSwitchFastLoadBoostActive(), "boot fast load did not set active flag");
+        Sm3dlNativeGame::EndSwitchBootFastLoad();
+        Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive(), "boot fast load end did not clear active flag");
+        Require(Sm3dlNativeGame::SwitchFastLoadReleaseCount() == relBefore + 1U,
+                "boot fast load release did not increment release generation");
+        // Idempotent second end must not alter generation or underflow.
+        Sm3dlNativeGame::EndSwitchBootFastLoad();
+        Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive() &&
+                    Sm3dlNativeGame::SwitchFastLoadReleaseCount() == relBefore + 1U,
+                "second EndSwitchBootFastLoad was not idempotent");
     }
 
     std::cout << "sm3dl_native_load_boost_tests: ok\n";

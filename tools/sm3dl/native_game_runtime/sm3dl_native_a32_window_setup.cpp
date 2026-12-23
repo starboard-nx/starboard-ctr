@@ -471,6 +471,54 @@ void NativeA32WindowSession::Setup() {
       hostConfig.ExeFsOverrideDirectories =
           std::move(modResult.ExeFsOverrideDirectories);
     }
+    if (const auto legacyBuilder =
+            StarboardCtr::GetTitleHooks().BuildLegacyVirtualRomFsFiles;
+        legacyBuilder != nullptr) {
+      const auto basePath = hostConfig.RomFsImagePath;
+      const uint64_t baseOffset = hostConfig.RomFsImageOffset;
+      const uint64_t baseSize = hostConfig.RomFsImageSize;
+      auto cache = std::make_shared<
+          std::unordered_map<uint64_t, std::shared_ptr<Sm3dlNativeGame::NativeA32CtrFile>>>();
+      hostConfig.ResolveLegacyRomFsOverride =
+          [legacyBuilder, basePath, baseOffset, baseSize,
+           cache](uint64_t expectedSize)
+              -> std::shared_ptr<Sm3dlNativeGame::NativeA32CtrFile> {
+        if (const auto it = cache->find(expectedSize); it != cache->end()) {
+          return it->second;
+        }
+        for (uint32_t candidate = 0U; candidate < 8U; ++candidate) {
+          Sm3dlNativeGame::CtrLayeredRomFsBuildOptions legacyOpts{};
+          legacyOpts.BaseRomFsPath = basePath;
+          legacyOpts.BaseRomFsOffset = baseOffset;
+          legacyOpts.BaseRomFsSize = baseSize;
+          bool hasCandidate = false;
+          legacyOpts.BuildVirtualFiles =
+              [legacyBuilder, candidate, &hasCandidate](
+                  const StarboardCtr::TitleRomFsReader &reader,
+                  std::vector<StarboardCtr::TitleVirtualRomFsFile> &outFiles) {
+                hasCandidate = legacyBuilder(reader, candidate, outFiles);
+              };
+          std::string legacyError;
+          auto built = Sm3dlNativeGame::CtrLayeredRomFs::Build(
+              legacyOpts, {}, &legacyError);
+          if (!hasCandidate) {
+            break;
+          }
+          if (built != nullptr && built->Size() == expectedSize) {
+            std::fprintf(
+                stderr,
+                "SM3DL_LAYERED_FS legacy_savestate_romfs candidate=%u size=%llu overrides=%zu\n",
+                candidate,
+                static_cast<unsigned long long>(built->Size()),
+                built->OverriddenFileCount());
+            cache->emplace(expectedSize, built);
+            return built;
+          }
+        }
+        cache->emplace(expectedSize, nullptr);
+        return nullptr;
+      };
+    }
   }
   // Save states default to a folder beside the executable on Windows and beside
   // the save data elsewhere; --quick-state pins one file for scripted runs.
@@ -598,6 +646,9 @@ void NativeA32WindowSession::Setup() {
 #if defined(__SWITCH__)
   hostConfig.AsyncSaveCommits = true;
 #endif
+  hostConfig.OnDeferredRawTextureCopy = [this](std::string *callbackError) {
+    return DrainSubmittedPicaWork(callbackError);
+  };
   auto &hostServices = hostServicesStorage.emplace(std::move(hostConfig));
   // Overlap the session's verified save backup on a background thread with
   // process mount, renderer, UI, and audio init; joined cleanly before any
@@ -1538,6 +1589,30 @@ void NativeA32WindowSession::Setup() {
     });
   }
 #endif
+  // Preload game font archives and Switch shared fonts on a worker thread
+  // overlapping InitContextForDemo() (resources, Deko3D/SDL window, gamepads,
+  // audio) so tearing down the pre-window splash does not stall on RomFS/Yaz0/
+  // pl:u I/O. SetGameLanguageContext() runs first on the main thread; the
+  // worker only reads that language context and populates private font buffers,
+  // and joins before any further SettingsMenuRuntime mutation or Init().
+  Sm3dlNativeGame::SettingsMenuRuntime::SetGameLanguageContext(
+      detectedLanguages, activeLanguage.Code, activeLanguage.Label,
+      activeUiLanguageCode, autoUiLanguageCode);
+  ScopedThreadJoin fontPreloadThread;
+  {
+    const std::filesystem::path romfsImage = manifest->RomFsImagePath;
+    const uint64_t romfsOffset = manifest->RomFsImageOffset;
+    const uint64_t romfsSize = manifest->RomFsImageSize;
+    fontPreloadThread.Thread = std::thread([romfsImage, romfsOffset, romfsSize] {
+      try {
+        Sm3dlNativeGame::SettingsMenuRuntime::PreloadBeforeWindow(
+            romfsImage, romfsOffset, romfsSize);
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU async font preload failed: %s\n",
+                     error.what());
+      }
+    });
+  }
   InitContextForDemo(hostArgs);
 #if defined(__SWITCH__)
   WriteSwitchBootStage("host_context_initialized");
@@ -1585,6 +1660,7 @@ void NativeA32WindowSession::Setup() {
   // pack loading and Mii refresh so Deko3D presents the loading screen right
   // away instead of sitting black for 350-500 ms.
   StarboardCtr::HdRumble::ConfigureFromEnvironmentAndFiles();
+  fontPreloadThread.Join();
   {
     uint32_t codeStart = 0U;
     uint32_t codeEnd = 0U;
@@ -1598,9 +1674,6 @@ void NativeA32WindowSession::Setup() {
     Sm3dlNativeGame::SettingsMenuRuntime::SetGatewayCheatContext(
         manifest->TitleId, codeStart, codeEnd);
   }
-  Sm3dlNativeGame::SettingsMenuRuntime::SetGameLanguageContext(
-      detectedLanguages, activeLanguage.Code, activeLanguage.Label,
-      activeUiLanguageCode, autoUiLanguageCode);
   Sm3dlNativeGame::SettingsMenuRuntime::SetControlConfigRuntime(
       controlConfigRuntime);
   Sm3dlNativeGame::SettingsMenuRuntime::SetSavestateLibrary(savestateLibrary);
@@ -2592,6 +2665,7 @@ void NativeA32WindowSession::Setup() {
               readText("interp_carry_unmatched", "SM3DL_INTERP_CARRY_UNMATCHED"))
         transitionOptions.CarryUnmatched = trimmed(*text) != "0";
       preparedVisualTransition.SetOptions(transitionOptions);
+      asyncPreparedTransition.SetOptions(transitionOptions);
     }
     // config/dynamic_resolution (SM3DL_DYNAMIC_RESOLUTION): "0"/"off" disables;
     // any other present value enables with optional lowest scale

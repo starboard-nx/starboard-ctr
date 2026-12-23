@@ -342,6 +342,34 @@ NativeA32InputFrame MapNativeControlInput(
     return frame;
 }
 
+void ApplyNativeRightStickAimInvert(
+    const NativeControlConfig& config,
+    bool invertAimX,
+    bool invertAimY,
+    NativeControlHostInputState& host,
+    NativeAimProfileTransform& aimTransform) noexcept {
+    if (!invertAimX && !invertAimY) {
+        return;
+    }
+    if (config.MovementStick == NativeAnalogStick::Right) {
+        aimTransform.RightStickInvertX =
+            aimTransform.RightStickInvertX != invertAimX;
+        aimTransform.RightStickInvertY =
+            aimTransform.RightStickInvertY != invertAimY;
+        return;
+    }
+    const auto negateAxis = [](int16_t value) noexcept {
+        return static_cast<int16_t>(
+            std::clamp(-static_cast<int32_t>(value), -32767, 32767));
+    };
+    if (invertAimX) {
+        host.RightStickX = negateAxis(host.RightStickX);
+    }
+    if (invertAimY) {
+        host.RightStickY = negateAxis(host.RightStickY);
+    }
+}
+
 NativeA32TouchMapping MapHostPointerToNativeA32Touch(
     int32_t pointerX, int32_t pointerY, uint32_t hostWidth,
     uint32_t hostHeight, bool pointerPressed,

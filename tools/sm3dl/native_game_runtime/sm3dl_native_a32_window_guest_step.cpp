@@ -167,7 +167,10 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
                Sm3dlNativeGame::CtrSingleScreenScene::Course ||
            singleScreenComposerStorage->Scene() ==
                Sm3dlNativeGame::CtrSingleScreenScene::Map),
-      &reserveItemShortcutState);
+      &reserveItemShortcutState,
+      singleScreenComposerStorage.has_value() &&
+          singleScreenComposerStorage->Scene() !=
+              Sm3dlNativeGame::CtrSingleScreenScene::Course);
   // Automated test-harness replay for extra controller port 1 ("p2" in timeline JSON).
   if (inputTimeline.Enabled() && inputTimeline.HasCoopPort1()) {
     struct ScriptedCoopPortState {
@@ -853,6 +856,604 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
   }
 }
 
+// Drains pending PICA draws, completions, display transfers, and memory fills
+// from submissionQueue into picaPresentationScheduler and flushes native
+// dependencies (installing lazy GPU readbacks on backends that support them).
+// Invoked both from RunGuestRefresh and synchronously on the guest thread from
+// OnDeferredRawTextureCopy so a DisplayTransfer queued immediately behind a
+// GPU-deferred TextureCopy observes the deferred readback range instead of
+// stale zeroed guest RAM.
+bool NativeA32WindowSession::DrainSubmittedPicaWork(
+    std::string *errorOut, DrainSubmittedPicaWorkResult *resultOut) {
+  if (resultOut != nullptr) {
+    *resultOut = {};
+  }
+  if (drainingSubmittedPicaWork || !hostServicesStorage.has_value() ||
+      !processStorage.has_value() || !submissionQueueStorage.has_value() ||
+      !picaMemoryViewStorage.has_value() ||
+      !picaSemanticTraceStorage.has_value() || apiPointer == nullptr) {
+    return true;
+  }
+  struct ScopedDrainGuard {
+    bool &Active;
+    explicit ScopedDrainGuard(bool &active) noexcept : Active(active) {
+      Active = true;
+    }
+    ~ScopedDrainGuard() noexcept { Active = false; }
+  } drainGuard(drainingSubmittedPicaWork);
+
+  auto &hostServices = *hostServicesStorage;
+  auto &process = *processStorage;
+  const auto &picaMemoryView = *picaMemoryViewStorage;
+  auto &submissionQueue = *submissionQueueStorage;
+  auto &picaSemanticTrace = *picaSemanticTraceStorage;
+
+  const auto takeStart = FastClockNow();
+  auto &draws = drainedDraws;
+  auto &completions = drainedCompletions;
+  auto &displayTransfers = drainedDisplayTransfers;
+  auto &memoryFills = drainedMemoryFills;
+  submissionQueue.TakePendingAll(draws, completions, displayTransfers,
+                                 memoryFills);
+  const void *activeHudTagSource = nullptr;
+  uint64_t activeHudTagEpoch = 0U;
+  if (singleScreenComposerStorage.has_value()) {
+    activeHudTagSource = &*singleScreenComposerStorage;
+    activeHudTagEpoch = singleScreenComposerStorage->HudTagEpoch();
+  } else if (widescreenFilterStorage.has_value()) {
+    activeHudTagSource = &*widescreenFilterStorage;
+    activeHudTagEpoch = widescreenFilterStorage->HudTagEpoch();
+  }
+  if (hudTagSourcePtr != activeHudTagSource ||
+      hudTagSourceEpoch != activeHudTagEpoch) {
+    hudTagSourcePtr = activeHudTagSource;
+    hudTagSourceEpoch = activeHudTagEpoch;
+    hudTagConsumedOrdinal = 0U;
+    pendingHudTags.clear();
+  }
+  if (!draws.empty()) {
+    if (singleScreenComposerStorage.has_value()) {
+      singleScreenComposerStorage->TakeHudViewportTags(pendingHudTags);
+    } else if (widescreenFilterStorage.has_value()) {
+      widescreenFilterStorage->TakeHudViewportTags(pendingHudTags);
+    }
+  }
+  phaseTiming.PicaSubmitDeliverSeconds += FastSecondsSince(takeStart);
+  if (draws.empty() && completions.empty() && displayTransfers.empty() &&
+      memoryFills.empty()) {
+    return true;
+  }
+
+  ++picaStats.PicaDrainPassCount;
+  if (activeGuestRefreshDrainTracking) {
+    ++activeRefreshDrainPasses;
+    activeRefreshHadNativeDraws = activeRefreshHadNativeDraws || !draws.empty();
+    activeRefreshTraceDraws += draws.size();
+    activeRefreshTraceTransfers += displayTransfers.size();
+    activeRefreshTraceFills += memoryFills.size();
+  }
+#if defined(__SWITCH__)
+  // Restore normal GPU clocks before submitting any native draws after cold boot
+  // or a dark loading screen (76.8 MHz GPU can push even 1-8 draw transitions
+  // past 17-20 ms on Switch).
+  const size_t trackedDraws =
+      activeGuestRefreshDrainTracking ? activeRefreshTraceDraws : draws.size();
+  if (trackedDraws > 0U) {
+    Sm3dlNativeGame::EndSwitchBootFastLoad();
+    if (loadCpuBoostApplied) {
+      (void)loadCpuBoost.Observe(false);
+      Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
+      loadCpuBoostApplied = false;
+      ++loadCpuBoostSwitches;
+    }
+  }
+#endif
+  constexpr bool suppressTopScreenFrontendBackdrop = false;
+  bool signaledPicaCompletion = false;
+  size_t completionIndex = 0;
+  size_t memoryFillIndex = 0;
+  size_t displayTransferIndex = 0;
+  const auto failDrain = [&](std::string message) -> bool {
+    if (errorOut != nullptr) {
+      *errorOut = std::move(message);
+    }
+    return false;
+  };
+  const auto submitMemoryFill =
+      [&](const Sm3dlNativeGame::Sm3dlPicaMemoryFillSubmission &fill) -> bool {
+    picaSemanticTrace.RecordMemoryFill(presentationFrameCount, frameCount,
+                                       fill);
+    picaPresentationScheduler.Capture(fill);
+    if (fill.CompletionId != 0U) {
+      if (!fill.Interrupt.has_value() ||
+          !hostServices.SignalPicaInterrupt(process.Memory(),
+                                            *fill.Interrupt)) {
+        return failDrain("native PICA memory fill completion "
+                         "could not enter the GSP relay queue");
+      }
+      if (*fill.Interrupt == Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d) {
+        ++picaStats.CompletedP3dCount;
+      } else if (*fill.Interrupt ==
+                 Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf) {
+        ++picaStats.CompletedPpfCount;
+      }
+      ++picaStats.RecordedCompletionCount;
+      signaledPicaCompletion = true;
+    }
+    return true;
+  };
+  const auto submitDisplayTransfer =
+      [&](const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer)
+      -> bool {
+    const auto topFramebuffer = hostServices.TopFramebuffer();
+    const bool selectedForTop =
+        topFramebuffer.has_value() &&
+        (Sm3dlNativeGame::Sm3dlPicaDisplayTransferCovers(
+             transfer.Transfer, topFramebuffer->AddressLeft) ||
+         Sm3dlNativeGame::Sm3dlPicaDisplayTransferCovers(
+             transfer.Transfer, topFramebuffer->AddressRight));
+    picaSemanticTrace.RecordDisplayTransfer(
+        presentationFrameCount, frameCount, transfer, selectedForTop,
+        suppressTopScreenFrontendBackdrop);
+    if (launch.ExtendedDiagnostics) {
+      if (displayTransferEvents.size() == 64U) {
+        displayTransferEvents.erase(displayTransferEvents.begin());
+      }
+      displayTransferEvents.push_back({
+          {"input_address", transfer.Transfer.InputAddress},
+          {"output_address", transfer.Transfer.OutputAddress},
+          {"input_physical_address", transfer.InputPhysicalAddress},
+          {"output_physical_address", transfer.OutputPhysicalAddress},
+          {"input_size", transfer.Transfer.InputSize},
+          {"output_size", transfer.Transfer.OutputSize},
+          {"flags", transfer.Transfer.Flags},
+          {"texture_copy_bytes", transfer.Transfer.TextureCopyBytes},
+          {"after_draw_submission_id", transfer.AfterDrawSubmissionId},
+          {"signals_guest_interrupt", transfer.SignalInterrupt},
+          {"selected_for_top_at_submission", selectedForTop},
+          {"topscreen_frontend_backdrop_suppression_active",
+           suppressTopScreenFrontendBackdrop},
+      });
+      if (transfer.Transfer.TextureCopyBytes != 0U) {
+        // Same span the backend writes: byte count plus the per-row
+        // gap, so every byte the copy materializes is inside the
+        // watch. For a raw copy OutputSize carries the native
+        // width/height pair in 16-byte units (see the bridge).
+        const uint32_t copySize = transfer.Transfer.TextureCopyBytes & ~15U;
+        const uint32_t copyGap = (transfer.Transfer.OutputSize >> 16U) * 16U;
+        const uint32_t copyWidth =
+            copyGap == 0U ? copySize
+                          : (transfer.Transfer.OutputSize & 0xFFFFU) * 16U;
+        if (copySize != 0U && copyWidth != 0U) {
+          const uint64_t copyEnd =
+              uint64_t{transfer.OutputPhysicalAddress} + copySize +
+              uint64_t{(copySize - 1U) / copyWidth} * copyGap;
+          const auto copySpan = static_cast<size_t>(
+              std::min<uint64_t>(copyEnd, uint64_t{1} << 32) -
+              transfer.OutputPhysicalAddress);
+          // The memory object is indexed by guest addresses: the
+          // transfer names a physical destination, so it has to be
+          // translated before anything can be trapped. A span that
+          // does not translate is skipped rather than watched at the
+          // wrong address.
+          const auto watchGuest =
+              picaMemoryView.Translate(transfer.OutputPhysicalAddress, copySpan);
+          if (watchGuest.has_value()) {
+            const std::pair<uint32_t, uint32_t> watched{
+                *watchGuest, *watchGuest + static_cast<uint32_t>(copySpan)};
+            if (std::find(rawCopyWatchRanges.begin(), rawCopyWatchRanges.end(),
+                          watched) == rawCopyWatchRanges.end()) {
+              rawCopyWatchRanges.push_back(watched);
+              process.Memory().SetRangeWatch(rawCopyWatchRanges);
+            } else if (!process.Memory().RangeWatchActive()) {
+              process.Memory().SetRangeWatch(rawCopyWatchRanges);
+            }
+          }
+        }
+      }
+    }
+    picaPresentationScheduler.Capture(transfer);
+    if (transfer.SignalInterrupt && transfer.Transfer.TextureCopyBytes == 0U) {
+      if (!hostServices.SignalPicaInterrupt(
+              process.Memory(), Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf)) {
+        return failDrain("native PICA display transfer completion could not "
+                         "enter the GSP relay queue");
+      }
+      ++picaStats.CompletedPpfCount;
+      ++picaStats.RecordedCompletionCount;
+      signaledPicaCompletion = true;
+    }
+    displayTransfersByOutput[transfer.Transfer.OutputAddress] = transfer;
+    ++picaStats.DisplayTransferCount;
+    return true;
+  };
+  const auto signalDrawCompletion =
+      [&](const Sm3dlNativeGame::Sm3dlPicaCompletionSubmission &completion)
+      -> bool {
+    if (!hostServices.SignalPicaInterrupt(process.Memory(),
+                                          completion.Interrupt)) {
+      return failDrain("native PICA draw completion could not "
+                       "enter the GSP relay queue");
+    }
+    if (completion.Interrupt == Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d) {
+      ++picaStats.CompletedP3dCount;
+    } else if (completion.Interrupt ==
+               Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf) {
+      ++picaStats.CompletedPpfCount;
+    }
+    ++picaStats.RecordedCompletionCount;
+    signaledPicaCompletion = true;
+    return true;
+  };
+  // A command list that submitted no draw of its own (a pass the
+  // single-screen composer dropped, or a list of state only) completes
+  // after a draw of an earlier batch: nothing in this batch carries its
+  // id, so it is delivered before this batch's draws, like the display
+  // transfers below.
+  while (completionIndex < completions.size() &&
+         completions[completionIndex].AfterDrawSubmissionId <=
+             lastSubmittedDrawId) {
+    if (!signalDrawCompletion(completions[completionIndex++])) {
+      return false;
+    }
+  }
+  while (displayTransferIndex < displayTransfers.size() &&
+         displayTransfers[displayTransferIndex].AfterDrawSubmissionId <=
+             lastSubmittedDrawId) {
+    if (!submitDisplayTransfer(displayTransfers[displayTransferIndex++])) {
+      return false;
+    }
+  }
+  // Deferred planning: each draw enters the accumulator as a placeholder
+  // (identity and decoded state only) and its plan is built off this
+  // thread from the same immutable submission snapshot. Diagnostics that
+  // read the plan here (semantic trace, extended diagnostics) keep the
+  // serial build.
+  std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaDeferredPlanBatch> deferredPlans;
+  if (picaPlanBuilder.Deferred() && !draws.empty() &&
+      !launch.ExtendedDiagnostics && !picaSemanticTrace.Enabled()) {
+    // Swaps vectors with a recycled batch: `draws` comes back empty with
+    // capacity for the submission queue to fill next; nothing is copied
+    // or allocated per pass.
+    deferredPlans = picaPlanBuilder.BeginBatch(draws);
+  }
+  auto &drawList =
+      deferredPlans != nullptr ? deferredPlans->Submissions : draws;
+  const bool batchPlanTimed =
+      deferredPlans != nullptr && offload.Plan && !drawList.empty();
+  FastClockStamp batchPlanStart{};
+  bool batchPlanSpanActive = false;
+  const auto pauseBatchPlanTimer = [&] {
+    if (batchPlanSpanActive) {
+      phaseTiming.PicaPlanSeconds += FastSecondsSince(batchPlanStart);
+      batchPlanSpanActive = false;
+    }
+  };
+  for (size_t drawIndex = 0; drawIndex < drawList.size(); ++drawIndex) {
+    auto &draw = drawList[drawIndex];
+    Sm3dlNativeGame::Sm3dlPicaHudViewportLinear drawHudLinear{};
+    if (hudTagSourcePtr != nullptr) {
+      const uint64_t ordinal = hudTagConsumedOrdinal++;
+      while (!pendingHudTags.empty() &&
+             (pendingHudTags.front().Epoch != hudTagSourceEpoch ||
+              pendingHudTags.front().DrawOrdinal < ordinal)) {
+        pendingHudTags.pop_front();
+      }
+      if (!pendingHudTags.empty() &&
+          pendingHudTags.front().Epoch == hudTagSourceEpoch &&
+          pendingHudTags.front().DrawOrdinal == ordinal) {
+        const auto &tag = pendingHudTags.front();
+        if (tag.ExpectedViewport.CornerX == draw.State.Viewport.CornerX &&
+            tag.ExpectedViewport.CornerY == draw.State.Viewport.CornerY &&
+            tag.ExpectedViewport.HalfWidth == draw.State.Viewport.HalfWidth &&
+            tag.ExpectedViewport.HalfHeight ==
+                draw.State.Viewport.HalfHeight) {
+          drawHudLinear.Active = tag.Linear.Active;
+          drawHudLinear.Hideable = tag.Linear.Hideable;
+          drawHudLinear.MaxScale = tag.Linear.MaxScale;
+          drawHudLinear.RefHalfWidth = tag.Linear.RefHalfWidth;
+          drawHudLinear.RefHalfHeight = tag.Linear.RefHalfHeight;
+          drawHudLinear.RefCornerX = tag.Linear.RefCornerX;
+          drawHudLinear.RefCornerY = tag.Linear.RefCornerY;
+          drawHudLinear.SlopeHalfWidth = tag.Linear.SlopeHalfWidth;
+          drawHudLinear.SlopeHalfHeight = tag.Linear.SlopeHalfHeight;
+          drawHudLinear.SlopeCornerX = tag.Linear.SlopeCornerX;
+          drawHudLinear.SlopeCornerY = tag.Linear.SlopeCornerY;
+        }
+        pendingHudTags.pop_front();
+      }
+    }
+    if (memoryFillIndex < memoryFills.size() &&
+        memoryFills[memoryFillIndex].BeforeDrawSubmissionId <= draw.Id) {
+      pauseBatchPlanTimer();
+      do {
+        if (!submitMemoryFill(memoryFills[memoryFillIndex++])) {
+          return false;
+        }
+      } while (memoryFillIndex < memoryFills.size() &&
+               memoryFills[memoryFillIndex].BeforeDrawSubmissionId <= draw.Id);
+    }
+    constexpr bool usesCommonBackground = false;
+    constexpr bool isOpaqueTargetInitialization = false;
+    constexpr bool suppressNativeFrontendBackdropDraw = false;
+    if (deferredPlans != nullptr && offload.Plan) {
+      // config/offload_plan: the placeholder is written where the
+      // accumulator keeps it; no plan is built, moved or copied here.
+      // Batch the steady_clock read across contiguous placeholder draws
+      // instead of reading the clock twice per draw on Core 0.
+      if (!batchPlanSpanActive) {
+        batchPlanStart = FastClockNow();
+        batchPlanSpanActive = true;
+      }
+      if (!suppressNativeFrontendBackdropDraw) {
+        auto &capturedPlan = picaPresentationScheduler.CaptureInPlace();
+        picaPlanBuilder.FillDeferredPlan(deferredPlans, drawIndex,
+                                         capturedPlan);
+        capturedPlan.HudViewportLinear = drawHudLinear;
+      }
+      if (suppressNativeFrontendBackdropDraw) {
+        picaStats.NativeMenuBackdropDrawOmissionCount +=
+            usesCommonBackground ? 1U : 0U;
+        picaStats.NativeMenuClearDrawOmissionCount +=
+            isOpaqueTargetInitialization ? 1U : 0U;
+      }
+    } else {
+      Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan plan;
+      auto drawPhaseStart = FastClockNow();
+      if (deferredPlans != nullptr) {
+        if (!suppressNativeFrontendBackdropDraw) {
+          plan = picaPlanBuilder.MakeDeferredPlan(deferredPlans, drawIndex);
+        }
+      } else if (!picaPlanBuilder.Build(draw, plan, &error)) {
+        return failDrain("native PICA Vulkan plan failed: " + error);
+      }
+      plan.HudViewportLinear = drawHudLinear;
+      phaseTiming.PicaPlanSeconds += FastSecondsSince(drawPhaseStart);
+      if (deferredPlans == nullptr) {
+        picaSemanticTrace.RecordDraw(
+            presentationFrameCount, frameCount, draw, plan,
+            suppressNativeFrontendBackdropDraw, usesCommonBackground,
+            isOpaqueTargetInitialization);
+      }
+      if (suppressNativeFrontendBackdropDraw) {
+        picaStats.NativeMenuBackdropDrawOmissionCount +=
+            usesCommonBackground ? 1U : 0U;
+        picaStats.NativeMenuClearDrawOmissionCount +=
+            isOpaqueTargetInitialization ? 1U : 0U;
+      }
+      if (launch.ExtendedDiagnostics) {
+        drawPhaseStart = FastClockNow();
+        if (drawEvents.size() == 128U) {
+          drawEvents.erase(drawEvents.begin());
+        }
+        nlohmann::json textures = nlohmann::json::array();
+        for (size_t slot = 0; slot < draw.State.Textures.size(); ++slot) {
+          const auto &texture = draw.State.Textures[slot];
+          if (!texture.Enabled) {
+            continue;
+          }
+          const auto planTexture = std::find_if(
+              plan.Textures.begin(), plan.Textures.end(),
+              [slot](const auto &candidate) { return candidate.Slot == slot; });
+          const std::span<const uint8_t> nativeBytes =
+              planTexture != plan.Textures.end()
+                  ? std::span<const uint8_t>(planTexture->NativeBytes)
+                  : std::span<const uint8_t>();
+          textures.push_back({
+              {"slot", slot},
+              {"width", texture.Width},
+              {"height", texture.Height},
+              {"physical_address", texture.PhysicalAddress},
+              {"format", texture.Format},
+              {"type", texture.Type},
+              {"native_byte_count", nativeBytes.size()},
+              {"native_byte_hash", HashDiagnosticBytes(nativeBytes)},
+              {"native_nonzero_bytes",
+               std::count_if(
+                   nativeBytes.begin(), nativeBytes.end(),
+                   [](const uint8_t byte) { return byte != 0U; })},
+          });
+        }
+        nlohmann::json vertexBindings = nlohmann::json::array();
+        for (const auto &binding : plan.VertexBindings) {
+          constexpr size_t kDiagnosticByteLimit = 256U;
+          const auto bindingBytes = binding.ResolvedBytes();
+          const size_t byteCount =
+              std::min(bindingBytes.size(), kDiagnosticByteLimit);
+          vertexBindings.push_back({
+              {"binding", binding.Binding},
+              {"byte_stride", binding.ByteStride},
+              {"per_instance",
+               binding.InputRate ==
+                   Sm3dlNativeGame::Sm3dlPicaVertexInputRate::PerInstance},
+              {"byte_count", bindingBytes.size()},
+              {"prefix_bytes",
+               std::vector<uint8_t>(bindingBytes.begin(),
+                                    bindingBytes.begin() + byteCount)},
+          });
+        }
+        nlohmann::json defaultAttributes = nlohmann::json::array();
+        for (size_t attributeIndex = 0;
+             attributeIndex < draw.State.VertexInput.AttributeCount;
+             ++attributeIndex) {
+          if (!draw.State.VertexInput.Attributes[attributeIndex].Default) {
+            continue;
+          }
+          defaultAttributes.push_back({
+              {"attribute", attributeIndex},
+              {"input_register",
+               draw.State.ShaderInterface
+                   .InputRegisterByAttribute[attributeIndex]},
+              {"value", draw.Packet.DefaultAttributes[attributeIndex]},
+          });
+        }
+        const auto &drawRegisters = draw.Packet.Registers;
+        constexpr std::array<uint16_t, 6> kTevStageRegisters{
+            0x0C0U, 0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+        nlohmann::json tevStages = nlohmann::json::array();
+        for (const uint16_t base : kTevStageRegisters) {
+          tevStages.push_back({
+              {"base_register", base},
+              {"sources", drawRegisters[base]},
+              {"modifiers", drawRegisters[base + 1U]},
+              {"operations", drawRegisters[base + 2U]},
+              {"constant", drawRegisters[base + 3U]},
+              {"scales", drawRegisters[base + 4U]},
+          });
+        }
+        drawEvents.push_back({
+            {"frame", frameCount},
+            {"submission_id", draw.Id},
+            {"command_list_address", draw.Packet.CommandListAddress},
+            {"command_list_offset_words", draw.Packet.CommandListOffsetWords},
+            {"topscreen_frontend_backdrop_suppressed",
+             suppressNativeFrontendBackdropDraw},
+            {"native_frontend_background_texture", usesCommonBackground},
+            {"native_frontend_target_initialization",
+             isOpaqueTargetInitialization},
+            {"vertex_count", draw.State.VertexInput.VertexCount},
+            {"vertex_offset", draw.State.VertexInput.VertexOffset},
+            {"minimum_vertex_index", draw.MinimumVertexIndex},
+            {"maximum_vertex_index", draw.MaximumVertexIndex},
+            {"indexed", draw.State.VertexInput.Indexed},
+            {"indices_are_16_bit", draw.State.VertexInput.IndicesAre16Bit},
+            {"attribute_count", draw.State.VertexInput.AttributeCount},
+            {"vulkan_base_vertex", plan.BaseVertex},
+            {"vulkan_vertex_bindings", plan.VertexBindings.size()},
+            {"vertex_shader_key", plan.VertexShader.StateKey},
+            {"fragment_shader_key", plan.FragmentShader.StateKey},
+            {"vertex_shader_source",
+             std::string(plan.ResolvedVertexShaderSource())},
+            {"fragment_shader_source",
+             std::string(plan.ResolvedFragmentShaderSource())},
+            {"vertex_uniform_floats", plan.VertexShader.Uniforms.Floats},
+            {"shader_output_mask", draw.State.ShaderInterface.OutputMask},
+            {"shader_output_total", drawRegisters[0x04FU] & 7U},
+            {"geometry_shader_enabled",
+             draw.State.ShaderInterface.GeometryShaderEnabled},
+            {"geometry_shader_mode", drawRegisters[0x229U] & 3U},
+            {"shader_output_maps",
+             {drawRegisters[0x050U], drawRegisters[0x051U],
+              drawRegisters[0x052U], drawRegisters[0x053U],
+              drawRegisters[0x054U], drawRegisters[0x055U],
+              drawRegisters[0x056U]}},
+            {"framebuffer",
+             {{"color_address", draw.State.Framebuffer.ColorPhysicalAddress},
+              {"depth_address", draw.State.Framebuffer.DepthPhysicalAddress},
+              {"width", draw.State.Framebuffer.Width},
+              {"height", draw.State.Framebuffer.Height},
+              {"color_format", draw.State.Framebuffer.ColorFormat},
+              {"depth_format", draw.State.Framebuffer.DepthFormat},
+              {"flipped", draw.State.Framebuffer.Flipped}}},
+            {"viewport",
+             {{"half_width", draw.State.Viewport.HalfWidth},
+              {"half_height", draw.State.Viewport.HalfHeight},
+              {"depth_range", draw.State.Viewport.DepthRange},
+              {"near_plane", draw.State.Viewport.NearPlane},
+              {"z_buffering", draw.State.Viewport.ZBuffering},
+              {"corner_x", draw.State.Viewport.CornerX},
+              {"corner_y", draw.State.Viewport.CornerY}}},
+            {"scissor",
+             {{"mode", static_cast<uint32_t>(draw.State.Scissor.Mode)},
+              {"x1", draw.State.Scissor.X1},
+              {"y1", draw.State.Scissor.Y1},
+              {"x2", draw.State.Scissor.X2},
+              {"y2", draw.State.Scissor.Y2}}},
+            {"topology", static_cast<uint32_t>(draw.State.Topology)},
+            {"cull_mode", static_cast<uint32_t>(draw.State.CullMode)},
+            {"output_merger",
+             {{"fragment_operation_mode",
+               plan.State.OutputMerger.FragmentOperationMode},
+              {"color_write_mask", plan.State.OutputMerger.ColorWriteMask},
+              {"logic_operation",
+               static_cast<uint32_t>(plan.State.OutputMerger.LogicOperation)},
+              {"blend_enabled", plan.State.OutputMerger.Blend.Enabled},
+              {"blend_color_equation",
+               static_cast<uint32_t>(
+                   plan.State.OutputMerger.Blend.ColorEquation)},
+              {"blend_source_color",
+               static_cast<uint32_t>(
+                   plan.State.OutputMerger.Blend.SourceColor)},
+              {"blend_destination_color",
+               static_cast<uint32_t>(
+                   plan.State.OutputMerger.Blend.DestinationColor)},
+              {"depth_test_enabled", plan.State.OutputMerger.Depth.TestEnabled},
+              {"depth_write_enabled",
+               plan.State.OutputMerger.Depth.WriteEnabled},
+              {"depth_compare",
+               static_cast<uint32_t>(plan.State.OutputMerger.Depth.Compare)}}},
+            {"textures", std::move(textures)},
+            {"vertex_bindings", std::move(vertexBindings)},
+            {"default_attributes", std::move(defaultAttributes)},
+            {"tev_stages", std::move(tevStages)},
+            {"combiner_buffer_color", drawRegisters[0x0FDU]},
+        });
+        phaseTiming.PicaDiagnosticsSeconds += FastSecondsSince(drawPhaseStart);
+      }
+      if (!suppressNativeFrontendBackdropDraw) {
+        picaPresentationScheduler.Capture(std::move(plan));
+      }
+    }
+    if (completionIndex < completions.size() &&
+        completions[completionIndex].AfterDrawSubmissionId == draw.Id) {
+      pauseBatchPlanTimer();
+      do {
+        if (!signalDrawCompletion(completions[completionIndex++])) {
+          return false;
+        }
+      } while (completionIndex < completions.size() &&
+               completions[completionIndex].AfterDrawSubmissionId == draw.Id);
+    }
+    lastSubmittedDrawId = draw.Id;
+    if (displayTransferIndex < displayTransfers.size() &&
+        displayTransfers[displayTransferIndex].AfterDrawSubmissionId ==
+            draw.Id) {
+      pauseBatchPlanTimer();
+      do {
+        if (!submitDisplayTransfer(displayTransfers[displayTransferIndex++])) {
+          return false;
+        }
+      } while (displayTransferIndex < displayTransfers.size() &&
+               displayTransfers[displayTransferIndex].AfterDrawSubmissionId ==
+                   draw.Id);
+    }
+    ++picaStats.DrawCount;
+  }
+  if (batchPlanTimed) {
+    pauseBatchPlanTimer();
+  }
+  // From here on the submissions belong to the plan builder.
+  picaPlanBuilder.Publish(std::move(deferredPlans));
+  if (completionIndex != completions.size()) {
+    return failDrain("native PICA completion did not match a submitted draw");
+  }
+  while (memoryFillIndex < memoryFills.size()) {
+    if (!submitMemoryFill(memoryFills[memoryFillIndex++])) {
+      return false;
+    }
+  }
+  if (displayTransferIndex != displayTransfers.size()) {
+    return failDrain(
+        "native PICA display transfer did not match a submitted draw");
+  }
+  {
+    const auto flushStart = FastClockNow();
+    try {
+      signaledPicaCompletion =
+          FlushNativeDependencies() || signaledPicaCompletion;
+    } catch (const std::exception &exception) {
+      phaseTiming.PicaSubmitDeliverSeconds += FastSecondsSince(flushStart);
+      return failDrain(exception.what());
+    }
+    phaseTiming.PicaSubmitDeliverSeconds += FastSecondsSince(flushStart);
+  }
+  if (resultOut != nullptr) {
+    resultOut->HadWork = true;
+    resultOut->SignaledPicaCompletion = signaledPicaCompletion;
+  }
+  return true;
+}
+
 // Runs the guest until it waits and drains the PICA work it submitted during the refresh.
 void NativeA32WindowSession::RunGuestRefresh(
     FastClockStamp hostFrameGuestStart,
@@ -860,9 +1461,7 @@ void NativeA32WindowSession::RunGuestRefresh(
     bool pair30HzStep) {
   auto &hostServices = *hostServicesStorage;
   auto &process = *processStorage;
-  const auto &picaMemoryView = *picaMemoryViewStorage;
   auto &submissionQueue = *submissionQueueStorage;
-  auto &picaSemanticTrace = *picaSemanticTraceStorage;
   // Half-step presents (sm3dl_native_half_step.h): this call finishes a
   // refresh that the previous pass paused in its first guest run, or it may
   // pause the one it starts.
@@ -875,6 +1474,19 @@ void NativeA32WindowSession::RunGuestRefresh(
     // The dependency capture keeps its plans for the complete visual frame.
     (void)FlushNativeDependencies();
   }
+  activeRefreshDrainPasses = 0;
+  activeRefreshHadNativeDraws = false;
+  activeRefreshTraceDraws = 0;
+  activeRefreshTraceTransfers = 0;
+  activeRefreshTraceFills = 0;
+  struct ScopedRefreshDrainTracking {
+    bool &Active;
+    explicit ScopedRefreshDrainTracking(bool &active) noexcept
+        : Active(active) {
+      Active = true;
+    }
+    ~ScopedRefreshDrainTracking() noexcept { Active = false; }
+  } refreshDrainTracking(activeGuestRefreshDrainTracking);
   // GX worker: the guest run also comes back when the worker has finished a
   // request, so that its completion reaches the guest while other guest
   // threads still have work, and the drain loop below goes on until the
@@ -975,9 +1587,6 @@ void NativeA32WindowSession::RunGuestRefresh(
   phaseStart = FastClockNow();
   const auto picaSubmitStart = phaseStart;
   CpuProbe::Scope cpuQueue(CpuProbe::Phase::PicaQueue);
-  size_t drainPassesThisRefresh = 0;
-  bool refreshHadNativeDraws = false;
-  size_t refreshTraceDraws = 0, refreshTraceTransfers = 0, refreshTraceFills = 0;
   // Load boost: while a low-priority guest thread (a loader) is still ready
   // and the refresh has time left, it gets more slices. The drain loop goes
   // on after each batch, so anything a woken foreground thread submits is
@@ -999,31 +1608,35 @@ void NativeA32WindowSession::RunGuestRefresh(
       // and block quantum so boot and area-load screens finish rapidly.
       constexpr size_t kNative60HzLightLoadMaxDraws = 16U;
       const bool native60HzLightLoad =
-          native60Hz && refreshTraceDraws <= kNative60HzLightLoadMaxDraws;
+          native60Hz && activeRefreshTraceDraws <= kNative60HzLightLoadMaxDraws;
       const bool boostHasDraws =
-          refreshHadNativeDraws && !native60HzLightLoad &&
+          activeRefreshHadNativeDraws && !native60HzLightLoad &&
           (!preparationScreenStorage.has_value() || preparationScreenStorage->Done());
       // On 30 Hz titles running a normal 2-refresh pair step (33.33 ms window),
-      // dark fades and light loading cards (<= 32 draws) can safely spend up to
-      // 20 ms draining background loader threads without risking a frame drop.
+      // dark 0-draw loading screens spend up to 20 ms draining background
+      // loaders, while light animated loading cards (1..32 draws, e.g. World
+      // Info) cap at 12 ms so 60 Hz presentation is not starved into 21-29 ms
+      // hitches.
       const bool pair30HzLightLoad =
           !native60Hz && pair30HzStep &&
-          (!boostHasDraws || refreshTraceDraws <= 32U);
+          (!boostHasDraws || activeRefreshTraceDraws <= 32U);
+      const bool loadBoostHasDraws =
+          pair30HzLightLoad ? (activeRefreshTraceDraws > 0U) : boostHasDraws;
       const double elapsedSec = FastSecondsSince(hostFrameGuestStart);
       if (!loadBoost.Allows(lowPriorityReady, elapsedSec,
-                            loadBoostCatchingUp, boostHasDraws,
+                            loadBoostCatchingUp, loadBoostHasDraws,
                             pair30HzLightLoad)) {
         break;
       }
       const double limitSec =
-          loadBoost.EffectiveBudgetSeconds(boostHasDraws, pair30HzLightLoad);
+          loadBoost.EffectiveBudgetSeconds(loadBoostHasDraws, pair30HzLightLoad);
       const double remainingSec = std::max(0.0, limitSec - elapsedSec);
       const auto boostDeadline =
           std::chrono::steady_clock::now() +
           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
               std::chrono::duration<double>(remainingSec));
       const uint32_t boostBlockBudget = loadBoost.SliceBlockBudget(
-          launch.WholeAotBlockBudget, boostHasDraws, native60Hz,
+          launch.WholeAotBlockBudget, loadBoostHasDraws, native60Hz,
           pair30HzLightLoad);
       const uint32_t boostQuantum =
           (!boostHasDraws || pair30HzLightLoad)
@@ -1055,8 +1668,8 @@ void NativeA32WindowSession::RunGuestRefresh(
     const auto resumeStart = FastClockNow();
     constexpr size_t kNative60HzLightLoadMaxDraws = 16U;
     const bool hasDrawsNow =
-        (!native60Hz || refreshTraceDraws > kNative60HzLightLoadMaxDraws) &&
-        (refreshHadNativeDraws ||
+        (!native60Hz || activeRefreshTraceDraws > kNative60HzLightLoadMaxDraws) &&
+        (activeRefreshHadNativeDraws ||
          (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending())) ||
          !submissionQueue.PendingDraws().empty());
     const auto resumeSecondaryDeadline =
@@ -1074,7 +1687,7 @@ void NativeA32WindowSession::RunGuestRefresh(
     phaseTiming.GuestInsidePicaSubmitSeconds += resumedGuestSeconds;
     RequireRunnableGuest(processResult);
   };
-  while (drainPassesThisRefresh < kMaximumPicaDrainPassesPerRefresh) {
+  while (activeRefreshDrainPasses < kMaximumPicaDrainPassesPerRefresh) {
     bool gxWorkerDelivered = false;
     if (gxWorker != nullptr) {
       if (guestAtWaitBoundary()) {
@@ -1091,41 +1704,13 @@ void NativeA32WindowSession::RunGuestRefresh(
           hostServices.DeliverFinishedPicaJobs(process.Memory()) != 0U;
     }
     PublishNativeSceneView();
-    auto &draws = drainedDraws;
-    auto &completions = drainedCompletions;
-    auto &displayTransfers = drainedDisplayTransfers;
-    auto &memoryFills = drainedMemoryFills;
-    submissionQueue.TakePendingAll(draws, completions, displayTransfers,
-                                   memoryFills);
-    static const void *hudTagSourcePtr = nullptr;
-    static uint64_t hudTagSourceEpoch = 0U;
-    static uint64_t hudTagConsumedOrdinal = 0U;
-    static std::deque<Sm3dlNativeGame::CtrHudViewportTag> pendingHudTags;
-    const void *activeHudTagSource = nullptr;
-    uint64_t activeHudTagEpoch = 0U;
-    if (singleScreenComposerStorage.has_value()) {
-      activeHudTagSource = &*singleScreenComposerStorage;
-      activeHudTagEpoch = singleScreenComposerStorage->HudTagEpoch();
-    } else if (widescreenFilterStorage.has_value()) {
-      activeHudTagSource = &*widescreenFilterStorage;
-      activeHudTagEpoch = widescreenFilterStorage->HudTagEpoch();
-    }
-    if (hudTagSourcePtr != activeHudTagSource || hudTagSourceEpoch != activeHudTagEpoch) {
-      hudTagSourcePtr = activeHudTagSource;
-      hudTagSourceEpoch = activeHudTagEpoch;
-      hudTagConsumedOrdinal = 0U;
-      pendingHudTags.clear();
-    }
-    if (!draws.empty()) {
-      if (singleScreenComposerStorage.has_value()) {
-        singleScreenComposerStorage->TakeHudViewportTags(pendingHudTags);
-      } else if (widescreenFilterStorage.has_value()) {
-        widescreenFilterStorage->TakeHudViewportTags(pendingHudTags);
-      }
-    }
     phaseTiming.PicaSubmitDeliverSeconds += FastSecondsSince(deliverStart);
-    if (draws.empty() && completions.empty() &&
-        displayTransfers.empty() && memoryFills.empty()) {
+    std::string drainError;
+    DrainSubmittedPicaWorkResult drainResult{};
+    if (!DrainSubmittedPicaWork(&drainError, &drainResult)) {
+      throw std::runtime_error(drainError);
+    }
+    if (!drainResult.HadWork) {
       if (gxWorker != nullptr) {
         if (gxWorkerDelivered || !guestAtWaitBoundary()) {
           // Interrupts were delivered, or the guest only came back for the
@@ -1142,532 +1727,7 @@ void NativeA32WindowSession::RunGuestRefresh(
       }
       break;
     }
-    ++drainPassesThisRefresh;
-    ++picaStats.PicaDrainPassCount;
-    refreshHadNativeDraws = refreshHadNativeDraws || !draws.empty();
-    refreshTraceDraws += draws.size();
-    refreshTraceTransfers += displayTransfers.size();
-    refreshTraceFills += memoryFills.size();
-#if defined(__SWITCH__)
-    // Restore normal GPU clocks before submitting a full scene after a dark
-    // or lightweight loading screen (<= 8 simple fade/emblem draws take
-    // <= 1.5 ms even at 76.8 MHz while keeping the CPU at 1785 MHz).
-    if (loadCpuBoostApplied && refreshTraceDraws > 8U) {
-      (void)loadCpuBoost.Observe(false);
-      Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
-      loadCpuBoostApplied = false;
-      ++loadCpuBoostSwitches;
-    }
-#endif
-    constexpr bool suppressTopScreenFrontendBackdrop = false;
-    bool signaledPicaCompletion = false;
-    size_t completionIndex = 0;
-    size_t memoryFillIndex = 0;
-    size_t displayTransferIndex = 0;
-    const auto submitMemoryFill =
-        [&](const Sm3dlNativeGame::Sm3dlPicaMemoryFillSubmission &fill) {
-          picaSemanticTrace.RecordMemoryFill(
-              presentationFrameCount, frameCount, fill);
-          picaPresentationScheduler.Capture(fill);
-          if (fill.CompletionId != 0U) {
-            if (!fill.Interrupt.has_value() ||
-                !hostServices.SignalPicaInterrupt(process.Memory(),
-                                                  *fill.Interrupt)) {
-              throw std::runtime_error(
-                  "native PICA memory fill completion "
-                  "could not enter the GSP relay queue");
-            }
-            if (*fill.Interrupt ==
-                Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d) {
-              ++picaStats.CompletedP3dCount;
-            } else if (*fill.Interrupt ==
-                       Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf) {
-              ++picaStats.CompletedPpfCount;
-            }
-            ++picaStats.RecordedCompletionCount;
-            signaledPicaCompletion = true;
-          }
-        };
-    const auto submitDisplayTransfer =
-        [&](const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission
-                &transfer) {
-          const auto topFramebuffer = hostServices.TopFramebuffer();
-          const bool selectedForTop =
-              topFramebuffer.has_value() &&
-              (Sm3dlNativeGame::Sm3dlPicaDisplayTransferCovers(
-                   transfer.Transfer, topFramebuffer->AddressLeft) ||
-               Sm3dlNativeGame::Sm3dlPicaDisplayTransferCovers(
-                   transfer.Transfer, topFramebuffer->AddressRight));
-          picaSemanticTrace.RecordDisplayTransfer(
-              presentationFrameCount, frameCount, transfer,
-              selectedForTop, suppressTopScreenFrontendBackdrop);
-          if (launch.ExtendedDiagnostics) {
-            if (displayTransferEvents.size() == 64U) {
-              displayTransferEvents.erase(displayTransferEvents.begin());
-            }
-            displayTransferEvents.push_back({
-                {"input_address", transfer.Transfer.InputAddress},
-                {"output_address", transfer.Transfer.OutputAddress},
-                {"input_physical_address", transfer.InputPhysicalAddress},
-                {"output_physical_address",
-                 transfer.OutputPhysicalAddress},
-                {"input_size", transfer.Transfer.InputSize},
-                {"output_size", transfer.Transfer.OutputSize},
-                {"flags", transfer.Transfer.Flags},
-                {"texture_copy_bytes", transfer.Transfer.TextureCopyBytes},
-                {"after_draw_submission_id",
-                 transfer.AfterDrawSubmissionId},
-                {"signals_guest_interrupt", transfer.SignalInterrupt},
-                {"selected_for_top_at_submission", selectedForTop},
-                {"topscreen_frontend_backdrop_suppression_active",
-                 suppressTopScreenFrontendBackdrop},
-            });
-            if (transfer.Transfer.TextureCopyBytes != 0U) {
-              // Same span the backend writes: byte count plus the per-row
-              // gap, so every byte the copy materializes is inside the
-              // watch. For a raw copy OutputSize carries the native
-              // width/height pair in 16-byte units (see the bridge).
-              const uint32_t copySize =
-                  transfer.Transfer.TextureCopyBytes & ~15U;
-              const uint32_t copyGap =
-                  (transfer.Transfer.OutputSize >> 16U) * 16U;
-              const uint32_t copyWidth =
-                  copyGap == 0U
-                      ? copySize
-                      : (transfer.Transfer.OutputSize & 0xFFFFU) * 16U;
-              if (copySize != 0U && copyWidth != 0U) {
-                const uint64_t copyEnd =
-                    uint64_t{transfer.OutputPhysicalAddress} + copySize +
-                    uint64_t{(copySize - 1U) / copyWidth} * copyGap;
-                const auto copySpan = static_cast<size_t>(
-                    std::min<uint64_t>(copyEnd, uint64_t{1} << 32) -
-                    transfer.OutputPhysicalAddress);
-                // The memory object is indexed by guest addresses: the
-                // transfer names a physical destination, so it has to be
-                // translated before anything can be trapped. A span that
-                // does not translate is skipped rather than watched at the
-                // wrong address.
-                const auto watchGuest = picaMemoryView.Translate(
-                    transfer.OutputPhysicalAddress, copySpan);
-                if (watchGuest.has_value()) {
-                  const std::pair<uint32_t, uint32_t> watched{
-                      *watchGuest,
-                      *watchGuest + static_cast<uint32_t>(copySpan)};
-                  if (std::find(rawCopyWatchRanges.begin(),
-                                rawCopyWatchRanges.end(),
-                                watched) == rawCopyWatchRanges.end()) {
-                    rawCopyWatchRanges.push_back(watched);
-                    process.Memory().SetRangeWatch(rawCopyWatchRanges);
-                  } else if (!process.Memory().RangeWatchActive()) {
-                    process.Memory().SetRangeWatch(rawCopyWatchRanges);
-                  }
-                }
-              }
-            }
-          }
-          picaPresentationScheduler.Capture(transfer);
-          if (transfer.SignalInterrupt && transfer.Transfer.TextureCopyBytes == 0U) {
-            if (!hostServices.SignalPicaInterrupt(
-                    process.Memory(),
-                    Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf)) {
-              throw std::runtime_error(
-                  "native PICA display transfer completion could not "
-                  "enter the GSP relay queue");
-            }
-            ++picaStats.CompletedPpfCount;
-            ++picaStats.RecordedCompletionCount;
-            signaledPicaCompletion = true;
-          }
-          displayTransfersByOutput[transfer.Transfer.OutputAddress] =
-              transfer;
-          ++picaStats.DisplayTransferCount;
-        };
-    const auto signalDrawCompletion =
-        [&](const Sm3dlNativeGame::Sm3dlPicaCompletionSubmission &completion) {
-          if (!hostServices.SignalPicaInterrupt(process.Memory(),
-                                                completion.Interrupt)) {
-            throw std::runtime_error(
-                "native PICA draw completion could not "
-                "enter the GSP relay queue");
-          }
-          if (completion.Interrupt ==
-              Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d) {
-            ++picaStats.CompletedP3dCount;
-          } else if (completion.Interrupt ==
-                     Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf) {
-            ++picaStats.CompletedPpfCount;
-          }
-          ++picaStats.RecordedCompletionCount;
-          signaledPicaCompletion = true;
-        };
-    // A command list that submitted no draw of its own (a pass the
-    // single-screen composer dropped, or a list of state only) completes
-    // after a draw of an earlier batch: nothing in this batch carries its
-    // id, so it is delivered before this batch's draws, like the display
-    // transfers below.
-    while (completionIndex < completions.size() &&
-           completions[completionIndex].AfterDrawSubmissionId <=
-               lastSubmittedDrawId) {
-      signalDrawCompletion(completions[completionIndex++]);
-    }
-    while (displayTransferIndex < displayTransfers.size() &&
-           displayTransfers[displayTransferIndex].AfterDrawSubmissionId <=
-               lastSubmittedDrawId) {
-      submitDisplayTransfer(displayTransfers[displayTransferIndex++]);
-    }
-    // Deferred planning: each draw enters the accumulator as a placeholder
-    // (identity and decoded state only) and its plan is built off this
-    // thread from the same immutable submission snapshot. Diagnostics that
-    // read the plan here (semantic trace, extended diagnostics) keep the
-    // serial build.
-    std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaDeferredPlanBatch> deferredPlans;
-    if (picaPlanBuilder.Deferred() && !draws.empty() &&
-        !launch.ExtendedDiagnostics && !picaSemanticTrace.Enabled()) {
-      // Swaps vectors with a recycled batch: `draws` comes back empty with
-      // capacity for the submission queue to fill next; nothing is copied
-      // or allocated per pass.
-      deferredPlans = picaPlanBuilder.BeginBatch(draws);
-    }
-    auto &drawList =
-        deferredPlans != nullptr ? deferredPlans->Submissions : draws;
-    const bool batchPlanTimed =
-        deferredPlans != nullptr && offload.Plan && !drawList.empty();
-    FastClockStamp batchPlanStart{};
-    bool batchPlanSpanActive = false;
-    const auto pauseBatchPlanTimer = [&] {
-      if (batchPlanSpanActive) {
-        phaseTiming.PicaPlanSeconds += FastSecondsSince(batchPlanStart);
-        batchPlanSpanActive = false;
-      }
-    };
-    for (size_t drawIndex = 0; drawIndex < drawList.size(); ++drawIndex) {
-      auto &draw = drawList[drawIndex];
-      Sm3dlNativeGame::Sm3dlPicaHudViewportLinear drawHudLinear{};
-      if (hudTagSourcePtr != nullptr) {
-        const uint64_t ordinal = hudTagConsumedOrdinal++;
-        while (!pendingHudTags.empty() &&
-               (pendingHudTags.front().Epoch != hudTagSourceEpoch ||
-                pendingHudTags.front().DrawOrdinal < ordinal)) {
-          pendingHudTags.pop_front();
-        }
-        if (!pendingHudTags.empty() &&
-            pendingHudTags.front().Epoch == hudTagSourceEpoch &&
-            pendingHudTags.front().DrawOrdinal == ordinal) {
-          const auto &tag = pendingHudTags.front();
-          if (tag.ExpectedViewport.CornerX == draw.State.Viewport.CornerX &&
-              tag.ExpectedViewport.CornerY == draw.State.Viewport.CornerY &&
-              tag.ExpectedViewport.HalfWidth == draw.State.Viewport.HalfWidth &&
-              tag.ExpectedViewport.HalfHeight == draw.State.Viewport.HalfHeight) {
-            drawHudLinear.Active = tag.Linear.Active;
-            drawHudLinear.Hideable = tag.Linear.Hideable;
-            drawHudLinear.MaxScale = tag.Linear.MaxScale;
-            drawHudLinear.RefHalfWidth = tag.Linear.RefHalfWidth;
-            drawHudLinear.RefHalfHeight = tag.Linear.RefHalfHeight;
-            drawHudLinear.RefCornerX = tag.Linear.RefCornerX;
-            drawHudLinear.RefCornerY = tag.Linear.RefCornerY;
-            drawHudLinear.SlopeHalfWidth = tag.Linear.SlopeHalfWidth;
-            drawHudLinear.SlopeHalfHeight = tag.Linear.SlopeHalfHeight;
-            drawHudLinear.SlopeCornerX = tag.Linear.SlopeCornerX;
-            drawHudLinear.SlopeCornerY = tag.Linear.SlopeCornerY;
-          }
-          pendingHudTags.pop_front();
-        }
-      }
-      if (memoryFillIndex < memoryFills.size() &&
-          memoryFills[memoryFillIndex].BeforeDrawSubmissionId <= draw.Id) {
-        pauseBatchPlanTimer();
-        do {
-          submitMemoryFill(memoryFills[memoryFillIndex++]);
-        } while (memoryFillIndex < memoryFills.size() &&
-                 memoryFills[memoryFillIndex].BeforeDrawSubmissionId <=
-                     draw.Id);
-      }
-      constexpr bool usesCommonBackground = false;
-      constexpr bool isOpaqueTargetInitialization = false;
-      constexpr bool suppressNativeFrontendBackdropDraw = false;
-      if (deferredPlans != nullptr && offload.Plan) {
-        // config/offload_plan: the placeholder is written where the
-        // accumulator keeps it; no plan is built, moved or copied here.
-        // Batch the steady_clock read across contiguous placeholder draws
-        // instead of reading the clock twice per draw on Core 0.
-        if (!batchPlanSpanActive) {
-          batchPlanStart = FastClockNow();
-          batchPlanSpanActive = true;
-        }
-        if (!suppressNativeFrontendBackdropDraw) {
-          auto &capturedPlan = picaPresentationScheduler.CaptureInPlace();
-          picaPlanBuilder.FillDeferredPlan(
-              deferredPlans, drawIndex, capturedPlan);
-          capturedPlan.HudViewportLinear = drawHudLinear;
-        }
-        if (suppressNativeFrontendBackdropDraw) {
-          picaStats.NativeMenuBackdropDrawOmissionCount +=
-              usesCommonBackground ? 1U : 0U;
-          picaStats.NativeMenuClearDrawOmissionCount +=
-              isOpaqueTargetInitialization ? 1U : 0U;
-        }
-      } else {
-      Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan plan;
-      auto drawPhaseStart = FastClockNow();
-      if (deferredPlans != nullptr) {
-        if (!suppressNativeFrontendBackdropDraw) {
-          plan = picaPlanBuilder.MakeDeferredPlan(deferredPlans, drawIndex);
-        }
-      } else if (!picaPlanBuilder.Build(draw, plan, &error)) {
-        throw std::runtime_error("native PICA Vulkan plan failed: " +
-                                 error);
-      }
-      plan.HudViewportLinear = drawHudLinear;
-      phaseTiming.PicaPlanSeconds += FastSecondsSince(drawPhaseStart);
-      if (deferredPlans == nullptr) {
-        picaSemanticTrace.RecordDraw(
-            presentationFrameCount, frameCount, draw, plan,
-            suppressNativeFrontendBackdropDraw, usesCommonBackground,
-            isOpaqueTargetInitialization);
-      }
-      if (suppressNativeFrontendBackdropDraw) {
-        picaStats.NativeMenuBackdropDrawOmissionCount +=
-            usesCommonBackground ? 1U : 0U;
-        picaStats.NativeMenuClearDrawOmissionCount +=
-            isOpaqueTargetInitialization ? 1U : 0U;
-      }
-      if (launch.ExtendedDiagnostics) {
-        drawPhaseStart = FastClockNow();
-        if (drawEvents.size() == 128U) {
-          drawEvents.erase(drawEvents.begin());
-        }
-        nlohmann::json textures = nlohmann::json::array();
-        for (size_t slot = 0; slot < draw.State.Textures.size();
-             ++slot) {
-          const auto &texture = draw.State.Textures[slot];
-          if (!texture.Enabled) {
-            continue;
-          }
-          const auto planTexture = std::find_if(
-              plan.Textures.begin(), plan.Textures.end(),
-              [slot](const auto &candidate) {
-                return candidate.Slot == slot;
-              });
-          const std::span<const uint8_t> nativeBytes =
-              planTexture != plan.Textures.end()
-                  ? std::span<const uint8_t>(planTexture->NativeBytes)
-                  : std::span<const uint8_t>();
-          textures.push_back({
-              {"slot", slot},
-              {"width", texture.Width},
-              {"height", texture.Height},
-              {"physical_address", texture.PhysicalAddress},
-              {"format", texture.Format},
-              {"type", texture.Type},
-              {"native_byte_count", nativeBytes.size()},
-              {"native_byte_hash", HashDiagnosticBytes(nativeBytes)},
-              {"native_nonzero_bytes",
-               std::count_if(nativeBytes.begin(), nativeBytes.end(),
-                             [](const uint8_t byte) {
-                               return byte != 0U;
-                             })},
-          });
-        }
-        nlohmann::json vertexBindings = nlohmann::json::array();
-        for (const auto &binding : plan.VertexBindings) {
-          constexpr size_t kDiagnosticByteLimit = 256U;
-          const auto bindingBytes = binding.ResolvedBytes();
-          const size_t byteCount =
-              std::min(bindingBytes.size(), kDiagnosticByteLimit);
-          vertexBindings.push_back({
-              {"binding", binding.Binding},
-              {"byte_stride", binding.ByteStride},
-              {"per_instance",
-               binding.InputRate ==
-                   Sm3dlNativeGame::Sm3dlPicaVertexInputRate::
-                       PerInstance},
-              {"byte_count", bindingBytes.size()},
-              {"prefix_bytes",
-               std::vector<uint8_t>(bindingBytes.begin(),
-                                    bindingBytes.begin() + byteCount)},
-          });
-        }
-        nlohmann::json defaultAttributes = nlohmann::json::array();
-        for (size_t attributeIndex = 0;
-             attributeIndex < draw.State.VertexInput.AttributeCount;
-             ++attributeIndex) {
-          if (!draw.State.VertexInput.Attributes[attributeIndex]
-                   .Default) {
-            continue;
-          }
-          defaultAttributes.push_back({
-              {"attribute", attributeIndex},
-              {"input_register",
-               draw.State.ShaderInterface
-                   .InputRegisterByAttribute[attributeIndex]},
-              {"value", draw.Packet.DefaultAttributes[attributeIndex]},
-          });
-        }
-        const auto &drawRegisters = draw.Packet.Registers;
-        constexpr std::array<uint16_t, 6> kTevStageRegisters{
-            0x0C0U, 0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
-        nlohmann::json tevStages = nlohmann::json::array();
-        for (const uint16_t base : kTevStageRegisters) {
-          tevStages.push_back({
-              {"base_register", base},
-              {"sources", drawRegisters[base]},
-              {"modifiers", drawRegisters[base + 1U]},
-              {"operations", drawRegisters[base + 2U]},
-              {"constant", drawRegisters[base + 3U]},
-              {"scales", drawRegisters[base + 4U]},
-          });
-        }
-        drawEvents.push_back({
-            {"frame", frameCount},
-            {"submission_id", draw.Id},
-            {"command_list_address", draw.Packet.CommandListAddress},
-            {"command_list_offset_words",
-             draw.Packet.CommandListOffsetWords},
-            {"topscreen_frontend_backdrop_suppressed",
-             suppressNativeFrontendBackdropDraw},
-            {"native_frontend_background_texture", usesCommonBackground},
-            {"native_frontend_target_initialization",
-             isOpaqueTargetInitialization},
-            {"vertex_count", draw.State.VertexInput.VertexCount},
-            {"vertex_offset", draw.State.VertexInput.VertexOffset},
-            {"minimum_vertex_index", draw.MinimumVertexIndex},
-            {"maximum_vertex_index", draw.MaximumVertexIndex},
-            {"indexed", draw.State.VertexInput.Indexed},
-            {"indices_are_16_bit",
-             draw.State.VertexInput.IndicesAre16Bit},
-            {"attribute_count", draw.State.VertexInput.AttributeCount},
-            {"vulkan_base_vertex", plan.BaseVertex},
-            {"vulkan_vertex_bindings", plan.VertexBindings.size()},
-            {"vertex_shader_key", plan.VertexShader.StateKey},
-            {"fragment_shader_key", plan.FragmentShader.StateKey},
-            {"vertex_shader_source",
-             std::string(plan.ResolvedVertexShaderSource())},
-            {"fragment_shader_source",
-             std::string(plan.ResolvedFragmentShaderSource())},
-            {"vertex_uniform_floats", plan.VertexShader.Uniforms.Floats},
-            {"shader_output_mask", draw.State.ShaderInterface.OutputMask},
-            {"shader_output_total",
-             drawRegisters[0x04FU] & 7U},
-            {"geometry_shader_enabled",
-             draw.State.ShaderInterface.GeometryShaderEnabled},
-            {"geometry_shader_mode",
-             drawRegisters[0x229U] & 3U},
-            {"shader_output_maps",
-             {drawRegisters[0x050U],
-              drawRegisters[0x051U],
-              drawRegisters[0x052U],
-              drawRegisters[0x053U],
-              drawRegisters[0x054U],
-              drawRegisters[0x055U],
-              drawRegisters[0x056U]}},
-            {"framebuffer",
-             {{"color_address",
-               draw.State.Framebuffer.ColorPhysicalAddress},
-              {"depth_address",
-               draw.State.Framebuffer.DepthPhysicalAddress},
-              {"width", draw.State.Framebuffer.Width},
-              {"height", draw.State.Framebuffer.Height},
-              {"color_format", draw.State.Framebuffer.ColorFormat},
-              {"depth_format", draw.State.Framebuffer.DepthFormat},
-              {"flipped", draw.State.Framebuffer.Flipped}}},
-            {"viewport",
-             {{"half_width", draw.State.Viewport.HalfWidth},
-              {"half_height", draw.State.Viewport.HalfHeight},
-              {"depth_range", draw.State.Viewport.DepthRange},
-              {"near_plane", draw.State.Viewport.NearPlane},
-              {"z_buffering", draw.State.Viewport.ZBuffering},
-              {"corner_x", draw.State.Viewport.CornerX},
-              {"corner_y", draw.State.Viewport.CornerY}}},
-            {"scissor",
-             {{"mode", static_cast<uint32_t>(draw.State.Scissor.Mode)},
-              {"x1", draw.State.Scissor.X1},
-              {"y1", draw.State.Scissor.Y1},
-              {"x2", draw.State.Scissor.X2},
-              {"y2", draw.State.Scissor.Y2}}},
-            {"topology", static_cast<uint32_t>(draw.State.Topology)},
-            {"cull_mode", static_cast<uint32_t>(draw.State.CullMode)},
-            {"output_merger",
-             {{"fragment_operation_mode",
-               plan.State.OutputMerger.FragmentOperationMode},
-              {"color_write_mask",
-               plan.State.OutputMerger.ColorWriteMask},
-              {"logic_operation",
-               static_cast<uint32_t>(
-                   plan.State.OutputMerger.LogicOperation)},
-              {"blend_enabled", plan.State.OutputMerger.Blend.Enabled},
-              {"blend_color_equation",
-               static_cast<uint32_t>(
-                   plan.State.OutputMerger.Blend.ColorEquation)},
-              {"blend_source_color",
-               static_cast<uint32_t>(
-                   plan.State.OutputMerger.Blend.SourceColor)},
-              {"blend_destination_color",
-               static_cast<uint32_t>(
-                   plan.State.OutputMerger.Blend.DestinationColor)},
-              {"depth_test_enabled",
-               plan.State.OutputMerger.Depth.TestEnabled},
-              {"depth_write_enabled",
-               plan.State.OutputMerger.Depth.WriteEnabled},
-              {"depth_compare",
-               static_cast<uint32_t>(
-                   plan.State.OutputMerger.Depth.Compare)}}},
-            {"textures", std::move(textures)},
-            {"vertex_bindings", std::move(vertexBindings)},
-            {"default_attributes", std::move(defaultAttributes)},
-            {"tev_stages", std::move(tevStages)},
-            {"combiner_buffer_color", drawRegisters[0x0FDU]},
-        });
-        phaseTiming.PicaDiagnosticsSeconds +=
-            FastSecondsSince(drawPhaseStart);
-      }
-      if (!suppressNativeFrontendBackdropDraw) {
-        picaPresentationScheduler.Capture(std::move(plan));
-      }
-      }
-      if (completionIndex < completions.size() &&
-          completions[completionIndex].AfterDrawSubmissionId == draw.Id) {
-        pauseBatchPlanTimer();
-        do {
-          signalDrawCompletion(completions[completionIndex++]);
-        } while (completionIndex < completions.size() &&
-                 completions[completionIndex].AfterDrawSubmissionId ==
-                     draw.Id);
-      }
-      lastSubmittedDrawId = draw.Id;
-      if (displayTransferIndex < displayTransfers.size() &&
-          displayTransfers[displayTransferIndex].AfterDrawSubmissionId ==
-              draw.Id) {
-        pauseBatchPlanTimer();
-        do {
-          submitDisplayTransfer(displayTransfers[displayTransferIndex++]);
-        } while (displayTransferIndex < displayTransfers.size() &&
-                 displayTransfers[displayTransferIndex].AfterDrawSubmissionId ==
-                     draw.Id);
-      }
-      ++picaStats.DrawCount;
-    }
-    if (batchPlanTimed) {
-      pauseBatchPlanTimer();
-    }
-    // From here on the submissions belong to the plan builder.
-    picaPlanBuilder.Publish(std::move(deferredPlans));
-    if (completionIndex != completions.size()) {
-      throw std::runtime_error(
-          "native PICA completion did not match a submitted draw");
-    }
-    while (memoryFillIndex < memoryFills.size()) {
-      submitMemoryFill(memoryFills[memoryFillIndex++]);
-    }
-    if (displayTransferIndex != displayTransfers.size()) {
-      throw std::runtime_error("native PICA display transfer did not "
-                               "match a submitted draw");
-    }
-    {
-      const auto flushStart = FastClockNow();
-      signaledPicaCompletion =
-          FlushNativeDependencies() || signaledPicaCompletion;
-      phaseTiming.PicaSubmitDeliverSeconds += FastSecondsSince(flushStart);
-    }
+    const bool signaledPicaCompletion = drainResult.SignaledPicaCompletion;
     if (gxWorker != nullptr) {
       if (signaledPicaCompletion || gxWorkerDelivered ||
           !guestAtWaitBoundary()) {
@@ -1690,7 +1750,7 @@ void NativeA32WindowSession::RunGuestRefresh(
     }
     phaseStart = FastClockNow();
     const bool tailHasDraws =
-        refreshHadNativeDraws || !submissionQueue.PendingDraws().empty();
+        activeRefreshHadNativeDraws || !submissionQueue.PendingDraws().empty();
     const auto tailSecondaryDeadline =
         capSecondaryThreads ? makeSecondaryDeadline(tailHasDraws)
                             : std::chrono::steady_clock::time_point{};
@@ -1706,7 +1766,7 @@ void NativeA32WindowSession::RunGuestRefresh(
     phaseTiming.GuestInsidePicaSubmitSeconds += resumedGuestSeconds;
     RequireRunnableGuest(processResult);
   }
-  if (drainPassesThisRefresh == kMaximumPicaDrainPassesPerRefresh &&
+  if (activeRefreshDrainPasses >= kMaximumPicaDrainPassesPerRefresh &&
       (!submissionQueue.PendingDraws().empty() ||
        !submissionQueue.PendingCompletions().empty() ||
        !submissionQueue.PendingDisplayTransfers().empty() ||
@@ -1715,8 +1775,8 @@ void NativeA32WindowSession::RunGuestRefresh(
                              "the per-refresh drain limit");
   }
   picaStats.MaximumPicaDrainPassesPerRefresh = std::max<uint64_t>(
-      picaStats.MaximumPicaDrainPassesPerRefresh, drainPassesThisRefresh);
-  picaStats.RefreshesWithNativeDraws += refreshHadNativeDraws ? 1U : 0U;
+      picaStats.MaximumPicaDrainPassesPerRefresh, activeRefreshDrainPasses);
+  picaStats.RefreshesWithNativeDraws += activeRefreshHadNativeDraws ? 1U : 0U;
   const double refreshTotalSeconds =
       interruptedRefreshSeconds + FastSecondsSince(guestRefreshStart);
   halfStepPresents.ObserveRefresh(refreshTotalSeconds);
@@ -1727,10 +1787,10 @@ void NativeA32WindowSession::RunGuestRefresh(
   loadBoost.FinishRefresh(refreshBoosted, lowPriorityStillReady);
 #if defined(__SWITCH__)
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
-  // 76.8 MHz (10x slower when docked), so only activate it during dark or
-  // lightweight loading cards (<= 8 simple draws), never during full scenes.
+  // 76.8 MHz (10x slower when docked), so only activate it during dark
+  // zero-draw loading refreshes, never during visible transitions or scenes.
   if (const bool wanted = loadCpuBoost.ObserveRefresh(
-          refreshTraceDraws > 8U, refreshBoosted, lowPriorityStillReady,
+          activeRefreshTraceDraws > 0U, refreshBoosted, lowPriorityStillReady,
           refreshTotalSeconds,
           loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0);
       wanted != loadCpuBoostApplied) {
@@ -1755,8 +1815,9 @@ void NativeA32WindowSession::RunGuestRefresh(
                    "SM3DL_REFRESH n=%llu draws=%zu transfers=%zu fills=%zu "
                    "passes=%zu boost=%u paused=%d ms=%lld\n",
                    static_cast<unsigned long long>(tracedRefresh),
-                   refreshTraceDraws, refreshTraceTransfers, refreshTraceFills,
-                   drainPassesThisRefresh, boostSlices, resumingRefresh ? 1 : 0,
+                   activeRefreshTraceDraws, activeRefreshTraceTransfers,
+                   activeRefreshTraceFills, activeRefreshDrainPasses,
+                   boostSlices, resumingRefresh ? 1 : 0,
                    static_cast<long long>(
                        std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - traceStart)
