@@ -1786,13 +1786,41 @@ void NativeA32WindowSession::PresentVisualFrame(
           regionTransfer.PresentRoundMask = region.Round ? 1.0F : 0.0F;
           renderStream.Submit(
               [&, regionSelection = std::move(regionTransfer),
-               allowPreservedFallback = holdPreservedTopAfterSavestateLoad]() mutable {
+               allowPreservedFallback = holdPreservedTopAfterSavestateLoad,
+               promoteToNewestLower = !holdLowerPicture]() mutable {
                 if (rendererFrameSkipped) {
                   return;
                 }
                 auto executed =
                     picaPresentationScheduler.LatestSnapshotCompletion(
                         regionSelection, presentationRenderTargetNamespace);
+                if (promoteToNewestLower) {
+                  if (const auto latestNonPrimary =
+                          picaPresentationScheduler.LatestNonPrimaryTransfer(
+                              presentationRenderTargetNamespace);
+                      latestNonPrimary.has_value() &&
+                      latestNonPrimary->Transfer.OutputSize ==
+                          regionSelection.Transfer.OutputSize &&
+                      (!executed.has_value() ||
+                       latestNonPrimary->CompletionId > *executed)) {
+                    auto newest = *latestNonPrimary;
+                    newest.ScanoutCropX = regionSelection.ScanoutCropX;
+                    newest.ScanoutCropY = regionSelection.ScanoutCropY;
+                    newest.ScanoutCropWidth = regionSelection.ScanoutCropWidth;
+                    newest.ScanoutCropHeight = regionSelection.ScanoutCropHeight;
+                    newest.ScanoutSourceX = regionSelection.ScanoutSourceX;
+                    newest.ScanoutSourceY = regionSelection.ScanoutSourceY;
+                    newest.ScanoutSourceWidth = regionSelection.ScanoutSourceWidth;
+                    newest.ScanoutSourceHeight = regionSelection.ScanoutSourceHeight;
+                    newest.PresentRectX = regionSelection.PresentRectX;
+                    newest.PresentRectY = regionSelection.PresentRectY;
+                    newest.PresentRectWidth = regionSelection.PresentRectWidth;
+                    newest.PresentRectHeight = regionSelection.PresentRectHeight;
+                    newest.PresentRoundMask = regionSelection.PresentRoundMask;
+                    regionSelection = std::move(newest);
+                    executed = regionSelection.CompletionId;
+                  }
+                }
                 if (!executed.has_value() &&
                     lastExecutedTitleOverlayBottomTransfer.has_value()) {
                   auto fallback = *lastExecutedTitleOverlayBottomTransfer;
@@ -1884,11 +1912,40 @@ void NativeA32WindowSession::PresentVisualFrame(
         renderStream.Submit(
             [&, presentCenteredOverlay = presentModalNow, cornerTopRight,
              bottomSelection = std::move(bottomTransfer)]() mutable {
-              // The executed visual sample is a guest frame behind the
-              // latest transfer: show what it executed into this output.
-              const auto executed =
+              // The executed visual sample can lag behind GSP's BottomFramebuffer()
+              // swap on multi-buffered lower displays: never jump backwards to an
+              // older swapchain slot when a newer non-primary lower transfer has
+              // already executed in this namespace.
+              auto executed =
                   picaPresentationScheduler.LatestSnapshotCompletion(
                       bottomSelection, presentationRenderTargetNamespace);
+              if (const auto latestNonPrimary =
+                      picaPresentationScheduler.LatestNonPrimaryTransfer(
+                          presentationRenderTargetNamespace);
+                  latestNonPrimary.has_value() &&
+                  latestNonPrimary->Transfer.OutputSize ==
+                      bottomSelection.Transfer.OutputSize &&
+                  (!executed.has_value() ||
+                   latestNonPrimary->CompletionId > *executed)) {
+                auto newest = *latestNonPrimary;
+                newest.ScanoutCropX = bottomSelection.ScanoutCropX;
+                newest.ScanoutCropY = bottomSelection.ScanoutCropY;
+                newest.ScanoutCropWidth = bottomSelection.ScanoutCropWidth;
+                newest.ScanoutCropHeight = bottomSelection.ScanoutCropHeight;
+                newest.ScanoutSourceX = bottomSelection.ScanoutSourceX;
+                newest.ScanoutSourceY = bottomSelection.ScanoutSourceY;
+                newest.ScanoutSourceWidth = bottomSelection.ScanoutSourceWidth;
+                newest.ScanoutSourceHeight = bottomSelection.ScanoutSourceHeight;
+                newest.PresentRectX = bottomSelection.PresentRectX;
+                newest.PresentRectY = bottomSelection.PresentRectY;
+                newest.PresentRectWidth = bottomSelection.PresentRectWidth;
+                newest.PresentRectHeight = bottomSelection.PresentRectHeight;
+                newest.PictureInPictureHeightFraction =
+                    bottomSelection.PictureInPictureHeightFraction;
+                newest.PresentRoundMask = bottomSelection.PresentRoundMask;
+                bottomSelection = std::move(newest);
+                executed = bottomSelection.CompletionId;
+              }
               if (rendererFrameSkipped || !executed.has_value()) {
                 ++picaStats.BottomScreenSnapshotMissCount;
                 return;

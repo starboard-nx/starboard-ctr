@@ -446,9 +446,48 @@ int main() {
         Require(sched.HasSnapshot(bottomXfer, 2U) &&
                     sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
                     sched.FreshNonPrimaryTransferCount() == 1U &&
+                    sched.LatestNonPrimaryTransfer(2U).has_value() &&
+                    sched.LatestNonPrimaryTransfer(2U)->CompletionId == 201U &&
                     backend.Transfers == std::vector<std::string>({"transfer:201", "transfer:202", "present:202"}),
                 "a held lower display with no snapshot still gets its first one");
         sched.SetBottomDisplayHeld(false);
+
+        // Triple-buffered lower display monotonicity: after executing B0 (201),
+        // B1 (203), and B2 (205), LatestNonPrimaryTransfer must track the newest
+        // executed lower output (B2 = 205) so presenting an older slot (B0 = 201)
+        // never steps backwards in time, and purging non-primary snapshots clears it.
+        {
+            auto b1 = bottomXfer;
+            b1.OutputPhysicalAddress = 0x18383400U;
+            b1.CompletionId = 203U;
+            auto top2 = topXfer;
+            top2.CompletionId = 204U;
+            Sm3dlPicaVisualFrame f2{};
+            f2.Sequence = 2U;
+            f2.Draws.push_back(drawA);
+            f2.Draws.push_back(drawB);
+            f2.DisplayTransfers.push_back(b1);
+            f2.DisplayTransfers.push_back(top2);
+            f2.TopTransfer = top2;
+            Sm3dlPicaVisualFrameViewSample s2;
+            Require(ViewSm3dlPicaVisualFrame(f2, s2), "view f2");
+            sched.BeginPresentation(7U);
+            Require(sched.Execute(backend, s2, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                    error);
+            const auto latest = sched.LatestNonPrimaryTransfer(2U);
+            const auto b0Cid = sched.LatestSnapshotCompletion(bottomXfer, 2U);
+            Require(latest.has_value() && latest->OutputPhysicalAddress == 0x18383400U &&
+                        latest->CompletionId == 203U && b0Cid.has_value() && *b0Cid == 201U &&
+                        latest->CompletionId > *b0Cid,
+                    "LatestNonPrimaryTransfer must stay ahead of older triple-buffered lower slot");
+            sched.SetBottomDisplayTransferNeeded(false);
+            sched.BeginPresentation(8U);
+            Require(sched.Execute(backend, s2, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                    error);
+            Require(!sched.LatestNonPrimaryTransfer(2U).has_value(),
+                    "purging non-primary snapshots must clear LatestNonPrimaryTransfer");
+            sched.SetBottomDisplayTransferNeeded(true);
+        }
 
         // Verify CompleteDeferredDependencyWork discharges PPF obligations
         // without marking DependencyExecutedThroughDraw so single-pass deko3d

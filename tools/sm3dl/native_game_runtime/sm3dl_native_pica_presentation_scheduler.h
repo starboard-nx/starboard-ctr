@@ -155,6 +155,12 @@ public:
   std::optional<uint64_t>
   LatestSnapshotCompletion(const Sm3dlPicaDisplayTransferSubmission &transfer,
                            uint64_t renderTargetNamespace) const;
+  // Most recently executed non-primary display transfer in
+  // `renderTargetNamespace` (excluding raw texture copies and the primary top
+  // transfer), preventing multi-buffered lower displays from stepping backwards
+  // to an older swapchain slot.
+  std::optional<Sm3dlPicaDisplayTransferSubmission>
+  LatestNonPrimaryTransfer(uint64_t renderTargetNamespace) const;
 
   void SetTimingEnabled(bool enabled) noexcept;
   // config/skip_bottom_screen (TopScreen profile): presentation samples
@@ -263,6 +269,8 @@ private:
   std::vector<Sm3dl::Renderer::PicaCompositionDrawReference>
       mCompositionDrawScratch;
   std::map<SnapshotTarget, uint64_t> mSnapshotCompletions;
+  std::map<uint64_t, Sm3dlPicaDisplayTransferSubmission>
+      mLatestNonPrimaryTransfers;
   bool mSkipBottomScreen = false;
   bool mBottomDisplayTransferNeeded = true;
   bool mBottomDisplayHeld = false;

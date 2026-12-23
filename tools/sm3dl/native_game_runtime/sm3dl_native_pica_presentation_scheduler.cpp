@@ -141,6 +141,7 @@ bool Sm3dlPicaPresentationScheduler::RestoreState(
     return false;
   }
   mSnapshotCompletions = std::move(state.SnapshotCompletions);
+  mLatestNonPrimaryTransfers.clear();
   mPresentationSerial.reset();
   mExecutedDrawsThisPresentation.clear();
   return true;
@@ -956,6 +957,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (erasedAny || !mNonPrimarySnapshotsInvalidated) {
       backend.InvalidateNonPrimaryPicaDisplaySnapshots(
           renderTargetNamespace, sample.TopTransfer.OutputPhysicalAddress);
+      mLatestNonPrimaryTransfers.erase(renderTargetNamespace);
       for (auto &slot : mFreshNonPrimaryOutputs) {
         slot.store(0U, std::memory_order_release);
       }
@@ -1084,6 +1086,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           ++it;
         }
       }
+      mLatestNonPrimaryTransfers.erase(renderTargetNamespace);
       return true;
     }
     // Never overwrite a lower-screen display snapshot from a shared colour
@@ -1118,6 +1121,10 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (presentation && !SameTransfer(transfer, sample.TopTransfer) &&
         transfer.Transfer.TextureCopyBytes == 0U) {
       mNonPrimarySnapshotsInvalidated = false;
+      auto &latest = mLatestNonPrimaryTransfers[renderTargetNamespace];
+      if (transfer.CompletionId >= latest.CompletionId) {
+        latest = transfer;
+      }
       const uint32_t outAddr = transfer.OutputPhysicalAddress;
       if (outAddr != 0U) {
         bool found = false;
@@ -1371,6 +1378,17 @@ std::optional<uint64_t> Sm3dlPicaPresentationScheduler::LatestSnapshotCompletion
   return found->second;
 }
 
+std::optional<Sm3dlPicaDisplayTransferSubmission>
+Sm3dlPicaPresentationScheduler::LatestNonPrimaryTransfer(
+    uint64_t renderTargetNamespace) const {
+  const auto found = mLatestNonPrimaryTransfers.find(renderTargetNamespace);
+  if (found == mLatestNonPrimaryTransfers.end() ||
+      found->second.CompletionId == 0U) {
+    return std::nullopt;
+  }
+  return found->second;
+}
+
 void Sm3dlPicaPresentationScheduler::SetTimingEnabled(bool enabled) noexcept {
   if (mTimings.Enabled == enabled) {
     return;
@@ -1388,6 +1406,7 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   mExecutedDrawsThisPresentation.clear();
   mCompositionDrawScratch.clear();
   mSnapshotCompletions.clear();
+  mLatestNonPrimaryTransfers.clear();
   mNonPrimarySnapshotsInvalidated = false;
   for (auto &slot : mFreshNonPrimaryOutputs) {
     slot.store(0U, std::memory_order_release);
