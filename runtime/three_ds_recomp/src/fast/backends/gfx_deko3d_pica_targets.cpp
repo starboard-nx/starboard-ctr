@@ -945,7 +945,7 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
         }
         return false;
     }
-    const PicaColorTargetKey& sourceKey = *targets.SourceKey;
+    const PicaColorTargetKey sourceKey = *targets.SourceKey;
     const PicaTarget& sourceTarget = *targets.SourceTarget;
     const DkImageLayout layout =
         MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags, sourceTarget.Extent.Width,

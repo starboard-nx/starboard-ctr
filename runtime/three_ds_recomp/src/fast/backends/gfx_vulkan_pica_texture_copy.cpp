@@ -1585,6 +1585,9 @@ bool GfxRenderingAPIVulkan::SubmitNativePicaTextureCopy(
                 }
             }
         }
+        const VkImage sourceColorImage = source->ColorImage;
+        const uint32_t sourceWidth = source->Width;
+        const uint32_t sourceHeight = source->Height;
         if (!retiredTargetKeys.empty()) {
             const uint32_t retireSlot = mCurrentFrame % kFramesInFlight;
             for (const auto& retiredKey : retiredTargetKeys) {
@@ -1606,12 +1609,12 @@ bool GfxRenderingAPIVulkan::SubmitNativePicaTextureCopy(
             // Optional effects belong only to the sampled image. Preserve a
             // second native capture only when the composer selected another
             // image; Authentic shares the one immutable capture.
-            if (copySource.Image != source->ColorImage) {
+            if (copySource.Image != sourceColorImage) {
                 GpuTextureCopySurface nativeSurface;
                 GpuTextureCopySourceImport nativeSource;
-                nativeSource.Image = source->ColorImage;
-                nativeSource.Width = source->Width;
-                nativeSource.Height = source->Height;
+                nativeSource.Image = sourceColorImage;
+                nativeSource.Width = sourceWidth;
+                nativeSource.Height = sourceHeight;
                 if (!CaptureGpuTextureCopySource(nativeSource, nativeSurface))
                     throw std::runtime_error("cannot retain native copy bytes independently of scene effects");
                 mGpuTextureCopySurfaces.at(surface.Identity).NativeImage = nativeSurface.Image;
