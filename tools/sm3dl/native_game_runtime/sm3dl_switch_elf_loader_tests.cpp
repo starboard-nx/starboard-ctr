@@ -589,6 +589,122 @@ int main(int argc, char** argv) {
                         readU64(kFnBadOff + 8U) == kSingleBlockTarget,
                     "16-byte AArch64 single-block entry trampoline mismatch");
 
+            // Entry-patching (PatchAtEntry=true) on a multi-block function that
+            // owns mid-function dispatch sub-entries (e.g., shared tail blocks)
+            // must preserve `w0 & 1` resume by relocating the original prologue
+            // after `tbnz w0, #0, #20` and branching to the resume dispatcher.
+            {
+                constexpr uint64_t kFnMultiOff = 0x0600U;
+                constexpr uint64_t kFnShortOff = 0x0800U;
+                // Expand dispatch table from 2 entries to 6 entries:
+                // 0x100100 (good), 0x100200 (bad),
+                // 0x100300 (multi owner) + 0x100350 (multi sub-entry),
+                // 0x100400 (short owner) + 0x100410 (short sub-entry).
+                WriteU32(synth, kPageOff + 4U, 6U);
+                WriteU32(synth, kDispOff + 24U, 0x00100300U);
+                WriteU32(synth, kDispOff + 28U, 0x00100300U);
+                WriteU32(synth, kDispOff + 32U, static_cast<uint32_t>(kFnMultiOff));
+                WriteU32(synth, kDispOff + 36U, 0x00100350U);
+                WriteU32(synth, kDispOff + 40U, 0x00100300U);
+                WriteU32(synth, kDispOff + 44U, static_cast<uint32_t>(kFnMultiOff));
+                WriteU32(synth, kDispOff + 48U, 0x00100400U);
+                WriteU32(synth, kDispOff + 52U, 0x00100400U);
+                WriteU32(synth, kDispOff + 56U, static_cast<uint32_t>(kFnShortOff));
+                WriteU32(synth, kDispOff + 60U, 0x00100410U);
+                WriteU32(synth, kDispOff + 64U, 0x00100400U);
+                WriteU32(synth, kDispOff + 68U, static_cast<uint32_t>(kFnShortOff));
+
+                // Multi-block function with long block 0 (tbnz at word 2 -> +30 words -> +128B)
+                // and a valid resume jump table whose target (+40B) clears the 32-byte stub.
+                WriteU32(synth, kFnMultiOff + 0U, 0xF81F0FF8U);  // str x24, [sp, #-16]!
+                WriteU32(synth, kFnMultiOff + 4U, 0x29401EA8U);  // ldp w8, w7, [x21]
+                WriteU32(synth, kFnMultiOff + 8U, 0x370003C0U);  // tbnz w0, #0, +30 words (+120B -> +128B)
+                WriteU32(synth, kFnMultiOff + 12U, 0xF85E02C3U); // ldur x3, [x22, #-32]
+                WriteU32(synth, kFnMultiOff + 16U, 0x34000504U); // cbz w4, +40 words
+                WriteU32(synth, kFnMultiOff + 20U, 0x51000484U); // sub w4, w4, #1
+                WriteU32(synth, kFnMultiOff + 24U, 0x2A1F03E6U); // mov w6, wzr
+                WriteU32(synth, kFnMultiOff + 28U, 0x53027D0AU); // lsr w10, w8, #2
+                WriteU32(synth, kFnMultiOff + 32U, 0x6B070145U); // subs w5, w10, w7
+                // Resume dispatcher at +128B: adr x12, +16B (table at +144B); movz w11, #1
+                WriteU32(synth, kFnMultiOff + 128U, 0x1000008CU); // adr x12, #16
+                WriteU32(synth, kFnMultiOff + 132U, 0x5280002BU); // movz w11, #1
+                // Table at +144B: {delta=0x50, rel = +40 - 144 = -104} (clears 32-byte stub!)
+                WriteU32(synth, kFnMultiOff + 144U, 0x50U);
+                WriteU32(synth, kFnMultiOff + 148U, static_cast<uint32_t>(-104));
+
+                // Short block 0 function (unconditional branch at word 6 < needWords=8).
+                WriteU32(synth, kFnShortOff + 0U, 0xF81F0FF8U);  // str x24, [sp, #-16]!
+                WriteU32(synth, kFnShortOff + 4U, 0x29401EA8U);  // ldp w8, w7, [x21]
+                WriteU32(synth, kFnShortOff + 8U, 0x370003C0U);  // tbnz w0, #0, +30 words
+                WriteU32(synth, kFnShortOff + 12U, 0x34000504U); // cbz w4, +40 words
+                WriteU32(synth, kFnShortOff + 16U, 0x51000484U); // sub w4, w4, #1
+                WriteU32(synth, kFnShortOff + 20U, 0x11000511U); // add w17, w8, #1
+                WriteU32(synth, kFnShortOff + 24U, 0x14000004U); // b +4 words (end of block 0)
+                WriteU32(synth, kFnShortOff + 28U, 0x340004C4U); // block 1: cbz w4, ...
+
+                constexpr uintptr_t kMultiTarget = 0x7211223344ULL;
+                const std::array<SwitchElfAotProloguePatch, 2> subEntryPatches{{
+                    {0x00100300U, kMultiTarget, "multi_safe", true},
+                    {0x00100400U, kMultiTarget, "short_skip", true},
+                }};
+                const size_t appliedSub =
+                    ApplySwitchElfAotProloguePatches(synth, kSynthBias, kQueryOff, subEntryPatches);
+                Require(appliedSub == 1U, "expected safe multi-block patch applied and short block skipped");
+                // Verify relocated prologue + branch to resume word 32 (disp = 32 - 7 = +25).
+                Require(readU32(kFnMultiOff + 0U) == 0x370000A0U &&
+                            readU32(kFnMultiOff + 4U) == 0x58000050U &&
+                            readU32(kFnMultiOff + 8U) == 0xD61F0200U &&
+                            readU64(kFnMultiOff + 12U) == kMultiTarget &&
+                            readU32(kFnMultiOff + 20U) == 0xF81F0FF8U &&
+                            readU32(kFnMultiOff + 24U) == 0x29401EA8U &&
+                            readU32(kFnMultiOff + 28U) == (0x14000000U | 25U),
+                        "mid-function-safe entry stub mismatch");
+                // Short block 0 function must remain completely untouched.
+                Require(readU32(kFnShortOff + 0U) == 0xF81F0FF8U &&
+                            readU32(kFnShortOff + 28U) == 0x340004C4U,
+                        "short block 0 multi-entry function must remain untouched");
+
+                // Multi-block function whose resume jump table (`adr x12` + `movz w11`)
+                // has an entry landing inside [0..needWords*4) (e.g., nop-prefixed
+                // function resumed at +4) must be skipped to prevent infinite loops.
+                constexpr uint64_t kFnJumpTblOff = 0x0A00U;
+                WriteU32(synth, kPageOff + 4U, 8U);
+                WriteU32(synth, kDispOff + 72U, 0x00100500U);
+                WriteU32(synth, kDispOff + 76U, 0x00100500U);
+                WriteU32(synth, kDispOff + 80U, static_cast<uint32_t>(kFnJumpTblOff));
+                WriteU32(synth, kDispOff + 84U, 0x00100504U);
+                WriteU32(synth, kDispOff + 88U, 0x00100500U);
+                WriteU32(synth, kDispOff + 92U, static_cast<uint32_t>(kFnJumpTblOff));
+                WriteU32(synth, kFnJumpTblOff + 0U, 0xF81F0FF8U);  // str x24, [sp, #-16]!
+                WriteU32(synth, kFnJumpTblOff + 4U, 0x29401EA8U);  // ldp w8, w7, [x21]
+                WriteU32(synth, kFnJumpTblOff + 8U, 0x37000280U);  // tbnz w0, #0, +20 words (+80B -> +88B)
+                WriteU32(synth, kFnJumpTblOff + 12U, 0x34000504U); // cbz w4, ...
+                WriteU32(synth, kFnJumpTblOff + 16U, 0x51000484U); // sub w4, w4, #1
+                WriteU32(synth, kFnJumpTblOff + 20U, 0x2A1F03E6U); // mov w6, wzr (resumed target +20B < 32B!)
+                WriteU32(synth, kFnJumpTblOff + 24U, 0x53027D0AU); // lsr w10, w8, #2
+                WriteU32(synth, kFnJumpTblOff + 28U, 0x6B070145U); // subs w5, w10, w7
+                // Resume dispatcher at +88B: adr x12, +16B (table at +104B); movz w11, #1
+                WriteU32(synth, kFnJumpTblOff + 88U, 0x1000008CU); // adr x12, #16
+                WriteU32(synth, kFnJumpTblOff + 92U, 0x5280002BU); // movz w11, #1
+                // Table at +104B: {delta=4, rel = +20 - 104 = -84}
+                WriteU32(synth, kFnJumpTblOff + 104U, 4U);
+                WriteU32(synth, kFnJumpTblOff + 108U, static_cast<uint32_t>(-84));
+                const std::array<SwitchElfAotProloguePatch, 1> jtPatches{{
+                    {0x00100500U, kMultiTarget, "jt_collision", true},
+                }};
+                Require(ApplySwitchElfAotProloguePatches(synth, kSynthBias, kQueryOff, jtPatches) == 0U &&
+                            readU32(kFnJumpTblOff + 0U) == 0xF81F0FF8U,
+                        "multi-entry function with jump-table target inside stub must be skipped");
+
+                // Unrecognized resume dispatcher (no `adr x12` jump table) must fail CLOSED.
+                WriteU32(synth, kFnJumpTblOff + 88U, 0xD503201FU); // nop (removes adr x12)
+                Require(ApplySwitchElfAotProloguePatches(synth, kSynthBias, kQueryOff, jtPatches) == 0U &&
+                            readU32(kFnJumpTblOff + 0U) == 0xF81F0FF8U,
+                        "multi-entry function without parseable resume jump table must fail closed");
+                // Restore 2-entry dispatch table for subsequent imm32 tests.
+                WriteU32(synth, kPageOff + 4U, 2U);
+            }
+
             // Load-time AOT immediate-constant patching (ApplySwitchElfAotImm32Patches):
             // patches both fastpath and slowpath `movz wRd, #0x01A6, lsl #16` inside
             // function 0x00100100 while leaving the same instruction in neighbouring

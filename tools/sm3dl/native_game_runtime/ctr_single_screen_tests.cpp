@@ -9464,6 +9464,65 @@ int main() {
         const int16_t expectedShift = static_cast<int16_t>(std::lround((42.0F - 18.0F) * 0.66F));
         Require(std::abs((iconCornerY3Digit - iconCornerY1Digit) - expectedShift) <= 1,
                 "FollowRegionLeftIndex did not shift Rupee icon cleanly when digits widened from 1 to 3");
+
+        // Verify AnchorToMeasuredLeft, FilterQuadsByBounds keptCount==0 (no viewport leak),
+        // and LowerHudSuppressOnLowerDimOverlay (cutscene/dialogue HUD suppression).
+        prof.LowerHudSuppressOnLowerDimOverlay = true;
+        prof.LowerHudRegions[0].AnchorToMeasuredLeft = true;
+        prof.LowerHudRegions[0].AnchorX = 18.0F;
+        prof.LowerHudRegions[0].TargetX = 28.5F;
+        prof.LowerHudRegions[0].WideSide = -1.0F;
+        prof.LowerHudRegions[1].MinDrawHeight = 14.0F;
+        prof.LowerHudRegions[1].FollowRegionLeftIndex = -1;
+        wf.ApplyProfileLayout(prof);
+
+        const auto standaloneEye = makeLowerQuads({{4.0F, 3.0F, 52.0F, 51.0F}}, 512U, 256U);
+        const auto standaloneGem = makeLowerQuads({{2.0F, 71.0F, 20.0F, 89.0F}}, 512U, 256U);
+        Sm3dlPicaDrawPacket dimOverlay = makeLowerQuads({{0.0F, 0.0F, 320.0F, 240.0F}}, 512U, 256U);
+        dimOverlay.Registers[0x100U] = 0x0100U; // blend enabled
+
+        auto runCustomLower = [&](const std::vector<Sm3dlPicaDrawPacket>& lowers) {
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            for (const auto& lp : lowers) Require(wf.SubmitDrawPacket(lp, &err), err);
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+            return q.TakePendingDraws();
+        };
+
+        // Prime 1-digit frame (left=42) with standalone Eye (0 kept quads) + standalone Gem + 1-digit.
+        const auto a1 = runCustomLower({standaloneEye, standaloneGem, digit1});
+        // Prime 3-digit frame (left=18) and check 1-digit vs 3-digit screen-left parity.
+        const auto a2 = runCustomLower({standaloneEye, standaloneGem, digit3});
+        const auto a3 = runCustomLower({standaloneEye, standaloneGem, digit3});
+        Require(a1.size() == 3U && a2.size() == 3U && a3.size() == 3U,
+                "standalone View Eye (keptCount==0) must be dropped without breaking standalone Gem or Digits");
+        // In rotated CTR coordinates, screenX = 400 - (CornerY + HalfHeight * (1 - srcX / 160)).
+        auto mapLeftX = [](const Sm3dlPicaViewportState& vp, float srcX) {
+            const float ndcY = 1.0F - srcX / 160.0F;
+            const float rotY = static_cast<float>(vp.CornerY) + vp.HalfHeight * (ndcY + 1.0F);
+            return 400.0F - rotY;
+        };
+        const float left1 = mapLeftX(a1[2].State.Viewport, 42.0F);
+        const float left3 = mapLeftX(a2[2].State.Viewport, 18.0F);
+        Require(std::abs(left1 - left3) <= 1.5F,
+                "AnchorToMeasuredLeft must pin the measured left edge across 1-digit and 3-digit counts");
+        // Now submit a lower dim scrim (dialogue / cutscene touch-lock) -> next frame must suppress lower HUD composition.
+        (void)runCustomLower({standaloneGem, digit1, dimOverlay});
+        const uint64_t composedBeforeDim = wf.Stats().ComposedLowerHudFrames;
+        const uint64_t liftedBeforeDim = wf.Stats().LiftedLowerHudDraws;
+        (void)runCustomLower({standaloneGem, digit1, dimOverlay});
+        Require(wf.Stats().ComposedLowerHudFrames == composedBeforeDim &&
+                    wf.Stats().LiftedLowerHudDraws == liftedBeforeDim,
+                "LowerHudSuppressOnLowerDimOverlay must suppress lifted lower HUD while dim scrim is active");
+        // Once dim scrim disappears, HUD composition resumes cleanly on the next frame.
+        (void)runCustomLower({standaloneGem, digit1});
+        const uint64_t composedBeforeClear = wf.Stats().ComposedLowerHudFrames;
+        const uint64_t liftedBeforeClear = wf.Stats().LiftedLowerHudDraws;
+        const auto dimCleared = runCustomLower({standaloneGem, digit1});
+        Require(dimCleared.size() == 3U &&
+                    wf.Stats().ComposedLowerHudFrames == composedBeforeClear + 1U &&
+                    wf.Stats().LiftedLowerHudDraws == liftedBeforeClear + 2U,
+                "LowerHudSuppressOnLowerDimOverlay must restore lifted lower HUD once dim scrim clears");
     }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;

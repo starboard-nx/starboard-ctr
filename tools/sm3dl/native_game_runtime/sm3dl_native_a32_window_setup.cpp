@@ -1224,6 +1224,7 @@ void NativeA32WindowSession::Setup() {
         }
         filter.SetLowerHudRequiresUpper3dScene(titleProfile.LowerHudRequiresUpper3dScene);
         filter.SetLowerHudSuppressOnFullscreenFade(titleProfile.LowerHudSuppressOnFullscreenFade);
+        filter.SetLowerHudSuppressOnLowerDimOverlay(titleProfile.LowerHudSuppressOnLowerDimOverlay);
         filter.SetUpperDimModalScale(titleProfile.UpperDimModalScale);
         filter.SetLowerDrawProbes(titleProfile.LowerDrawProbes.data(), titleProfile.LowerDrawProbeCount);
         if (titleProfile.HasUpperHudRegions()) {

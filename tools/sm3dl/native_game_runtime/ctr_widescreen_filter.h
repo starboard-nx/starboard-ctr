@@ -190,6 +190,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     void SetLowerHudSuppressOnFullscreenFade(bool enabled) noexcept {
         mLowerHudSuppressOnFullscreenFade = enabled;
     }
+    void SetLowerHudSuppressOnLowerDimOverlay(bool enabled) noexcept {
+        mLowerHudSuppressOnLowerDimOverlay = enabled;
+    }
 
     void SetUpperDimModalScale(float scale) noexcept {
         mUpperDimModalScale = (scale > 0.1F && scale < 0.999F) ? scale : 0.0F;
@@ -1045,6 +1048,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint32_t mLowerHudMinLowerDraws = 0U;
     bool mLowerHudRequiresUpper3dScene = false;
     bool mLowerHudSuppressOnFullscreenFade = true;
+    bool mLowerHudSuppressOnLowerDimOverlay = false;
+    bool mCurrentLowerDimOverlaySeen = false;
+    bool mLastLowerDimOverlaySeen = false;
     float mUpperDimModalScale = 0.0F;
     std::atomic<bool> mLowerPopupTransformSuppressed{false};
     std::atomic<bool> mLowerHudSuppressed{false};

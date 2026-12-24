@@ -321,11 +321,21 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             continue;
         }
 
-        // RVCT __aeabi_memclr4 / __aeabi_memclr8.
+        // RVCT __aeabi_memclr4 / __aeabi_memclr8 (push {lr} before subs).
         if (out.Memclr4Pc == 0U && w0 == 0xE3A02000U &&
             W(i + 1U) == 0xE92D4000U && W(i + 2U) == 0xE1A03002U &&
             W(i + 3U) == 0xE1A0C002U && W(i + 4U) == 0xE1A0E002U &&
             W(i + 5U) == 0xE2511020U && W(i + 6U) == 0x28A0500CU &&
+            W(i + 7U) == 0x28A0500CU) {
+            out.Memclr4Pc = pc;
+            continue;
+        }
+
+        // RVCT4/5 __aeabi_memclr4 / __aeabi_memclr8 (subs before str lr, [sp, #-4]!).
+        if (out.Memclr4Pc == 0U && w0 == 0xE3A02000U &&
+            W(i + 1U) == 0xE2511020U && W(i + 2U) == 0xE1A03002U &&
+            W(i + 3U) == 0xE1A0C002U && W(i + 4U) == 0xE52DE004U &&
+            W(i + 5U) == 0xE1A0E002U && W(i + 6U) == 0x28A0500CU &&
             W(i + 7U) == 0x28A0500CU) {
             out.Memclr4Pc = pc;
             continue;

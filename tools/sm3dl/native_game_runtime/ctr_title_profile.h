@@ -538,6 +538,10 @@ struct CtrTitleProfile {
         // region's lifted left edge by FollowRegionGap upper-screen pixels).
         int8_t FollowRegionLeftIndex = -1;
         float FollowRegionGap = 0.0F;
+        // When true, use the draw's measured left edge instead of static AnchorX
+        // so right-aligned counters (such as bottom-left Rupees) stay cleanly
+        // left-aligned beside their icon across 1-, 2-, and 3-digit counts.
+        bool AnchorToMeasuredLeft = false;
         [[nodiscard]] constexpr bool HasClipRect() const noexcept {
             return ClipRight > ClipLeft && ClipBottom > ClipTop;
         }
@@ -559,6 +563,10 @@ struct CtrTitleProfile {
     // composition during fades/transitions. Disable on titles that submit a
     // full-screen depthless post-process or zero-alpha fade quad every 3D frame.
     bool LowerHudSuppressOnFullscreenFade = true;
+    // When true, suppress lower-screen HUD lifting whenever the lower pass ends
+    // with a full-screen blended dim scrim drawn after HUD elements (used by
+    // 3DS Zelda titles to dim/lock the touchscreen during cutscenes and dialogue).
+    bool LowerHudSuppressOnLowerDimOverlay = false;
     [[nodiscard]] constexpr bool HasLowerHudRegions() const noexcept {
         return LowerHudRegionCount > 0U;
     }

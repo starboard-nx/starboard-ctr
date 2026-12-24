@@ -1074,6 +1074,9 @@ bool NativeA32WindowSession::RunFrame() {
                  widescreenFilterStorage->UpperModalPanelActive()) {
         bottomScreenOverlayTabs.StickySidePanelDock = true;
       }
+      const bool cornerMinimapCoexistPre =
+          ovPre.CornerVisible && !ovPre.AutoCornerCardActive &&
+          titleProfile.CornerMinimap.HasCrop();
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -1081,10 +1084,10 @@ bool NativeA32WindowSession::RunFrame() {
           (!titleProfile.BottomScreenAutoHideAfterBoot ||
            bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
           !ovPre.ModalOpen &&
-          !ovPre.CornerVisible;
+          (!ovPre.CornerVisible || cornerMinimapCoexistPre);
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
       widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
-          titleNativeOverlay.Enabled());
+          titleNativeOverlay.Enabled() || (composeLowerHud && cornerMinimapCoexistPre));
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
           !ovPre.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
@@ -2109,6 +2112,9 @@ bool NativeA32WindowSession::RunFrame() {
                  widescreenFilterStorage->UpperModalPanelActive()) {
         bottomScreenOverlayTabs.StickySidePanelDock = true;
       }
+      const bool cornerMinimapCoexistPost =
+          ovPostInput.CornerVisible && !ovPostInput.AutoCornerCardActive &&
+          titleProfile.CornerMinimap.HasCrop();
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -2116,10 +2122,10 @@ bool NativeA32WindowSession::RunFrame() {
           (!titleProfile.BottomScreenAutoHideAfterBoot ||
            bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
           !ovPostInput.ModalOpen &&
-          !ovPostInput.CornerVisible;
+          (!ovPostInput.CornerVisible || cornerMinimapCoexistPost);
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
       widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
-          titleNativeOverlay.Enabled());
+          titleNativeOverlay.Enabled() || (composeLowerHud && cornerMinimapCoexistPost));
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
           !ovPostInput.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
