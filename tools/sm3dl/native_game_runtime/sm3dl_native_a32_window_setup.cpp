@@ -1214,14 +1214,16 @@ void NativeA32WindowSession::Setup() {
       const float wideFactor = Fast::Sm3dl::GlWidescreenFactor(launch.Host.Width, launch.Host.Height);
 #endif
       if (wideFactor > 1.0F) {
-        Fast::Sm3dl::SetNativeTopScreenTargetWidth(240U);
+        Fast::Sm3dl::SetNativeTopScreenTargetWidth(titleProfile.TopScreenTargetWidth);
         auto& filter = widescreenFilterStorage.emplace(submissionQueue, picaMemoryView, wideFactor);
+        filter.SetUpperTargetWidth(titleProfile.TopScreenTargetWidth);
         if (titleProfile.HasLowerHudRegions()) {
           filter.SetLowerHudRegions(titleProfile.LowerHudRegions.data(),
                                     titleProfile.LowerHudRegionCount,
                                     titleProfile.LowerHudMinLowerDraws);
         }
         filter.SetLowerHudRequiresUpper3dScene(titleProfile.LowerHudRequiresUpper3dScene);
+        filter.SetLowerHudSuppressOnFullscreenFade(titleProfile.LowerHudSuppressOnFullscreenFade);
         filter.SetUpperDimModalScale(titleProfile.UpperDimModalScale);
         filter.SetLowerDrawProbes(titleProfile.LowerDrawProbes.data(), titleProfile.LowerDrawProbeCount);
         if (titleProfile.HasUpperHudRegions()) {

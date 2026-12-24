@@ -193,6 +193,7 @@ struct NativeA32CtrHidUpdateResult {
     uint32_t AccelerometerSamplesWritten = 0;
     uint32_t GyroscopeSamplesWritten = 0;
     uint32_t IrRstSamplesWritten = 0;
+    uint32_t IrUserSamplesWritten = 0;
     bool EventsSignaled = false;
 };
 
@@ -203,6 +204,7 @@ struct NativeA32CtrHidRuntimeProfile {
     uint64_t AccelerometerSamplesWritten = 0;
     uint64_t GyroscopeSamplesWritten = 0;
     uint64_t IrRstSamplesWritten = 0;
+    uint64_t IrUserSamplesWritten = 0;
     uint64_t LastSampleTick = 0;
     uint32_t LastButtons = 0;
     uint32_t LastAdditions = 0;
@@ -514,6 +516,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool HidAccelerometerEnabled() const;
     bool HidGyroscopeEnabled() const;
     bool IrRstEnabled() const noexcept { return mIrRstEnabled; }
+    bool IrUserConnected() const noexcept { return mIrUserConnected; }
+    bool IrUserPollingEnabled() const noexcept { return mIrUserPollingEnabled; }
     bool NdmSchedulerSuspended() const;
     bool NdmSchedulerRunsInBackground() const;
     NativeA32CtrRuntimeProfile RuntimeProfile() const noexcept;
@@ -593,6 +597,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         FsUser,
         AptU,
         IrRst,
+        IrUser,
         Y2rU,
         CfgU,
         PtmU,
@@ -805,6 +810,10 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
         NativeA32HostContext& context, const std::optional<std::string>& sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
+    NativeA32HostResult HandleIrUserRequest(
+        sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
+        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleY2rRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
         NativeA32HostContext& context, const std::optional<std::string>& sessionType,
@@ -870,6 +879,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool WriteIrRstSample(NativeA32Memory& memory,
                           const ThreeDsRecomp::Input::ExtraHidState& extraState,
                           uint64_t sampleTick);
+    bool PutIrUserReceivePacket(NativeA32Memory& memory,
+                                std::span<const uint8_t> payload);
+    bool WriteIrUserExtraHidSample(
+        NativeA32Memory& memory,
+        const ThreeDsRecomp::Input::ExtraHidState& extraState);
 
     detail::NativeA32CtrSvcEventHistory mSvcEvents;
     NativeA32HostResult HandleSvcDispatch(uint32_t immediate, sm3dl::recomp::a32::GuestState& state,
@@ -985,23 +999,37 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     std::array<std::shared_ptr<KernelObject>, 5> mHidEvents{};
     std::shared_ptr<KernelObject> mIrRstSharedMemory;
     std::shared_ptr<KernelObject> mIrRstEvent;
+    std::shared_ptr<KernelObject> mIrUserSharedMemory;
+    std::shared_ptr<KernelObject> mIrUserReceiveEvent;
+    std::shared_ptr<KernelObject> mIrUserSendEvent;
+    std::shared_ptr<KernelObject> mIrUserConnStatusEvent;
     NativeA32CtrHidRuntimeProfile mHidRuntimeProfile;
     uint64_t mNextHidPadTick = 0;
     uint64_t mNextHidAccelerometerTick = 0;
     uint64_t mNextHidGyroscopeTick = 0;
     uint64_t mNextIrRstTick = 0;
+    uint64_t mNextIrUserTick = 0;
     uint32_t mNextHidPadIndex = 0;
     uint32_t mNextHidTouchIndex = 0;
     uint32_t mNextHidAccelerometerIndex = 0;
     uint32_t mNextHidGyroscopeIndex = 0;
     uint32_t mNextIrRstIndex = 0;
     uint32_t mIrRstUpdatePeriodMs = 10U;
+    uint32_t mIrUserRecvMaxPackets = 0;
+    uint32_t mIrUserRecvMaxDataSize = 0;
+    uint32_t mIrUserRecvBegin = 0;
+    uint32_t mIrUserRecvEnd = 0;
+    uint32_t mIrUserRecvCount = 0;
+    uint32_t mIrUserPollPeriodMs = 10U;
     bool mHidScheduleInitialized = false;
     bool mHidAccelerometerScheduleInitialized = false;
     bool mHidGyroscopeScheduleInitialized = false;
     bool mIrRstEnabled = false;
     bool mIrRstRawCStick = false;
     bool mIrRstScheduleInitialized = false;
+    bool mIrUserConnected = false;
+    bool mIrUserPollingEnabled = false;
+    bool mIrUserScheduleInitialized = false;
     uint32_t mHidAccelerometerEnableCount = 0;
     uint32_t mHidGyroscopeEnableCount = 0;
     bool mNdmSchedulerSuspended = false;

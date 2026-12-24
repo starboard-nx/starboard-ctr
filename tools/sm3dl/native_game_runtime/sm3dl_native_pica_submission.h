@@ -719,9 +719,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // (pixels, inclusive, before the move) outside which the draw shows
     // nothing: the element's measured bounds. Used by the tight clip
     // (config/single_screen_clip containing 2).
-    void SetNextDrawSourceClip(const Sm3dlPicaScissorState& clip) {
+    void SetNextDrawSourceClip(const Sm3dlPicaScissorState& clip, bool force = false) {
         mNextDrawSourceClip = clip;
         mNextDrawOverrideMask |= kOverrideSourceClip;
+        if (force) {
+            mNextDrawOverrideMask |= kOverrideForceSourceClip;
+        }
     }
     // The next submitted draw is clipped to this rectangle of the target it
     // is drawn to (PICA framebuffer pixels, inclusive), whatever its own
@@ -818,6 +821,13 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     void SetNextDrawColorTarget(uint32_t colorPhysicalAddress) noexcept {
         mNextDrawColorTarget = colorPhysicalAddress;
         mNextDrawOverrideMask |= kOverrideColorTarget;
+    }
+    // Restricts the next non-indexed draw to a contiguous vertex subrange
+    // [VertexOffset + vertexOffsetAdd, VertexOffset + vertexOffsetAdd + vertexCount).
+    void SetNextDrawVertexSlice(uint32_t vertexOffsetAdd, uint32_t vertexCount) noexcept {
+        mNextDrawVertexOffsetAdd = vertexOffsetAdd;
+        mNextDrawVertexCount = vertexCount;
+        mNextDrawOverrideMask |= kOverrideVertexSlice;
     }
     // The next submitted draw reuses this already-decoded state (produced by
     // the single-screen composer from the exact same registers and Indexed
@@ -1197,13 +1207,15 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     static constexpr uint16_t kOverrideBottomScrim = 1U << 10U;
     static constexpr uint16_t kOverrideColorTarget = 1U << 11U;
     static constexpr uint16_t kOverrideGlyphOutline = 1U << 12U;
+    static constexpr uint16_t kOverrideForceSourceClip = 1U << 13U;
+    static constexpr uint16_t kOverrideVertexSlice = 1U << 14U;
     static constexpr uint16_t kOverrideUniformMask =
         kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
         kOverrideProjectionRows;
     static constexpr uint16_t kOverrideStateMask =
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
         kOverrideWidescreen | kOverrideBlendDim | kOverrideBottomScrim |
-        kOverrideColorTarget | kOverrideGlyphOutline;
+        kOverrideColorTarget | kOverrideGlyphOutline | kOverrideVertexSlice;
 
     Sm3dlPicaPhysicalMemoryView mMemory;
     mutable std::mutex mQueueMutex;
@@ -1263,6 +1275,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     float mNextDrawBottomScrimHeightFrac = 0.0F;
     float mNextDrawGlyphOutline = 0.0F;
     uint32_t mNextDrawColorTarget = 0U;
+    uint32_t mNextDrawVertexOffsetAdd = 0U;
+    uint32_t mNextDrawVertexCount = 0U;
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;
     bool mNextDisplayTransferSilent = false;
     uint32_t mNextDisplayTransferInputPhysical = 0U;

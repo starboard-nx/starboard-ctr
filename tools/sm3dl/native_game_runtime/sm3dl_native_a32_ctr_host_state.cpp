@@ -209,7 +209,8 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
          {mAptLock, mAptNotificationEvent, mAptParameterEvent, mGpuRightOwner,
           mGspInterruptEvent, mGspSharedMemory, mDspSemaphoreEvent,
           mHidSharedMemory, mIrRstSharedMemory, mIrRstEvent,
-          mY2rCompletionEvent}) {
+          mIrUserSharedMemory, mIrUserReceiveEvent, mIrUserSendEvent,
+          mIrUserConnStatusEvent, mY2rCompletionEvent}) {
         registerObject(object);
     }
     if (mAptParameter) {
@@ -504,6 +505,27 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
             {"last_buttons", mHidRuntimeProfile.LastIrRstButtons},
             {"last_c_stick_x", mHidRuntimeProfile.LastCStickX},
             {"last_c_stick_y", mHidRuntimeProfile.LastCStickY},
+        };
+    }
+    if (mIrUserSharedMemory || mIrUserReceiveEvent || mIrUserSendEvent ||
+        mIrUserConnStatusEvent || mIrUserConnected || mIrUserPollingEnabled ||
+        mHidRuntimeProfile.IrUserSamplesWritten != 0U) {
+        encoded["ir_user"] = {
+            {"shared_memory", objectId(mIrUserSharedMemory)},
+            {"receive_event", objectId(mIrUserReceiveEvent)},
+            {"send_event", objectId(mIrUserSendEvent)},
+            {"conn_status_event", objectId(mIrUserConnStatusEvent)},
+            {"recv_max_packets", mIrUserRecvMaxPackets},
+            {"recv_max_data_size", mIrUserRecvMaxDataSize},
+            {"recv_begin", mIrUserRecvBegin},
+            {"recv_end", mIrUserRecvEnd},
+            {"recv_count", mIrUserRecvCount},
+            {"poll_period_ms", mIrUserPollPeriodMs},
+            {"connected", mIrUserConnected},
+            {"polling_enabled", mIrUserPollingEnabled},
+            {"schedule_initialized", mIrUserScheduleInitialized},
+            {"next_tick", mNextIrUserTick},
+            {"samples_written", mHidRuntimeProfile.IrUserSamplesWritten},
         };
     }
     return encoded;
@@ -1242,6 +1264,29 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             staged.mHidRuntimeProfile.LastCStickY =
                 irRst.value("last_c_stick_y", int16_t{0});
             staged.mHidRuntimeProfile.NextIrRstIndex = staged.mNextIrRstIndex;
+        }
+        if (state.contains("ir_user")) {
+            const auto& irUser = state.at("ir_user");
+            staged.mIrUserSharedMemory = object(irUser.value("shared_memory", 0U));
+            staged.mIrUserReceiveEvent = object(irUser.value("receive_event", 0U));
+            staged.mIrUserSendEvent = object(irUser.value("send_event", 0U));
+            staged.mIrUserConnStatusEvent =
+                object(irUser.value("conn_status_event", 0U));
+            staged.mIrUserRecvMaxPackets = irUser.value("recv_max_packets", 0U);
+            staged.mIrUserRecvMaxDataSize = irUser.value("recv_max_data_size", 0U);
+            staged.mIrUserRecvBegin = irUser.value("recv_begin", 0U);
+            staged.mIrUserRecvEnd = irUser.value("recv_end", 0U);
+            staged.mIrUserRecvCount = irUser.value("recv_count", 0U);
+            staged.mIrUserPollPeriodMs = std::clamp(
+                irUser.value("poll_period_ms", kIrUserDefaultPollPeriodMs), 1U,
+                kIrUserMaxPollPeriodMs);
+            staged.mIrUserConnected = irUser.value("connected", false);
+            staged.mIrUserPollingEnabled = irUser.value("polling_enabled", false);
+            staged.mIrUserScheduleInitialized =
+                irUser.value("schedule_initialized", false);
+            staged.mNextIrUserTick = irUser.value("next_tick", 0ULL);
+            staged.mHidRuntimeProfile.IrUserSamplesWritten =
+                irUser.value("samples_written", 0ULL);
         }
         staged.mNdmSchedulerSuspended =
             state.at("ndm_scheduler_suspended").get<bool>();

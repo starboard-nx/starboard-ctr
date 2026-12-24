@@ -555,6 +555,7 @@ private:
   // precompiled title module really are counted instead of assumed.
   bool watchReportRequested = false;
   uint64_t lastSelectedTopTransferCompletionId = 0;
+  std::optional<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission> lastSelectedTopTransfer;
   uint64_t lastDrainedFallbackTransferCompletionId = 0;
   NativeA32PicaSubmissionStats picaStats;
   NativeA32VisualStats visualStats;

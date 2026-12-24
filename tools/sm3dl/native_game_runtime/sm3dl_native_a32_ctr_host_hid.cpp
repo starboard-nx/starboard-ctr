@@ -1,5 +1,7 @@
-// CTR host services: hid:USER, ir:rst, and HID/ExtraPad shared-memory samples.
+// CTR host services: hid:USER, ir:rst, ir:USER, and HID/ExtraPad shared-memory samples.
 #include "sm3dl_native_a32_ctr_host_internal.h"
+
+#include <cmath>
 
 namespace Sm3dlNativeGame {
 
@@ -199,6 +201,423 @@ NativeA32HostResult NativeA32CtrHostServices::HandleIrRstRequest(
             mIrRstScheduleInitialized = false;
             state.r[0] = kResultSuccess;
             event.Name += ":Shutdown";
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+    }
+    mSvcEvents.push_back(std::move(event));
+    return {NativeA32HostAction::Wait};
+}
+
+namespace {
+
+// New 3DS ExtraHID (Circle Pad Pro) 64-byte calibration data (Azahar extra_hid.cpp).
+constexpr std::array<uint8_t, 0x40U> kIrUserCalibrationData{{
+    0x00U, 0x00U, 0x08U, 0x80U, 0x85U, 0xEBU, 0x11U, 0x3FU,
+    0x85U, 0xEBU, 0x11U, 0x3FU, 0xFFU, 0xFFU, 0xFFU, 0xF5U,
+    0xFFU, 0x00U, 0x08U, 0x80U, 0x85U, 0xEBU, 0x11U, 0x3FU,
+    0x85U, 0xEBU, 0x11U, 0x3FU, 0xFFU, 0xFFU, 0xFFU, 0x65U,
+    0xFFU, 0x00U, 0x08U, 0x80U, 0x85U, 0xEBU, 0x11U, 0x3FU,
+    0x85U, 0xEBU, 0x11U, 0x3FU, 0xFFU, 0xFFU, 0xFFU, 0x65U,
+    0xFFU, 0x00U, 0x08U, 0x80U, 0x85U, 0xEBU, 0x11U, 0x3FU,
+    0x85U, 0xEBU, 0x11U, 0x3FU, 0xFFU, 0xFFU, 0xFFU, 0x65U,
+}};
+
+uint32_t ScaleExtraHidAxis12(int16_t rawAxis) noexcept {
+    constexpr float kMaxRadius = 154.0F;
+    const float norm = std::clamp(static_cast<float>(rawAxis) / kMaxRadius, -1.0F, 1.0F);
+    const int32_t scaled =
+        0x800 + static_cast<int32_t>(std::lround(norm * static_cast<float>(0x7FF)));
+    return static_cast<uint32_t>(std::clamp(scaled, 0, 0xFFF));
+}
+
+} // namespace
+
+bool NativeA32CtrHostServices::PutIrUserReceivePacket(
+    NativeA32Memory& memory, std::span<const uint8_t> payload) {
+    if (!mIrUserSharedMemory || !mIrUserSharedMemory->MappedAddress.has_value() ||
+        mIrUserRecvMaxPackets == 0U || mIrUserRecvMaxDataSize == 0U ||
+        mIrUserRecvCount >= mIrUserRecvMaxPackets || payload.size() >= 0x4000U) {
+        return false;
+    }
+    const uint32_t base = *mIrUserSharedMemory->MappedAddress;
+    uint8_t networkId = 0U;
+    if (!memory.Read8(base + 0x0DU, &networkId)) {
+        return false;
+    }
+    std::vector<uint8_t> packet;
+    packet.reserve(payload.size() + 5U);
+    packet.push_back(0xA5U);
+    packet.push_back(networkId);
+    if (payload.size() < 0x40U) {
+        packet.push_back(static_cast<uint8_t>(payload.size()));
+    } else {
+        packet.push_back(static_cast<uint8_t>((payload.size() >> 8U) | 0x40U));
+        packet.push_back(static_cast<uint8_t>(payload.size() & 0xFFU));
+    }
+    packet.insert(packet.end(), payload.begin(), payload.end());
+    packet.push_back(ComputeIrUserCrc8(packet));
+
+    uint32_t writeOffset = 0U;
+    if (mIrUserRecvCount == 0U) {
+        if (packet.size() > mIrUserRecvMaxDataSize) {
+            return false;
+        }
+    } else {
+        const uint32_t firstIdx = mIrUserRecvBegin;
+        const uint32_t lastIdx =
+            (mIrUserRecvEnd + mIrUserRecvMaxPackets - 1U) % mIrUserRecvMaxPackets;
+        uint32_t firstOffset = 0U;
+        uint32_t lastOffset = 0U;
+        uint32_t lastSize = 0U;
+        if (!memory.Read32(base + kIrUserPacketsOffset + firstIdx * kIrUserPacketInfoSize,
+                           &firstOffset) ||
+            !memory.Read32(base + kIrUserPacketsOffset + lastIdx * kIrUserPacketInfoSize,
+                           &lastOffset) ||
+            !memory.Read32(base + kIrUserPacketsOffset + lastIdx * kIrUserPacketInfoSize + 4U,
+                           &lastSize)) {
+            return false;
+        }
+        writeOffset = (lastOffset + lastSize) % mIrUserRecvMaxDataSize;
+        const uint32_t freeSpace =
+            (firstOffset + mIrUserRecvMaxDataSize - writeOffset) % mIrUserRecvMaxDataSize;
+        if (packet.size() > freeSpace) {
+            return false;
+        }
+    }
+
+    const uint32_t packetInfoAddr =
+        base + kIrUserPacketsOffset + mIrUserRecvEnd * kIrUserPacketInfoSize;
+    const uint32_t dataBaseAddr =
+        base + kIrUserPacketsOffset + mIrUserRecvMaxPackets * kIrUserPacketInfoSize;
+    if (!memory.WriteHost<uint32_t>(packetInfoAddr, writeOffset) ||
+        !memory.WriteHost<uint32_t>(packetInfoAddr + 4U,
+                                    static_cast<uint32_t>(packet.size()))) {
+        return false;
+    }
+    for (size_t i = 0; i < packet.size(); ++i) {
+        const uint32_t dstOff =
+            (writeOffset + static_cast<uint32_t>(i)) % mIrUserRecvMaxDataSize;
+        if (!memory.WriteHost<uint8_t>(dataBaseAddr + dstOff, packet[i])) {
+            return false;
+        }
+    }
+
+    mIrUserRecvEnd = (mIrUserRecvEnd + 1U) % mIrUserRecvMaxPackets;
+    ++mIrUserRecvCount;
+    if (!memory.WriteHost<uint32_t>(base + kIrUserBufferInfoOffset + 0U, mIrUserRecvBegin) ||
+        !memory.WriteHost<uint32_t>(base + kIrUserBufferInfoOffset + 4U, mIrUserRecvEnd) ||
+        !memory.WriteHost<uint32_t>(base + kIrUserBufferInfoOffset + 8U, mIrUserRecvCount) ||
+        !memory.WriteHost<uint32_t>(base + kIrUserBufferInfoOffset + 12U, 0U)) {
+        return false;
+    }
+    if (mIrUserReceiveEvent) {
+        mIrUserReceiveEvent->AvailableCount = 1;
+    }
+    return true;
+}
+
+bool NativeA32CtrHostServices::WriteIrUserExtraHidSample(
+    NativeA32Memory& memory,
+    const ThreeDsRecomp::Input::ExtraHidState& extraState) {
+    const uint32_t cx = ScaleExtraHidAxis12(extraState.CStickX);
+    const uint32_t cy = ScaleExtraHidAxis12(extraState.CStickY);
+    const uint32_t cstickWord = 0x10U | (cx << 8U) | (cy << 20U);
+    const bool zlHeld =
+        (extraState.Buttons & NativeA32HidButtonMask(NativeA32HidButton::Zl)) != 0U;
+    const bool zrHeld =
+        (extraState.Buttons & NativeA32HidButtonMask(NativeA32HidButton::Zr)) != 0U;
+    const uint8_t buttonByte =
+        0x1FU | (zlHeld ? 0U : static_cast<uint8_t>(1U << 5U)) |
+        (zrHeld ? 0U : static_cast<uint8_t>(1U << 6U)) |
+        static_cast<uint8_t>(1U << 7U); // R is delivered via main hid:USER.
+    const std::array<uint8_t, 6> payload{{
+        static_cast<uint8_t>(cstickWord & 0xFFU),
+        static_cast<uint8_t>((cstickWord >> 8U) & 0xFFU),
+        static_cast<uint8_t>((cstickWord >> 16U) & 0xFFU),
+        static_cast<uint8_t>((cstickWord >> 24U) & 0xFFU),
+        buttonByte,
+        0x00U,
+    }};
+    if (!PutIrUserReceivePacket(memory, payload)) {
+        return false;
+    }
+    ++mHidRuntimeProfile.IrUserSamplesWritten;
+    mHidRuntimeProfile.LastCStickX = extraState.CStickX;
+    mHidRuntimeProfile.LastCStickY = extraState.CStickY;
+    return true;
+}
+
+// SendSyncRequest on a client session of ir:USER (Circle Pad Pro / ExtraHID).
+NativeA32HostResult NativeA32CtrHostServices::HandleIrUserRequest(
+    sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
+    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
+    static_cast<void>(context);
+    static_cast<void>(sessionType);
+    auto ensureEvents = [&]() {
+        if (!mIrUserReceiveEvent) {
+            mIrUserReceiveEvent = std::make_shared<KernelObject>();
+            mIrUserReceiveEvent->Type = "event:ir_user_receive";
+            mIrUserReceiveEvent->ResetType = 0U;
+        }
+        if (!mIrUserSendEvent) {
+            mIrUserSendEvent = std::make_shared<KernelObject>();
+            mIrUserSendEvent->Type = "event:ir_user_send";
+            mIrUserSendEvent->ResetType = 0U;
+        }
+        if (!mIrUserConnStatusEvent) {
+            mIrUserConnStatusEvent = std::make_shared<KernelObject>();
+            mIrUserConnStatusEvent->Type = "event:ir_user_conn_status";
+            mIrUserConnStatusEvent->ResetType = 0U;
+        }
+    };
+    auto replyStatusOnly = [&](uint32_t responseHeader, uint32_t resultCode,
+                               std::string_view suffix) -> NativeA32HostResult {
+        if (memory.Write32(commandBuffer, responseHeader) &&
+            memory.Write32(commandBuffer + 4U, resultCode)) {
+            state.r[0] = kResultSuccess;
+            event.Name += suffix;
+            event.Detail = resultCode;
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+        mSvcEvents.push_back(std::move(event));
+        return {NativeA32HostAction::Wait};
+    };
+
+    if (event.Detail == kIrUserInitializeIrNopSharedRequest) {
+        uint32_t sharedBuffSize = 0U;
+        uint32_t recvBuffSize = 0U;
+        uint32_t recvPktCount = 0U;
+        uint32_t sendBuffSize = 0U;
+        uint32_t sendPktCount = 0U;
+        uint32_t baudRate = 0U;
+        uint32_t handleDesc = 0U;
+        uint32_t sharedMemHandle = 0U;
+        if (memory.Read32(commandBuffer + 4U, &sharedBuffSize) &&
+            memory.Read32(commandBuffer + 8U, &recvBuffSize) &&
+            memory.Read32(commandBuffer + 12U, &recvPktCount) &&
+            memory.Read32(commandBuffer + 16U, &sendBuffSize) &&
+            memory.Read32(commandBuffer + 20U, &sendPktCount) &&
+            memory.Read32(commandBuffer + 24U, &baudRate) &&
+            memory.Read32(commandBuffer + 28U, &handleDesc) &&
+            memory.Read32(commandBuffer + 32U, &sharedMemHandle)) {
+            static_cast<void>(sharedBuffSize);
+            static_cast<void>(sendBuffSize);
+            static_cast<void>(sendPktCount);
+            static_cast<void>(baudRate);
+            static_cast<void>(handleDesc);
+            const HandleRecord* rec = LookupHandle(sharedMemHandle);
+            if (rec != nullptr && rec->Object && rec->Object->MappedAddress.has_value() &&
+                recvPktCount > 0U && recvBuffSize > recvPktCount * kIrUserPacketInfoSize) {
+                ensureEvents();
+                mIrUserSharedMemory = rec->Object;
+                mIrUserRecvMaxPackets = recvPktCount;
+                mIrUserRecvMaxDataSize = recvBuffSize - recvPktCount * kIrUserPacketInfoSize;
+                mIrUserRecvBegin = 0U;
+                mIrUserRecvEnd = 0U;
+                mIrUserRecvCount = 0U;
+                mIrUserConnected = false;
+                mIrUserPollingEnabled = false;
+                mIrUserScheduleInitialized = false;
+                const uint32_t base = *mIrUserSharedMemory->MappedAddress;
+                std::array<uint8_t, 0x20U> initBytes{};
+                initBytes[0x0EU] = 1U; // initialized = 1
+                if (memory.WriteBytes(base, initBytes)) {
+                    return replyStatusOnly(kIrUserInitializeIrNopSharedResponse,
+                                           kResultSuccess, ":InitializeIrNopShared");
+                }
+            }
+        }
+    }
+    if (event.Detail == kIrUserFinalizeIrNopRequest) {
+        mIrUserConnected = false;
+        mIrUserPollingEnabled = false;
+        mIrUserScheduleInitialized = false;
+        mIrUserSharedMemory.reset();
+        mIrUserRecvMaxPackets = 0U;
+        mIrUserRecvMaxDataSize = 0U;
+        mIrUserRecvBegin = 0U;
+        mIrUserRecvEnd = 0U;
+        mIrUserRecvCount = 0U;
+        return replyStatusOnly(kIrUserFinalizeIrNopResponse, kResultSuccess, ":FinalizeIrNop");
+    }
+    if (event.Detail == kIrUserClearReceiveBufferRequest) {
+        mIrUserRecvBegin = 0U;
+        mIrUserRecvEnd = 0U;
+        mIrUserRecvCount = 0U;
+        if (mIrUserSharedMemory && mIrUserSharedMemory->MappedAddress.has_value()) {
+            const uint32_t base = *mIrUserSharedMemory->MappedAddress;
+            const std::array<uint8_t, 16> zeros{};
+            static_cast<void>(memory.WriteBytes(base + kIrUserBufferInfoOffset, zeros));
+        }
+        return replyStatusOnly(kIrUserClearReceiveBufferResponse, kResultSuccess,
+                               ":ClearReceiveBuffer");
+    }
+    if (event.Detail == kIrUserClearSendBufferRequest) {
+        return replyStatusOnly(kIrUserClearSendBufferResponse, kResultSuccess, ":ClearSendBuffer");
+    }
+    if (event.Detail == kIrUserRequireConnectionRequest) {
+        uint32_t deviceIdWord = 0U;
+        if (memory.Read32(commandBuffer + 4U, &deviceIdWord)) {
+            const uint8_t deviceId = static_cast<uint8_t>(deviceIdWord & 0xFFU);
+            ensureEvents();
+            if (mIrUserSharedMemory && mIrUserSharedMemory->MappedAddress.has_value()) {
+                const uint32_t base = *mIrUserSharedMemory->MappedAddress;
+                if (deviceId == 1U) {
+                    static_cast<void>(memory.WriteHost<uint8_t>(base + 0x08U, 2U)); // Connected
+                    static_cast<void>(memory.WriteHost<uint8_t>(base + 0x09U, 0U));
+                    static_cast<void>(memory.WriteHost<uint8_t>(base + 0x0AU, 2U)); // Role
+                    static_cast<void>(memory.WriteHost<uint8_t>(base + 0x0CU, 1U)); // Connected flag
+                    mIrUserConnected = true;
+                    mIrUserConnStatusEvent->AvailableCount = 1;
+                    WakeSynchronizationWaiters();
+                } else {
+                    static_cast<void>(memory.WriteHost<uint8_t>(base + 0x08U, 1U));
+                    static_cast<void>(memory.WriteHost<uint8_t>(base + 0x09U, 2U));
+                    mIrUserConnected = false;
+                }
+            }
+            return replyStatusOnly(kIrUserRequireConnectionResponse, kResultSuccess,
+                                   ":RequireConnection");
+        }
+    }
+    if (event.Detail == kIrUserDisconnectRequest) {
+        ensureEvents();
+        const bool wasConnected = mIrUserConnected;
+        mIrUserConnected = false;
+        mIrUserPollingEnabled = false;
+        mIrUserScheduleInitialized = false;
+        if (mIrUserSharedMemory && mIrUserSharedMemory->MappedAddress.has_value()) {
+            const uint32_t base = *mIrUserSharedMemory->MappedAddress;
+            static_cast<void>(memory.WriteHost<uint8_t>(base + 0x08U, 0U));
+            static_cast<void>(memory.WriteHost<uint8_t>(base + 0x0CU, 0U));
+        }
+        if (wasConnected) {
+            mIrUserConnStatusEvent->AvailableCount = 1;
+            WakeSynchronizationWaiters();
+        }
+        return replyStatusOnly(kIrUserDisconnectResponse, kResultSuccess, ":Disconnect");
+    }
+    if (event.Detail == kIrUserGetReceiveEventRequest ||
+        event.Detail == kIrUserGetSendEventRequest ||
+        event.Detail == kIrUserGetConnectionStatusEventRequest) {
+        ensureEvents();
+        const bool isRecv = event.Detail == kIrUserGetReceiveEventRequest;
+        const bool isSend = event.Detail == kIrUserGetSendEventRequest;
+        const auto& evObj =
+            isRecv ? mIrUserReceiveEvent : (isSend ? mIrUserSendEvent : mIrUserConnStatusEvent);
+        const uint32_t respHeader =
+            isRecv ? kIrUserGetReceiveEventResponse
+                   : (isSend ? kIrUserGetSendEventResponse
+                             : kIrUserGetConnectionStatusEventResponse);
+        const uint32_t handle = CreateHandle(evObj);
+        if (memory.Write32(commandBuffer, respHeader) &&
+            memory.Write32(commandBuffer + 4U, kResultSuccess) &&
+            memory.Write32(commandBuffer + 8U, kCopyHandleDescriptor) &&
+            memory.Write32(commandBuffer + 12U, handle)) {
+            state.r[0] = kResultSuccess;
+            event.Name += isRecv ? ":GetReceiveEvent"
+                                 : (isSend ? ":GetSendEvent" : ":GetConnectionStatusEvent");
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+        CloseHandle(handle);
+    }
+    if (event.Detail == kIrUserSendIrNopRequest) {
+        uint32_t size = 0U;
+        uint32_t staticDesc = 0U;
+        uint32_t guestAddr = 0U;
+        if (memory.Read32(commandBuffer + 4U, &size) &&
+            memory.Read32(commandBuffer + 8U, &staticDesc) &&
+            memory.Read32(commandBuffer + 12U, &guestAddr)) {
+            static_cast<void>(staticDesc);
+            if (!mIrUserConnected) {
+                return replyStatusOnly(kIrUserSendIrNopResponse, kIrUserResultNotConnected,
+                                       ":SendIrNop:not_connected");
+            }
+            std::vector<uint8_t> req(std::min<uint32_t>(size, 256U));
+            if (size == req.size() && (req.empty() || memory.ReadBytes(guestAddr, req))) {
+                ensureEvents();
+                if (req.size() == 3U && req[0] == 1U) {
+                    // ConfigureHIDPolling(period_ms).
+                    mIrUserPollPeriodMs = std::clamp<uint32_t>(
+                        req[1] == 0U ? kIrUserDefaultPollPeriodMs : req[1], 1U,
+                        kIrUserMaxPollPeriodMs);
+                    mIrUserPollingEnabled = true;
+                    mIrUserScheduleInitialized = false;
+                } else if (req.size() == 6U && req[0] == 2U) {
+                    // ReadCalibrationData(offset, size).
+                    const uint16_t rawOffset = static_cast<uint16_t>(
+                        req[2] | (static_cast<uint16_t>(req[3]) << 8U));
+                    const uint16_t rawSize = static_cast<uint16_t>(
+                        req[4] | (static_cast<uint16_t>(req[5]) << 8U));
+                    const uint16_t alignedOffset = static_cast<uint16_t>(rawOffset & ~0x0FU);
+                    const uint16_t alignedSize = static_cast<uint16_t>(rawSize & ~0x0FU);
+                    if (static_cast<size_t>(alignedOffset) + alignedSize <=
+                        kIrUserCalibrationData.size()) {
+                        std::vector<uint8_t> resp(5U + alignedSize);
+                        resp[0] = 0x11U;
+                        resp[1] = static_cast<uint8_t>(rawOffset & 0xFFU);
+                        resp[2] = static_cast<uint8_t>(rawOffset >> 8U);
+                        resp[3] = static_cast<uint8_t>(rawSize & 0xFFU);
+                        resp[4] = static_cast<uint8_t>(rawSize >> 8U);
+                        std::memcpy(resp.data() + 5U,
+                                    kIrUserCalibrationData.data() + alignedOffset, alignedSize);
+                        static_cast<void>(PutIrUserReceivePacket(memory, resp));
+                    }
+                }
+                mIrUserSendEvent->AvailableCount = 1;
+                WakeSynchronizationWaiters();
+                return replyStatusOnly(kIrUserSendIrNopResponse, kResultSuccess, ":SendIrNop");
+            }
+        }
+    }
+    if (event.Detail == kIrUserReleaseReceivedDataRequest) {
+        uint32_t count = 0U;
+        if (memory.Read32(commandBuffer + 4U, &count)) {
+            if (mIrUserRecvMaxPackets > 0U && mIrUserRecvCount >= count) {
+                mIrUserRecvCount -= count;
+                mIrUserRecvBegin = (mIrUserRecvBegin + count) % mIrUserRecvMaxPackets;
+                if (mIrUserSharedMemory && mIrUserSharedMemory->MappedAddress.has_value()) {
+                    const uint32_t base = *mIrUserSharedMemory->MappedAddress;
+                    static_cast<void>(memory.WriteHost<uint32_t>(
+                        base + kIrUserBufferInfoOffset + 0U, mIrUserRecvBegin));
+                    static_cast<void>(memory.WriteHost<uint32_t>(
+                        base + kIrUserBufferInfoOffset + 4U, mIrUserRecvEnd));
+                    static_cast<void>(memory.WriteHost<uint32_t>(
+                        base + kIrUserBufferInfoOffset + 8U, mIrUserRecvCount));
+                }
+                return replyStatusOnly(kIrUserReleaseReceivedDataResponse, kResultSuccess,
+                                       ":ReleaseReceivedData");
+            }
+            return replyStatusOnly(kIrUserReleaseReceivedDataResponse, kIrUserResultNoData,
+                                   ":ReleaseReceivedData:empty");
+        }
+    }
+    if (event.Detail == kIrUserGetConnectionStatusRequest ||
+        event.Detail == kIrUserGetTryingToConnectStatusRequest ||
+        event.Detail == kIrUserGetConnectionRoleRequest) {
+        const uint32_t respHeader =
+            event.Detail == kIrUserGetConnectionStatusRequest
+                ? kIrUserGetConnectionStatusResponse
+                : (event.Detail == kIrUserGetTryingToConnectStatusRequest
+                       ? kIrUserGetTryingToConnectStatusResponse
+                       : kIrUserGetConnectionRoleResponse);
+        const uint32_t value =
+            event.Detail == kIrUserGetTryingToConnectStatusRequest
+                ? 0U
+                : (mIrUserConnected ? 2U : 0U);
+        if (memory.Write32(commandBuffer, respHeader) &&
+            memory.Write32(commandBuffer + 4U, kResultSuccess) &&
+            memory.Write32(commandBuffer + 8U, value)) {
+            state.r[0] = kResultSuccess;
+            event.Name += ":GetStatus";
+            event.Detail = value;
             event.Handled = true;
             mSvcEvents.push_back(std::move(event));
             return {NativeA32HostAction::Resume};
@@ -461,9 +880,16 @@ NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
     const bool irRstReady = mIrRstEnabled && mIrRstSharedMemory &&
                             mIrRstSharedMemory->MappedAddress.has_value() &&
                             mIrRstEvent;
-    if (!hidReady && !irRstReady) {
+    const bool irUserReady = mIrUserConnected && mIrUserPollingEnabled &&
+                             mIrUserSharedMemory &&
+                             mIrUserSharedMemory->MappedAddress.has_value() &&
+                             mIrUserReceiveEvent && mIrUserRecvMaxPackets > 0U;
+    if (!hidReady && !irRstReady && !irUserReady) {
         if (!irRstReady) {
             mIrRstScheduleInitialized = false;
+        }
+        if (!irUserReady) {
+            mIrUserScheduleInitialized = false;
         }
         return {};
     }
@@ -625,12 +1051,38 @@ NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
     } else {
         mIrRstScheduleInitialized = false;
     }
+    if (irUserReady) {
+        const uint64_t irUserUpdateTicks = std::max<uint64_t>(
+            1ULL, (kCtrArm11TicksPerSecond *
+                   static_cast<uint64_t>(mIrUserPollPeriodMs)) /
+                      1000ULL);
+        if (!mIrUserScheduleInitialized) {
+            mNextIrUserTick = mSystemTicks;
+            mIrUserScheduleInitialized = true;
+        }
+        if (mNextIrUserTick <= mSystemTicks) {
+            if (WriteIrUserExtraHidSample(memory, extraState)) {
+                ++result.IrUserSamplesWritten;
+            }
+            const uint64_t steps =
+                1ULL + ((mSystemTicks - mNextIrUserTick) / irUserUpdateTicks);
+            if (mNextIrUserTick >
+                std::numeric_limits<uint64_t>::max() - steps * irUserUpdateTicks) {
+                mNextIrUserTick = std::numeric_limits<uint64_t>::max();
+            } else {
+                mNextIrUserTick += steps * irUserUpdateTicks;
+            }
+        }
+    } else {
+        mIrUserScheduleInitialized = false;
+    }
     const bool padUpdated = result.SamplesWritten != 0U;
     const bool accelerometerUpdated = result.AccelerometerSamplesWritten != 0U;
     const bool gyroscopeUpdated = result.GyroscopeSamplesWritten != 0U;
     const bool irRstUpdated = result.IrRstSamplesWritten != 0U;
+    const bool irUserUpdated = result.IrUserSamplesWritten != 0U;
     if (!padUpdated && !accelerometerUpdated && !gyroscopeUpdated &&
-        !irRstUpdated) {
+        !irRstUpdated && !irUserUpdated) {
         return result;
     }
     if (padUpdated) {

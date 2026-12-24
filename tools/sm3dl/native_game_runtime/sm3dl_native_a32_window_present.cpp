@@ -701,6 +701,15 @@ void NativeA32WindowSession::PresentVisualFrame(
         auto topSelection = selected->second;
         Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
             topSelection, matchedTopAddress, 240U, 400U);
+        const bool candidateTopWithheld =
+            widescreenFilterStorage.has_value() &&
+            widescreenFilterStorage->HasWithheldUpperTransferFor(matchedTopAddress);
+        auto resolvedTop = Sm3dlNativeGame::ResolveMonotonicTopTransferSelection(
+            displayTransfersByOutput, matchedTopAddress, topSelection,
+            candidateTopWithheld, picaPresentationScheduler.PendingDrawCount(),
+            lastSelectedTopTransferCompletionId, lastSelectedTopTransfer,
+            topDisplayOutputs);
+        topSelection = std::move(resolvedTop.Selection);
         std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>
             completedFrame;
         // Guest frames completed before the selected one while the host
@@ -708,10 +717,10 @@ void NativeA32WindowSession::PresentVisualFrame(
         std::shared_ptr<std::vector<Sm3dlNativeGame::Sm3dlPicaVisualFrame>>
             supersededFrames;
         std::vector<Fast::Sm3dl::GrassInteractor> frameActors;
-        if (topSelection.CompletionId !=
-            lastSelectedTopTransferCompletionId) {
+        if (resolvedTop.ShouldFinishFrame) {
           lastSelectedTopTransferCompletionId =
               topSelection.CompletionId;
+          lastSelectedTopTransfer = topSelection;
           ++picaStats.SelectedTopTransferCount;
           auto finishedFrames = picaPresentationScheduler.FinishFrames(
               topSelection, topDisplayOutputs,

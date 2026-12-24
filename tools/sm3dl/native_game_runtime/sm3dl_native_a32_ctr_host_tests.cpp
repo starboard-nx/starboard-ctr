@@ -1128,24 +1128,24 @@ void TestUnknownServicesAreLoggedStubs() {
                 "the cecd:u stub line does not name the value: " + stateLog);
 #endif
     }
-    // ir:USER (Circle Pad Pro): its three event getters answer the same way.
+    // ir:USER (Circle Pad Pro / New 3DS ExtraHID): real HLE service -- test event
+    // getters and Disconnect without InitializeIrNopShared here; full shared-memory
+    // ExtraHID packet / calibration / polling coverage runs below alongside ir:rst.
     uint32_t irUser = 0;
-    CaptureStderr([&] { GetServiceHandle(guest, srv, "ir:USER", &irUser); });
+    GetServiceHandle(guest, srv, "ir:USER", &irUser);
     Require(irUser != 0, "ir:USER was not opened");
     for (const uint32_t command : {0x000AU, 0x000BU, 0x000CU, 0x0009U}) {
         Require(memory.Write32(0x1FF82080, command << 16U) && memory.Write32(0x1FF8208C, 0xDEADBEEFU),
                 "cannot write the ir:USER request");
         guest.State(0).r[0] = irUser;
-        uint32_t eventHandle = 0;
-        CaptureStderr([&] { stubbed = guest.Svc(0, 0x32); });
+        stubbed = guest.Svc(0, 0x32);
         const bool getter = command != 0x0009U;
+        uint32_t eventHandle = 0;
         Require(stubbed == NativeA32HostAction::Resume && memory.Read32(0x1FF82080, &header) &&
                     header == ((command << 16U) | (getter ? 0x42U : 0x40U)) &&
                     memory.Read32(0x1FF8208C, &eventHandle) &&
-                    (getter ? eventHandle != 0 && eventHandle != 0xDEADBEEFU : eventHandle == 0) &&
-                    host.SvcEvents().back().Name.ends_with(":event") == getter,
-                "ir:USER GetReceiveEvent, GetSendEvent and GetConnectionStatusEvent return an "
-                "event handle, Disconnect does not");
+                    (getter ? eventHandle != 0 && eventHandle != 0xDEADBEEFU : true),
+                "ir:USER GetReceiveEvent, GetSendEvent, GetConnectionStatusEvent, and Disconnect failed");
     }
     // nfc:u (amiibo): GetActivateEvent and GetDeactivateEvent answer the same way.
     uint32_t nfc = 0;
@@ -6308,6 +6308,135 @@ int main() {
                     NativeA32HostAction::Resume &&
                 !host.IrRstEnabled(),
             "final IRRST:Shutdown failed");
+
+    // ir:USER (Circle Pad Pro / ExtraHID): InitializeIrNopShared, RequireConnection(1),
+    // ReadCalibrationData, ConfigureHIDPolling, live C-Stick + ZL/ZR packet with CRC-8,
+    // ReleaseReceivedData, Disconnect, and FinalizeIrNop.
+    // "ir:USER" = 'i','r',':','U' (0x553A7269), 'S','E','R',0 (0x00524553), len=7.
+    Require(memory.Write32(0x1FF82080, 0x00050100) &&
+                memory.Write32(0x1FF82084, 0x553A7269) &&
+                memory.Write32(0x1FF82088, 0x00524553) &&
+                memory.Write32(0x1FF8208C, 7),
+            "cannot write srv:GetServiceHandle ir:USER request");
+    state.r[0] = srvSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                NativeA32HostAction::Resume,
+            "srv:GetServiceHandle did not open ir:USER");
+    uint32_t irUserSession = 0;
+    Require(memory.Read32(0x1FF8208C, &irUserSession) && irUserSession != 0,
+            "srv:GetServiceHandle ir:USER response has no session");
+    // Wrap a guest page at 0x10023000 via CreateMemoryBlock for ir:USER shared memory.
+    Require(memory.MapRegion({"ir_user_shm", 0x10023000, 0x1000, true, false, {}}),
+            "cannot map ir:USER test shared memory page");
+    state.r[0] = 3;
+    state.r[1] = 0x10023000;
+    state.r[2] = 0x1000;
+    state.r[3] = 3;
+    Require(host.HandleSvc(0x1E, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                state.r[0] == 0 && state.r[1] != 0,
+            "CreateMemoryBlock for ir:USER shared memory failed");
+    const uint32_t irUserShmHandle = state.r[1];
+    // InitializeIrNopShared(0x1000, 0x52, 1, 0x12, 1, 4, shmHandle) -- exact MM3D params.
+    Require(memory.Write32(0x1FF82080, 0x00180182) &&
+                memory.Write32(0x1FF82084, 0x1000) &&
+                memory.Write32(0x1FF82088, 0x52) &&
+                memory.Write32(0x1FF8208C, 1) &&
+                memory.Write32(0x1FF82090, 0x12) &&
+                memory.Write32(0x1FF82094, 1) &&
+                memory.Write32(0x1FF82098, 4) &&
+                memory.Write32(0x1FF8209C, 0) &&
+                memory.Write32(0x1FF820A0, irUserShmHandle),
+            "cannot write IRUSER:InitializeIrNopShared request");
+    state.r[0] = irUserSession;
+    uint8_t irInitFlag = 0;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                memory.Read32(0x1FF82080, &response) && response == 0x00180040 &&
+                memory.Read8(0x1002300E, &irInitFlag) && irInitFlag == 1U,
+            "IRUSER:InitializeIrNopShared failed");
+    // RequireConnection(1 = Circle Pad Pro).
+    Require(memory.Write32(0x1FF82080, 0x00060040) &&
+                memory.Write32(0x1FF82084, 1),
+            "cannot write IRUSER:RequireConnection request");
+    state.r[0] = irUserSession;
+    uint8_t irConnStatus = 0;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                host.IrUserConnected() &&
+                memory.Read8(0x10023008, &irConnStatus) && irConnStatus == 2U,
+            "IRUSER:RequireConnection(1) did not connect");
+    // SendIrNop: ReadCalibrationData(offset=0, size=0x10).
+    const std::array<uint8_t, 6> calReq{{0x02U, 0x00U, 0x00U, 0x00U, 0x10U, 0x00U}};
+    Require(memory.WriteBytes(0x10023800, calReq) &&
+                memory.Write32(0x1FF82080, 0x000D0042) &&
+                memory.Write32(0x1FF82084, 6) &&
+                memory.Write32(0x1FF82088, (6U << 14U) | 2U) &&
+                memory.Write32(0x1FF8208C, 0x10023800),
+            "cannot write IRUSER:SendIrNop calibration request");
+    state.r[0] = irUserSession;
+    uint32_t irPktCount = 0;
+    uint8_t irHdrMagic = 0;
+    uint8_t irRespId = 0;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                memory.Read32(0x10023018, &irPktCount) && irPktCount == 1U &&
+                memory.Read8(0x10023028, &irHdrMagic) && irHdrMagic == 0xA5U &&
+                memory.Read8(0x1002302B, &irRespId) && irRespId == 0x11U,
+            "IRUSER calibration response packet is wrong");
+    // ReleaseReceivedData(1).
+    Require(memory.Write32(0x1FF82080, 0x00190040) &&
+                memory.Write32(0x1FF82084, 1),
+            "cannot write IRUSER:ReleaseReceivedData request");
+    state.r[0] = irUserSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                memory.Read32(0x10023018, &irPktCount) && irPktCount == 0U,
+            "IRUSER:ReleaseReceivedData did not clear packet count");
+    // SendIrNop: ConfigureHIDPolling(period=10ms).
+    const std::array<uint8_t, 3> pollReq{{0x01U, 0x0AU, 0x00U}};
+    Require(memory.WriteBytes(0x10023800, pollReq) &&
+                memory.Write32(0x1FF82080, 0x000D0042) &&
+                memory.Write32(0x1FF82084, 3) &&
+                memory.Write32(0x1FF82088, (3U << 14U) | 2U) &&
+                memory.Write32(0x1FF8208C, 0x10023800),
+            "cannot write IRUSER:SendIrNop polling request");
+    state.r[0] = irUserSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                host.IrUserPollingEnabled(),
+            "IRUSER:ConfigureHIDPolling failed");
+    // Advance HID with C-Stick (+154, -154) and ZL held, verify 6-byte ExtraHID packet.
+    extraState.Buttons = NativeA32HidButtonMask(NativeA32HidButton::Zl);
+    extraState.CStickX = 154;
+    extraState.CStickY = -154;
+    const auto irUserSample =
+        host.AdvanceHidToCurrentTick(memory, motionState, extraState);
+    uint8_t irBtnByte = 0;
+    uint32_t irCstickWord = 0;
+    Require(irUserSample.IrUserSamplesWritten == 1U && irUserSample.EventsSignaled &&
+                memory.Read32(0x10023018, &irPktCount) && irPktCount == 1U &&
+                memory.Read32(0x1002302B, &irCstickWord) &&
+                (irCstickWord & 0xFFU) == 0x10U &&
+                ((irCstickWord >> 8U) & 0xFFFU) == 0xFFFU &&
+                ((irCstickWord >> 20U) & 0xFFFU) == 0x001U &&
+                memory.Read8(0x1002302F, &irBtnByte) &&
+                (irBtnByte & (1U << 5U)) == 0U && // ZL held (active-low)
+                (irBtnByte & (1U << 6U)) != 0U && // ZR released
+                (irBtnByte & (1U << 7U)) != 0U,   // R stays released
+            "IRUSER ExtraHID C-Stick / ZL packet payload is wrong");
+    // Disconnect and FinalizeIrNop cleanly shut down ir:USER.
+    Require(memory.Write32(0x1FF82080, 0x00090000), "cannot write IRUSER:Disconnect");
+    state.r[0] = irUserSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                !host.IrUserConnected() && !host.IrUserPollingEnabled(),
+            "IRUSER:Disconnect failed");
+    Require(memory.Write32(0x1FF82080, 0x00020000), "cannot write IRUSER:FinalizeIrNop");
+    state.r[0] = irUserSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                NativeA32HostAction::Resume,
+            "IRUSER:FinalizeIrNop failed");
 
     Require(memory.Write32(0x1FF82080, 0x00050100) &&
                 memory.Write32(0x1FF82084, 0x3A6D646E) &&

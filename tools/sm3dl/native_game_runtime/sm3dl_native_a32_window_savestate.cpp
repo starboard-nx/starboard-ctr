@@ -251,6 +251,7 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
     displayTransfersByOutput.clear();
     lastSubmittedDrawId = 0U;
     lastSelectedTopTransferCompletionId = 0U;
+    lastSelectedTopTransfer.reset();
     ++visualContinuityEpoch;
     ++savestateStats.LegacyPicaVisualReplayRestoreCount;
     return;
@@ -293,6 +294,15 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
       std::move(state.DisplayTransfersByOutput);
   lastSelectedTopTransferCompletionId =
       state.LastSelectedTopTransferCompletionId;
+  lastSelectedTopTransfer.reset();
+  if (lastSelectedTopTransferCompletionId != 0U) {
+    for (const auto &[addr, xfer] : displayTransfersByOutput) {
+      if (xfer.CompletionId == lastSelectedTopTransferCompletionId) {
+        lastSelectedTopTransfer = xfer;
+        break;
+      }
+    }
+  }
   lastSubmittedDrawId = state.LastSubmittedDrawId;
   savestateStats.PicaVisualReplayBytesRestored +=
       runtime.PicaVisualReplayState.size();
@@ -757,6 +767,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     drainedMemoryFills.clear();
     lastSubmittedDrawId = 0;
     lastSelectedTopTransferCompletionId = 0;
+    lastSelectedTopTransfer.reset();
     ++visualContinuityEpoch;
     RestoreSavestatePicaVisualReplayState(runtime);
     holdPreservedTopAfterSavestateLoad = displayTransfersByOutput.empty();

@@ -537,6 +537,8 @@ void NativeA32CtrHostServices::ClassifyKernelObject(
             object.Service = KernelServiceKind::AptU;
         } else if (suffix == "ir:rst") {
             object.Service = KernelServiceKind::IrRst;
+        } else if (suffix == "ir:USER") {
+            object.Service = KernelServiceKind::IrUser;
         } else if (suffix == "y2r:u") {
             object.Service = KernelServiceKind::Y2rU;
         } else if (suffix == "cfg:u") {
@@ -1975,6 +1977,11 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             return HandleIrRstRequest(state, memory, context, sessionType,
                                       commandBuffer, std::move(event));
         }
+        case KernelServiceKind::IrUser: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
+            return HandleIrUserRequest(state, memory, context, sessionType,
+                                       commandBuffer, std::move(event));
+        }
         case KernelServiceKind::Y2rU: {
             const std::optional<std::string> sessionType(sessionObj->Type);
             return HandleY2rRequest(state, memory, context, sessionType,
@@ -2068,7 +2075,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
                 if (isAptAlias || serviceName == "fs:USER" ||
                     serviceName == "gsp::Gpu" || serviceName == "dsp::DSP" ||
                     serviceName == "cfg:u" || serviceName == "hid:USER" ||
-                    serviceName == "ir:rst" || serviceName == "ndm:u" || serviceName == "y2r:u" ||
+                    serviceName == "ir:rst" || serviceName == "ir:USER" ||
+                    serviceName == "ndm:u" || serviceName == "y2r:u" ||
                     serviceName == "frd:u" || serviceName == "frd:a" ||
                     serviceName == "ptm:u") {
                     const uint32_t session = CreateHandle(
