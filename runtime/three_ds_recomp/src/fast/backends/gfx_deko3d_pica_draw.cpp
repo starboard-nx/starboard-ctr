@@ -66,7 +66,8 @@ constexpr uint64_t kScanoutPostFragmentKey = 0xDE0C3D5CA0000008ULL;
 constexpr uint64_t kScanoutBloomDownFragmentKey = 0xDE0C3D5CA0000009ULL;
 constexpr uint64_t kScanoutBloomBlurFragmentKey = 0xDE0C3D5CA000000AULL;
 constexpr uint64_t kScanoutAoFragmentKey = 0xDE0C3D5CA000000BULL;
-constexpr uint64_t kScanoutScaleForceFragmentKey = 0xDE0C3D5CA000000CULL;
+constexpr uint64_t kScanoutScaleForceForceFragmentKey = 0xDE0C3D5CA000000CULL;
+constexpr uint64_t kScanoutScaleForceApplyFragmentKey = 0xDE0C3D5CA000000DULL;
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -160,7 +161,9 @@ void GfxRenderingAPIDeko3d::InitPica() {
         widescreen = Sm3dl::GlWidescreenFactor(mDevice.Width(), mDevice.Height());
     }
     mTargets.Init(mDevice, mResources, ReadResolutionScale(), widescreen);
-    mTargets.SetDocked(appletGetOperationMode() == AppletOperationMode_Console);
+    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+    mTargets.SetDocked(docked);
+    mResources.SetDocked(docked);
     if (const auto lean = ReadConfigFirstLine("gl_lean")) {
         mPicaLean = PicaGlScale::ParseLeanSetting(*lean, true);
     }
@@ -311,13 +314,17 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mShaders.Embedded(kScanoutBloomDownFragmentKey, std::span<const uint8_t>(kScanoutBloomDownFragmentDksh));
     mScanoutBloomBlurFragment =
         mShaders.Embedded(kScanoutBloomBlurFragmentKey, std::span<const uint8_t>(kScanoutBloomBlurFragmentDksh));
-    mScanoutScaleForceFragment =
-        mShaders.Embedded(kScanoutScaleForceFragmentKey, std::span<const uint8_t>(kScanoutScaleForceFragmentDksh));
-    mResources.SetGpuScaleForceShadersReady(mScanoutVertex != nullptr && mScanoutScaleForceFragment != nullptr);
+    mScanoutScaleForceForceFragment = mShaders.Embedded(
+        kScanoutScaleForceForceFragmentKey, std::span<const uint8_t>(kScanoutScaleForceForceFragmentDksh));
+    mScanoutScaleForceApplyFragment = mShaders.Embedded(
+        kScanoutScaleForceApplyFragmentKey, std::span<const uint8_t>(kScanoutScaleForceApplyFragmentDksh));
+    const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutScaleForceForceFragment != nullptr &&
+                                 mScanoutScaleForceApplyFragment != nullptr;
+    mResources.SetGpuScaleForceShadersReady(scaleForceReady);
     Deko3d::Log("pica: remaster bloom %s, configured %d; half-res ao %s, configured %d; gpu scaleforce %s",
                 (mScanoutBloomDownFragment != nullptr && mScanoutBloomBlurFragment != nullptr) ? "ready" : "MISSING",
                 mBloom ? 1 : 0, mScanoutAoFragment != nullptr ? "ready" : "MISSING", mAo ? 1 : 0,
-                mScanoutScaleForceFragment != nullptr ? "ready" : "MISSING");
+                scaleForceReady ? "ready" : "MISSING");
     Deko3d::Log("pica: scanout shaders %s (fxaa %s, configured %d; post grade %s, configured %d), cull invert %d, "
                 "flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
@@ -2617,7 +2624,8 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
     if (jobs.empty()) {
         return;
     }
-    if (mScanoutVertex == nullptr || mScanoutScaleForceFragment == nullptr) {
+    if (mScanoutVertex == nullptr || mScanoutScaleForceForceFragment == nullptr ||
+        mScanoutScaleForceApplyFragment == nullptr) {
         mResources.DiscardPendingScaleForceJobs();
         return;
     }
@@ -2665,36 +2673,75 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
     dkCmdBufBindColorWriteState(cmd, &writeState);
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
-    const DkShader* shaders[] = {mScanoutVertex, mScanoutScaleForceFragment};
-    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
 
+    const DkShader* forceShaders[] = {mScanoutVertex, mScanoutScaleForceForceFragment};
+    const DkShader* applyShaders[] = {mScanoutVertex, mScanoutScaleForceApplyFragment};
     const bool flip = Deko3d::ClipYSwizzleNegates(mFlipY);
+    bool ranAny = false;
     for (uint32_t i = 0U; i < jobCount; ++i) {
         const auto& job = jobs[i];
         DkImageView dstView{};
         if (!mResources.BuildPendingScaleForceRenderView(job, dstView)) {
             continue;
         }
+        DkImageView forceView{};
+        uint32_t forceImageSlot = 0U;
+        bool newForceSlot = false;
+        if (!mResources.AcquireScaleForceForceScratch(job.SrcWidth, job.SrcHeight, forceView, forceImageSlot,
+                                                      newForceSlot)) {
+            mResources.InvalidatePendingScaleForceJob(job);
+            continue;
+        }
+        if (ranAny) {
+            // Drain prior job's Pass-2 TEX read before overwriting a reused
+            // force-scratch target in this job's Pass 1.
+            dkCmdBufBarrier(cmd, DkBarrier_Full,
+                            DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
+                                (newForceSlot ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U));
+        }
         const PicaScaleForcePassParams sfParams = BuildPicaScaleForcePassParams(job.SrcWidth, job.SrcHeight, flip);
+        const DkGpuAddr uboGpu = params.Gpu + static_cast<DkGpuAddr>(i) * DK_UNIFORM_BUF_ALIGNMENT;
         std::memcpy(static_cast<uint8_t*>(params.Cpu) + static_cast<size_t>(i) * DK_UNIFORM_BUF_ALIGNMENT, &sfParams,
                     sizeof(sfParams));
-        const DkImageView* colors[] = {&dstView};
-        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
-        const DkScissor whole = {0, 0, job.DstWidth, job.DstHeight};
-        dkCmdBufSetScissors(cmd, 0, &whole, 1);
+        const DkResHandle srcHandle = dkMakeTextureHandle(job.SrcImageSlot, job.SrcSamplerSlot);
+
+        // Pass 1 (native W x H): compute 360-degree Scharr repulsive force field.
+        const DkImageView* forceColors[] = {&forceView};
+        dkCmdBufBindRenderTargets(cmd, forceColors, 1, nullptr);
+        const DkScissor forceScissor = {0, 0, job.SrcWidth, job.SrcHeight};
+        dkCmdBufSetScissors(cmd, 0, &forceScissor, 1);
+        ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(job.SrcWidth), static_cast<float>(job.SrcHeight));
+        dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, forceShaders, 2);
+        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, uboGpu, DK_UNIFORM_BUF_ALIGNMENT);
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, srcHandle);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        mDevice.NoteRenderTargetWrite();
+
+        // Full GM20B ROP -> TEX barrier between Pass 1 (force field write) and
+        // Pass 2 (linear force field sample + 2x/4x warped output write).
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+        (void)mResources.TakeDescriptorWritten();
+
+        // Pass 2 (scale*W x scale*H): warp 2x2 bilinear weights using force field.
+        const DkImageView* dstColors[] = {&dstView};
+        dkCmdBufBindRenderTargets(cmd, dstColors, 1, nullptr);
+        const DkScissor dstScissor = {0, 0, job.DstWidth, job.DstHeight};
+        dkCmdBufSetScissors(cmd, 0, &dstScissor, 1);
         ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(job.DstWidth), static_cast<float>(job.DstHeight));
-        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0,
-                                  params.Gpu + static_cast<DkGpuAddr>(i) * DK_UNIFORM_BUF_ALIGNMENT,
-                                  DK_UNIFORM_BUF_ALIGNMENT);
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(job.SrcImageSlot, job.SrcSamplerSlot));
+        dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, applyShaders, 2);
+        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, uboGpu, DK_UNIFORM_BUF_ALIGNMENT);
+        const DkResHandle applyHandles[2] = {srcHandle, dkMakeTextureHandle(forceImageSlot, job.ForceSamplerSlot)};
+        dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, applyHandles, 2);
         dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
         mDevice.NoteRenderTargetWrite();
         ++mCounters.PicaScaleForcePasses;
         mDevice.Checkpoint("scaleforce", job.DstWidth, job.DstHeight);
+        ranAny = true;
     }
 
     // Full GM20B ROP -> TEX barrier before the upcoming PICA draw samples the
-    // newly rendered 2x ScaleForce target(s).
+    // newly rendered 2x/4x ScaleForce target(s).
     dkCmdBufBarrier(cmd, DkBarrier_Full,
                     DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
     mDevice.ClearCompressedTargetDirty();

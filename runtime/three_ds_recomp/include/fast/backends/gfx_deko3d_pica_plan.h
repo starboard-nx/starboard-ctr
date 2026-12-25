@@ -2540,17 +2540,19 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     return true;
 }
 
-// ---- GPU 2x ScaleForce world texture upscaling policy ---------------------
+// ---- GPU 2-Pass Isotropic 2x/4x ScaleForce world texture upscaling policy --
 
 inline constexpr uint32_t kPicaScaleForceMinDim = 16U;
 inline constexpr uint32_t kPicaScaleForceMaxDim = 1024U;
 inline constexpr uint32_t kPicaScaleForceDynamicDimThreshold = 512U;
 inline constexpr size_t kPicaScaleForceDynamicMaxSlots = 8U;
-inline constexpr uint64_t kPicaScaleForceDynamicBudgetBytes = 32ULL << 20;
-inline constexpr uint64_t kPicaScaleForceStaticBudgetBytes = 64ULL << 20;
+inline constexpr uint64_t kPicaScaleForceDynamicBudgetBytes = 72ULL << 20;
+inline constexpr uint64_t kPicaScaleForceStaticBudgetBytes = 96ULL << 20;
 inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
+inline constexpr size_t kPicaScaleForceForceScratchSlots = 8U;
+inline constexpr uint64_t kPicaScaleForceForceScratchBudgetBytes = 6ULL << 20;
 
-// Runtime toggle resolution for GPU 2x ScaleForce: config/gpu_scaleforce ("0"
+// Runtime toggle resolution for GPU ScaleForce: config/gpu_scaleforce ("0"
 // disables, "1" or empty enables) overrides the TitleHooks default.
 [[nodiscard]] constexpr bool ResolveGpuScaleForceWorldTextures(bool titleHookDefault, bool configPresent,
                                                                std::string_view configText) noexcept {
@@ -2561,13 +2563,42 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
     return trimmed.empty() || trimmed.front() != '0';
 }
 
-// Pure eligibility gate for real-time GPU 2x ScaleForce texture upscaling:
+// Optional config/gpu_scaleforce_scale override ("2" forces 2x, "4" forces 4x,
+// anything else / absent returns 0 for auto).
+[[nodiscard]] constexpr uint32_t ParseGpuScaleForceScaleOverride(std::string_view configText) noexcept {
+    const std::string_view trimmed = TrimAsciiWhitespace(configText);
+    if (trimmed == "2") {
+        return 2U;
+    }
+    if (trimmed == "4") {
+        return 4U;
+    }
+    return 0U;
+}
+
+// Target upscale factor for 2-Pass Isotropic ScaleForce:
+// - Textures <= 512x512 always upscale 4x (max 2048x2048 = 16 MiB).
+// - Larger dynamic atlases (> 512 on either axis, e.g. 1024x1024 tilesets)
+//   upscale 4x docked (4096x4096 = 64 MiB, fitting the 72 MiB dynamic pool with
+//   zero churn) and 2x handheld (2048x2048 = 16 MiB for 720p power/bandwidth).
+[[nodiscard]] constexpr uint32_t ResolveGpuScaleForceFactor(uint32_t width, uint32_t height, bool docked,
+                                                            uint32_t configOverride = 0U) noexcept {
+    if (configOverride == 2U || configOverride == 4U) {
+        return configOverride;
+    }
+    if (width <= kPicaScaleForceDynamicDimThreshold && height <= kPicaScaleForceDynamicDimThreshold) {
+        return 4U;
+    }
+    return docked ? 4U : 2U;
+}
+
+// Pure eligibility gate for real-time GPU 2-Pass ScaleForce texture upscaling:
 // - Requires opt-in enabled (default false so titles without opt-in stay untouched).
 // - Excludes 2D UI/HUD textures and render-target/framebuffer textures.
 // - Accepts native textures in [16..1024] on both axes (both unmipmapped
 //   dynamic tileset atlases and mipmapped 3D actor textures).
 // - Accepts 1.0x same-resolution texture-pack replacements (e.g. denoised-only
-//   pack files) so they upscale cleanly to 2x, while >= 2x HD pack replacements
+//   pack files) so they upscale cleanly, while >= 2x HD pack replacements
 //   bypass ScaleForce untouched.
 [[nodiscard]] constexpr bool ShouldGpuScaleForceTexture(bool enabled, bool is2dUi, bool isRenderTarget,
                                                         uint32_t nativeWidth, uint32_t nativeHeight,
@@ -2600,8 +2631,8 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
     return static_cast<uint8_t>(PicaScaleForceWrapCode(wrapS) | (PicaScaleForceWrapCode(wrapT) << 2U));
 }
 
-// Nearest mip-0 sampler used by scanout_scaleforce_fsh.glsl so Repeat and
-// MirroredRepeat textures stay seamless across tile boundaries.
+// Nearest mip-0 sampler used by Pass 1 and Pass 2 for pica_source so Repeat
+// and MirroredRepeat textures stay seamless across tile boundaries.
 [[nodiscard]] constexpr PicaSamplerKey MakeScaleForceSourceSamplerKey(
     const Renderer3ds::PicaTextureView& texture) noexcept {
     PicaSamplerKey key{};
@@ -2617,7 +2648,18 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
     return key;
 }
 
-// Output sampler for a 2x ScaleForce RGBA8 target: preserves the source
+// Linear mip-0 sampler used by Pass 2 for pica_force with exact matching wrap
+// modes so hardware bilinear interpolation of the repulsive force field wraps
+// identically to pica_source.
+[[nodiscard]] constexpr PicaSamplerKey MakeScaleForceFieldSamplerKey(
+    const Renderer3ds::PicaTextureView& texture) noexcept {
+    PicaSamplerKey key = MakeScaleForceSourceSamplerKey(texture);
+    key.MinLinear = true;
+    key.MagLinear = true;
+    return key;
+}
+
+// Output sampler for a 2x/4x ScaleForce RGBA8 target: preserves the source
 // texture's wrap modes and border color while enabling smooth bilinear
 // filtering for non-integer 720p/1080p presentation.
 [[nodiscard]] constexpr PicaSamplerKey MakeScaleForceOutputSamplerKey(const Renderer3ds::PicaTextureView& texture,
@@ -2626,7 +2668,7 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
     return MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, 1U, 0);
 }
 
-// Uniform block matching tools/sm3dl/deko3d_scanout/scanout_scaleforce_fsh.glsl.
+// Uniform block matching tools/sm3dl/deko3d_scanout/scanout_scaleforce_{force,apply}_fsh.glsl.
 struct PicaScaleForcePassParams {
     float SrcWidth = 1.0F;
     float SrcHeight = 1.0F;
@@ -2646,9 +2688,9 @@ static_assert(sizeof(PicaScaleForcePassParams) == 32U);
     return {w, h, 1.0F / w, 1.0F / h, flipY ? 1.0F : 0.0F, 0.0F, 0.0F, 0.0F};
 }
 
-// Cache key for static (<= 512x512) GPU 2x ScaleForce targets. Distinguishes
+// Cache key for static (<= 512x512) GPU 2x/4x ScaleForce targets. Distinguishes
 // unreplaced native textures (PackSourceId == 0) from 1.0x pack replacements
-// (PackSourceId != 0) and Repeat/Mirror wrap variants.
+// (PackSourceId != 0), Repeat/Mirror wrap variants, and scale factor.
 struct PicaScaleForceStaticKey {
     uint64_t ContentHash = 0U;
     uint64_t PackSourceId = 0U;
@@ -2656,6 +2698,7 @@ struct PicaScaleForceStaticKey {
     uint16_t Height = 0U;
     uint8_t Format = 0U;
     uint8_t WrapFlags = 0U;
+    uint8_t ScaleFactor = 4U;
 
     constexpr bool operator==(const PicaScaleForceStaticKey&) const noexcept = default;
 };
@@ -2667,8 +2710,9 @@ struct PicaScaleForceStaticKeyHash {
             value ^= part + 0x9E3779B97F4A7C15ULL + (value << 6U) + (value >> 2U);
         };
         mix(key.PackSourceId);
-        mix((static_cast<uint64_t>(key.Width) << 32U) | (static_cast<uint64_t>(key.Height) << 16U) |
-            (static_cast<uint64_t>(key.Format) << 8U) | key.WrapFlags);
+        mix((static_cast<uint64_t>(key.Width) << 40U) | (static_cast<uint64_t>(key.Height) << 24U) |
+            (static_cast<uint64_t>(key.Format) << 16U) | (static_cast<uint64_t>(key.WrapFlags) << 8U) |
+            key.ScaleFactor);
         return static_cast<size_t>(value ^ (value >> 32U));
     }
 };
@@ -2735,12 +2779,10 @@ class PicaScaleForceDynamicSlotPool {
 
     [[nodiscard]] constexpr PicaScaleForceSlotDecision Acquire(const PicaScaleForceDynamicKey& key,
                                                                uint64_t contentHash, uint64_t packSourceId,
-                                                               uint8_t wrapFlags, uint64_t frame,
-                                                               uint64_t requiredBytes) noexcept {
-        const uint32_t dstW = static_cast<uint32_t>(key.Width) * 2U;
-        const uint32_t dstH = static_cast<uint32_t>(key.Height) * 2U;
-        // 1) Exact (PhysicalAddress, Width, Height, NativeFormat) hit: reuse slot
-        //    in place across repeated dynamic mutations with zero allocations.
+                                                               uint8_t wrapFlags, uint64_t frame, uint32_t dstW,
+                                                               uint32_t dstH, uint64_t requiredBytes) noexcept {
+        // 1) Exact (PhysicalAddress, Width, Height, NativeFormat, DstWidth, DstHeight) hit:
+        //    reuse slot in place across repeated dynamic mutations with zero allocations.
         for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
             PicaScaleForceDynamicSlotMeta& slot = mSlots[i];
             if (!slot.Allocated || !(slot.Key == key) || slot.DstWidth != dstW || slot.DstHeight != dstH) {

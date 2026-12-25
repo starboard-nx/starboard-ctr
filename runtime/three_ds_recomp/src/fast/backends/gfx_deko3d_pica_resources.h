@@ -294,13 +294,14 @@ class PicaResources {
         return pending;
     }
 
-    // Value-only descriptor for a pending GPU 2x ScaleForce pass. Holds NO raw
-    // DkImageView or DkImage pointers so queued jobs can never dangle; the
-    // DkImageView is built on the fly from the stable target container right
-    // before dkCmdBufBindRenderTargets via BuildPendingScaleForceRenderView().
+    // Value-only descriptor for a pending GPU 2-Pass Isotropic ScaleForce job.
+    // Holds NO raw DkImageView or DkImage pointers so queued jobs can never
+    // dangle; DkImageViews are built on the fly from the stable target
+    // containers right before dkCmdBufBindRenderTargets.
     struct PendingScaleForceJob {
         uint32_t SrcImageSlot = 0U;
         uint32_t SrcSamplerSlot = 0U;
+        uint32_t ForceSamplerSlot = 0U;
         uint32_t SrcWidth = 0U;
         uint32_t SrcHeight = 0U;
         uint32_t DstWidth = 0U;
@@ -310,6 +311,12 @@ class PicaResources {
         PicaScaleForceStaticKey StaticKey{};
     };
 
+    void SetDocked(bool docked) noexcept {
+        if (mDocked != docked) {
+            mDocked = docked;
+            InvalidateTextureL1();
+        }
+    }
     void SetGpuScaleForceShadersReady(bool ready) noexcept { mGpuScaleForceShadersReady = ready; }
     [[nodiscard]] bool GpuScaleForceActiveThisFrame() const noexcept { return mFrameGpuScaleForceActive; }
     [[nodiscard]] bool HasPendingScaleForceJobs() const noexcept { return !mPendingScaleForceJobs.empty(); }
@@ -318,6 +325,9 @@ class PicaResources {
     }
     [[nodiscard]] bool BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
                                                         DkImageView& outView) const noexcept;
+    [[nodiscard]] bool AcquireScaleForceForceScratch(uint32_t srcWidth, uint32_t srcHeight, DkImageView& outView,
+                                                     uint32_t& outImageSlot, bool& outNewSlot);
+    void InvalidatePendingScaleForceJob(const PendingScaleForceJob& job) noexcept;
     void ClearPendingScaleForceJobs() noexcept { mPendingScaleForceJobs.clear(); }
     void DiscardPendingScaleForceJobs() noexcept;
 
@@ -738,10 +748,12 @@ class PicaResources {
     bool mFrameUseNewCaches = true;            // per-frame snapshot of PicaAbCycle::UseNewCaches()
     bool mFrameUiUpscaleActive = false;        // per-frame snapshot of UiUpscaleActive()
     bool mFrameWorldUpscaleActive = false;     // per-frame snapshot of mFrameUiUpscaleActive && title opt-in
-    bool mFrameGpuScaleForceActive = false;    // per-frame snapshot of GPU 2x ScaleForce world texture upscaling
-    bool mGpuScaleForceShadersReady = false;   // scanout_vsh + scanout_scaleforce_fsh loaded in ShaderStore
+    bool mFrameGpuScaleForceActive = false;    // per-frame snapshot of GPU 2-pass ScaleForce world texture upscaling
+    bool mGpuScaleForceShadersReady = false;   // scanout_vsh + scaleforce force/apply loaded in ShaderStore
     bool mGpuScaleForceConfigPresent = false;  // config/gpu_scaleforce file exists
     bool mGpuScaleForceConfigValue = false;    // parsed config/gpu_scaleforce override ("0"/"1")
+    uint32_t mGpuScaleForceScaleOverride = 0U; // config/gpu_scaleforce_scale override (0=auto, 2, 4)
+    bool mDocked = false;                      // Switch docked vs handheld mode for ScaleForce scale selection
     bool mFrameTexturePackActive = false;      // per-frame snapshot of TexturePackActive()
     uint8_t mLastTexturePackDownscaleShift = 0U;
     uint64_t mLastTexturePackGeneration = 0U;
@@ -783,11 +795,13 @@ class PicaResources {
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::array<ScaleForceTarget, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSlots{};
     PicaScaleForceDynamicSlotPool mScaleForceDynamicPool{};
+    std::array<ScaleForceTarget, kPicaScaleForceForceScratchSlots> mScaleForceForceScratch{};
     std::unordered_map<PicaScaleForceStaticKey, ScaleForceTarget, PicaScaleForceStaticKeyHash> mScaleForceStatic;
     std::vector<PicaScaleForceStaticKey> mScaleForceStaticEvictions;
     std::vector<PendingScaleForceJob> mPendingScaleForceJobs;
     uint64_t mScaleForceDynamicBytes = 0U;
     uint64_t mScaleForceStaticBytes = 0U;
+    uint64_t mScaleForceForceScratchBytes = 0U;
     std::unordered_map<PicaTextureAddressKey, std::vector<PicaImageKey>, PicaTextureAddressKeyHash> mAddressVersions;
     std::unordered_map<PicaTextureAddressKey, PicaAddressStability, PicaTextureAddressKeyHash> mAddressStability;
     PicaPackMissQuarantine mPackMissQuarantine{};

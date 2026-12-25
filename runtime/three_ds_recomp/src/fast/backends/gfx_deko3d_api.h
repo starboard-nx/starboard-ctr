@@ -353,7 +353,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutAoFragment = nullptr;    // config/post_ao (half-res crease AO)
     const DkShader* mScanoutBloomDownFragment = nullptr;
     const DkShader* mScanoutBloomBlurFragment = nullptr;
-    const DkShader* mScanoutScaleForceFragment = nullptr;
+    const DkShader* mScanoutScaleForceForceFragment = nullptr;
+    const DkShader* mScanoutScaleForceApplyFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     uint32_t mNearestClampSampler = 0; // the post pass's depth taps

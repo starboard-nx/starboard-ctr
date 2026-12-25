@@ -4075,6 +4075,25 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               !ShouldGpuScaleForceTexture(true, false, false, 1024U, 2048U, false, 0U, 0U),
           "rejects textures below 16 px or above 1024 px");
 
+  // 2b. Scale factor policy (4x docked / 2x handheld on >512 atlases, 4x on <=512, config override).
+  Require(ParseGpuScaleForceScaleOverride("") == 0U && ParseGpuScaleForceScaleOverride("0") == 0U &&
+              ParseGpuScaleForceScaleOverride("3") == 0U && ParseGpuScaleForceScaleOverride("2") == 2U &&
+              ParseGpuScaleForceScaleOverride(" 4\n") == 4U,
+          "ParseGpuScaleForceScaleOverride parses optional 2x/4x overrides cleanly");
+  Require(ResolveGpuScaleForceFactor(128U, 128U, true) == 4U &&
+              ResolveGpuScaleForceFactor(128U, 128U, false) == 4U &&
+              ResolveGpuScaleForceFactor(512U, 512U, true) == 4U &&
+              ResolveGpuScaleForceFactor(512U, 512U, false) == 4U,
+          "textures <= 512x512 always resolve to 4x ScaleForce in both docked and handheld modes");
+  Require(ResolveGpuScaleForceFactor(1024U, 1024U, true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 512U, true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 1024U, false) == 2U &&
+              ResolveGpuScaleForceFactor(512U, 1024U, false) == 2U,
+          ">512 dynamic atlases resolve to 4x docked (4096x4096) and 2x handheld (2048x2048)");
+  Require(ResolveGpuScaleForceFactor(1024U, 1024U, false, 4U) == 4U &&
+              ResolveGpuScaleForceFactor(128U, 128U, true, 2U) == 2U,
+          "explicit config/gpu_scaleforce_scale overrides automatic docked/handheld scale");
+
   // 3. Sampler keys, pass uniforms, and L1 texture key separation.
   {
     Fast::Renderer3ds::PicaTextureView tex{};
@@ -4093,7 +4112,13 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
                 srcKey.MinLevel == 0U && srcKey.MaxLevel == 0U,
             "ScaleForce source sampler is Nearest mip-0 while preserving Repeat/MirroredRepeat");
 
-    const PicaSamplerKey outKey = MakeScaleForceOutputSamplerKey(tex, 2048U, 2048U);
+    const PicaSamplerKey forceKey = MakeScaleForceFieldSamplerKey(tex);
+    Require(forceKey.MinLinear && forceKey.MagLinear && forceKey.Mip == PicaMipFilter::None &&
+                forceKey.WrapS == PicaWrap::Repeat && forceKey.WrapT == PicaWrap::MirroredRepeat &&
+                forceKey.MinLevel == 0U && forceKey.MaxLevel == 0U,
+            "ScaleForce Pass-2 force-field sampler is Linear mip-0 with identical wrap modes");
+
+    const PicaSamplerKey outKey = MakeScaleForceOutputSamplerKey(tex, 4096U, 4096U);
     Require(outKey.MinLinear && outKey.MagLinear && outKey.Mip == PicaMipFilter::None &&
                 outKey.WrapS == PicaWrap::Repeat && outKey.WrapT == PicaWrap::MirroredRepeat,
             "ScaleForce output sampler preserves wrap modes with Linear filtering");
@@ -4113,26 +4138,30 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
             "PicaTextureKey distinguishes GPU ScaleForce mode 3 from native, UI, and CPU world modes");
   }
 
-  // 4. Reusable dynamic-atlas slot pool: repeated mutations of the same
-  //    (addr, 1024, 1024, 13) reuse slot 0 with zero memory growth.
+  // 4. Reusable dynamic-atlas slot pool (72 MiB budget): repeated mutations of
+  //    a docked 4x 1024x1024 -> 4096x4096 (64 MiB) atlas reuse slot 0 with zero
+  //    memory growth, and dock <-> handheld switches cleanly resize in place.
   {
+    constexpr uint64_t kAtlas4xBytes = 64ULL << 20;
     constexpr uint64_t kAtlas2xBytes = 16ULL << 20;
+    Require(kPicaScaleForceDynamicBudgetBytes == (72ULL << 20),
+            "dynamic ScaleForce pool budget holds one 64 MiB 4096x4096 atlas plus headroom");
     PicaScaleForceDynamicSlotPool pool(kPicaScaleForceDynamicBudgetBytes);
     const PicaScaleForceDynamicKey atlasKey{0x18100000U, 1024U, 1024U, 13U};
     const uint8_t wrapClamp = PicaScaleForceWrapFlags(PicaWrap::ClampToEdge, PicaWrap::ClampToEdge);
 
-    // First upload allocates slot 0 (16 MiB).
-    const auto first = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, kAtlas2xBytes);
+    // First docked upload allocates slot 0 (64 MiB, 4096x4096).
+    const auto first = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, 4096U, 4096U, kAtlas4xBytes);
     Require(first.Action == PicaScaleForceSlotAction::AllocateNew && first.SlotIndex == 0U &&
                 !first.ReplacesExistingAllocation,
-            "first dynamic 1024x1024 atlas allocates slot 0");
-    pool.CommitAllocation(first.SlotIndex, atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, 2048U, 2048U, kAtlas2xBytes);
-    Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
-            "dynamic pool records 1 allocated 16 MiB slot");
+            "first docked 1024x1024 -> 4096x4096 atlas allocates slot 0");
+    pool.CommitAllocation(first.SlotIndex, atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, 4096U, 4096U, kAtlas4xBytes);
+    Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xBytes,
+            "dynamic pool records 1 allocated 64 MiB docked 4x slot");
 
     // Unchanged hash on subsequent steady frames hits clean (0 GPU passes, 0 allocations).
     for (uint64_t frame = 11U; frame <= 15U; ++frame) {
-      const auto hit = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, frame, kAtlas2xBytes);
+      const auto hit = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, frame, 4096U, 4096U, kAtlas4xBytes);
       Require(hit.Action == PicaScaleForceSlotAction::HitClean && hit.SlotIndex == 0U,
               "steady frames with identical contentHash hit clean with zero ScaleForce passes");
     }
@@ -4141,46 +4170,55 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     // ALWAYS reuse slot 0 in place without allocating or growing memory.
     for (uint64_t step = 0U; step < 100U; ++step) {
       const uint64_t frame = 16U + step;
-      const uint64_t hash = 0xBBBB0000ULL + (step % 8U); // cyclic tile animation hashes
-      const auto mut = pool.Acquire(atlasKey, hash, 0U, wrapClamp, frame, kAtlas2xBytes);
+      const uint64_t hash = 0xBBBB0000ULL + (step % 8U);
+      const auto mut = pool.Acquire(atlasKey, hash, 0U, wrapClamp, frame, 4096U, 4096U, kAtlas4xBytes);
       Require(mut.Action == PicaScaleForceSlotAction::ReuseInPlace && mut.SlotIndex == 0U &&
                   !mut.ReplacesExistingAllocation,
-              "repeated dynamic atlas mutations reuse slot 0 in place");
-      Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
-              "dynamic atlas slot pool memory never grows across repeated mutations");
+              "repeated dynamic 4x atlas mutations reuse slot 0 in place");
+      Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xBytes,
+              "dynamic 4x atlas slot pool memory never grows across repeated mutations");
     }
 
-    // Level transition to a new guest address with identical 1024x1024 extent
-    // on a subsequent frame reuses the existing 2048x2048 slot 0 in place.
+    // Level transition to a new guest address with identical 4096x4096 extent
+    // on a subsequent frame reuses the existing 4096x4096 slot 0 in place.
     const PicaScaleForceDynamicKey nextLevelKey{0x18500000U, 1024U, 1024U, 13U};
-    const auto transition = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 200U, kAtlas2xBytes);
+    const auto transition = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 200U, 4096U, 4096U, kAtlas4xBytes);
     Require(transition.Action == PicaScaleForceSlotAction::ReuseInPlace && transition.SlotIndex == 0U &&
-                pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
-            "same-size dynamic atlas at a new address reuses idle slot 0 with zero allocation churn");
+                pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xBytes,
+            "same-size docked 4x dynamic atlas at a new address reuses idle slot 0 with zero churn");
 
-    // A second simultaneous 1024x1024 atlas in the SAME frame (frame 200) must
-    // NOT steal active slot 0; it allocates slot 1 within the 32 MiB budget.
+    // Undocking (docked 4096x4096 -> handheld 2048x2048) cleanly replaces idle
+    // slot 0 and reclaims 48 MiB of VRAM.
+    const auto undock = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U, kAtlas2xBytes);
+    Require(undock.Action == PicaScaleForceSlotAction::AllocateNew && undock.SlotIndex == 0U &&
+                undock.ReplacesExistingAllocation,
+            "undocking replaces idle 64 MiB 4x slot with 16 MiB 2x slot");
+    pool.CommitAllocation(undock.SlotIndex, nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U,
+                          kAtlas2xBytes);
+    Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
+            "dynamic pool shrinks to 16 MiB after undocking");
+
+    // A second simultaneous handheld 2x atlas in the SAME frame allocates slot 1
+    // instead of clobbering active slot 0.
     const PicaScaleForceDynamicKey secondSameFrameKey{0x18900000U, 1024U, 1024U, 13U};
-    const auto second = pool.Acquire(secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 200U, kAtlas2xBytes);
+    const auto second =
+        pool.Acquire(secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U, kAtlas2xBytes);
     Require(second.Action == PicaScaleForceSlotAction::AllocateNew && second.SlotIndex == 1U &&
                 !second.ReplacesExistingAllocation,
-            "second simultaneous 1024x1024 atlas in same frame allocates slot 1 instead of clobbering slot 0");
-    pool.CommitAllocation(second.SlotIndex, secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 200U, 2048U, 2048U,
+            "second simultaneous handheld 2x atlas in same frame allocates slot 1");
+    pool.CommitAllocation(second.SlotIndex, secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U,
                           kAtlas2xBytes);
     Require(pool.AllocatedSlots() == 2U && pool.TotalBytes() == 2U * kAtlas2xBytes,
-            "two concurrent 2048x2048 slots fit inside 32 MiB dynamic pool budget");
+            "two concurrent handheld 2048x2048 slots occupy 32 MiB inside 72 MiB budget");
 
-    // Touching slot 0 via its L1 LastUsedFrame pointer protects it from eviction on frame 201.
-    *pool.MutableLastUsedFrame(0U) = 201U;
-    const PicaScaleForceDynamicKey medKey{0x18B00000U, 512U, 512U, 13U};
-    const auto replace = pool.Acquire(medKey, 0xEEEE0001ULL, 0U, wrapClamp, 201U, 4ULL << 20);
-    Require(replace.Action == PicaScaleForceSlotAction::AllocateNew && replace.SlotIndex == 1U &&
-                replace.ReplacesExistingAllocation,
-            "L1-touched slot 0 stays protected while idle slot 1 is replaced under full budget");
+    // Touching slot 0 via its L1 LastUsedFrame pointer protects it from eviction on frame 202.
+    *pool.MutableLastUsedFrame(0U) = 202U;
+    Require(pool.FindEvictableIdleSlot(202U) == 1U,
+            "L1-touched slot 0 stays protected while idle slot 1 is evictable");
 
     // InvalidateSlotContent forces a re-render on the next acquisition of the same hash.
     pool.InvalidateSlotContent(0U);
-    const auto reRender = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, kAtlas2xBytes);
+    const auto reRender = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 203U, 2048U, 2048U, kAtlas2xBytes);
     Require(reRender.Action == PicaScaleForceSlotAction::ReuseInPlace && reRender.SlotIndex == 0U,
             "invalidated dynamic slot re-renders on next acquisition even for identical hash");
 
@@ -4190,7 +4228,7 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     const PicaScaleForceDynamicSlotMeta* const slot0MetaAddr = &pool.Slot(0U);
     const uint64_t* const slot0LastUsedAddr = pool.MutableLastUsedFrame(0U);
     for (uint64_t f = 210U; f < 250U; ++f) {
-      const auto r = pool.Acquire(nextLevelKey, 0xF0000000ULL + f, 0U, wrapClamp, f, kAtlas2xBytes);
+      const auto r = pool.Acquire(nextLevelKey, 0xF0000000ULL + f, 0U, wrapClamp, f, 2048U, 2048U, kAtlas2xBytes);
       Require(r.Action == PicaScaleForceSlotAction::ReuseInPlace && r.SlotIndex == 0U &&
                   &pool.Slot(0U) == slot0MetaAddr && pool.MutableLastUsedFrame(0U) == slot0LastUsedAddr,
               "dynamic ScaleForce slot addresses remain immutable across repeated mutations");
@@ -4206,13 +4244,13 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     static_assert(!std::is_copy_constructible_v<NonCopyableTargetStub> &&
                   !std::is_move_constructible_v<NonCopyableTargetStub>);
     std::unordered_map<PicaScaleForceStaticKey, NonCopyableTargetStub, PicaScaleForceStaticKeyHash> staticMap;
-    const PicaScaleForceStaticKey firstStaticKey{0xCAFE0001ULL, 0U, 128U, 128U, 13U, wrapClamp};
+    const PicaScaleForceStaticKey firstStaticKey{0xCAFE0001ULL, 0U, 128U, 128U, 13U, wrapClamp, 4U};
     auto [firstIt, firstEmplaced] = staticMap.try_emplace(firstStaticKey);
     Require(firstEmplaced, "in-place try_emplace constructs non-copyable static ScaleForce target");
     firstIt->second.Tag = 0x12345678ULL;
     const NonCopyableTargetStub* const firstStaticAddr = &firstIt->second;
     for (uint32_t i = 0U; i < 600U; ++i) {
-      const PicaScaleForceStaticKey k{0xCAFE0002ULL + i, 0U, 64U, 64U, 13U, wrapClamp};
+      const PicaScaleForceStaticKey k{0xCAFE0002ULL + i, 0U, 64U, 64U, 13U, wrapClamp, 4U};
       auto [it, ok] = staticMap.try_emplace(k);
       Require(ok, "subsequent static target try_emplace succeeds");
       it->second.Tag = i;

@@ -241,6 +241,7 @@ void GfxRenderingAPIDeko3d::OnResize() {
             Sm3dl::GlWidescreenEnabled() ? Sm3dl::GlWidescreenFactor(width, height) : 1.0F;
         mTargets.ReconfigureScale(newScale, widescreen, /*preserveDisplays=*/true);
         mTargets.SetDocked(docked);
+        mResources.SetDocked(docked);
         mAllowMissingSourceAfterReset = true;
         mLastDirectPrimaryScanout = {};
         Deko3d::Log("dock change at frame %llu: %s, window %ux%u, resolution scale %.2f, widescreen factor %.3f",

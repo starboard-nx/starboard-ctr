@@ -437,6 +437,14 @@ bool PicaResources::Init(Device& device) {
             mGpuScaleForceConfigValue = ResolveGpuScaleForceWorldTextures(gpuScaleForceDefault, true, line);
         }
     }
+    mGpuScaleForceScaleOverride = 0U;
+    if (ConfigFilePresent("gpu_scaleforce_scale")) {
+        if (std::ifstream sfScaleCfg(SwitchPath("config/gpu_scaleforce_scale")); sfScaleCfg) {
+            std::string line;
+            std::getline(sfScaleCfg, line);
+            mGpuScaleForceScaleOverride = ParseGpuScaleForceScaleOverride(line);
+        }
+    }
     const bool gpuScaleForceEffective =
         mGpuScaleForceConfigPresent ? mGpuScaleForceConfigValue : gpuScaleForceDefault;
     // Full title-override heap (~3.2 GiB): HD texture packs get a 512 MiB
@@ -615,6 +623,10 @@ void PicaResources::Shutdown() noexcept {
     }
     mScaleForceDynamicPool.Reset();
     mScaleForceDynamicBytes = 0U;
+    for (ScaleForceTarget& scratch : mScaleForceForceScratch) {
+        DestroyScaleForceTarget(scratch);
+    }
+    mScaleForceForceScratchBytes = 0U;
     for (auto& [key, sfTex] : mScaleForceStatic) {
         DestroyScaleForceTarget(sfTex);
     }
@@ -626,6 +638,7 @@ void PicaResources::Shutdown() noexcept {
     mGpuScaleForceShadersReady = false;
     mGpuScaleForceConfigPresent = false;
     mGpuScaleForceConfigValue = false;
+    mGpuScaleForceScaleOverride = 0U;
     mFrameGpuScaleForceActive = false;
     mAddressVersions.clear();
     mAddressStability.clear();
@@ -1469,7 +1482,8 @@ void PicaResources::BeginFrame(uint64_t frame) {
                 }
             }
             mStats.ScaleForceStaticEntries = mScaleForceStatic.size();
-            mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
+            mStats.ScaleForceBytes =
+                mScaleForceDynamicBytes + mScaleForceStaticBytes + mScaleForceForceScratchBytes;
             mStats.TextureBytes = mTextureBytes;
         }
         Log("resources: HD texture packs toggled %s at frame %llu", packActive ? "on" : "off",
@@ -1558,7 +1572,8 @@ void PicaResources::BeginFrame(uint64_t frame) {
                 }
             }
             mStats.ScaleForceStaticEntries = mScaleForceStatic.size();
-            mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
+            mStats.ScaleForceBytes =
+                mScaleForceDynamicBytes + mScaleForceStaticBytes + mScaleForceForceScratchBytes;
             mStats.TextureBytes = mTextureBytes;
             if (evicted != 0U) {
                 Log("resources: colour transform revision %llu evicted %zu textures at frame %llu",
@@ -1882,6 +1897,95 @@ bool PicaResources::BuildPendingScaleForceRenderView(const PendingScaleForceJob&
     return true;
 }
 
+bool PicaResources::AcquireScaleForceForceScratch(uint32_t srcWidth, uint32_t srcHeight, DkImageView& outView,
+                                                  uint32_t& outImageSlot, bool& outNewSlot) {
+    outImageSlot = 0U;
+    outNewSlot = false;
+    if (mDevice == nullptr || srcWidth == 0U || srcHeight == 0U || srcWidth > kPicaScaleForceMaxDim ||
+        srcHeight > kPicaScaleForceMaxDim) {
+        return false;
+    }
+    // 1) Exact (srcWidth, srcHeight) match in fixed-size scratch array so
+    //    hardware Linear + Repeat/Mirror/Clamp wrap matches source texels 1:1.
+    for (ScaleForceTarget& slot : mScaleForceForceScratch) {
+        if (slot.Allocation.Valid() && slot.DstWidth == srcWidth && slot.DstHeight == srcHeight) {
+            slot.LastUsedFrame = mFrame;
+            dkImageViewDefaults(&outView, &slot.Image);
+            outView.mipLevelOffset = 0U;
+            outView.mipLevelCount = 1U;
+            outImageSlot = slot.ImageSlot;
+            return true;
+        }
+    }
+    const uint64_t estBytes = static_cast<uint64_t>(srcWidth) * static_cast<uint64_t>(srcHeight) * 4ULL;
+    // 2) Retire oldest scratch slots while over the 6 MiB force-scratch budget.
+    //    RetireScaleForceTarget defers actual memory/slot freeing for
+    //    kFramesInFlight frames so earlier draws in this command buffer remain safe.
+    auto findOldestSlot = [&]() noexcept -> size_t {
+        size_t oldestIdle = kPicaScaleForceForceScratchSlots;
+        uint64_t oldestIdleFrame = ~0ULL;
+        size_t oldestAny = kPicaScaleForceForceScratchSlots;
+        uint64_t oldestAnyFrame = ~0ULL;
+        for (size_t i = 0U; i < kPicaScaleForceForceScratchSlots; ++i) {
+            const ScaleForceTarget& slot = mScaleForceForceScratch[i];
+            if (!slot.Allocation.Valid()) {
+                continue;
+            }
+            if (slot.LastUsedFrame < mFrame && slot.LastUsedFrame < oldestIdleFrame) {
+                oldestIdleFrame = slot.LastUsedFrame;
+                oldestIdle = i;
+            }
+            if (slot.LastUsedFrame < oldestAnyFrame) {
+                oldestAnyFrame = slot.LastUsedFrame;
+                oldestAny = i;
+            }
+        }
+        return oldestIdle < kPicaScaleForceForceScratchSlots ? oldestIdle : oldestAny;
+    };
+    while (estBytes <= kPicaScaleForceForceScratchBudgetBytes &&
+           mScaleForceForceScratchBytes > kPicaScaleForceForceScratchBudgetBytes - estBytes) {
+        const size_t victim = findOldestSlot();
+        if (victim >= kPicaScaleForceForceScratchSlots) {
+            break;
+        }
+        ScaleForceTarget& slot = mScaleForceForceScratch[victim];
+        mScaleForceForceScratchBytes -= std::min(mScaleForceForceScratchBytes, slot.Bytes);
+        RetireScaleForceTarget(slot, std::min(slot.LastUsedFrame, mFrame));
+    }
+    // 3) Pick a free slot, or retire the oldest slot if all slots are occupied.
+    size_t targetIdx = kPicaScaleForceForceScratchSlots;
+    for (size_t i = 0U; i < kPicaScaleForceForceScratchSlots; ++i) {
+        if (!mScaleForceForceScratch[i].Allocation.Valid()) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx >= kPicaScaleForceForceScratchSlots) {
+        targetIdx = findOldestSlot();
+        if (targetIdx >= kPicaScaleForceForceScratchSlots) {
+            return false;
+        }
+        ScaleForceTarget& victim = mScaleForceForceScratch[targetIdx];
+        mScaleForceForceScratchBytes -= std::min(mScaleForceForceScratchBytes, victim.Bytes);
+        RetireScaleForceTarget(victim, std::min(victim.LastUsedFrame, mFrame));
+    }
+    ScaleForceTarget& dst = mScaleForceForceScratch[targetIdx];
+    if (!CreateScaleForceTarget(dst, srcWidth, srcHeight)) {
+        mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes + mScaleForceForceScratchBytes;
+        return false;
+    }
+    dst.LastUsedFrame = mFrame;
+    dst.Rendered = true;
+    mScaleForceForceScratchBytes += dst.Bytes;
+    mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes + mScaleForceForceScratchBytes;
+    dkImageViewDefaults(&outView, &dst.Image);
+    outView.mipLevelOffset = 0U;
+    outView.mipLevelCount = 1U;
+    outImageSlot = dst.ImageSlot;
+    outNewSlot = true;
+    return true;
+}
+
 void PicaResources::DestroyScaleForceTarget(ScaleForceTarget& target) noexcept {
     FreeImageBlock(target.Allocation);
     target.Allocation = {};
@@ -1941,7 +2045,21 @@ void PicaResources::EvictScaleForceStatic() {
         mScaleForceStatic.erase(found);
     }
     mStats.ScaleForceStaticEntries = mScaleForceStatic.size();
-    mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
+    mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes + mScaleForceForceScratchBytes;
+}
+
+void PicaResources::InvalidatePendingScaleForceJob(const PendingScaleForceJob& job) noexcept {
+    if (job.IsDynamicSlot) {
+        if (job.DynamicSlotIndex < kPicaScaleForceDynamicMaxSlots) {
+            mScaleForceDynamicSlots[job.DynamicSlotIndex].Rendered = false;
+            mScaleForceDynamicPool.InvalidateSlotContent(job.DynamicSlotIndex);
+            InvalidateTextureL1ForExtraFrame(
+                mScaleForceDynamicPool.MutableLastUsedFrame(job.DynamicSlotIndex));
+        }
+    } else if (const auto found = mScaleForceStatic.find(job.StaticKey); found != mScaleForceStatic.end()) {
+        found->second.Rendered = false;
+        InvalidateTextureL1ForExtraFrame(&found->second.LastUsedFrame);
+    }
 }
 
 void PicaResources::DiscardPendingScaleForceJobs() noexcept {
@@ -1949,17 +2067,7 @@ void PicaResources::DiscardPendingScaleForceJobs() noexcept {
         return;
     }
     for (const PendingScaleForceJob& job : mPendingScaleForceJobs) {
-        if (job.IsDynamicSlot) {
-            if (job.DynamicSlotIndex < kPicaScaleForceDynamicMaxSlots) {
-                mScaleForceDynamicSlots[job.DynamicSlotIndex].Rendered = false;
-                mScaleForceDynamicPool.InvalidateSlotContent(job.DynamicSlotIndex);
-                InvalidateTextureL1ForExtraFrame(
-                    mScaleForceDynamicPool.MutableLastUsedFrame(job.DynamicSlotIndex));
-            }
-        } else if (const auto found = mScaleForceStatic.find(job.StaticKey); found != mScaleForceStatic.end()) {
-            found->second.Rendered = false;
-            InvalidateTextureL1ForExtraFrame(&found->second.LastUsedFrame);
-        }
+        InvalidatePendingScaleForceJob(job);
     }
     mPendingScaleForceJobs.clear();
 }
@@ -1976,9 +2084,12 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         view.Width > kPicaScaleForceMaxDim || view.Height > kPicaScaleForceMaxDim) {
         return 0U;
     }
-    const uint32_t dstW = static_cast<uint32_t>(view.Width) * 2U;
-    const uint32_t dstH = static_cast<uint32_t>(view.Height) * 2U;
+    const uint32_t scale =
+        ResolveGpuScaleForceFactor(view.Width, view.Height, mDocked, mGpuScaleForceScaleOverride);
+    const uint32_t dstW = static_cast<uint32_t>(view.Width) * scale;
+    const uint32_t dstH = static_cast<uint32_t>(view.Height) * scale;
     const PicaSamplerKey srcSamplerKey = MakeScaleForceSourceSamplerKey(view);
+    const PicaSamplerKey forceSamplerKey = MakeScaleForceFieldSamplerKey(view);
     const uint8_t wrapFlags = PicaScaleForceWrapFlags(srcSamplerKey.WrapS, srcSamplerKey.WrapT);
     const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(view, dstW, dstH);
     const bool useDynamicPool =
@@ -2006,8 +2117,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
                 ? static_cast<uint64_t>(AlignUp(static_cast<uint32_t>(rawBytes), DK_MEMBLOCK_ALIGNMENT))
                 : rawBytes;
         const PicaScaleForceDynamicKey dynKey{view.PhysicalAddress, view.Width, view.Height, view.NativeFormat};
-        PicaScaleForceSlotDecision decision =
-            mScaleForceDynamicPool.Acquire(dynKey, contentHash, packSourceId, wrapFlags, mFrame, requiredBytes);
+        PicaScaleForceSlotDecision decision = mScaleForceDynamicPool.Acquire(
+            dynKey, contentHash, packSourceId, wrapFlags, mFrame, dstW, dstH, requiredBytes);
         while (decision.Action == PicaScaleForceSlotAction::Unavailable &&
                requiredBytes <= mScaleForceDynamicPool.BudgetBytes() &&
                mScaleForceDynamicPool.TotalBytes() > mScaleForceDynamicPool.BudgetBytes() - requiredBytes) {
@@ -2020,8 +2131,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
             mScaleForceDynamicBytes -= std::min(mScaleForceDynamicBytes, mScaleForceDynamicSlots[evictIdx].Bytes);
             RetireScaleForceTarget(mScaleForceDynamicSlots[evictIdx], evictFrame);
             mScaleForceDynamicPool.ReleaseSlot(evictIdx);
-            decision =
-                mScaleForceDynamicPool.Acquire(dynKey, contentHash, packSourceId, wrapFlags, mFrame, requiredBytes);
+            decision = mScaleForceDynamicPool.Acquire(dynKey, contentHash, packSourceId, wrapFlags, mFrame, dstW, dstH,
+                                                      requiredBytes);
         }
         if (decision.Action == PicaScaleForceSlotAction::Unavailable ||
             decision.SlotIndex >= kPicaScaleForceDynamicMaxSlots) {
@@ -2041,8 +2152,9 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
             slot.LastUsedFrame = mFrame;
             slot.ColorTransformMatched = colorTransformMatched;
             slot.Rendered = true;
-            mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), view.Width, view.Height, dstW,
-                                              dstH, /*IsDynamicSlot=*/true, decision.SlotIndex, {}});
+            mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), SamplerSlot(forceSamplerKey),
+                                              view.Width, view.Height, dstW, dstH, /*IsDynamicSlot=*/true,
+                                              decision.SlotIndex, {}});
             ++mStats.ScaleForcePassesQueued;
             ++mStats.ScaleForceDynamicReuses;
             if (outLastUsedFrame != nullptr) {
@@ -2061,7 +2173,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         if (!CreateScaleForceTarget(slot, dstW, dstH)) {
             if (decision.ReplacesExistingAllocation) {
                 mScaleForceDynamicPool.ReleaseSlot(decision.SlotIndex);
-                mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
+                mStats.ScaleForceBytes =
+                    mScaleForceDynamicBytes + mScaleForceStaticBytes + mScaleForceForceScratchBytes;
             }
             return 0U;
         }
@@ -2071,9 +2184,10 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         mScaleForceDynamicBytes += slot.Bytes;
         mScaleForceDynamicPool.CommitAllocation(decision.SlotIndex, dynKey, contentHash, packSourceId, wrapFlags,
                                                 mFrame, dstW, dstH, slot.Bytes);
-        mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
-        mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), view.Width, view.Height, dstW, dstH,
-                                          /*IsDynamicSlot=*/true, decision.SlotIndex, {}});
+        mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes + mScaleForceForceScratchBytes;
+        mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), SamplerSlot(forceSamplerKey),
+                                          view.Width, view.Height, dstW, dstH, /*IsDynamicSlot=*/true,
+                                          decision.SlotIndex, {}});
         ++mStats.ScaleForcePassesQueued;
         if (outLastUsedFrame != nullptr) {
             *outLastUsedFrame = mScaleForceDynamicPool.MutableLastUsedFrame(decision.SlotIndex);
@@ -2083,6 +2197,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 
     const PicaScaleForceStaticKey staticKey{
         contentHash, packSourceId, view.Width, view.Height, view.NativeFormat, wrapFlags,
+        static_cast<uint8_t>(scale),
     };
     if (const auto found = mScaleForceStatic.find(staticKey); found != mScaleForceStatic.end()) {
         ScaleForceTarget& entry = found->second;
@@ -2090,8 +2205,9 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         if (!entry.Rendered) {
             entry.ColorTransformMatched = colorTransformMatched;
             entry.Rendered = true;
-            mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), view.Width, view.Height, dstW,
-                                              dstH, /*IsDynamicSlot=*/false, 0U, staticKey});
+            mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), SamplerSlot(forceSamplerKey),
+                                              view.Width, view.Height, dstW, dstH, /*IsDynamicSlot=*/false, 0U,
+                                              staticKey});
             ++mStats.ScaleForcePassesQueued;
         } else {
             ++mStats.ScaleForceCacheHits;
@@ -2126,9 +2242,9 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
     inserted->second.Rendered = true;
     mScaleForceStaticBytes += inserted->second.Bytes;
     mStats.ScaleForceStaticEntries = mScaleForceStatic.size();
-    mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
-    mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), view.Width, view.Height, dstW, dstH,
-                                      /*IsDynamicSlot=*/false, 0U, staticKey});
+    mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes + mScaleForceForceScratchBytes;
+    mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), SamplerSlot(forceSamplerKey),
+                                      view.Width, view.Height, dstW, dstH, /*IsDynamicSlot=*/false, 0U, staticKey});
     ++mStats.ScaleForcePassesQueued;
     if (outLastUsedFrame != nullptr) {
         *outLastUsedFrame = &inserted->second.LastUsedFrame;
