@@ -409,16 +409,22 @@ struct PicaTextureAddressKeyHash {
 //   the latest version so rewritten frames retire as soon as their GPU slot
 //   completes instead of bloating VRAM and thrashing LRU eviction.
 inline constexpr uint64_t kPicaDynamicAddressKeepBytes = 2ULL << 20;
+inline constexpr uint64_t kPicaDynamicAddressKeepBytesLargeBudget = 32ULL << 20;
+inline constexpr uint64_t kPicaDynamicAddressLargeBudgetThreshold = 256ULL << 20;
 inline constexpr uint32_t kPicaDynamicAddressMaxVersions = 8U;
 
-[[nodiscard]] constexpr uint32_t PicaDynamicAddressMaxVersions(uint64_t entryBytes) noexcept {
+[[nodiscard]] constexpr uint32_t PicaDynamicAddressMaxVersions(
+    uint64_t entryBytes, uint64_t textureBudgetBytes = 0ULL) noexcept {
     if (entryBytes == 0U) {
         return kPicaDynamicAddressMaxVersions;
     }
-    if (entryBytes >= kPicaDynamicAddressKeepBytes) {
+    const uint64_t keepBytes = (textureBudgetBytes >= kPicaDynamicAddressLargeBudgetThreshold)
+        ? kPicaDynamicAddressKeepBytesLargeBudget
+        : kPicaDynamicAddressKeepBytes;
+    if (entryBytes >= keepBytes) {
         return 1U;
     }
-    const uint64_t fit = kPicaDynamicAddressKeepBytes / entryBytes;
+    const uint64_t fit = keepBytes / entryBytes;
     return static_cast<uint32_t>(std::min<uint64_t>(fit, kPicaDynamicAddressMaxVersions));
 }
 

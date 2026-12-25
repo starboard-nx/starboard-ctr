@@ -426,7 +426,11 @@ bool PicaResources::Init(Device& device) {
     // residency budget so large overworld packs stay resident across area
     // transitions; smaller heaps keep 256 MiB (gfx_deko3d_memory_policy.h).
     const uint64_t packDefaultBudgetBytes = warmReserve.PackBudgetBytes;
-    const uint64_t defaultBudgetBytes = mTexturePack ? packDefaultBudgetBytes : PicaGlResidency::Policy{}.BudgetBytes;
+    const uint64_t baseDefaultBudgetBytes =
+        (UpscaleUnmipmappedWorldTextures() && warmReserve.PackBudgetBytes >= (256ULL << 20))
+            ? (256ULL << 20)
+            : PicaGlResidency::Policy{}.BudgetBytes;
+    const uint64_t defaultBudgetBytes = mTexturePack ? packDefaultBudgetBytes : baseDefaultBudgetBytes;
     mBudgetBytes = PicaGlResidency::ParseBudgetBytes(text, defaultBudgetBytes);
     if (ConfigFilePresent("gl_uniform_trim")) {
         if (std::ifstream trim(SwitchPath("config/gl_uniform_trim")); trim) {
@@ -1666,7 +1670,7 @@ void PicaResources::TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey&
                                      return k == imageKey || mTextures.find(k) == mTextures.end();
                                  }),
                   history.end());
-    const uint32_t maxKeep = PicaDynamicAddressMaxVersions(entryBytes);
+    const uint32_t maxKeep = PicaDynamicAddressMaxVersions(entryBytes, mBudgetBytes);
     while (history.size() >= maxKeep) {
         size_t victimIdx = history.size();
         for (size_t i = 0U; i < history.size(); ++i) {
