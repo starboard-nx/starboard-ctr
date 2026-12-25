@@ -6190,6 +6190,137 @@ void TestCtrWidescreenFilter() {
             const auto fadeInBatch = queue.TakePendingBatch();
             Require(fadeInBatch.Draws.size() == 3U && fadeInBatch.Draws[2].State.Viewport.HalfWidth < 100.0F,
                     "UpperDimModalScale must scale 0.80x opening modal frame immediately");
+
+            // (7) Pause-over-dialogue: when native Pause (dim scrim + Pause banner +
+            //     Continue box + unselected Continue text + Quit box & text) draws ON TOP
+            //     of an already-drawn dialogue box, the dialogue keeps DialogTransform while
+            //     ALL Pause draws bypass DialogTransform and scale uniformly via
+            //     UpperDimModalScale centered at (200, 120) on both frame 1 and steady-state
+            //     frame 2 (and closing Pause resumes DialogTransform with zero pop).
+            const auto sameViewport = [](const auto& a, const auto& b) {
+                return a.CornerX == b.CornerX && a.CornerY == b.CornerY &&
+                       std::fabs(a.HalfWidth - b.HalfWidth) < 0.01F &&
+                       std::fabs(a.HalfHeight - b.HalfHeight) < 0.01F;
+            };
+            CtrUpperScreenPlacement expectedDialogPlace{};
+            expectedDialogPlace.Moves = true;
+            expectedDialogPlace.Scale = tx.Scale;
+            expectedDialogPlace.AnchorX = tx.AnchorX;
+            expectedDialogPlace.AnchorY = tx.AnchorY;
+            expectedDialogPlace.TargetX = tx.TargetX;
+            expectedDialogPlace.TargetY = tx.TargetY;
+            const auto expectedDialogVp = CtrUpperScreenViewportFor(expectedDialogPlace, kWide);
+
+            CtrUpperScreenPlacement expectedModalPlace{};
+            expectedModalPlace.Moves = true;
+            expectedModalPlace.Scale = 0.66F;
+            expectedModalPlace.AnchorX = 200.0F;
+            expectedModalPlace.AnchorY = 120.0F;
+            expectedModalPlace.TargetX = 200.0F;
+            expectedModalPlace.TargetY = 120.0F;
+            const auto expectedModalVp = CtrUpperScreenViewportFor(expectedModalPlace, kWide);
+            Require(!sameViewport(expectedDialogVp, expectedModalVp),
+                    "test precondition: DialogTransform and UpperDimModalScale viewports must differ");
+
+            // Prime a clean dialogue-active frame first (no dim scrim).
+            for (int f = 0; f < 2; ++f) {
+                Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "rc4 pod prime 3d");
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(10.0F, 158.0F, 390.0F, 236.0F)),
+                        "rc4 pod prime dlg");
+                Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 pod prime u");
+                Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 pod prime l");
+                (void)queue.TakePendingBatch();
+            }
+
+            for (int pauseFrame = 0; pauseFrame < 2; ++pauseFrame) {
+                const uint64_t txBeforePod = rc4Filter.Stats().TransformedUpperDialogDraws;
+                // 0: 3D scene
+                Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "rc4 pod 3d");
+                // 1: Dialogue box (sets mUpperBandDialogSeenThisPass + mUpperBottomDialogSeenThisPass)
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(10.0F, 158.0F, 390.0F, 236.0F)),
+                        "rc4 pod dlg box");
+                // 2: Dialogue text
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 175.0F, 340.0F, 215.0F)),
+                        "rc4 pod dlg text");
+                // 3: Fullscreen Pause dim scrim drawn AFTER dialogue
+                Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "rc4 pod dim scrim");
+                // 4: Pause banner (top < 108)
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(100.0F, 36.0F, 300.0F, 72.0F)),
+                        "rc4 pod pause banner");
+                // 5: Continue box (top < 108)
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(100.0F, 92.0F, 300.0F, 132.0F)),
+                        "rc4 pod continue box");
+                // 6: Unselected Continue text (top = 112 >= 108)
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(140.0F, 112.0F, 260.0F, 126.0F)),
+                        "rc4 pod continue text");
+                // 7: Quit box (top = 148 >= 108)
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(100.0F, 148.0F, 300.0F, 188.0F)),
+                        "rc4 pod quit box");
+                // 8: Quit text (top = 158 >= 108)
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(155.0F, 158.0F, 245.0F, 178.0F)),
+                        "rc4 pod quit text");
+                Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 pod u");
+                Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 pod l");
+                const auto podBatch = queue.TakePendingBatch();
+                Require(podBatch.Draws.size() == 9U, "rc4 pod draw count");
+                Require(rc4Filter.Stats().TransformedUpperDialogDraws == txBeforePod + 2U,
+                        "only dialogue box and text must use DialogTransform during Pause-over-dialogue");
+                Require(sameViewport(podBatch.Draws[1].State.Viewport, expectedDialogVp) &&
+                            sameViewport(podBatch.Draws[2].State.Viewport, expectedDialogVp),
+                        "dialogue box and text must stay on DialogTransform beneath Pause");
+                for (size_t pi = 4U; pi <= 8U; ++pi) {
+                    Require(sameViewport(podBatch.Draws[pi].State.Viewport, expectedModalVp),
+                            "all Pause draws (banner, Continue box/text, Quit box/text) must share UpperDimModalScale");
+                }
+                Require(sameViewport(podBatch.Draws[5].State.Viewport, podBatch.Draws[6].State.Viewport),
+                        "unselected Continue text must share exact viewport with Continue box");
+                Require(rc4Filter.UpperCenterModalActive(),
+                        "post-dialogue Pause dim modal must engage UpperCenterModalActive");
+            }
+
+            // Closing Pause returns immediately to normal dialogue with zero pop.
+            {
+                const uint64_t txBeforeResume = rc4Filter.Stats().TransformedUpperDialogDraws;
+                Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "rc4 pod resume 3d");
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(10.0F, 158.0F, 390.0F, 236.0F)),
+                        "rc4 pod resume dlg box");
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 175.0F, 340.0F, 215.0F)),
+                        "rc4 pod resume dlg text");
+                Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 pod resume u");
+                Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 pod resume l");
+                const auto resumeBatch = queue.TakePendingBatch();
+                Require(resumeBatch.Draws.size() == 3U &&
+                            rc4Filter.Stats().TransformedUpperDialogDraws == txBeforeResume + 2U &&
+                            sameViewport(resumeBatch.Draws[1].State.Viewport, expectedDialogVp) &&
+                            sameViewport(resumeBatch.Draws[2].State.Viewport, expectedDialogVp) &&
+                            !rc4Filter.UpperCenterModalActive(),
+                        "closing Pause must immediately resume DialogTransform and clear UpperCenterModalActive");
+            }
+
+            // (8) Regression guard: a fullscreen dim scrim drawn BEFORE a dialogue box
+            //     still lets the dialogue box and text transform cleanly via DialogTransform.
+            {
+                const uint64_t txBeforePreDim = rc4Filter.Stats().TransformedUpperDialogDraws;
+                Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "rc4 predim 3d");
+                Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "rc4 predim scrim");
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(10.0F, 158.0F, 390.0F, 236.0F)),
+                        "rc4 predim dlg box");
+                Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 175.0F, 340.0F, 215.0F)),
+                        "rc4 predim dlg text");
+                Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 predim u");
+                Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 predim l");
+                const auto preDimBatch = queue.TakePendingBatch();
+                Require(preDimBatch.Draws.size() == 4U &&
+                            rc4Filter.Stats().TransformedUpperDialogDraws == txBeforePreDim + 2U &&
+                            sameViewport(preDimBatch.Draws[2].State.Viewport, expectedDialogVp) &&
+                            sameViewport(preDimBatch.Draws[3].State.Viewport, expectedDialogVp) &&
+                            !rc4Filter.UpperCenterModalActive(),
+                        "dim scrim drawn before dialogue must keep dialogue on DialogTransform without triggering modal");
+            }
         }
     }
 

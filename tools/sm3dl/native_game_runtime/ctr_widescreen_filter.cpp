@@ -69,8 +69,8 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperModalPanelSeenThisPass = false;
     mUpperModalSuppressGracePasses = 0U;
     mUpperDimScrimSeenThisPass = false;
+    mUpperPostDialogDimScrimSeenThisPass = false;
     mUpperFullscreenFadeCoverSeenThisPass = false;
-    mUpperOpaqueFullscreenFadeSeenThisPass = false;
     mUpperSolidBlackoutSeenThisPass = false;
     mUpperFullscreenFadeActive.store(false, std::memory_order_relaxed);
     mUpperOpaqueFullscreenFadeActive.store(false, std::memory_order_relaxed);
@@ -102,6 +102,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperTopDialogActive.store(false, std::memory_order_relaxed);
     mUpperModalPanelActive.store(false, std::memory_order_relaxed);
     mUpperDimScrimActive.store(false, std::memory_order_relaxed);
+    mUpperPostDialogDimScrimActive.store(false, std::memory_order_relaxed);
     mUpperPauseDimActive.store(false, std::memory_order_relaxed);
     mUpperPauseDimStreak = 0U;
     mUpperCenterModalActive.store(false, std::memory_order_relaxed);
@@ -409,10 +410,12 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             }
             // A box as wide as the screen along its bottom or top is a
             // dialogue, also over a blended full-screen quad (a title
-            // may draw one behind every dialogue): not the pause scrim.
+            // may draw one behind every dialogue): not the pause scrim,
+            // unless the dim scrim was drawn on top of an already-drawn
+            // dialogue box (e.g. native Pause opened over active dialogue).
             const bool pauseDimNow =
                 mUpperDimScrimSeenThisPass && mUpperPauseMenuSeenThisPass &&
-                !mUpperBandDialogSeenThisPass;
+                (!mUpperBandDialogSeenThisPass || mUpperPostDialogDimScrimSeenThisPass);
             mUpperPauseDimActive.store(pauseDimNow, std::memory_order_relaxed);
             mUpperPauseDimStreak = pauseDimNow
                 ? static_cast<uint8_t>(std::min<unsigned>(mUpperPauseDimStreak + 1U, 255U))
@@ -429,7 +432,10 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                                           std::memory_order_relaxed);
             mUpperDimScrimActive.store(mUpperDimScrimSeenThisPass,
                                        std::memory_order_relaxed);
+            mUpperPostDialogDimScrimActive.store(mUpperPostDialogDimScrimSeenThisPass,
+                                                 std::memory_order_relaxed);
             mUpperDimScrimSeenThisPass = false;
+            mUpperPostDialogDimScrimSeenThisPass = false;
             mUpperPauseMenuSeenThisPass = false;
             mUpperCenterModalSeenThisPass = false;
             if (mUiDrawDumper.Enabled()) {
@@ -509,6 +515,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperTopDialogSeenThisPass = false;
         mUpperModalPanelSeenThisPass = false;
         mUpperDimScrimSeenThisPass = false;
+        mUpperPostDialogDimScrimSeenThisPass = false;
         mUpperFullscreenFadeCoverSeenThisPass = false;
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
         mUpperPauseMenuSeenThisPass = false;
@@ -1680,6 +1687,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
                     if (mUpperTransfersThisFrame == 0U && IsAlphaBlendedDimQuad(registers)) {
                         mUpperDimScrimSeenThisPass = true;
+                        if (mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass) {
+                            mUpperPostDialogDimScrimSeenThisPass = true;
+                        }
                     }
                     if (mUpperTransfersThisFrame == 0U && !IsAdditiveBlendQuad(registers)) {
                         const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
@@ -1890,6 +1900,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay &&
                 IsAlphaBlendedDimQuad(registers)) {
                 mUpperDimScrimSeenThisPass = true;
+                if (mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass) {
+                    mUpperPostDialogDimScrimSeenThisPass = true;
+                }
             }
             if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay &&
                 !IsAdditiveBlendQuad(registers)) {
@@ -2172,7 +2185,8 @@ void CtrWidescreenFilter::NoteUpperPassOverlayBounds(const std::array<uint32_t, 
     const bool isWideBottomBandPlank =
         drawW >= (gameplayLowerHudActive ? 240.0F : 300.0F) &&
         drawH >= 24.0F && drawH < 42.0F && top >= 108.0F && bottom >= 165.0F;
-    if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay && isTextured && dialogCentered &&
+    if (mUpperTransfersThisFrame == 0U && !mUpperPostDialogDimScrimSeenThisPass &&
+        isDepthlessColorOverlay && isTextured && dialogCentered &&
         ((drawW >= 180.0F && drawH >= 42.0F && drawH < 210.0F) || isWideBottomBandPlank)) {
         if (top >= 40.0F && bottom >= 165.0F) {
             mUpperBottomDialogSeenThisPass = true;
@@ -2657,6 +2671,11 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
     if (!mUpperDialogTransform.Valid()) {
         return false;
     }
+    if (mUpperPostDialogDimScrimSeenThisPass) {
+        // Nothing drawn on top of a post-dialogue dim scrim (e.g. native Pause
+        // opened over an active dialogue box) belongs to the dialogue beneath.
+        return false;
+    }
     // Never slice centered confirmation / pause modals sitting over a dim
     // scrim or straddling the middle gap between top and bottom dialog bands.
     // A dialogue box as wide as the screen stays a dialogue over a
@@ -2673,11 +2692,15 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
         mCurrentUpper3dSceneSeen ||
         mUpper3dSceneActive.load(std::memory_order_relaxed) ||
         mUpper3dSceneGracePasses > 0U;
+    const bool preScrimOfPostDialogModal =
+        mUpperPostDialogDimScrimActive.load(std::memory_order_relaxed) &&
+        !mUpperDimScrimSeenThisPass;
     const bool bandDialog = (mUpperBandDialogSeenThisPass ||
                              mUpperBandDialogActive.load(std::memory_order_relaxed)) &&
                             !mLowerMenuShown.load(std::memory_order_relaxed);
     const bool centerModal = mUpperCenterModalSeenThisPass ||
-                             mUpperCenterModalActive.load(std::memory_order_relaxed);
+                             (!preScrimOfPostDialogModal &&
+                              mUpperCenterModalActive.load(std::memory_order_relaxed));
     // Keep bottom-band preview/status bars (top >= 120) compactly scaled
     // through full-screen 3D flyover crossfades, fade-in/out gaps, and
     // centered confirmation banners while a lower-screen menu with a live 3D
@@ -2696,7 +2719,8 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
     }
     if (!bandDialog && !keepLowerMenuBottomBar &&
         (mUpperDimScrimSeenThisPass ||
-         mUpperPauseDimActive.load(std::memory_order_relaxed))) {
+         (!preScrimOfPostDialogModal &&
+          mUpperPauseDimActive.load(std::memory_order_relaxed)))) {
         if (!(lowerModalActive && upper3dSceneRecent)) {
             mUpperDialogTransformHeldThisPass = true;
         }

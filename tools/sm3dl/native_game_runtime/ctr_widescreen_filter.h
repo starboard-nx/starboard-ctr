@@ -995,22 +995,29 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool IsUpperDimModalActive() const noexcept {
         // Only scale gameplay centred confirmation modals over a live 3D scene
         // (never 2D menus such as File Select, or screens with an active
-        // upper/lower dialogue banner).
+        // upper/lower dialogue banner unless a dim scrim was drawn on top of
+        // an already-drawn dialogue, such as native Pause over dialogue).
         const bool hasUpper3d =
             mCurrentUpper3dSceneSeen || mUpper3dSceneActive.load(std::memory_order_relaxed);
         if (!hasUpper3d) {
             return false;
         }
+        const bool postDialogDim = mUpperPostDialogDimScrimSeenThisPass;
+        if (mUpperPostDialogDimScrimActive.load(std::memory_order_relaxed) &&
+            !mUpperDimScrimSeenThisPass) {
+            return false;
+        }
         const bool upperBandDialog =
             mUpperBandDialogSeenThisPass || mUpperBandDialogActive.load(std::memory_order_relaxed);
-        if (upperBandDialog) {
+        if (upperBandDialog && !postDialogDim) {
             return false;
         }
         const bool dimScrim =
             mUpperDimScrimSeenThisPass || mUpperPauseDimActive.load(std::memory_order_relaxed);
         const bool centerModal =
             mUpperCenterModalSeenThisPass ||
-            mUpperCenterModalActive.load(std::memory_order_relaxed);
+            mUpperCenterModalActive.load(std::memory_order_relaxed) ||
+            postDialogDim;
         return dimScrim && centerModal;
     }
 
@@ -1316,6 +1323,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperModalPanelSeenThisPass = false;
     uint8_t mUpperModalSuppressGracePasses = 0U;
     bool mUpperDimScrimSeenThisPass = false;
+    bool mUpperPostDialogDimScrimSeenThisPass = false;
     bool mUpperFullscreenFadeCoverSeenThisPass = false;
     bool mUpperOpaqueFullscreenFadeSeenThisPass = false;
     bool mUpperSolidBlackoutSeenThisPass = false;
@@ -1337,6 +1345,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mUpperTopDialogActive{false};
     std::atomic<bool> mUpperModalPanelActive{false};
     std::atomic<bool> mUpperDimScrimActive{false};
+    std::atomic<bool> mUpperPostDialogDimScrimActive{false};
     std::atomic<bool> mUpperPauseDimActive{false};
     uint8_t mUpperPauseDimStreak = 0U;
     std::atomic<bool> mUpperCenterModalActive{false};
