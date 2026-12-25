@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -293,6 +294,10 @@ class PicaResources {
         return pending;
     }
 
+    // Value-only descriptor for a pending GPU 2x ScaleForce pass. Holds NO raw
+    // DkImageView or DkImage pointers so queued jobs can never dangle; the
+    // DkImageView is built on the fly from the stable target container right
+    // before dkCmdBufBindRenderTargets via BuildPendingScaleForceRenderView().
     struct PendingScaleForceJob {
         uint32_t SrcImageSlot = 0U;
         uint32_t SrcSamplerSlot = 0U;
@@ -300,7 +305,6 @@ class PicaResources {
         uint32_t SrcHeight = 0U;
         uint32_t DstWidth = 0U;
         uint32_t DstHeight = 0U;
-        DkImageView DstView{};
         bool IsDynamicSlot = false;
         size_t DynamicSlotIndex = 0U;
         PicaScaleForceStaticKey StaticKey{};
@@ -312,6 +316,8 @@ class PicaResources {
     [[nodiscard]] std::span<const PendingScaleForceJob> PendingScaleForceJobs() const noexcept {
         return mPendingScaleForceJobs;
     }
+    [[nodiscard]] bool BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
+                                                        DkImageView& outView) const noexcept;
     void ClearPendingScaleForceJobs() noexcept { mPendingScaleForceJobs.clear(); }
     void DiscardPendingScaleForceJobs() noexcept;
 
@@ -389,10 +395,19 @@ class PicaResources {
         bool ColorTransformMatched = false;
     };
 
+    // Non-copyable / non-movable in-place GPU ScaleForce render target stored
+    // exclusively inside pointer-stable containers (fixed std::array for
+    // dynamic slots, node-based std::unordered_map for static entries). Never
+    // embeds a self-referential DkImageView.
     struct ScaleForceTarget {
+        ScaleForceTarget() = default;
+        ScaleForceTarget(const ScaleForceTarget&) = delete;
+        ScaleForceTarget& operator=(const ScaleForceTarget&) = delete;
+        ScaleForceTarget(ScaleForceTarget&&) = delete;
+        ScaleForceTarget& operator=(ScaleForceTarget&&) = delete;
+
         ImageSlabBlock Allocation;
         DkImage Image{};
-        DkImageView RenderView{};
         uint32_t ImageSlot = 0U;
         uint32_t DstWidth = 0U;
         uint32_t DstHeight = 0U;
@@ -401,6 +416,8 @@ class PicaResources {
         bool ColorTransformMatched = false;
         bool Rendered = false;
     };
+    static_assert(!std::is_copy_constructible_v<ScaleForceTarget> && !std::is_copy_assignable_v<ScaleForceTarget> &&
+                  !std::is_move_constructible_v<ScaleForceTarget> && !std::is_move_assignable_v<ScaleForceTarget>);
 
     struct TextureL1Entry {
         bool Valid = false;

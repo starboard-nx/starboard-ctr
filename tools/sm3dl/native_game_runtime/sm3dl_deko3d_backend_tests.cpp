@@ -4183,6 +4183,42 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     const auto reRender = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, kAtlas2xBytes);
     Require(reRender.Action == PicaScaleForceSlotAction::ReuseInPlace && reRender.SlotIndex == 0U,
             "invalidated dynamic slot re-renders on next acquisition even for identical hash");
+
+    // Pointer-stability regression guard: dynamic slots live in fixed-size storage
+    // (never reallocating across mutations/allocations/evictions) and static
+    // node-based targets keep stable addresses across heavy map growth/rehashes.
+    const PicaScaleForceDynamicSlotMeta* const slot0MetaAddr = &pool.Slot(0U);
+    const uint64_t* const slot0LastUsedAddr = pool.MutableLastUsedFrame(0U);
+    for (uint64_t f = 210U; f < 250U; ++f) {
+      const auto r = pool.Acquire(nextLevelKey, 0xF0000000ULL + f, 0U, wrapClamp, f, kAtlas2xBytes);
+      Require(r.Action == PicaScaleForceSlotAction::ReuseInPlace && r.SlotIndex == 0U &&
+                  &pool.Slot(0U) == slot0MetaAddr && pool.MutableLastUsedFrame(0U) == slot0LastUsedAddr,
+              "dynamic ScaleForce slot addresses remain immutable across repeated mutations");
+    }
+    struct NonCopyableTargetStub {
+      NonCopyableTargetStub() = default;
+      NonCopyableTargetStub(const NonCopyableTargetStub&) = delete;
+      NonCopyableTargetStub& operator=(const NonCopyableTargetStub&) = delete;
+      NonCopyableTargetStub(NonCopyableTargetStub&&) = delete;
+      NonCopyableTargetStub& operator=(NonCopyableTargetStub&&) = delete;
+      uint64_t Tag = 0U;
+    };
+    static_assert(!std::is_copy_constructible_v<NonCopyableTargetStub> &&
+                  !std::is_move_constructible_v<NonCopyableTargetStub>);
+    std::unordered_map<PicaScaleForceStaticKey, NonCopyableTargetStub, PicaScaleForceStaticKeyHash> staticMap;
+    const PicaScaleForceStaticKey firstStaticKey{0xCAFE0001ULL, 0U, 128U, 128U, 13U, wrapClamp};
+    auto [firstIt, firstEmplaced] = staticMap.try_emplace(firstStaticKey);
+    Require(firstEmplaced, "in-place try_emplace constructs non-copyable static ScaleForce target");
+    firstIt->second.Tag = 0x12345678ULL;
+    const NonCopyableTargetStub* const firstStaticAddr = &firstIt->second;
+    for (uint32_t i = 0U; i < 600U; ++i) {
+      const PicaScaleForceStaticKey k{0xCAFE0002ULL + i, 0U, 64U, 64U, 13U, wrapClamp};
+      auto [it, ok] = staticMap.try_emplace(k);
+      Require(ok, "subsequent static target try_emplace succeeds");
+      it->second.Tag = i;
+    }
+    Require(&staticMap.find(firstStaticKey)->second == firstStaticAddr && firstStaticAddr->Tag == 0x12345678ULL,
+            "node-based static ScaleForce map preserves target addresses across bucket rehashes");
   }
 }
 

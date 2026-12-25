@@ -2671,10 +2671,14 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
     const bool flip = Deko3d::ClipYSwizzleNegates(mFlipY);
     for (uint32_t i = 0U; i < jobCount; ++i) {
         const auto& job = jobs[i];
+        DkImageView dstView{};
+        if (!mResources.BuildPendingScaleForceRenderView(job, dstView)) {
+            continue;
+        }
         const PicaScaleForcePassParams sfParams = BuildPicaScaleForcePassParams(job.SrcWidth, job.SrcHeight, flip);
         std::memcpy(static_cast<uint8_t*>(params.Cpu) + static_cast<size_t>(i) * DK_UNIFORM_BUF_ALIGNMENT, &sfParams,
                     sizeof(sfParams));
-        const DkImageView* colors[] = {&job.DstView};
+        const DkImageView* colors[] = {&dstView};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
         const DkScissor whole = {0, 0, job.DstWidth, job.DstHeight};
         dkCmdBufSetScissors(cmd, 0, &whole, 1);
