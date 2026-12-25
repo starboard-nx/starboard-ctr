@@ -424,6 +424,18 @@ struct PicaTargetExtent {
     return extent.SsaaHalfX ? extent.Scale * 2.0F : extent.Scale;
 }
 
+// Active host X extent for in-target Post/FXAA/AO/Bloom passes. On 512x400
+// half-X SSAA targets, columns [480..512) are power-of-two stride padding
+// outside the 3DS top LCD (kTopScreenPhysicalWidth = 480); clamping post and
+// bloom to [0, ScaledExtent(480, extent.Scale)) avoids shading 6.25% invisible
+// padding pixels and prevents black padding from bleeding into right-edge bloom.
+[[nodiscard]] inline uint32_t PicaPostPassContentWidth(const PicaTargetExtent& extent) noexcept {
+    if (extent.SsaaHalfX && extent.Width > 0U && extent.Scale > 0.0F) {
+        return std::min<uint32_t>(extent.Width, ScaledExtent(kTopScreenPhysicalWidth, extent.Scale));
+    }
+    return extent.Width;
+}
+
 [[nodiscard]] constexpr bool IsPicaTopScreenTargetExtent(uint32_t width, uint32_t height,
                                                          uint32_t topWidth, uint32_t topHeight) noexcept {
     if (width == topWidth && height == topHeight) {

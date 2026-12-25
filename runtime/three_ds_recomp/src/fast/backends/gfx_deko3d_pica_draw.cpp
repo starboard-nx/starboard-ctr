@@ -2429,7 +2429,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         // The bound depth belongs to the composite, not to the scene it shows.
         sceneDepth = nullptr;
     }
-    const uint32_t contentW = target.Extent.Width;
+    const uint32_t contentW = PicaPostPassContentWidth(target.Extent);
     const uint32_t contentH = target.Extent.Height;
     const uint32_t allocW = target.Alloc.Width;
     const uint32_t allocH = target.Alloc.Height;
@@ -2570,7 +2570,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
 }
 
 void GfxRenderingAPIDeko3d::DrawTargetBottomScrim(PicaTarget& target, float alpha, float heightFrac) {
-    const uint32_t contentW = target.Extent.Width;
+    const uint32_t contentW = PicaPostPassContentWidth(target.Extent);
     const uint32_t contentH = target.Extent.Height;
     if (contentW == 0U || contentH == 0U || mUiSolidVertex == nullptr || mUiSolidFragment == nullptr) {
         return;

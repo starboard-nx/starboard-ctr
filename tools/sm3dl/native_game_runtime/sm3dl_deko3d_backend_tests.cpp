@@ -1527,6 +1527,12 @@ void TestTransferAndScanout() {
                 xferPlanDrs.ContentHeight == 1280U && xferPlanDrs.AllocHeight == 1920U && !xferPlanDrs.Linear &&
                 Fast::Deko3d::CanDirectScanoutPicaTransfer(true, true, xferPlanDrs, ssaa45x.Width, ssaa45x.Height),
             "2x-SSAA DRS sub-rect transfer inside 4.5x alloc keeps zero-copy direct scanout");
+    Require(Fast::Deko3d::PicaPostPassContentWidth(ssaa3x) == 720U &&
+                Fast::Deko3d::PicaPostPassContentWidth(ssaa45x) == 1080U,
+            "2x-SSAA post/bloom content width clamps out 512->480 PoT stride padding");
+    const auto nonSsaa = Fast::Deko3d::PlanPicaTargetExtent(240U, 400U, 4.5F, 16.0F / 15.0F, 240U, 400U);
+    Require(Fast::Deko3d::PicaPostPassContentWidth(nonSsaa) == nonSsaa.Width,
+            "non-SSAA post/bloom content width stays equal to full target extent width");
   }
   Fast::Deko3d::SetTexturePackLivePreviewBoost(true);
   Require(Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns on");
