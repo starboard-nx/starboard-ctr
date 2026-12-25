@@ -315,6 +315,13 @@ struct TitleAotImm32Patch {
     uint32_t MaxMatches = 4U;
 };
 
+// Default file seeded into the title's Switch config/ directory on boot only
+// when missing (never overwrites an existing user file, including 0-byte flags).
+struct TitleDefaultConfigFile {
+    std::string_view Filename{};
+    std::string_view Contents{};
+};
+
 struct TitleHooks {
     TitleIdentity Identity{};
     SettingsMenuTheme MenuTheme{};
@@ -427,6 +434,10 @@ struct TitleHooks {
     // sidescrollers can opt in with true. Active HD texture packs always win,
     // and dynamically rewritten VRAM atlases are excluded automatically.
     bool UpscaleUnmipmappedWorldTextures = false;
+    // Optional first-boot config/ files seeded when missing so .nro-only
+    // upgraders and fresh installs receive title defaults without overwriting
+    // existing user edits (handled by starboard_config_defaults.h).
+    std::span<const TitleDefaultConfigFile> DefaultConfigFiles{};
 };
 
 namespace detail {

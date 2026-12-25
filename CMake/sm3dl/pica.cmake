@@ -405,6 +405,12 @@ add_executable(starboard_title_overlay_tests EXCLUDE_FROM_ALL
 target_compile_features(starboard_title_overlay_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(starboard_title_overlay_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
+# Shared build-signature verification, vtable patching, and config-default seeding.
+add_executable(starboard_build_signature_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/starboard_build_signature_tests.cpp)
+target_compile_features(starboard_build_signature_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(starboard_build_signature_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
 # Developer diagnostics: one-shot UI draw dumper (ctr_ui_draw_dumper.h) and
 # live HUD tuning INI overrides (ctr_hud_tune.h).
 add_executable(ctr_dev_diagnostics_tests EXCLUDE_FROM_ALL

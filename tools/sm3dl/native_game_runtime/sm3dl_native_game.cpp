@@ -57,6 +57,7 @@
 #include "sm3dl_switch_shader_precompile.h"
 #include "sm3dl_whole_aot_asm_helpers.h"
 #include "sm3dl_whole_aot_gcov.h"
+#include "starboard_config_defaults.h"
 #include "starboard_mii_bridge.h"
 #include "starboard_mii_model_renderer.h"
 #include "ctr_fast_libc_hle.h"
@@ -381,6 +382,15 @@ int main(int argc, char** argv) {
                         Sm3dlNativeGame::InvalidateSwitchBootConfigDirIndex();
                         Fast::Deko3d::InvalidateConfigDirIndex();
                     }
+                }
+            }
+            const auto& defaultConfigs = StarboardCtr::GetTitleHooks().DefaultConfigFiles;
+            if (!defaultConfigs.empty()) {
+                const auto seedResult = StarboardCtr::SeedMissingConfigFiles(
+                    std::filesystem::path(titleId.SwitchConfigDirNoSlash()), defaultConfigs);
+                if (seedResult.Written > 0U) {
+                    Sm3dlNativeGame::InvalidateSwitchBootConfigDirIndex();
+                    Fast::Deko3d::InvalidateConfigDirIndex();
                 }
             }
             Sm3dlNativeGame::SeedSwitchBootRootEntries(std::move(rootEntries), rootScanOk);
