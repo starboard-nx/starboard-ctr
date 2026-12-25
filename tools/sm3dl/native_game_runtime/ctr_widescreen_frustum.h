@@ -28,6 +28,7 @@
 // side-state is held across guest execution (the saved frame lives on the
 // guest stack), and unknown builds are left completely untouched.
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -55,6 +56,8 @@ public:
     static constexpr uint32_t kWindowRefreshes = 8U;
     static constexpr uint32_t kMinimumHoldRefreshes = 60U;
     static constexpr uint32_t kCourseEntryHoldRefreshes = 24U;
+    static constexpr uint32_t kFlapWindowRefreshes = 180U;
+    static constexpr uint32_t kMaxDisableHoldRefreshes = 360U;
     static constexpr float kDisableAboveDrawsPerRefresh = 220.0F;
     static constexpr float kEnableBelowDrawsPerRefresh = 160.0F;
     // Reduced far-clip expansion cap when a heavy opening vista exceeds the
@@ -72,6 +75,8 @@ public:
     void NotifyCourseEntry() noexcept {
         mEnabled = false;
         mHold = kCourseEntryHoldRefreshes;
+        mDisableHold = kMinimumHoldRefreshes;
+        mRefreshesSinceEnable = kFlapWindowRefreshes;
         mWindowDraws = 0U;
         mWindowRefreshes = 0U;
     }
@@ -89,6 +94,12 @@ public:
         mWindowDraws += totalDraws - mLastTotal;
         mLastTotal = totalDraws;
         if (mHold != 0U) --mHold;
+        if (mEnabled && mRefreshesSinceEnable < kFlapWindowRefreshes) {
+            ++mRefreshesSinceEnable;
+            if (mRefreshesSinceEnable >= kFlapWindowRefreshes) {
+                mDisableHold = kMinimumHoldRefreshes;
+            }
+        }
         if (++mWindowRefreshes < kWindowRefreshes) return;
         const float mean = static_cast<float>(mWindowDraws) / static_cast<float>(kWindowRefreshes);
         mWindowDraws = 0U;
@@ -97,11 +108,23 @@ public:
         if (mHold != 0U) return;
         if (mEnabled && mean > kDisableAboveDrawsPerRefresh) {
             mEnabled = false;
-            mHold = kMinimumHoldRefreshes;
+            // If re-enabling the margin + far-clip immediately blew past the
+            // draw budget (e.g. a >50% vista draw delta), back off the disable
+            // hold so the scene cannot flap at 1 Hz.
+            if (mRefreshesSinceEnable < kFlapWindowRefreshes) {
+                mDisableHold = std::min(kMaxDisableHoldRefreshes,
+                                        mDisableHold < kFlapWindowRefreshes
+                                            ? kFlapWindowRefreshes
+                                            : mDisableHold * 2U);
+            } else {
+                mDisableHold = kMinimumHoldRefreshes;
+            }
+            mHold = mDisableHold;
             ++mSwitches;
         } else if (!mEnabled && mean < kEnableBelowDrawsPerRefresh) {
             mEnabled = true;
             mHold = kMinimumHoldRefreshes;
+            mRefreshesSinceEnable = 0U;
             ++mSwitches;
         }
     }
@@ -117,6 +140,8 @@ private:
     uint64_t mWindowDraws = 0U;
     uint32_t mWindowRefreshes = 0U;
     uint32_t mHold = 0U;
+    uint32_t mDisableHold = kMinimumHoldRefreshes;
+    uint32_t mRefreshesSinceEnable = kFlapWindowRefreshes;
     float mLastMean = 0.0F;
     uint64_t mSwitches = 0U;
 };

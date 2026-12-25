@@ -8554,6 +8554,74 @@ void TestRc5Worker2ComposerFixes() {
         FeedCustomLowerFrame(stream, courseLower, 10U);
         Require(fixture.Queue->TakePendingBatch().Draws.size() == 5U,
                 "Course lower HUD did not return after WipeCurtain cleared");
+
+        // (f) Level-start yellow wipe (Map -> Unknown with mMapUpperHudTransition == true):
+        //     upper-screen "WORLD 1-3" letters (128x128 MarioFont) sliding through
+        //     kMapReserveSlotUpperRegion [318..404, 26..108] while WipeCurtain is active
+        //     must NOT be shrunk/teleported to the bottom-left map reserve slot!
+        {
+            Fixture wipeFix;
+            auto& wipeComposer = *wipeFix.Composer;
+            Stream wipeStream(wipeComposer);
+            std::vector<Sm3dlPicaDrawPacket> mapLower;
+            for (uint32_t s : kMapSprites) mapLower.push_back(MakeDraw(s, Pass::Lower));
+            FeedCustomLowerFrame(wipeStream, mapLower, 0U);
+            (void)wipeFix.Queue->TakePendingBatch();
+            Require(wipeComposer.Scene() == CtrSingleScreenScene::Map,
+                    "yellow wipe letter test: failed to learn Map scene");
+
+            // Drop lower screen to Unknown (empty/backdrop only) -> arms mMapUpperHudTransition.
+            const std::vector<Sm3dlPicaDrawPacket> emptyLower{MakeDraw(Backdrop, Pass::Lower)};
+            FeedCustomLowerFrame(wipeStream, emptyLower, 1U);
+            (void)wipeFix.Queue->TakePendingBatch();
+            Require(wipeComposer.Scene() == CtrSingleScreenScene::Unknown,
+                    "yellow wipe letter test: failed to transition Map -> Unknown");
+
+            // Now submit fullscreen 800x240 yellow WipeCurtain + ortho letter inside [318..404, 26..108].
+            const auto yellowCurtain = makeUpperTexRect({-200.0F, 0.0F, 600.0F, 240.0F}, 32U, 32U, 6U, 1.0F);
+            const auto worldLetter = makeUpperTexRect({330.0F, 55.0F, 372.0F, 107.0F}, 128U, 128U, 6U, 1.0F);
+            Sm3dlPicaDecodedDrawState expectedLetterState{};
+            Require(DecodeSm3dlPicaDrawState(worldLetter, expectedLetterState), "decode worldLetter");
+            FeedCustomLowerFrame(wipeStream, emptyLower, 2U, {yellowCurtain, worldLetter});
+            const auto wipeBatch = wipeFix.Queue->TakePendingBatch();
+            Require(wipeBatch.Draws.size() == 4U &&
+                        SameViewport(wipeBatch.Draws[3].State.Viewport, expectedLetterState.Viewport),
+                    "WipeCurtain WORLD 1-3 letter inside [318..404, 26..108] was relocated/shrunk to bottom-left");
+        }
+
+        // (g) Course 16:9 boss letterbox cutscene (12-vertex CinemaFrame bars at y=0..20 & y=220..240):
+        //     both 2D Course lower HUD (including 2D ReserveBox ring) AND 3D ReserveBox item model
+        //     (Fire Flower via HandleUpperSizedLowerDraw) must hide cleanly over the black bars!
+        {
+            Fixture bossFix;
+            auto& bossComposer = *bossFix.Composer;
+            Stream bossStream(bossComposer);
+            std::vector<Sm3dlPicaDrawPacket> bossLower{
+                MakeDraw(Backdrop, Pass::Lower),
+                MakeDraw(StripBackground, Pass::Lower),
+                MakeDraw(LevelLabel, Pass::Lower),
+                MakeDraw(StarMedals, Pass::Lower),
+                MakeDraw(Lives, Pass::Lower),
+                MakeDraw(ReserveBox, Pass::Lower),
+                MakeDraw(ReserveBox, Pass::Upper), // 3D Fire Flower reserve item model
+            };
+            FeedCustomLowerFrame(bossStream, bossLower, 0U);
+            (void)bossFix.Queue->TakePendingBatch();
+            Require(bossComposer.Scene() == CtrSingleScreenScene::Course,
+                    "boss letterbox test: failed to learn Course scene");
+            // Baseline without letterbox bars: 2 base upper + StarMedals + Lives + 2D ring + 3D item = 6 draws.
+            FeedCustomLowerFrame(bossStream, bossLower, 1U);
+            Require(bossFix.Queue->TakePendingBatch().Draws.size() == 6U,
+                    "boss letterbox test: Course baseline should draw HUD + 2D ring + 3D reserve item");
+
+            // Frame with 12-vertex CinemaFrame letterbox bars on upper screen:
+            // ONLY 2 base upper + 1 CinemaFrame = 3 draws survive (0 lower HUD, 0 2D ring, 0 3D reserve item!).
+            const auto cinemaBars = makeUpperTexRect({0.0F, 0.0F, 400.0F, 240.0F}, 8U, 8U, 12U, 1.0F);
+            FeedCustomLowerFrame(bossStream, bossLower, 2U, {cinemaBars});
+            const auto bossBatch = bossFix.Queue->TakePendingBatch();
+            Require(bossBatch.Draws.size() == 3U && bossComposer.CutsceneBarsShown(),
+                    "Course boss letterbox cutscene failed to hide 2D HUD and 3D Fire Flower reserve item");
+        }
     }
 
     // 2. 3-digit Lives (Left = 204.0) updates mCourseLivesAnchorX, 3-digit enlarged Map Medal

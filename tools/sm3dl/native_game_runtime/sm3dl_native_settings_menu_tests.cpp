@@ -2474,7 +2474,7 @@ int main() {
             "Auto-saved",
             "Periodically save in the background to rolling Auto 1-3 slots",
             "Rolling auto-save slot - enable Auto-save interval below",
-            "Waiting for next background auto-save",
+            "Waiting for next auto-save",
             "Press A or X to load, R to copy to a slot, or Y to delete",
             "Copy Auto save to slot",
             "Copy Auto save",
@@ -2509,7 +2509,7 @@ int main() {
     }
 
     // Settings menu architecture: steady full-height Switch card (~82.4% height at 720p & 1080p),
-    // native `>` drill-down sub-pages (Graphics, HUD, Sticks & latency, Updates), zero-scrollbar
+    // native `>` drill-down sub-pages (Graphics, HUD, Sticks, Updates), zero-scrollbar
     // across every tab and every sub-page, Show HUD backwards-compatible persistence & disabled
     // child state, Camera progressive disclosure, Save states Manual/Rewind, Dev Options unlock,
     // and 12-language CJK i18n.
@@ -2547,7 +2547,7 @@ int main() {
             }
             rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
             rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
-            rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks & latency", "controls_tuning"));
+            rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks", "controls_tuning"));
             rows.push_back(MakeSubPageLinkRow("subpage_updates", "Updates", "updates"));
             rows.push_back(makeBoolRow("ui_upscale", "2D artwork upscale", true, Ab::kUiUpscale, std::string("0")));
             rows.push_back(makeBoolRow("fxaa", "Anti-aliasing (FXAA)", false, Ab::kFxaa));
@@ -2606,17 +2606,6 @@ int main() {
                 mc.Configured = mc.Current = 0;
                 mc.DefaultValue = 0;
                 rows.push_back(std::move(mc));
-            }
-            {
-                Row lead;
-                lead.Key = lead.File = "fps60_lead";
-                lead.Label = "Input latency";
-                lead.Values = {{"Smooth", std::string("0"), 0U},
-                               {"Balanced", std::nullopt, Ab::kHalfLead},
-                               {"Low", std::string("2"), Ab::kLead}};
-                lead.Configured = lead.Current = 1;
-                lead.DefaultValue = 1;
-                rows.push_back(std::move(lead));
             }
             rows.push_back(makeBoolRow("camera_zoom", "Camera distance", false, 0U));
             rows.push_back(makeBoolRow("invert_camera", "Invert camera", false, 0U));
@@ -2815,12 +2804,27 @@ int main() {
             ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
 
             Require(menu.Find("visual_style") == nullptr, "visual_style is completely removed");
+            Require(menu.Find("fps60_lead") == nullptr, "Input latency (fps60_lead) is completely removed from Settings");
             Require(countInCategory(menu, "Display") == 6U, "single-screen: Display has 6 top-level rows (5 built-in + 1 title)");
             Require(countInSubPage(menu, "Display", "graphics") == 6U, "single-screen: Display > Graphics has 6 individually customisable rows");
             Require(countInSubPage(menu, "Display", "hud") == 3U, "single-screen: Display > HUD has 3 rows (Show HUD, HUD size, HUD relocation)");
-            Require(countInCategory(menu, "Controls") == 5U, "single-screen: Controls has 5 top-level rows");
-            Require(countInSubPage(menu, "Controls", "controls_tuning") == 4U,
-                    "single-screen: Controls > Sticks & latency has 4 rows (Menu shortcut, L/R deadzones, Input latency)");
+            Require(countInCategory(menu, "Controls") == 6U,
+                    "single-screen: Controls has 6 top-level rows (Button mapping, Rumble, Co-op, Button hints, Menu shortcut, Sticks)");
+            Require(menu.Find("menu_combo") != nullptr && menu.Find("menu_combo")->Category == "Controls" &&
+                        menu.Find("menu_combo")->SubPage.empty(),
+                    "single-screen: Menu shortcut sits cleanly on its own top-level Controls row");
+            Require(countInSubPage(menu, "Controls", "controls_tuning") == 2U,
+                    "single-screen: Controls > Sticks has 2 rows (Left/Right stick deadzones only)");
+            // Verify zero '&' in ANY visible row label or description, and zero 'Input latency' / 'Left/Right to scrub'!
+            for (const auto& r : menu.Rows()) {
+                Require(r.Label.find('&') == std::string::npos,
+                        (std::string("row label contains '&': ") + r.Label).c_str());
+                Require(r.Description.find('&') == std::string::npos,
+                        (std::string("row description contains '&': ") + r.Description).c_str());
+                Require(r.Label != "Input latency", "Input latency must not appear in Settings UI");
+                Require(r.Description.find("Left/Right") == std::string::npos,
+                        (std::string("redundant Left/Right hint in description: ") + r.Description).c_str());
+            }
             Require(countInCategory(menu, "Camera") == 6U, "single-screen: Camera has 6 rows with motion ON");
             Require(countInCategory(menu, "Audio") == 3U, "single-screen: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "single-screen: Save states Manual has 6 rows");
@@ -2933,20 +2937,19 @@ int main() {
             Require(!menu.InSubPage() && menu.Categories()[menu.ActiveCategory()] == "Controls",
                     "subpage nav: tab switch cleanly exits active sub-page");
 
-            // Verify Controls > Sticks & latency summary and individual deadzone/latency editing.
-            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 0% - Balanced",
-                    "sticks & latency summary: default shows 'Deadzones 0% - Balanced'");
+            // Verify Controls > Sticks summary and individual deadzone editing (no Input latency).
+            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 0%",
+                    "sticks summary: default shows 'Deadzones 0%'");
             (void)menu.SetRowValue("left_stick_deadzone", DeadzoneIndexForPercent(15));
             (void)menu.SetRowValue("right_stick_deadzone", DeadzoneIndexForPercent(15));
-            (void)menu.SetRowValue("fps60_lead", 2);
-            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 15% - Low",
-                    "sticks & latency summary: reflects equal deadzones + Low latency");
+            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 15%",
+                    "sticks summary: reflects equal deadzones cleanly");
             (void)menu.SetRowValue("right_stick_deadzone", DeadzoneIndexForPercent(20));
-            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 15/20% - Low",
-                    "sticks & latency summary: reflects split L/R deadzones cleanly");
+            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 15/20%",
+                    "sticks summary: reflects split L/R deadzones cleanly");
             (void)menu.ResetSubPage(menu.ActiveCategory(), "controls_tuning");
-            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 0% - Balanced",
-                    "sticks & latency subpage: ResetSubPage restores deadzones & latency");
+            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 0%",
+                    "sticks subpage: ResetSubPage restores deadzones cleanly");
 
             // Camera progressive disclosure: turning motion_controls Off hides gyro_sensitivity & invert_gyro.
             Require(menu.SetRowValue("motion_controls", 0).has_value(), "camera: turn motion_controls Off");
@@ -3065,10 +3068,11 @@ int main() {
             Require(countInSubPage(menu, "Display", "hud") == 4U,
                     "native-60: Display > HUD has 4 rows (Show HUD, HUD size, HUD relocation, Map display)");
             Require(countInCategory(menu, "Appearance") == 1U, "native-60: Appearance has 1 row");
-            Require(countInCategory(menu, "Controls") == 3U, "native-60: Controls has 3 rows");
-            Require(countInSubPage(menu, "Controls", "controls_tuning") == 3U &&
+            Require(countInCategory(menu, "Controls") == 4U,
+                    "native-60: Controls has 4 rows (Button mapping, Rumble, Menu shortcut, Sticks)");
+            Require(countInSubPage(menu, "Controls", "controls_tuning") == 2U &&
                         FormatControlsTuningSubPageSummary(menu) == "Deadzones 0%",
-                    "native-60: Controls > Sticks & latency omits fps60_lead cleanly");
+                    "native-60: Controls > Sticks has 2 deadzone rows with 'Deadzones 0%' summary");
             Require(countInCategory(menu, "Camera") == 0U, "native-60: Camera omitted when unused");
             Require(countInCategory(menu, "Audio") == 3U, "native-60: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "native-60: Save states Manual has 6 rows");
@@ -3187,7 +3191,7 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 30> kNewKeys{
+            constexpr std::array<const char*, 34> kNewKeys{
                 "Frame rate",
                 "30 FPS",
                 "60 FPS",
@@ -3196,7 +3200,10 @@ int main() {
                 "HUD",
                 "FPS counter",
                 "Rumble",
-                "Sticks & latency",
+                "Sticks",
+                "Left and right stick deadzones",
+                "Button mapping, rumble, button hints, and sticks",
+                "Button mapping, rumble, menu shortcut, and sticks",
                 "Updates",
                 "Anti-aliasing (FXAA)",
                 "Remaster grading",
@@ -3218,6 +3225,7 @@ int main() {
                 "Deadzones",
                 "Turn on Show HUD to adjust this setting",
                 "Frame rate, graphics, HD textures, HUD, and overlays",
+                "Manage texture packs, quality, and priority",
             };
             for (const char* lang : kNonEnLangs) {
                 for (const char* key : kNewKeys) {
@@ -3225,20 +3233,26 @@ int main() {
                     const std::string msg =
                         std::string("subpages i18n missing key '") + key + "' for " + lang;
                     Require(tr != nullptr && tr[0] != '\0', msg.c_str());
+                    Require(std::string_view(tr).find('&') == std::string_view::npos,
+                            (std::string("i18n translation contains '&' for ") + lang + ": " + key).c_str());
                 }
-                const std::string dzSum = TranslateUiDynamic("Deadzones 15% - Low", lang);
+                const std::string dzSplit = TranslateUiDynamic("Deadzones 15/20%", lang);
                 const std::string dzOnly = TranslateUiDynamic("Deadzones 0%", lang);
                 const std::string rstGfx = TranslateUiDynamic("Reset Graphics", lang);
                 const std::string rstHudBody = TranslateUiDynamic("Reset all HUD settings to defaults?", lang);
-                Require(dzSum != "Deadzones 15% - Low" &&
+                Require(dzSplit != "Deadzones 15/20%" &&
                             dzOnly != "Deadzones 0%" &&
                             rstGfx != "Reset Graphics" &&
                             rstHudBody != "Reset all HUD settings to defaults?",
                         (std::string("subpages dynamic i18n failed for ") + lang).c_str());
             }
-            // Verify dead visual_style keys are cleaned up.
-            Require(TranslateUiText("Visual style", "de") == nullptr,
-                    "visual_style i18n keys removed cleanly");
+            // Verify dead visual_style, Input latency, '&' combo, and redundant scrub hint keys are removed.
+            Require(TranslateUiText("Visual style", "de") == nullptr &&
+                        TranslateUiText("Sticks & latency", "de") == nullptr &&
+                        TranslateUiText("Input latency", "de") == nullptr &&
+                        TranslateUiText("Left/Right to scrub, A to rewind, R to copy to a slot, or Y to delete", "de") == nullptr &&
+                        TranslateUiText("Left/Right for presets, or press A for custom minutes & seconds", "de") == nullptr,
+                    "dead visual_style, Input latency, '&', and scrub hint i18n keys removed cleanly");
             // Verify EVERY zh-Hans and zh-Hant character in the full UI corpus sits inside GB2312 / Big5 L1!
             auto checkCjkRange = [](const std::string& utf8, const uint16_t* ranges, const char* tag) {
                 size_t i = 0U;
@@ -3531,7 +3545,7 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 14> kRewindKeys{
+            constexpr std::array<const char*, 21> kRewindKeys{
                 "Rewind",
                 "Latest",
                 "Custom",
@@ -3541,7 +3555,14 @@ int main() {
                 "Apply",
                 "Minimum 5s when enabled",
                 "Snapshots kept",
-                "Maximum rolling rewind snapshots kept on disk",
+                "Auto-save notice",
+                "How often to capture rewind snapshots",
+                "Number of rewind snapshots to keep",
+                "Show a brief notice when auto-saving",
+                "Choose a snapshot to rewind to",
+                "Captured automatically during gameplay",
+                "Waiting for next auto-save",
+                "Set an auto-save interval below",
                 "No rewind snapshots yet",
                 "Delete snapshot",
                 "Copy Rewind snapshot to slot",

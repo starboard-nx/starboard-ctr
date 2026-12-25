@@ -2752,6 +2752,13 @@ bool NativeA32WindowSession::RunFrame() {
         candidateTopWithheld, lastSelectedTopTransferCompletionId,
         topDisplayOutputs, excludeTopAddress);
   };
+  const bool edgeLatchActiveThisPass =
+      !inputTimeline.Enabled() && !hostGuiVisible &&
+      !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput();
+  if (!edgeLatchActiveThisPass) {
+    Sm3dlNativeGame::SharedHidEdgeCaptureRuntime().Reset(0U);
+  }
+  bool committedEdgeStepThisPass = false;
   if (continuedGuestRefresh) {
     ++guestRefreshesRunThisPass;
     const uint64_t completionBefore = currentTopTransferCompletionId();
@@ -2759,7 +2766,24 @@ bool NativeA32WindowSession::RunFrame() {
     RunGuestRefresh(hostFrameGuestStart, /*loadBoostCatchingUp=*/true);
     const uint64_t completionAfter = currentTopTransferCompletionId();
     lastRefreshCompletedStep = completionAfter > completionBefore;
-    if (lastRefreshCompletedStep) ++stepsCompletedThisPass;
+    if (lastRefreshCompletedStep) {
+      ++stepsCompletedThisPass;
+      Sm3dlA32Window::CommitCoopExtraPortSteps();
+      if (edgeLatchActiveThisPass) {
+        auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
+        // Commit the interrupted refresh's delivered buttons right now and
+        // re-resolve physicalInputFrame before guestRefreshIndex == 0 so a
+        // button press consumed by the stalled refresh cannot replay onto the
+        // first un-stalled refresh (e.g. kicking Mario out of Binoculars).
+        physicalInputFrame.Hid.Buttons =
+            edgeRuntime.CommitInterruptedStepAndReResolve(
+                physicalInputFrame.Hid.Buttons);
+        committedEdgeStepThisPass = true;
+      }
+    } else if (edgeLatchActiveThisPass && !guestRefreshInterrupted) {
+      auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
+      edgeRuntime.InterruptedRefreshValid = false;
+    }
     ++frameCount;
   }
   uint32_t guestRefreshesThisPass = guestRefreshesDue;
@@ -2777,13 +2801,6 @@ bool NativeA32WindowSession::RunFrame() {
       continuedGuestRefresh || guestRefreshesThisPass > expectedRefreshesThisPass;
   const uint32_t guestRefreshIterations =
       std::max<uint32_t>(1U, guestRefreshesThisPass);
-  const bool edgeLatchActiveThisPass =
-      !inputTimeline.Enabled() && !hostGuiVisible &&
-      !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput();
-  if (!edgeLatchActiveThisPass) {
-    Sm3dlNativeGame::SharedHidEdgeCaptureRuntime().Reset(0U);
-  }
-  bool committedEdgeStepThisPass = false;
   for (uint32_t guestRefreshIndex = 0;
        guestRefreshIndex < guestRefreshIterations; ++guestRefreshIndex) {
     const bool advanceGuest = guestRefreshIndex < guestRefreshesThisPass;
@@ -2816,6 +2833,22 @@ bool NativeA32WindowSession::RunFrame() {
           }
           stepPollTime = std::chrono::steady_clock::now();
           CurrentStepPollTime() = stepPollTime;
+        } else {
+          // Even if the live pad could not be re-polled (e.g. non-pad input
+          // or transient detach), re-resolve against the updated latch so a
+          // tap already committed on refresh 0 cannot replay on refresh 1+.
+          auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
+          const uint32_t eligible = edgeRuntime.LastEligibleMask;
+          if (eligible != 0U) {
+            const uint32_t resolved = edgeRuntime.Latch.ResolveForRefresh(
+                edgeRuntime.LastRawPhysicalButtons, eligible);
+            physicalInputFrame.Hid.Buttons =
+                (physicalInputFrame.Hid.Buttons & ~eligible) |
+                (resolved & eligible);
+            edgeRuntime.LastDeliveredButtons =
+                (edgeRuntime.LastDeliveredButtons & ~eligible) |
+                (resolved & eligible);
+          }
         }
       }
       if (!SampleGuestRefreshInput(
@@ -2869,7 +2902,12 @@ bool NativeA32WindowSession::RunFrame() {
       }
       ++guestRefreshesRunThisPass;
       // Paused: this pass presents now and runs nothing more.
-      if (guestRefreshInterrupted) presentHostFrame = true;
+      if (guestRefreshInterrupted) {
+        if (edgeLatchActiveThisPass) {
+          Sm3dlNativeGame::SharedHidEdgeCaptureRuntime().NoteInterruptedRefresh();
+        }
+        presentHostFrame = true;
+      }
     }
     // Deferred DSP frames go into the renderer wait when there is one
     // (tour24: after the presentation they delayed the next host frame).

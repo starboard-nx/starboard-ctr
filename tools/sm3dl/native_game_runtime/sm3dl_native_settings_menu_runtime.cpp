@@ -912,10 +912,12 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(aoRow));
 
         // Drill-down sub-page link rows (Display > Graphics, Display > HUD,
-        // Controls > Sticks & latency).
+        // Controls > Sticks).
         rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
         rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
-        rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks & latency", "controls_tuning"));
+        Row sticksLink = MakeSubPageLinkRow("subpage_controls_tuning", "Sticks", "controls_tuning");
+        sticksLink.Hidden = (Get().ControlConfig == nullptr);
+        rows.push_back(std::move(sticksLink));
     }
     {
         // Unified HD texture packs selector (Off / Half / Full; default Full).
@@ -1436,39 +1438,9 @@ std::vector<Row> MakeRows() {
     }
     rows.push_back(OnOff("sky_last", "Sky after solid ground", Applies::Now,
                          OnUnlessZero(ReadSetting("sky_last", "SM3DL_SKY_LAST")), Ab::kSkyLast));
-    {
-        // 60 FPS visual lead: Smooth (0, pure delay) / Balanced (default, half-step lead,
-        // zero extrapolation) / Low (2 on Switch / 1 on desktop, full lead cutting 1 frame
-        // of 60 FPS delay). Exposed cleanly inside Controls -> Sticks & latency.
-        Row row;
-        row.Key = row.File = "fps60_lead";
-        row.Label = "Input latency";
-        row.When = Applies::Now;
-        // Half-step lead ("Balanced") is the default: "Smooth" writes 0, "Balanced" removes the file,
-        // and "Low" writes "2" on Switch (matching LeadConfiguredMode) / "1" on desktop.
-#if defined(__SWITCH__)
-        row.Values = {{"Smooth", std::string("0"), 0U}, {"Balanced", std::nullopt, Ab::kHalfLead}, {"Low", std::string("2"), Ab::kLead}};
-#else
-        row.Values = {{"Smooth", std::string("0"), 0U}, {"Balanced", std::nullopt, Ab::kHalfLead}, {"Low", std::string("1"), Ab::kLead}};
-#endif
-        const auto text = ReadSetting("fps60_lead", "SM3DL_FPS60_LEAD");
-        int value = 1;
-        if (text.has_value()) {
-            const char first = text->empty() ? '1' : (*text)[0];
-#if defined(__SWITCH__)
-            // Preserve legacy v0.2.0 "1" -> Balanced migration while honouring explicit "2" (Low).
-            value = first == '0' ? 0 : first == '2' ? 2 : 1;
-#else
-            value = first == 'h' || first == 'H' ? 1 : first == '0' ? 0 : 2;
-            if (text->empty()) value = 1;   // desktop: an empty variable is the default
-            if (first != '1' && first != '2' && value == 2) value = 0;
-#endif
-        }
-        row.Configured = row.Current = value;
-        row.DefaultValue = 1;
-        row.Hidden = false;
-        rows.push_back(std::move(row));
-    }
+    // Input latency (config/fps60_lead) is intentionally not exposed in Settings:
+    // the runtime runs optimal low-latency half-step lead automatically while
+    // continuing to parse legacy config/fps60_lead files safely in LeadConfiguredMode().
     {
         const auto text = ReadSetting("input_frame_delay", "SM3DL_INPUT_FRAME_DELAY");
 #if defined(__SWITCH__)

@@ -1310,7 +1310,7 @@ bool IsCtrUpperScreenCutsceneFrame(const CtrLowerScreenRect& upperBounds, uint32
 }
 
 bool CtrSingleScreenSceneHidesUnderCutsceneBars(CtrSingleScreenScene scene) noexcept {
-    return scene == CtrSingleScreenScene::Map;
+    return scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::Course;
 }
 
 bool IsCtrUpperScreenScopeOverlay(const CtrLowerScreenRect& upperBounds,
@@ -1676,6 +1676,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             placement.WideSide = 1.0F;
         }
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
+               !upperCurtainActive &&
+               !(textureWidth == 128U && textureHeight == 128U) &&
                kMapReserveSlotUpperRegion.Contains(upperBounds, 0.0F)) {
         if (hideUpperHud && scene == CtrSingleScreenScene::Map) {
             placement.Hidden = true;

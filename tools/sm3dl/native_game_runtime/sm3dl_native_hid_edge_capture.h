@@ -392,6 +392,10 @@ struct HidEdgeCaptureRuntime {
     std::array<uint32_t, FifoEdgeExtractResult::kMaxSubFrameSamples> SubFrameButtons{};
     size_t SubFrameCount = 0U;
     uint32_t ConsecutiveNonStepRefreshes = 0U;
+    bool InterruptedRefreshValid = false;
+    uint32_t InterruptedRefreshDeliveredButtons = 0U;
+    uint32_t InterruptedRefreshSubStepRePressMask = 0U;
+    uint32_t InterruptedRefreshEligibleMask = 0U;
 
     void Reset(uint32_t physicalNow = 0U) noexcept {
         Latch.Reset(physicalNow);
@@ -402,6 +406,43 @@ struct HidEdgeCaptureRuntime {
         LastEligibleMask = 0U;
         SubFrameCount = 0U;
         ConsecutiveNonStepRefreshes = 0U;
+        InterruptedRefreshValid = false;
+        InterruptedRefreshDeliveredButtons = 0U;
+        InterruptedRefreshSubStepRePressMask = 0U;
+        InterruptedRefreshEligibleMask = 0U;
+    }
+
+    void NoteInterruptedRefresh() noexcept {
+        InterruptedRefreshValid = true;
+        InterruptedRefreshDeliveredButtons = LastDeliveredButtons;
+        InterruptedRefreshSubStepRePressMask = LastSubStepRePressMask;
+        InterruptedRefreshEligibleMask = LastEligibleMask;
+    }
+
+    // Commits an interrupted refresh that finished in `continuedGuestRefresh`
+    // using the exact buttons delivered when that refresh started (preserving
+    // any newer physical presses polled for the upcoming refresh), and returns
+    // the freshly resolved button mask for the upcoming refresh.
+    [[nodiscard]] uint32_t CommitInterruptedStepAndReResolve(uint32_t currentFrameButtons) noexcept {
+        const uint32_t commitDelivered = InterruptedRefreshValid
+            ? (InterruptedRefreshDeliveredButtons | InterruptedRefreshSubStepRePressMask)
+            : (LastDeliveredButtons | LastSubStepRePressMask);
+        const uint32_t commitEligible = InterruptedRefreshValid
+            ? InterruptedRefreshEligibleMask
+            : LastEligibleMask;
+        Latch.CommitStep(commitDelivered, commitEligible);
+        InterruptedRefreshValid = false;
+        InterruptedRefreshDeliveredButtons = 0U;
+        InterruptedRefreshSubStepRePressMask = 0U;
+        InterruptedRefreshEligibleMask = 0U;
+        LastSubStepRePressMask = 0U;
+        ConsecutiveNonStepRefreshes = 0U;
+        if (LastEligibleMask == 0U) {
+            return currentFrameButtons;
+        }
+        const uint32_t resolved = Latch.ResolveForRefresh(LastRawPhysicalButtons, LastEligibleMask);
+        LastDeliveredButtons = (LastDeliveredButtons & ~LastEligibleMask) | (resolved & LastEligibleMask);
+        return (currentFrameButtons & ~LastEligibleMask) | (resolved & LastEligibleMask);
     }
 };
 

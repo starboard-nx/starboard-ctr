@@ -2691,6 +2691,41 @@ int main(int argc, char** argv) {
                     "releasing a continuously held button must clear immediately on the same step");
         }
 
+        // 4b. Interrupted-refresh continuation must commit the stalled step's
+        //     delivered button and re-resolve physicalInputFrame before refresh 0
+        //     so a brief tap (e.g. B entering Binoculars during a 34.5 ms stall)
+        //     cannot replay on the first un-stalled refresh while a brand-new tap
+        //     on the next frame is preserved.
+        {
+            const uint32_t b = NativeA32HidButtonMask(NativeA32HidButton::B);
+            const uint32_t x = NativeA32HidButtonMask(NativeA32HidButton::X);
+            HidEdgeCaptureRuntime rt;
+            rt.Reset(0U);
+            rt.LastEligibleMask = eligible;
+            // Frame N: brief B tap (0 -> B -> 0) starts a refresh that interrupts mid-step.
+            rt.Latch.ObservePoll(0U, b, b);
+            rt.LastRawPhysicalButtons = 0U;
+            rt.LastDeliveredButtons = rt.Latch.ResolveForRefresh(0U, eligible);
+            Require(rt.LastDeliveredButtons == b, "stalled frame N receives latched B tap");
+            rt.NoteInterruptedRefresh();
+
+            // Frame N+1 polls BEFORE continuedGuestRefresh runs: physical B is 0,
+            // fresh X tap arrives (0 -> X -> 0). Because frame N wasn't committed yet,
+            // pre-continuation physicalInputFrame still contains B | X.
+            rt.Latch.ObservePoll(0U, x, x);
+            rt.LastRawPhysicalButtons = 0U;
+            const uint32_t preContinueButtons = rt.Latch.ResolveForRefresh(0U, eligible);
+            rt.LastDeliveredButtons = preContinueButtons;
+            Require(preContinueButtons == (b | x), "pre-continuation poll contains uncommitted B plus new X");
+
+            // continuedGuestRefresh completes frame N's step: commits B (NOT X) and
+            // re-resolves physicalInputFrame for guestRefreshIndex == 0 -> ONLY X!
+            const uint32_t postContinueButtons = rt.CommitInterruptedStepAndReResolve(preContinueButtons);
+            Require(postContinueButtons == x && rt.LastDeliveredButtons == x &&
+                        !rt.InterruptedRefreshValid,
+                    "continuedGuestRefresh commit must clear stale B tap without dropping fresh X tap");
+        }
+
         // 5. ExtractChronologicalFifoEdges: >4 sample compression & controller-switch reset.
         {
             FifoEdgeCursor cursor;

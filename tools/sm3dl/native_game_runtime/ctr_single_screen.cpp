@@ -1581,7 +1581,8 @@ void CtrSingleScreenComposer::RefineUpperPlacement(const Sm3dlPicaDecodedDrawSta
             placement.TargetY -= slideUp * ease;
         }
     } else if (mUpperScene == CtrSingleScreenScene::Map || mUpperScene == CtrSingleScreenScene::MapPause ||
-               (mUpperScene == CtrSingleScreenScene::Unknown && mMapUpperHudTransition)) {
+               (mUpperScene == CtrSingleScreenScene::Unknown && mMapUpperHudTransition &&
+                !mUpperCurtain.Active)) {
         const uint16_t texW = state.Textures[0].Width;
         const uint16_t texH = state.Textures[0].Height;
         if (recordStats && !stretched && state.Textures[0].Enabled &&
@@ -1790,6 +1791,7 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
                                   state.Textures[0].Format)) {
         effectiveUpperScene = CtrSingleScreenScene::Title;
     } else if (effectiveUpperScene == CtrSingleScreenScene::Unknown && mMapUpperHudTransition &&
+        !mUpperCurtain.Active &&
         ((upper.Top >= -4.0F && upper.Bottom <= 46.0F) ||
          (upper.Left >= 318.0F && upper.Top >= 26.0F && upper.Bottom <= 108.0F) ||
          (upper.Left >= 90.0F && upper.Right <= 310.0F && upper.Top >= 200.0F && upper.Bottom <= 256.0F))) {
@@ -2371,6 +2373,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
         const CtrLowerScreenRect upper{placed.Left, placed.Top, placed.Right, placed.Bottom};
         CtrSingleScreenScene effectiveUpperScene = mUpperScene;
         if (effectiveUpperScene == CtrSingleScreenScene::Unknown && mMapUpperHudTransition &&
+            !mUpperCurtain.Active &&
             ((upper.Top >= -4.0F && upper.Bottom <= 46.0F) ||
              (upper.Left >= 318.0F && upper.Top >= 26.0F && upper.Bottom <= 108.0F) ||
              (upper.Left >= 90.0F && upper.Right <= 310.0F && upper.Top >= 200.0F && upper.Bottom <= 256.0F))) {
@@ -2378,7 +2381,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
         }
         auto placement = PlaceCtrUpperScreenElement(
             effectiveUpperScene, upper, state.Textures[0].Width, state.Textures[0].Height, coveredByWindow,
-            effectiveScopeActive, mResultTransitionFromCourse, hudScale, hideUpperHud, placed.VertexCount);
+            effectiveScopeActive, mResultTransitionFromCourse, hudScale, hideUpperHud, placed.VertexCount,
+            nullptr, false, mUpperCurtain.Active, mUpperCurtain.RawCenterX);
         RefineUpperPlacement(state, upper, hideUpperHud, hudScale, placed.Placement.Stretch, placement);
         if (placement.Hidden) {
             mDropUpperDraw = true;
@@ -2393,10 +2397,12 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                 (effectiveUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse)) {
                 auto p1 = PlaceCtrUpperScreenElement(effectiveUpperScene, upper, state.Textures[0].Width,
                                                      state.Textures[0].Height, coveredByWindow, effectiveScopeActive,
-                                                     mResultTransitionFromCourse, 1.0F, false, placed.VertexCount);
+                                                     mResultTransitionFromCourse, 1.0F, false, placed.VertexCount,
+                                                     nullptr, false, mUpperCurtain.Active, mUpperCurtain.RawCenterX);
                 auto p0 = PlaceCtrUpperScreenElement(effectiveUpperScene, upper, state.Textures[0].Width,
                                                      state.Textures[0].Height, coveredByWindow, effectiveScopeActive,
-                                                     mResultTransitionFromCourse, 0.75F, false, placed.VertexCount);
+                                                     mResultTransitionFromCourse, 0.75F, false, placed.VertexCount,
+                                                     nullptr, false, mUpperCurtain.Active, mUpperCurtain.RawCenterX);
                 RefineUpperPlacement(state, upper, false, 1.0F, false, p1, false);
                 RefineUpperPlacement(state, upper, false, 0.75F, false, p0, false);
                 if (p1.Moves && p0.Moves) {
@@ -3074,7 +3080,9 @@ bool CtrSingleScreenComposer::HandleUpperSizedLowerDraw(const DrawView& draw, Su
                                                         std::string* error) {
     std::optional<CtrSingleScreenPlacement> placement = PlaceCtrReserveItem(mScene, HudScale());
     const float scopeProgress = EffectiveScopeHudHideProgress();
-    if ((scopeProgress >= 0.99F || HideHud()) && mScene == CtrSingleScreenScene::Course) {
+    if ((scopeProgress >= 0.99F || HideHud() ||
+         (mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene))) &&
+        mScene == CtrSingleScreenScene::Course) {
         ++mStats.HiddenDraws;
         return true;
     }

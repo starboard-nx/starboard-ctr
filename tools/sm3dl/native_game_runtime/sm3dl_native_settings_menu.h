@@ -1785,7 +1785,7 @@ template <typename ButtonT, size_t N>
 }
 
 // Creates a Nintendo Switch / iOS-style drill-down row (`Graphics >`, `HUD >`,
-// `Sticks & latency >`, `Updates >`) that opens a child sub-page inside the
+// `Sticks >`, `Updates >`) that opens a child sub-page inside the
 // right content pane without adding front-page scrollbars.
 [[nodiscard]] inline Row MakeSubPageLinkRow(std::string key, std::string label,
                                             std::string opensSubPage,
@@ -1886,15 +1886,12 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
     return "Shown";
 }
 
-// Formats a concise English summary for `Controls -> Sticks & latency >`
-// (e.g. "Deadzones 15% - Low", "Deadzones 0% - Balanced", "Deadzones 10/15% - Balanced").
+// Formats a concise English summary for `Controls -> Sticks >`
+// (e.g. "Deadzones 0%", "Deadzones 15%", "Deadzones 10/15%").
 [[nodiscard]] inline std::string FormatControlsTuningSubPageSummary(const Menu& menu) {
     const Row* leftDz = menu.Find("left_stick_deadzone");
     const Row* rightDz = menu.Find("right_stick_deadzone");
-    const Row* lead = menu.Find("fps60_lead");
-    const Row* combo = menu.Find("menu_combo");
 
-    std::string head;
     const bool hasDeadzones =
         leftDz != nullptr && !leftDz->Hidden && leftDz->SubPage == "controls_tuning" &&
         rightDz != nullptr && !rightDz->Hidden && rightDz->SubPage == "controls_tuning";
@@ -1902,26 +1899,10 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
         const int32_t lPct = DeadzonePercentForIndex(leftDz->Current);
         const int32_t rPct = DeadzonePercentForIndex(rightDz->Current);
         if (lPct == rPct) {
-            head = "Deadzones " + std::to_string(lPct) + "%";
-        } else {
-            head = "Deadzones " + std::to_string(lPct) + "/" + std::to_string(rPct) + "%";
+            return "Deadzones " + std::to_string(lPct) + "%";
         }
-    } else if (combo != nullptr && !combo->Hidden &&
-               combo->Current >= 0 && static_cast<size_t>(combo->Current) < combo->Values.size()) {
-        head = combo->Values[static_cast<size_t>(combo->Current)].Name;
+        return "Deadzones " + std::to_string(lPct) + "/" + std::to_string(rPct) + "%";
     }
-
-    std::string latency;
-    if (lead != nullptr && !lead->Hidden && lead->SubPage == "controls_tuning" &&
-        lead->Current >= 0 && static_cast<size_t>(lead->Current) < lead->Values.size()) {
-        latency = lead->Values[static_cast<size_t>(lead->Current)].Name;
-    }
-
-    if (!head.empty() && !latency.empty()) {
-        return head + " - " + latency;
-    }
-    if (!head.empty()) return head;
-    if (!latency.empty()) return latency;
     return "Default";
 }
 
@@ -2075,7 +2056,7 @@ struct StandardPlacementProfile {
     // --- Appearance (opt-in per title; hidden automatically when empty) ---
     pushTitleRowsForCategory("Appearance");
 
-    // --- Controls (3-5 top-level rows + Sticks & latency sub-page, zero scrollbar) ---
+    // --- Controls (4-6 top-level rows + Sticks sub-page, zero scrollbar) ---
     placements.push_back({"button_mapping", "Controls", "Customise controller button layout"});
     if (p.HasRumble) {
         placements.push_back({"rumble", "Controls", "Controller vibration strength"});
@@ -2084,18 +2065,12 @@ struct StandardPlacementProfile {
     if (p.SingleScreen) {
         placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
     }
-    placements.push_back({"subpage_controls_tuning", "Controls",
-                          "Menu shortcut, stick deadzones, and input latency"});
+    placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu"});
+    placements.push_back({"subpage_controls_tuning", "Controls", "Left and right stick deadzones"});
 
-    // --- Controls > Sticks & latency sub-page (3-4 rows, zero scrollbar) ---
-    placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu", "controls_tuning"});
+    // --- Controls > Sticks sub-page (2 rows, zero scrollbar) ---
     placements.push_back({"left_stick_deadzone", "Controls", "Adjust left stick inner deadzone", "controls_tuning"});
     placements.push_back({"right_stick_deadzone", "Controls", "Adjust right stick inner deadzone", "controls_tuning"});
-    if (!p.Native60Hz) {
-        placements.push_back({"fps60_lead", "Controls",
-                              "Balance input responsiveness against 60 FPS motion smoothness",
-                              "controls_tuning"});
-    }
 
     // --- Camera (4-6 rows, zero scrollbar; gyro sub-rows hide when motion is Off) ---
     if (p.SingleScreen) {
@@ -2127,7 +2102,7 @@ struct StandardPlacementProfile {
         placements.push_back({"gw_cheat_mismatch", "Cheats", ""});
     }
 
-    // --- Save states (Manual = 6 rows, Rewind = Filmstrip + 2 control rows; zero scrollbar) ---
+    // --- Save states (Manual = 6 rows, Rewind = Filmstrip + 3 control rows; zero scrollbar) ---
     for (int s = 0; s < 5; ++s) {
         placements.push_back({"savestate_slot_" + std::to_string(s), "Save states", ""});
     }
@@ -2135,11 +2110,11 @@ struct StandardPlacementProfile {
                           "Hold L3 + L to overwrite Quick slot, L3 + R to load Quick slot"});
     placements.push_back({"savestate_rewind_strip", "Save states", ""});
     placements.push_back({"autosave_interval_sec", "Save states",
-                          "Left/Right for presets, or press A for custom minutes & seconds"});
+                          "How often to capture rewind snapshots"});
     placements.push_back({"autosave_max_keep", "Save states",
-                          "Maximum rolling rewind snapshots kept on disk"});
+                          "Number of rewind snapshots to keep"});
     placements.push_back({"autosave_toast", "Save states",
-                          "Show a subtle notice when a background auto-save completes"});
+                          "Show a brief notice when auto-saving"});
 
     // --- System (2-5 top-level rows + Updates sub-page, zero scrollbar) ---
     if (p.HasMultiLanguage) {

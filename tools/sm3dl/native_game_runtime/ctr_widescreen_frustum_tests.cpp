@@ -1749,6 +1749,27 @@ int main() {
         Require(CtrShadowMarginGate::kHeavyVistaFarFactorCap >= 3.0F &&
                     CtrShadowMarginGate::kHeavyVistaFarFactorCap < 6.5F,
                 "heavy vista far-clip cap stays well above stock 3DS while below 6.5x");
+
+        // Flap backoff: when enabling the shadow margin + 6.5x far-clip pushes a vista
+        // over 220 draws/refresh (e.g. 140 off <-> 260 on), the disable hold backs off
+        // up to kMaxDisableHoldRefreshes (360 = 6s) instead of flapping at 1 Hz (~14 switches in 15s).
+        gate.Reset();
+        total = 0U;
+        uint32_t maxConsecutiveDisabled = 0U;
+        uint32_t curDisabled = 0U;
+        for (uint32_t i = 0U; i < 900U; ++i) {
+            total += gate.Enabled() ? 260U : 140U;
+            gate.Observe(total);
+            if (!gate.Enabled()) {
+                ++curDisabled;
+                if (curDisabled > maxConsecutiveDisabled) maxConsecutiveDisabled = curDisabled;
+            } else {
+                curDisabled = 0U;
+            }
+        }
+        Require(gate.Switches() <= 7U &&
+                    maxConsecutiveDisabled >= CtrShadowMarginGate::kMaxDisableHoldRefreshes,
+                "flapping vista (140 off <-> 260 on) must back off to kMaxDisableHoldRefreshes instead of flapping at 1 Hz");
     }
 
     WidescreenMeasureTests::RunFastNdcEquivalenceTests();

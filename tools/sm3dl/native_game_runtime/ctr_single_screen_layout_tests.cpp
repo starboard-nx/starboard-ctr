@@ -1310,7 +1310,9 @@ void TestCutsceneBars() {
             "something else is taken for the cutscene frame");
     Require(CtrSingleScreenSceneHidesUnderCutsceneBars(CtrSingleScreenScene::Map),
             "the map shows its lower-screen pieces over the cutscene bars");
-    for (const auto scene : {CtrSingleScreenScene::Course, CtrSingleScreenScene::Pause, CtrSingleScreenScene::MapPause,
+    Require(CtrSingleScreenSceneHidesUnderCutsceneBars(CtrSingleScreenScene::Course),
+            "course boss letterbox cutscenes must hide lower-screen HUD and reserve item");
+    for (const auto scene : {CtrSingleScreenScene::Pause, CtrSingleScreenScene::MapPause,
                              CtrSingleScreenScene::Window, CtrSingleScreenScene::FileSelect}) {
         Require(!CtrSingleScreenSceneHidesUnderCutsceneBars(scene), "another scene hides its pieces under cutscene bars");
     }
@@ -2562,6 +2564,26 @@ void TestHardwarePolishLayout() {
                     !IsCtrFileSelectCursorBracket(Element(-3.0F, 189.0F, 53.0F, 245.0F, 2U)) &&
                     !IsCtrFileSelectCursorBracket(Element(150.0F, 13.0F, 166.0F, 29.0F, 2U)),
                 "non-bracket FileSelect elements matched IsCtrFileSelectCursorBracket");
+
+        // WipeCurtain "WORLD 1-3" sliding letters (y=55..107, 128x128 MarioFont) passing
+        // through kMapReserveSlotUpperRegion [318..404, 26..108] must NEVER be shrunk/teleported
+        // to the bottom-left map reserve slot when upperCurtainActive is true (or for 128x128 font).
+        const CtrLowerScreenRect wipeLetter{330.0F, 55.0F, 372.0F, 107.0F};
+        const auto wipeDuringCurtain = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::Map, wipeLetter, 64U, 64U, false, false, false, 1.0F, false, 6U,
+            nullptr, false, /*upperCurtainActive=*/true, 200.0F);
+        Require(!wipeDuringCurtain.Moves && !wipeDuringCurtain.Hidden,
+                "kMapReserveSlotUpperRegion relocated a draw while upperCurtainActive was true");
+        const auto wipeFontAtlas = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::Map, wipeLetter, 128U, 128U, false, false, false, 1.0F, false, 6U,
+            nullptr, false, /*upperCurtainActive=*/false, 200.0F);
+        Require(!wipeFontAtlas.Moves && !wipeFontAtlas.Hidden,
+                "kMapReserveSlotUpperRegion relocated a 128x128 font atlas glyph");
+        const auto realReserveDisc = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::Map, CtrLowerScreenRect{331.0F, 32.0F, 394.0F, 95.0F}, 64U, 64U,
+            false, false, false, 1.0F, false, 6U, nullptr, false, /*upperCurtainActive=*/false, 200.0F);
+        Require(realReserveDisc.Moves && !realReserveDisc.Hidden,
+                "real Map reserve item disc (64x64, no curtain) stopped moving to bottom-left");
     }
 }
 

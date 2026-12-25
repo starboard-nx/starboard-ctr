@@ -1829,8 +1829,8 @@ void DrawMenuImpl(State& state, float width, float height) {
 
             const char* subText = TranslateUiCStr(
                 state.AutoSaveIntervalSeconds > 0
-                    ? "Snapshots are captured automatically during gameplay"
-                    : "Enable Auto-save interval below to capture snapshots",
+                    ? "Captured automatically during gameplay"
+                    : "Set an auto-save interval below",
                 uiLang);
             const float capSz = std::round(height * 0.0195F);
             const float maxCapW = std::max(80.0F, (rowRight - rowLeft) - 16.0F);
@@ -2534,8 +2534,8 @@ void DrawMenuImpl(State& state, float width, float height) {
             const Row* hintsRow = state.TheMenu.Find("button_hints");
             const bool hasHints = hintsRow != nullptr && !hintsRow->Hidden;
             if (state.ControlConfig != nullptr) {
-                catNote = hasHints ? "Button mapping, rumble, button hints, sticks, and latency"
-                                   : "Button mapping, rumble, sticks, and latency";
+                catNote = hasHints ? "Button mapping, rumble, button hints, and sticks"
+                                   : "Button mapping, rumble, menu shortcut, and sticks";
             } else {
                 catNote = "Menu shortcut, button hints, and rumble";
             }
@@ -2596,9 +2596,9 @@ void DrawMenuImpl(State& state, float width, float height) {
                 dynamicNote = "No pack found in textures/";
 #endif
             } else if (discoveredTexturePacks.size() >= 2U) {
-                dynamicNote = "Press A to manage texture packs, quality, and priority";
+                dynamicNote = "Manage texture packs, quality, and priority";
             } else if (discoveredTexturePacks.size() == 1U) {
-                dynamicNote = "Press A to manage texture pack and quality";
+                dynamicNote = "Manage texture pack and quality";
             } else {
                 dynamicNote = "Custom textures from textures/ (Half uses less memory)";
             }
@@ -2607,16 +2607,14 @@ void DrawMenuImpl(State& state, float width, float height) {
         if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
             const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
             note = slotInfo.Occupied
-                       ? (slotIdx == 0
-                              ? "Press A to overwrite, X to load, R to copy to a slot, or Y to delete"
-                              : "Press A to overwrite, X to load, or Y to delete this slot")
-                       : "Empty slot - press A to save current gameplay and save data";
+                       ? (slotIdx == 0 ? "Quick save slot" : "Saved state slot")
+                       : "Empty save slot";
         } else if (IsRewindFilmstripRowKey(rows[selected].Key)) {
             note = !state.RewindSnapshots.empty()
-                       ? "Left/Right to scrub, A to rewind, R to copy to a slot, or Y to delete"
+                       ? "Choose a snapshot to rewind to"
                        : (state.AutoSaveIntervalSeconds > 0
-                              ? "Waiting for next background auto-save"
-                              : "Enable Auto-save interval below to capture snapshots");
+                              ? "Waiting for next auto-save"
+                              : "Set an auto-save interval below");
         }
         if (rows[selected].Key == "menu_combo") {
             dynamicNote = std::string("Hold ") +
