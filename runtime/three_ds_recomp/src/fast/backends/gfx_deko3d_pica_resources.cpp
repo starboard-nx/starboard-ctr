@@ -428,12 +428,23 @@ bool PicaResources::Init(Device& device) {
             text.assign((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
         }
     }
+    const bool gpuScaleForceDefault = GpuScaleForceWorldTextures();
+    if (ConfigFilePresent("gpu_scaleforce")) {
+        if (std::ifstream sfCfg(SwitchPath("config/gpu_scaleforce")); sfCfg) {
+            std::string line;
+            std::getline(sfCfg, line);
+            mGpuScaleForceConfigPresent = true;
+            mGpuScaleForceConfigValue = ResolveGpuScaleForceWorldTextures(gpuScaleForceDefault, true, line);
+        }
+    }
+    const bool gpuScaleForceEffective =
+        mGpuScaleForceConfigPresent ? mGpuScaleForceConfigValue : gpuScaleForceDefault;
     // Full title-override heap (~3.2 GiB): HD texture packs get a 512 MiB
     // residency budget so large overworld packs stay resident across area
     // transitions; smaller heaps keep 256 MiB (gfx_deko3d_memory_policy.h).
     const uint64_t packDefaultBudgetBytes = warmReserve.PackBudgetBytes;
     const uint64_t baseDefaultBudgetBytes =
-        (UpscaleUnmipmappedWorldTextures() && warmReserve.PackBudgetBytes >= (256ULL << 20))
+        ((UpscaleUnmipmappedWorldTextures() || gpuScaleForceEffective) && warmReserve.PackBudgetBytes >= (256ULL << 20))
             ? (256ULL << 20)
             : PicaGlResidency::Policy{}.BudgetBytes;
     const uint64_t defaultBudgetBytes = mTexturePack ? packDefaultBudgetBytes : baseDefaultBudgetBytes;
@@ -476,9 +487,10 @@ bool PicaResources::Init(Device& device) {
         }
     }
     device.SetPreSubmitCallback(&PicaResources::PreSubmitFlushCallback, this);
-    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB, uniform trim %d, aniso %ux",
+    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB, uniform trim %d, aniso %ux, gpu_scaleforce %d%s",
         kMaxImages, kMaxSamplers, static_cast<unsigned long long>(mBudgetBytes >> 20), mUniformTrim ? 1 : 0,
-        static_cast<unsigned>(mMaxAnisotropy));
+        static_cast<unsigned>(mMaxAnisotropy), gpuScaleForceEffective ? 1 : 0,
+        mGpuScaleForceConfigPresent ? " (config)" : "");
     return true;
 }
 
@@ -597,6 +609,24 @@ void PicaResources::Shutdown() noexcept {
         Destroy(texture);
     }
     mTextures.clear();
+    mPendingScaleForceJobs.clear();
+    for (ScaleForceTarget& slot : mScaleForceDynamicSlots) {
+        DestroyScaleForceTarget(slot);
+    }
+    mScaleForceDynamicPool.Reset();
+    mScaleForceDynamicBytes = 0U;
+    for (auto& [key, sfTex] : mScaleForceStatic) {
+        DestroyScaleForceTarget(sfTex);
+    }
+    mScaleForceStatic.clear();
+    mScaleForceStaticEvictions.clear();
+    mScaleForceStaticBytes = 0U;
+    mStats.ScaleForceStaticEntries = 0U;
+    mStats.ScaleForceBytes = 0U;
+    mGpuScaleForceShadersReady = false;
+    mGpuScaleForceConfigPresent = false;
+    mGpuScaleForceConfigValue = false;
+    mFrameGpuScaleForceActive = false;
     mAddressVersions.clear();
     mAddressStability.clear();
     mPackMissQuarantine.Reset();
@@ -1390,7 +1420,11 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mPackResolvesThisFrame = 0U;
     mFrameUseNewCaches = PicaAbCycle::UseNewCaches();
     mFrameUiUpscaleActive = UiUpscaleActive();
-    mFrameWorldUpscaleActive = mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures();
+    const bool gpuScaleForceWanted =
+        mGpuScaleForceConfigPresent ? mGpuScaleForceConfigValue : GpuScaleForceWorldTextures();
+    mFrameGpuScaleForceActive = mGpuScaleForceShadersReady && gpuScaleForceWanted;
+    mFrameWorldUpscaleActive =
+        mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures() && !mFrameGpuScaleForceActive;
     mDrsLodBiasQuarters = 0;
     const bool packActive = TexturePackActive();
     mFrameTexturePackActive = packActive;
@@ -1419,6 +1453,23 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     ++it;
                 }
             }
+            for (auto it = mScaleForceStatic.begin(); it != mScaleForceStatic.end();) {
+                if (it->first.PackSourceId != 0U) {
+                    mScaleForceStaticBytes -= std::min(mScaleForceStaticBytes, it->second.Bytes);
+                    RetireScaleForceTarget(it->second, std::min(it->second.LastUsedFrame, mFrame));
+                    it = mScaleForceStatic.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
+                if (mScaleForceDynamicPool.Slot(i).Allocated && mScaleForceDynamicPool.Slot(i).LastPackSourceId != 0U) {
+                    mScaleForceDynamicSlots[i].Rendered = false;
+                    mScaleForceDynamicPool.InvalidateSlotContent(i);
+                }
+            }
+            mStats.ScaleForceStaticEntries = mScaleForceStatic.size();
+            mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
             mStats.TextureBytes = mTextureBytes;
         }
         Log("resources: HD texture packs toggled %s at frame %llu", packActive ? "on" : "off",
@@ -1491,6 +1542,23 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     ++it;
                 }
             }
+            for (auto it = mScaleForceStatic.begin(); it != mScaleForceStatic.end();) {
+                if (it->second.ColorTransformMatched) {
+                    mScaleForceStaticBytes -= std::min(mScaleForceStaticBytes, it->second.Bytes);
+                    RetireScaleForceTarget(it->second, std::min(it->second.LastUsedFrame, mFrame));
+                    it = mScaleForceStatic.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
+                if (mScaleForceDynamicPool.Slot(i).Allocated && mScaleForceDynamicSlots[i].ColorTransformMatched) {
+                    mScaleForceDynamicSlots[i].Rendered = false;
+                    mScaleForceDynamicPool.InvalidateSlotContent(i);
+                }
+            }
+            mStats.ScaleForceStaticEntries = mScaleForceStatic.size();
+            mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
             mStats.TextureBytes = mTextureBytes;
             if (evicted != 0U) {
                 Log("resources: colour transform revision %llu evicted %zu textures at frame %llu",
@@ -1520,7 +1588,9 @@ void PicaResources::BeginFrame(uint64_t frame) {
     dkCmdBufBindImageDescriptorSet(cmd, mImageDescriptorsGpu, kMaxImages);
     dkCmdBufBindSamplerDescriptorSet(cmd, mSamplerDescriptorsGpu, kMaxSamplers);
     mBeginFrameInvalidate = true;
-    if (mTextureBytes > mBudgetBytes || mLutBytes > (8ULL << 20) || (frame % 30U) == 0U) {
+    if (mTextureBytes > mBudgetBytes || mLutBytes > (8ULL << 20) ||
+        mScaleForceStaticBytes > kPicaScaleForceStaticBudgetBytes ||
+        mScaleForceStatic.size() > kPicaScaleForceStaticMaxEntries || (frame % 30U) == 0U) {
         Evict();
     }
 }
@@ -1583,6 +1653,7 @@ void PicaResources::Evict() {
         RetireImage(found->second, std::min(found->second.LastUsedFrame, mFrame));
         mLuts.erase(found);
     }
+    EvictScaleForceStatic();
     CollectRetiredImages(mFrame);
     // Bound long-session GPU geometry residency (128 MiB soft cap on full
     // Title Override sessions with 5 warm slabs, 64 MiB in applet mode; only
@@ -1742,6 +1813,303 @@ void PicaResources::TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey&
     mStats.TextureBytes = mTextureBytes;
 }
 
+bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight) {
+    if (mDevice == nullptr || dstWidth == 0U || dstHeight == 0U) {
+        return false;
+    }
+    DkImageLayoutMaker maker;
+    dkImageLayoutMakerDefaults(&maker, mDevice->Handle());
+    // Uncompressed RGBA8 render target + 2D engine usage (strictly no
+    // HwCompression so shared mImageSlabs never mix compressed page kinds).
+    maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+    maker.format = DkImageFormat_RGBA8_Unorm;
+    maker.dimensions[0] = dstWidth;
+    maker.dimensions[1] = dstHeight;
+    maker.mipLevels = 1U;
+    if (PicaDekoTileHeightShift(dstHeight) != PicaDekoDefaultTileHeightShift(dstHeight)) {
+        maker.flags |= DkImageFlags_CustomTileSize;
+        maker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(dstHeight));
+    }
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &maker);
+    const uint64_t size = dkImageLayoutGetSize(&layout);
+    const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
+    if (size == 0U || size > 0xFFFFFFFFULL - DK_MEMBLOCK_ALIGNMENT) {
+        return false;
+    }
+    target.Allocation = AllocateImageBlock(static_cast<uint32_t>(size), alignment, "scaleforce target");
+    if (!target.Allocation.Valid()) {
+        return false;
+    }
+    dkImageInitialize(&target.Image, &layout, target.Allocation.Memory, target.Allocation.Offset());
+    dkImageViewDefaults(&target.RenderView, &target.Image);
+    target.RenderView.mipLevelOffset = 0U;
+    target.RenderView.mipLevelCount = 1U;
+    target.ImageSlot = mImageSlots.Allocate();
+    if (target.ImageSlot >= kMaxImages) {
+        FreeImageBlock(target.Allocation);
+        target.Allocation = {};
+        target.ImageSlot = 0U;
+        return false;
+    }
+    WriteImageDescriptor(target.ImageSlot, target.Image);
+    target.DstWidth = dstWidth;
+    target.DstHeight = dstHeight;
+    target.Bytes = target.Allocation.Slab.Valid()
+                       ? target.Allocation.Slab.Size
+                       : AlignUp(static_cast<uint32_t>(size), DK_MEMBLOCK_ALIGNMENT);
+    return true;
+}
+
+void PicaResources::DestroyScaleForceTarget(ScaleForceTarget& target) noexcept {
+    FreeImageBlock(target.Allocation);
+    target.Allocation = {};
+    if (target.ImageSlot >= kReservedImages && target.ImageSlot < kMaxImages) {
+        mImageSlots.Free(target.ImageSlot);
+    }
+    target.ImageSlot = 0U;
+    target.DstWidth = 0U;
+    target.DstHeight = 0U;
+    target.Bytes = 0U;
+    target.Rendered = false;
+    target.ColorTransformMatched = false;
+}
+
+void PicaResources::RetireScaleForceTarget(ScaleForceTarget& target, uint64_t retiredFrame) {
+    if (target.Allocation.Valid() ||
+        (target.ImageSlot >= kReservedImages && target.ImageSlot < kMaxImages)) {
+        mRetiredImages.push_back({target.Allocation, target.ImageSlot, retiredFrame});
+        target.Allocation = {};
+        target.ImageSlot = 0U;
+    }
+    target.DstWidth = 0U;
+    target.DstHeight = 0U;
+    target.Bytes = 0U;
+    target.Rendered = false;
+    target.ColorTransformMatched = false;
+}
+
+void PicaResources::EvictScaleForceStatic() {
+    if (mScaleForceStatic.empty()) {
+        return;
+    }
+    PicaGlResidency::Policy policy;
+    policy.BudgetBytes = kPicaScaleForceStaticBudgetBytes;
+    policy.MaxEntries = kPicaScaleForceStaticMaxEntries;
+    policy.MinIdleFrames = kFramesInFlight;
+    policy.MaxIdleFrames = (mTextures.size() + mLuts.size() + mScaleForceStatic.size() < (kMaxImages / 4U) * 3U)
+                               ? std::numeric_limits<uint64_t>::max()
+                               : 1800U;
+    if (mScaleForceStaticBytes <= policy.BudgetBytes && mScaleForceStatic.size() <= policy.MaxEntries &&
+        policy.MaxIdleFrames == std::numeric_limits<uint64_t>::max()) {
+        return;
+    }
+    PicaGlResidency::CollectEvictions(mScaleForceStatic, mFrame, mScaleForceStaticBytes, policy,
+                                      mScaleForceStaticEvictions);
+    if (mScaleForceStaticEvictions.empty()) {
+        return;
+    }
+    InvalidateTextureL1();
+    for (const PicaScaleForceStaticKey& key : mScaleForceStaticEvictions) {
+        const auto found = mScaleForceStatic.find(key);
+        if (found == mScaleForceStatic.end()) {
+            continue;
+        }
+        mScaleForceStaticBytes -= std::min(mScaleForceStaticBytes, found->second.Bytes);
+        RetireScaleForceTarget(found->second, std::min(found->second.LastUsedFrame, mFrame));
+        mScaleForceStatic.erase(found);
+    }
+    mStats.ScaleForceStaticEntries = mScaleForceStatic.size();
+    mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
+}
+
+void PicaResources::DiscardPendingScaleForceJobs() noexcept {
+    if (mPendingScaleForceJobs.empty()) {
+        return;
+    }
+    for (const PendingScaleForceJob& job : mPendingScaleForceJobs) {
+        if (job.IsDynamicSlot) {
+            if (job.DynamicSlotIndex < kPicaScaleForceDynamicMaxSlots) {
+                mScaleForceDynamicSlots[job.DynamicSlotIndex].Rendered = false;
+                mScaleForceDynamicPool.InvalidateSlotContent(job.DynamicSlotIndex);
+                InvalidateTextureL1ForExtraFrame(
+                    mScaleForceDynamicPool.MutableLastUsedFrame(job.DynamicSlotIndex));
+            }
+        } else if (const auto found = mScaleForceStatic.find(job.StaticKey); found != mScaleForceStatic.end()) {
+            found->second.Rendered = false;
+            InvalidateTextureL1ForExtraFrame(&found->second.LastUsedFrame);
+        }
+    }
+    mPendingScaleForceJobs.clear();
+}
+
+DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
+                                                   uint32_t srcImageSlot, uint64_t packSourceId,
+                                                   bool colorTransformMatched, bool isReplacement, bool addrDynamic,
+                                                   uint64_t** outLastUsedFrame) {
+    if (outLastUsedFrame != nullptr) {
+        *outLastUsedFrame = nullptr;
+    }
+    if (mDevice == nullptr || srcImageSlot < kReservedImages || srcImageSlot >= kMaxImages ||
+        view.Width < kPicaScaleForceMinDim || view.Height < kPicaScaleForceMinDim ||
+        view.Width > kPicaScaleForceMaxDim || view.Height > kPicaScaleForceMaxDim) {
+        return 0U;
+    }
+    const uint32_t dstW = static_cast<uint32_t>(view.Width) * 2U;
+    const uint32_t dstH = static_cast<uint32_t>(view.Height) * 2U;
+    const PicaSamplerKey srcSamplerKey = MakeScaleForceSourceSamplerKey(view);
+    const uint8_t wrapFlags = PicaScaleForceWrapFlags(srcSamplerKey.WrapS, srcSamplerKey.WrapT);
+    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(view, dstW, dstH);
+    const bool useDynamicPool =
+        view.Width > kPicaScaleForceDynamicDimThreshold || view.Height > kPicaScaleForceDynamicDimThreshold ||
+        (addrDynamic && !isReplacement &&
+         static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U);
+
+    if (useDynamicPool) {
+        DkImageLayoutMaker sizeMaker;
+        dkImageLayoutMakerDefaults(&sizeMaker, mDevice->Handle());
+        sizeMaker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+        sizeMaker.format = DkImageFormat_RGBA8_Unorm;
+        sizeMaker.dimensions[0] = dstW;
+        sizeMaker.dimensions[1] = dstH;
+        sizeMaker.mipLevels = 1U;
+        if (PicaDekoTileHeightShift(dstH) != PicaDekoDefaultTileHeightShift(dstH)) {
+            sizeMaker.flags |= DkImageFlags_CustomTileSize;
+            sizeMaker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(dstH));
+        }
+        DkImageLayout sizeLayout;
+        dkImageLayoutInitialize(&sizeLayout, &sizeMaker);
+        const uint64_t rawBytes = dkImageLayoutGetSize(&sizeLayout);
+        const uint64_t requiredBytes =
+            rawBytes > kImageSlabMaxAlloc
+                ? static_cast<uint64_t>(AlignUp(static_cast<uint32_t>(rawBytes), DK_MEMBLOCK_ALIGNMENT))
+                : rawBytes;
+        const PicaScaleForceDynamicKey dynKey{view.PhysicalAddress, view.Width, view.Height, view.NativeFormat};
+        PicaScaleForceSlotDecision decision =
+            mScaleForceDynamicPool.Acquire(dynKey, contentHash, packSourceId, wrapFlags, mFrame, requiredBytes);
+        while (decision.Action == PicaScaleForceSlotAction::Unavailable &&
+               requiredBytes <= mScaleForceDynamicPool.BudgetBytes() &&
+               mScaleForceDynamicPool.TotalBytes() > mScaleForceDynamicPool.BudgetBytes() - requiredBytes) {
+            const size_t evictIdx = mScaleForceDynamicPool.FindEvictableIdleSlot(mFrame);
+            if (evictIdx >= kPicaScaleForceDynamicMaxSlots) {
+                break;
+            }
+            InvalidateTextureL1ForExtraFrame(mScaleForceDynamicPool.MutableLastUsedFrame(evictIdx));
+            const uint64_t evictFrame = std::min(mScaleForceDynamicPool.Slot(evictIdx).LastUsedFrame, mFrame);
+            mScaleForceDynamicBytes -= std::min(mScaleForceDynamicBytes, mScaleForceDynamicSlots[evictIdx].Bytes);
+            RetireScaleForceTarget(mScaleForceDynamicSlots[evictIdx], evictFrame);
+            mScaleForceDynamicPool.ReleaseSlot(evictIdx);
+            decision =
+                mScaleForceDynamicPool.Acquire(dynKey, contentHash, packSourceId, wrapFlags, mFrame, requiredBytes);
+        }
+        if (decision.Action == PicaScaleForceSlotAction::Unavailable ||
+            decision.SlotIndex >= kPicaScaleForceDynamicMaxSlots) {
+            return 0U;
+        }
+        ScaleForceTarget& slot = mScaleForceDynamicSlots[decision.SlotIndex];
+        if (decision.Action == PicaScaleForceSlotAction::HitClean) {
+            slot.LastUsedFrame = mFrame;
+            ++mStats.ScaleForceCacheHits;
+            if (outLastUsedFrame != nullptr) {
+                *outLastUsedFrame = mScaleForceDynamicPool.MutableLastUsedFrame(decision.SlotIndex);
+            }
+            return dkMakeTextureHandle(slot.ImageSlot, SamplerSlot(outSamplerKey));
+        }
+        if (decision.Action == PicaScaleForceSlotAction::ReuseInPlace) {
+            InvalidateTextureL1ForExtraFrame(mScaleForceDynamicPool.MutableLastUsedFrame(decision.SlotIndex));
+            slot.LastUsedFrame = mFrame;
+            slot.ColorTransformMatched = colorTransformMatched;
+            slot.Rendered = true;
+            mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), view.Width, view.Height, dstW,
+                                              dstH, slot.RenderView, /*IsDynamicSlot=*/true, decision.SlotIndex, {}});
+            ++mStats.ScaleForcePassesQueued;
+            ++mStats.ScaleForceDynamicReuses;
+            if (outLastUsedFrame != nullptr) {
+                *outLastUsedFrame = mScaleForceDynamicPool.MutableLastUsedFrame(decision.SlotIndex);
+            }
+            return dkMakeTextureHandle(slot.ImageSlot, SamplerSlot(outSamplerKey));
+        }
+        if (decision.ReplacesExistingAllocation) {
+            InvalidateTextureL1ForExtraFrame(mScaleForceDynamicPool.MutableLastUsedFrame(decision.SlotIndex));
+            const uint64_t evictFrame = std::min(mScaleForceDynamicPool.Slot(decision.SlotIndex).LastUsedFrame, mFrame);
+            mScaleForceDynamicBytes -= std::min(mScaleForceDynamicBytes, slot.Bytes);
+            RetireScaleForceTarget(slot, evictFrame);
+        }
+        ScaleForceTarget created{};
+        if (!CreateScaleForceTarget(created, dstW, dstH)) {
+            if (decision.ReplacesExistingAllocation) {
+                mScaleForceDynamicPool.ReleaseSlot(decision.SlotIndex);
+                mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
+            }
+            return 0U;
+        }
+        created.LastUsedFrame = mFrame;
+        created.ColorTransformMatched = colorTransformMatched;
+        created.Rendered = true;
+        slot = created;
+        mScaleForceDynamicBytes += slot.Bytes;
+        mScaleForceDynamicPool.CommitAllocation(decision.SlotIndex, dynKey, contentHash, packSourceId, wrapFlags,
+                                                mFrame, dstW, dstH, slot.Bytes);
+        mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
+        mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), view.Width, view.Height, dstW, dstH,
+                                          slot.RenderView, /*IsDynamicSlot=*/true, decision.SlotIndex, {}});
+        ++mStats.ScaleForcePassesQueued;
+        if (outLastUsedFrame != nullptr) {
+            *outLastUsedFrame = mScaleForceDynamicPool.MutableLastUsedFrame(decision.SlotIndex);
+        }
+        return dkMakeTextureHandle(slot.ImageSlot, SamplerSlot(outSamplerKey));
+    }
+
+    const PicaScaleForceStaticKey staticKey{
+        contentHash, packSourceId, view.Width, view.Height, view.NativeFormat, wrapFlags,
+    };
+    if (const auto found = mScaleForceStatic.find(staticKey); found != mScaleForceStatic.end()) {
+        ScaleForceTarget& entry = found->second;
+        entry.LastUsedFrame = mFrame;
+        if (!entry.Rendered) {
+            entry.ColorTransformMatched = colorTransformMatched;
+            entry.Rendered = true;
+            mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), view.Width, view.Height, dstW,
+                                              dstH, entry.RenderView, /*IsDynamicSlot=*/false, 0U, staticKey});
+            ++mStats.ScaleForcePassesQueued;
+        } else {
+            ++mStats.ScaleForceCacheHits;
+        }
+        if (outLastUsedFrame != nullptr) {
+            *outLastUsedFrame = &entry.LastUsedFrame;
+        }
+        return dkMakeTextureHandle(entry.ImageSlot, SamplerSlot(outSamplerKey));
+    }
+
+    const uint64_t estBytes = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH) * 4ULL;
+    if (mScaleForceStaticBytes + estBytes > kPicaScaleForceStaticBudgetBytes ||
+        mScaleForceStatic.size() >= kPicaScaleForceStaticMaxEntries) {
+        EvictScaleForceStatic();
+        if (mScaleForceStaticBytes + estBytes > kPicaScaleForceStaticBudgetBytes ||
+            mScaleForceStatic.size() >= kPicaScaleForceStaticMaxEntries) {
+            return 0U;
+        }
+    }
+    ScaleForceTarget created{};
+    if (!CreateScaleForceTarget(created, dstW, dstH)) {
+        return 0U;
+    }
+    created.LastUsedFrame = mFrame;
+    created.ColorTransformMatched = colorTransformMatched;
+    created.Rendered = true;
+    const auto inserted = mScaleForceStatic.emplace(staticKey, created).first;
+    mScaleForceStaticBytes += inserted->second.Bytes;
+    mStats.ScaleForceStaticEntries = mScaleForceStatic.size();
+    mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceStaticBytes;
+    mPendingScaleForceJobs.push_back({srcImageSlot, SamplerSlot(srcSamplerKey), view.Width, view.Height, dstW, dstH,
+                                      inserted->second.RenderView, /*IsDynamicSlot=*/false, 0U, staticKey});
+    ++mStats.ScaleForcePassesQueued;
+    if (outLastUsedFrame != nullptr) {
+        *outLastUsedFrame = &inserted->second.LastUsedFrame;
+    }
+    return dkMakeTextureHandle(inserted->second.ImageSlot, SamplerSlot(outSamplerKey));
+}
+
 DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& view, bool is2dUi,
                                          bool allowWorldUpscale) {
     const DkResHandle fallback = dkMakeTextureHandle(kFallbackColorImage, kNearestSampler);
@@ -1762,9 +2130,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     const bool wantUpscale = upscaleFactor > 1U;
     const bool wantUiUpscale = wantUpscale && !isWorldUpscale;
+    const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
+        mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
+        /*hasReplacement=*/false);
     const int8_t effectiveDrsLodBias = is2dUi ? 0 : mDrsLodBiasQuarters;
-    const uint8_t textureKeyUpscaleMode =
-        PackPicaTextureKeyMode(wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U, effectiveDrsLodBias);
+    const uint8_t upscaleModeCode =
+        wantGpuScaleForceBase ? 3U : (wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U);
+    const uint8_t textureKeyUpscaleMode = PackPicaTextureKeyMode(upscaleModeCode, effectiveDrsLodBias);
     const PicaTextureKey key = MakePicaTextureKey(view, contentHash, textureKeyUpscaleMode);
     const size_t l1Slot = TextureL1Index(contentHash, key);
     {
@@ -1772,6 +2144,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         for (size_t w = 0U; w < kTextureL1Ways; ++w) {
             if (set.Hashes[w] == contentHash && set.Ways[w].Valid && set.Ways[w].Key == key) {
                 set.Ways[w].Entry->LastUsedFrame = mFrame;
+                if (set.Ways[w].ExtraLastUsedFrame != nullptr) {
+                    *set.Ways[w].ExtraLastUsedFrame = mFrame;
+                }
                 return set.Ways[w].Handle;
             }
         }
@@ -1783,12 +2158,54 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         MakePicaTextureAddressKey(view, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
     bool worldAddrDynamic = false;
     bool worldAddrStable = false;
-    if (isWorldUpscale) {
+    const bool trackMediumScaleForceDynamic =
+        wantGpuScaleForceBase && view.PhysicalAddress != 0U && view.Width <= kPicaScaleForceDynamicDimThreshold &&
+        view.Height <= kPicaScaleForceDynamicDimThreshold &&
+        static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U;
+    if (isWorldUpscale || trackMediumScaleForceDynamic) {
         auto& stability = mAddressStability[addrKey];
         ObservePicaAddressStability(stability, contentHash, mFrame);
         worldAddrDynamic = IsPicaAddressDynamic(stability, mFrame);
         worldAddrStable = IsPicaAddressStableForWorldUpscale(stability, contentHash, mFrame);
     }
+    auto maybeScaleForceReplacement = [&](Texture& replTex, DkResHandle replHandle, bool canInsertL1) -> DkResHandle {
+        if (replHandle == 0U) {
+            return 0U;
+        }
+        if (ShouldGpuScaleForceTexture(mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi,
+                                       /*isRenderTarget=*/false, view.Width, view.Height, /*hasReplacement=*/true,
+                                       replTex.ReplacementWidth, replTex.ReplacementHeight)) {
+            uint64_t* sfLastUsed = nullptr;
+            if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
+                    view, contentHash, replTex.ImageSlot, replTex.PackSourceId, replTex.ColorTransformMatched,
+                    /*isReplacement=*/true, /*addrDynamic=*/false, &sfLastUsed)) {
+                if (canInsertL1 && !(packActive && replTex.PackPending)) {
+                    InsertTextureL1(l1Slot, contentHash, key, sfHandle, &replTex, sfLastUsed);
+                }
+                return sfHandle;
+            }
+        }
+        if (canInsertL1 && !(packActive && replTex.PackPending)) {
+            InsertTextureL1(l1Slot, contentHash, key, replHandle, &replTex);
+        }
+        return replHandle;
+    };
+    auto maybeScaleForceNative = [&](Texture& nativeTex, DkResHandle nativeHandle) -> DkResHandle {
+        if (wantGpuScaleForceBase && !(packActive && nativeTex.PackPending) &&
+            nativeTex.ImageSlot != kFallbackColorImage) {
+            uint64_t* sfLastUsed = nullptr;
+            if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
+                    view, contentHash, nativeTex.ImageSlot, /*packSourceId=*/0U, nativeTex.ColorTransformMatched,
+                    /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed)) {
+                InsertTextureL1(l1Slot, contentHash, key, sfHandle, &nativeTex, sfLastUsed);
+                return sfHandle;
+            }
+        }
+        if (!(packActive && nativeTex.PackPending) && (!wantUpscale || nativeTex.UpscaleFailed || worldAddrDynamic)) {
+            InsertTextureL1(l1Slot, contentHash, key, nativeHandle, &nativeTex);
+        }
+        return nativeHandle;
+    };
     // The handle of an entry that already holds a pack replacement.
     auto replacementEntryHandle = [&](Texture& entry) -> DkResHandle {
         const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
@@ -1802,7 +2219,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             entry.LastSamplerSlot = samplerSlot;
             entry.LastSamplerValid = true;
         }
-        return dkMakeTextureHandle(entry.ImageSlot, samplerSlot);
+        return maybeScaleForceReplacement(entry, dkMakeTextureHandle(entry.ImageSlot, samplerSlot),
+                                          /*canInsertL1=*/false);
     };
     const PicaPackQuarantineKey packQuarantineKey{
         view.PhysicalAddress, static_cast<uint16_t>(view.Width), static_cast<uint16_t>(view.Height),
@@ -1931,11 +2349,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             if (resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
                 resolved.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+                Texture* storedRepl = nullptr;
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, resolved.Replacement, is2dUi,
-                                          /*alreadyTimed=*/false, resolved.UpgradePending)) {
+                                          /*alreadyTimed=*/false, resolved.UpgradePending, &storedRepl)) {
                     entry.PackPending = false;
-                    return handle;
+                    return storedRepl != nullptr
+                               ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
+                               : handle;
                 }
             } else if (resolved.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
                 entry.PackPending = false;
@@ -1972,13 +2393,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return replacementEntryHandle(entry);
             }
             const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+            Texture* storedRepl = nullptr;
             if (const DkResHandle handle =
                     UploadReplacement(view, replacementKey, polled.Replacement, is2dUi,
-                                      /*alreadyTimed=*/false, polled.UpgradePending)) {
+                                      /*alreadyTimed=*/false, polled.UpgradePending, &storedRepl)) {
                 if (!alreadyHasReplacement) {
                     entry.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
                 }
-                return handle;
+                return storedRepl != nullptr
+                           ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
+                           : handle;
             }
         } else if (polled.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
             entry.PackPending = false;
@@ -2022,7 +2446,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                         refreshed->second.LastSamplerSlot = samplerSlot;
                         refreshed->second.LastSamplerValid = true;
                     }
-                    return dkMakeTextureHandle(refreshed->second.ImageSlot, samplerSlot);
+                    return maybeScaleForceReplacement(
+                        refreshed->second, dkMakeTextureHandle(refreshed->second.ImageSlot, samplerSlot),
+                        /*canInsertL1=*/false);
                 }
             } else {
                 const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
@@ -2037,9 +2463,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     found->second.LastSamplerSlot = samplerSlot;
                     found->second.LastSamplerValid = true;
                 }
-                const DkResHandle handle = dkMakeTextureHandle(found->second.ImageSlot, samplerSlot);
-                InsertTextureL1(l1Slot, contentHash, key, handle, &found->second);
-                return handle;
+                return maybeScaleForceReplacement(found->second,
+                                                  dkMakeTextureHandle(found->second.ImageSlot, samplerSlot),
+                                                  /*canInsertL1=*/true);
             }
         }
     }
@@ -2167,10 +2593,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
         }
         const DkResHandle handle = dkMakeTextureHandle(native.ImageSlot, samplerSlot);
-        if (!(packActive && native.PackPending) && (!wantUpscale || native.UpscaleFailed || worldAddrDynamic)) {
-            InsertTextureL1(l1Slot, contentHash, key, handle, &native);
-        }
-        return handle;
+        return maybeScaleForceNative(native, handle);
     }
     // Render-thread time of a new texture (the hitch log's tex_ms).
     struct CreateTimer {
@@ -2269,10 +2692,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 TraceTexturePackResolve(view, is2dUi, pack);
                 if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                     const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+                    Texture* storedRepl = nullptr;
                     if (const DkResHandle handle =
                             UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
-                                              /*alreadyTimed=*/true, pack.UpgradePending)) {
-                        return handle;
+                                              /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl)) {
+                        return storedRepl != nullptr
+                                   ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
+                                   : handle;
                     }
                 }
             }
@@ -2315,9 +2741,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 stored->PackHash = pack.NativeHash;
                 stored->PackPending = preDecodePackPending;
                 stored->PackNeedsResolve = packNeedsResolve;
-                if (!stored->PackPending && (!wantUpscale || worldAddrDynamic)) {
-                    InsertTextureL1(l1Slot, contentHash, key, handle, stored);
-                }
+                return maybeScaleForceNative(*stored, handle);
             }
             return handle;
         }
@@ -2350,10 +2774,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             TraceTexturePackResolve(view, is2dUi, pack);
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+                Texture* storedRepl = nullptr;
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
-                                          /*alreadyTimed=*/true, pack.UpgradePending)) {
-                    return handle;
+                                          /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl)) {
+                    return storedRepl != nullptr
+                               ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
+                               : handle;
                 }
             }
         } else {
@@ -2399,10 +2826,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+                Texture* storedRepl = nullptr;
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
-                                          /*alreadyTimed=*/true, pack.UpgradePending)) {
-                    return handle;
+                                          /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl)) {
+                    return storedRepl != nullptr
+                               ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
+                               : handle;
                 }
             }
         }
@@ -2445,8 +2875,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         !finalPackPending) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
-            if (stored != nullptr && (!wantUpscale || worldAddrDynamic)) {
-                InsertTextureL1(l1Slot, contentHash, key, handle, stored);
+            if (stored != nullptr) {
+                return maybeScaleForceNative(*stored, handle);
             }
             return handle;
         }
@@ -2522,10 +2952,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     Texture* insertedTex = &inserted->second;
     TrackAndSupersedeDynamicAddress(addrKey, imageKey, insertedTex->Bytes);
     const DkResHandle handle = dkMakeTextureHandle(insertedTex->ImageSlot, samplerSlot);
-    if (!insertedTex->PackPending && (!wantUpscale || worldAddrDynamic)) {
-        InsertTextureL1(l1Slot, contentHash, key, handle, insertedTex);
-    }
-    return handle;
+    return maybeScaleForceNative(*insertedTex, handle);
 }
 
 DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
@@ -2608,7 +3035,10 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
 DkResHandle PicaResources::UploadReplacement(
     const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
     std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr, bool is2dUi,
-    bool alreadyTimed, bool upgradePending) {
+    bool alreadyTimed, bool upgradePending, Texture** storedOut) {
+    if (storedOut != nullptr) {
+        *storedOut = nullptr;
+    }
     if (replacementPtr == nullptr) {
         return 0U;
     }
@@ -2900,16 +3330,22 @@ DkResHandle PicaResources::UploadReplacement(
     texture.PackNeedsResolve = false;
     texture.PackPending = keepPending;
     uint32_t finalImageSlot = texture.ImageSlot;
+    Texture* storedPtr = nullptr;
     if (const auto existing = mTextures.find(key); existing != mTextures.end()) {
         mTextureBytes -= std::min(mTextureBytes, existing->second.Bytes);
         RetireImage(existing->second, std::min(existing->second.LastUsedFrame, mFrame));
         existing->second = texture;
+        storedPtr = &existing->second;
         finalImageSlot = existing->second.ImageSlot;
         AccountTextureRetirement(mStats, PicaTextureRetirementReason::InPlaceReplacementUpgrade);
         mStats.TextureBytes = mTextureBytes;
     } else {
         const auto inserted = mTextures.emplace(key, texture).first;
+        storedPtr = &inserted->second;
         finalImageSlot = inserted->second.ImageSlot;
+    }
+    if (storedOut != nullptr) {
+        *storedOut = storedPtr;
     }
     InvalidateTextureL1();
     if (!keepPending) {
@@ -3668,7 +4104,9 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         // Classify 2D UI draws whenever UI upscaling or an HD pack is live: pack
         // replacements for UI use opacity-correct filtering (UiTexture).
         const bool is2dUi =
-            (need2dUiClass || ((mFrameUiUpscaleActive || mFrameTexturePackActive) && !draw.Textures.empty()))
+            (need2dUiClass ||
+             ((mFrameUiUpscaleActive || mFrameTexturePackActive || mFrameGpuScaleForceActive) &&
+              !draw.Textures.empty()))
                 ? Is2dUiOrArtworkDraw(draw)
                 : false;
         const bool allowWorldUpscale =

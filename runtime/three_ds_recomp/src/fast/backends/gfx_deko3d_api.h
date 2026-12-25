@@ -79,6 +79,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaScanouts = 0;
     uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
     uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
+    uint64_t PicaScaleForcePasses = 0; // GPU 2x ScaleForce texture upscale passes
     uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
     uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite (MSR)
     uint64_t PicaFills = 0;
@@ -266,6 +267,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // RG16F), then scanout_post_fsh.glsl bilaterally upsamples it against full-res depth.
     bool RenderPicaHalfResAo(uint32_t depthSlot, const Deko3d::PicaTargetExtent& extent,
                              const Deko3d::PicaTargetExtent& alloc, Deko3d::PicaAoPlan* planOut = nullptr);
+    // Real-time GPU 2x ScaleForce upscaling for freshly uploaded or mutated
+    // eligible world textures queued during PicaResources::Prepare().
+    void ExecutePendingScaleForcePasses();
     // FXAA and/or the remaster grade run in the 3D-only post pass this frame.
     [[nodiscard]] bool FramePostPassActive() const noexcept {
         return mScanoutVertex != nullptr &&
@@ -349,6 +353,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutAoFragment = nullptr;    // config/post_ao (half-res crease AO)
     const DkShader* mScanoutBloomDownFragment = nullptr;
     const DkShader* mScanoutBloomBlurFragment = nullptr;
+    const DkShader* mScanoutScaleForceFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     uint32_t mNearestClampSampler = 0; // the post pass's depth taps

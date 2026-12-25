@@ -63,6 +63,11 @@ struct PicaResourceStats {
     uint64_t UniformUploads = 0;
     uint64_t TextureCreateNanoseconds = 0;      // render thread, new textures (hitch log tex_ms)
     uint64_t TexturesDecodedOnRenderThread = 0; // not predecoded by the plan worker (tex_rt)
+    uint64_t ScaleForcePassesQueued = 0;        // GPU 2x ScaleForce passes recorded
+    uint64_t ScaleForceCacheHits = 0;           // GPU 2x ScaleForce hits that skipped re-rendering
+    uint64_t ScaleForceDynamicReuses = 0;       // dynamic atlas mutations reusing an existing GPU slot
+    uint64_t ScaleForceStaticEntries = 0;       // live static (<= 512x512) ScaleForce targets
+    uint64_t ScaleForceBytes = 0;               // live GPU VRAM held by dynamic + static ScaleForce targets
 };
 
 [[nodiscard]] inline DkVtxAttribSize DkPicaAttributeSize(PicaAttributeKind kind, uint8_t components) noexcept {
@@ -288,6 +293,28 @@ class PicaResources {
         return pending;
     }
 
+    struct PendingScaleForceJob {
+        uint32_t SrcImageSlot = 0U;
+        uint32_t SrcSamplerSlot = 0U;
+        uint32_t SrcWidth = 0U;
+        uint32_t SrcHeight = 0U;
+        uint32_t DstWidth = 0U;
+        uint32_t DstHeight = 0U;
+        DkImageView DstView{};
+        bool IsDynamicSlot = false;
+        size_t DynamicSlotIndex = 0U;
+        PicaScaleForceStaticKey StaticKey{};
+    };
+
+    void SetGpuScaleForceShadersReady(bool ready) noexcept { mGpuScaleForceShadersReady = ready; }
+    [[nodiscard]] bool GpuScaleForceActiveThisFrame() const noexcept { return mFrameGpuScaleForceActive; }
+    [[nodiscard]] bool HasPendingScaleForceJobs() const noexcept { return !mPendingScaleForceJobs.empty(); }
+    [[nodiscard]] std::span<const PendingScaleForceJob> PendingScaleForceJobs() const noexcept {
+        return mPendingScaleForceJobs;
+    }
+    void ClearPendingScaleForceJobs() noexcept { mPendingScaleForceJobs.clear(); }
+    void DiscardPendingScaleForceJobs() noexcept;
+
     [[nodiscard]] const PicaResourceStats& Stats() const noexcept { return mStats; }
     // Image and geometry slabs: made on demand; completely empty slabs beyond
     // the warm reserve are reclaimed after idle hysteresis.
@@ -362,11 +389,25 @@ class PicaResources {
         bool ColorTransformMatched = false;
     };
 
+    struct ScaleForceTarget {
+        ImageSlabBlock Allocation;
+        DkImage Image{};
+        DkImageView RenderView{};
+        uint32_t ImageSlot = 0U;
+        uint32_t DstWidth = 0U;
+        uint32_t DstHeight = 0U;
+        uint64_t Bytes = 0U;
+        uint64_t LastUsedFrame = 0U;
+        bool ColorTransformMatched = false;
+        bool Rendered = false;
+    };
+
     struct TextureL1Entry {
         bool Valid = false;
         PicaTextureKey Key{};
         DkResHandle Handle = 0;
         Texture* Entry = nullptr;
+        uint64_t* ExtraLastUsedFrame = nullptr;
     };
     static constexpr size_t kTextureL1Ways = 4U;
     static constexpr size_t kTextureL1Sets = 256U;
@@ -384,7 +425,7 @@ class PicaResources {
         return static_cast<size_t>((h >> 54U) & mask);
     }
     void InsertTextureL1(size_t setIdx, uint64_t contentHash, const PicaTextureKey& key, DkResHandle handle,
-                         Texture* entry) noexcept {
+                         Texture* entry, uint64_t* extraLastUsedFrame = nullptr) noexcept {
         TextureL1Set& set = mTextureL1[setIdx];
         size_t pos = kTextureL1Ways - 1U;
         for (size_t w = 0U; w < kTextureL1Ways; ++w) {
@@ -398,7 +439,7 @@ class PicaResources {
             set.Ways[j] = set.Ways[j - 1U];
         }
         set.Hashes[0] = contentHash;
-        set.Ways[0] = {true, key, handle, entry};
+        set.Ways[0] = {true, key, handle, entry, extraLastUsedFrame};
     }
 
     struct LutL1Entry {
@@ -498,6 +539,7 @@ class PicaResources {
             for (auto& entry : set.Ways) {
                 entry.Valid = false;
                 entry.Entry = nullptr;
+                entry.ExtraLastUsedFrame = nullptr;
             }
         }
     }
@@ -512,6 +554,23 @@ class PicaResources {
                     set.Hashes[w] = 0U;
                     set.Ways[w].Valid = false;
                     set.Ways[w].Entry = nullptr;
+                    set.Ways[w].ExtraLastUsedFrame = nullptr;
+                }
+            }
+        }
+    }
+
+    void InvalidateTextureL1ForExtraFrame(const uint64_t* extraLastUsedFrame) noexcept {
+        if (extraLastUsedFrame == nullptr) {
+            return;
+        }
+        for (auto& set : mTextureL1) {
+            for (size_t w = 0U; w < kTextureL1Ways; ++w) {
+                if (set.Ways[w].ExtraLastUsedFrame == extraLastUsedFrame) {
+                    set.Hashes[w] = 0U;
+                    set.Ways[w].Valid = false;
+                    set.Ways[w].Entry = nullptr;
+                    set.Ways[w].ExtraLastUsedFrame = nullptr;
                 }
             }
         }
@@ -552,9 +611,17 @@ class PicaResources {
                            const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr);
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                   std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacement,
-                                  bool is2dUi, bool alreadyTimed = false, bool upgradePending = false);
+                                  bool is2dUi, bool alreadyTimed = false, bool upgradePending = false,
+                                  Texture** storedOut = nullptr);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
+    bool CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight);
+    void DestroyScaleForceTarget(ScaleForceTarget& target) noexcept;
+    void RetireScaleForceTarget(ScaleForceTarget& target, uint64_t retiredFrame);
+    void EvictScaleForceStatic();
+    DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
+                                        uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
+                                        bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();
@@ -654,6 +721,10 @@ class PicaResources {
     bool mFrameUseNewCaches = true;            // per-frame snapshot of PicaAbCycle::UseNewCaches()
     bool mFrameUiUpscaleActive = false;        // per-frame snapshot of UiUpscaleActive()
     bool mFrameWorldUpscaleActive = false;     // per-frame snapshot of mFrameUiUpscaleActive && title opt-in
+    bool mFrameGpuScaleForceActive = false;    // per-frame snapshot of GPU 2x ScaleForce world texture upscaling
+    bool mGpuScaleForceShadersReady = false;   // scanout_vsh + scanout_scaleforce_fsh loaded in ShaderStore
+    bool mGpuScaleForceConfigPresent = false;  // config/gpu_scaleforce file exists
+    bool mGpuScaleForceConfigValue = false;    // parsed config/gpu_scaleforce override ("0"/"1")
     bool mFrameTexturePackActive = false;      // per-frame snapshot of TexturePackActive()
     uint8_t mLastTexturePackDownscaleShift = 0U;
     uint64_t mLastTexturePackGeneration = 0U;
@@ -693,6 +764,13 @@ class PicaResources {
     bool mOptionalUploadDeferredThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
+    std::array<ScaleForceTarget, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSlots{};
+    PicaScaleForceDynamicSlotPool mScaleForceDynamicPool{};
+    std::unordered_map<PicaScaleForceStaticKey, ScaleForceTarget, PicaScaleForceStaticKeyHash> mScaleForceStatic;
+    std::vector<PicaScaleForceStaticKey> mScaleForceStaticEvictions;
+    std::vector<PendingScaleForceJob> mPendingScaleForceJobs;
+    uint64_t mScaleForceDynamicBytes = 0U;
+    uint64_t mScaleForceStaticBytes = 0U;
     std::unordered_map<PicaTextureAddressKey, std::vector<PicaImageKey>, PicaTextureAddressKeyHash> mAddressVersions;
     std::unordered_map<PicaTextureAddressKey, PicaAddressStability, PicaTextureAddressKeyHash> mAddressStability;
     PicaPackMissQuarantine mPackMissQuarantine{};

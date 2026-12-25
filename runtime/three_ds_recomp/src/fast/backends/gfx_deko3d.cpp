@@ -1080,6 +1080,14 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(resources.UniformBytes >> 10),
                 static_cast<unsigned long long>(resources.UniformReuses),
                 static_cast<unsigned long long>(resources.StreamFailures));
+    if (mCounters.PicaScaleForcePasses != 0U || resources.ScaleForceBytes != 0U) {
+        Deko3d::Log("scaleforce (%s): passes=%llu cache_hits=%llu dynamic_reuses=%llu static_entries=%llu live=%llu MiB",
+                    when, static_cast<unsigned long long>(mCounters.PicaScaleForcePasses),
+                    static_cast<unsigned long long>(resources.ScaleForceCacheHits),
+                    static_cast<unsigned long long>(resources.ScaleForceDynamicReuses),
+                    static_cast<unsigned long long>(resources.ScaleForceStaticEntries),
+                    static_cast<unsigned long long>(resources.ScaleForceBytes >> 20));
+    }
     const auto& targets = mTargets.Stats();
     Deko3d::Log("pica calls (%s): draws=%llu transfers=%llu presents=%llu fills=%llu clears=%llu resets=%llu "
                 "completions queued=%llu taken=%llu",

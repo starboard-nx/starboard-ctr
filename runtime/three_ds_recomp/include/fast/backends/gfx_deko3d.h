@@ -53,6 +53,10 @@ inline std::atomic<bool>& UpscaleUnmipmappedWorldTexturesFlag() noexcept {
     static std::atomic<bool> enabled{false};
     return enabled;
 }
+inline std::atomic<bool>& GpuScaleForceWorldTexturesFlag() noexcept {
+    static std::atomic<bool> enabled{false};
+    return enabled;
+}
 inline std::atomic<bool>& LastTailFinishedBeforeSwapFlag() noexcept {
     static std::atomic<bool> finished{false};
     return finished;
@@ -190,6 +194,16 @@ inline void SetUpscaleUnmipmappedWorldTextures(bool enabled) noexcept {
 
 [[nodiscard]] inline bool UpscaleUnmipmappedWorldTextures() noexcept {
     return detail::UpscaleUnmipmappedWorldTexturesFlag().load(std::memory_order_acquire);
+}
+
+// Title opt-in for real-time GPU 2x ScaleForce upscaling of non-UI world
+// textures (16..1024 px, including dynamic atlases and 1.0x pack replacements).
+inline void SetGpuScaleForceWorldTextures(bool enabled) noexcept {
+    detail::GpuScaleForceWorldTexturesFlag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool GpuScaleForceWorldTextures() noexcept {
+    return detail::GpuScaleForceWorldTexturesFlag().load(std::memory_order_acquire);
 }
 
 // Pure parser for config/hd_texture_scale and SM3DL_HD_TEXTURE_SCALE:

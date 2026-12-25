@@ -66,6 +66,7 @@ constexpr uint64_t kScanoutPostFragmentKey = 0xDE0C3D5CA0000008ULL;
 constexpr uint64_t kScanoutBloomDownFragmentKey = 0xDE0C3D5CA0000009ULL;
 constexpr uint64_t kScanoutBloomBlurFragmentKey = 0xDE0C3D5CA000000AULL;
 constexpr uint64_t kScanoutAoFragmentKey = 0xDE0C3D5CA000000BULL;
+constexpr uint64_t kScanoutScaleForceFragmentKey = 0xDE0C3D5CA000000CULL;
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -310,9 +311,13 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mShaders.Embedded(kScanoutBloomDownFragmentKey, std::span<const uint8_t>(kScanoutBloomDownFragmentDksh));
     mScanoutBloomBlurFragment =
         mShaders.Embedded(kScanoutBloomBlurFragmentKey, std::span<const uint8_t>(kScanoutBloomBlurFragmentDksh));
-    Deko3d::Log("pica: remaster bloom %s, configured %d; half-res ao %s, configured %d",
+    mScanoutScaleForceFragment =
+        mShaders.Embedded(kScanoutScaleForceFragmentKey, std::span<const uint8_t>(kScanoutScaleForceFragmentDksh));
+    mResources.SetGpuScaleForceShadersReady(mScanoutVertex != nullptr && mScanoutScaleForceFragment != nullptr);
+    Deko3d::Log("pica: remaster bloom %s, configured %d; half-res ao %s, configured %d; gpu scaleforce %s",
                 (mScanoutBloomDownFragment != nullptr && mScanoutBloomBlurFragment != nullptr) ? "ready" : "MISSING",
-                mBloom ? 1 : 0, mScanoutAoFragment != nullptr ? "ready" : "MISSING", mAo ? 1 : 0);
+                mBloom ? 1 : 0, mScanoutAoFragment != nullptr ? "ready" : "MISSING", mAo ? 1 : 0,
+                mScanoutScaleForceFragment != nullptr ? "ready" : "MISSING");
     Deko3d::Log("pica: scanout shaders %s (fxaa %s, configured %d; post grade %s, configured %d), cull invert %d, "
                 "flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
@@ -1022,10 +1027,16 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
                             mGeometryCacheEnabled, program.VertexUsedBytes, program.FragmentUsedBytes, needFxaaClass,
                             &is2dUi, noColorShader)) {
+        if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
+            mResources.DiscardPendingScaleForceJobs();
+        }
         if (mCounters.PicaDrawsRejected++ < 10U) {
             Deko3d::Log("draw rejected: %s", mDrawPrepareError.c_str());
         }
         return true;
+    }
+    if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
+        ExecutePendingScaleForcePasses();
     }
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
@@ -2599,6 +2610,97 @@ bool GfxRenderingAPIDeko3d::RenderPicaHalfResAo(uint32_t depthSlot, const PicaTa
     mDrawState.Reset();
     mDrawState.ViewportSwizzleSet = swizzleSet;
     return true;
+}
+
+void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
+    const auto jobs = mResources.PendingScaleForceJobs();
+    if (jobs.empty()) {
+        return;
+    }
+    if (mScanoutVertex == nullptr || mScanoutScaleForceFragment == nullptr) {
+        mResources.DiscardPendingScaleForceJobs();
+        return;
+    }
+    // Close any open stencil draw run before ScaleForce passes so upscaling is
+    // never misattributed to stencil GPU time.
+    if (mDrawRunStencil) {
+        MarkDrawRun();
+    }
+    DkCmdBuf cmd = mDevice.Cmd();
+    // Drain prior 3D ROP/TEX/copy-engine work and invalidate image, L2,
+    // descriptor, and shader caches before sampling freshly uploaded source
+    // textures and rendering into reusable ScaleForce targets.
+    (void)mResources.TakeBeginFrameInvalidate();
+    (void)mResources.TakeImageUploaded();
+    (void)mResources.TakeDescriptorWritten();
+    const bool codeWritten = mShaders.TakeCodeWritten();
+    const uint32_t preFlags =
+        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors |
+        (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, preFlags);
+    mDevice.ClearCompressedTargetDirty();
+
+    const uint32_t jobCount = static_cast<uint32_t>(jobs.size());
+    const StreamSpan params = mDevice.Stream(jobCount * DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
+    if (params.Cpu == nullptr) {
+        mResources.DiscardPendingScaleForceJobs();
+        return;
+    }
+
+    DkRasterizerState rasterizer;
+    dkRasterizerStateDefaults(&rasterizer);
+    rasterizer.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cmd, &rasterizer);
+    DkDepthStencilState depthStencil;
+    dkDepthStencilStateDefaults(&depthStencil);
+    depthStencil.depthTestEnable = 0;
+    depthStencil.depthWriteEnable = 0;
+    depthStencil.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+    DkColorState colorState;
+    dkColorStateDefaults(&colorState);
+    dkCmdBufBindColorState(cmd, &colorState);
+    DkColorWriteState writeState;
+    dkColorWriteStateDefaults(&writeState);
+    dkCmdBufBindColorWriteState(cmd, &writeState);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+    const DkShader* shaders[] = {mScanoutVertex, mScanoutScaleForceFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+
+    const bool flip = Deko3d::ClipYSwizzleNegates(mFlipY);
+    for (uint32_t i = 0U; i < jobCount; ++i) {
+        const auto& job = jobs[i];
+        const PicaScaleForcePassParams sfParams = BuildPicaScaleForcePassParams(job.SrcWidth, job.SrcHeight, flip);
+        std::memcpy(static_cast<uint8_t*>(params.Cpu) + static_cast<size_t>(i) * DK_UNIFORM_BUF_ALIGNMENT, &sfParams,
+                    sizeof(sfParams));
+        const DkImageView* colors[] = {&job.DstView};
+        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        const DkScissor whole = {0, 0, job.DstWidth, job.DstHeight};
+        dkCmdBufSetScissors(cmd, 0, &whole, 1);
+        ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(job.DstWidth), static_cast<float>(job.DstHeight));
+        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0,
+                                  params.Gpu + static_cast<DkGpuAddr>(i) * DK_UNIFORM_BUF_ALIGNMENT,
+                                  DK_UNIFORM_BUF_ALIGNMENT);
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(job.SrcImageSlot, job.SrcSamplerSlot));
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        mDevice.NoteRenderTargetWrite();
+        ++mCounters.PicaScaleForcePasses;
+        mDevice.Checkpoint("scaleforce", job.DstWidth, job.DstHeight);
+    }
+
+    // Full GM20B ROP -> TEX barrier before the upcoming PICA draw samples the
+    // newly rendered 2x ScaleForce target(s).
+    dkCmdBufBarrier(cmd, DkBarrier_Full,
+                    DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+    mDevice.ClearCompressedTargetDirty();
+    mResources.ClearPendingScaleForceJobs();
+
+    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mDrawState.Reset();
+    mDrawState.ViewportSwizzleSet = swizzleSet;
 }
 
 void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget* sceneDepth) {

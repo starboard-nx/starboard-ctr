@@ -436,6 +436,13 @@ struct TitleHooks {
     // sidescrollers can opt in with true. Active HD texture packs always win,
     // and dynamically rewritten VRAM atlases are excluded automatically.
     bool UpscaleUnmipmappedWorldTextures = false;
+    // Opt in to real-time GPU 2x edge-directed texture upscaling (ScaleForce)
+    // on deko3d for unreplaced non-UI world/tileset/actor textures (16..1024 px,
+    // including dynamically rewritten VRAM atlases) and 1.0x same-resolution
+    // texture-pack replacements. Off by default; >= 2x HD pack replacements
+    // bypass ScaleForce untouched, and config/gpu_scaleforce ("0"/"1") can
+    // override at runtime.
+    bool GpuScaleForceWorldTextures = false;
     // Optional first-boot config/ files seeded when missing so .nro-only
     // upgraders and fresh installs receive title defaults without overwriting
     // existing user edits (handled by starboard_config_defaults.h).

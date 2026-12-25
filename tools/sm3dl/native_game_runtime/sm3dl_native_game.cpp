@@ -279,6 +279,8 @@ int main(int argc, char** argv) {
     Fast::Deko3d::SetSwitchRootDir(StarboardCtr::GetTitleHooks().Identity.SwitchRootDir);
     Fast::Deko3d::SetUpscaleUnmipmappedWorldTextures(
         StarboardCtr::GetTitleHooks().UpscaleUnmipmappedWorldTextures);
+    Fast::Deko3d::SetGpuScaleForceWorldTextures(
+        StarboardCtr::GetTitleHooks().GpuScaleForceWorldTextures);
     {
         const auto& titleHooks = StarboardCtr::GetTitleHooks();
         if (!titleHooks.TextureHashAliases.empty()) {

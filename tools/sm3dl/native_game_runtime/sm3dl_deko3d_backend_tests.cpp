@@ -4017,6 +4017,175 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
           "depth clear scissors strictly to active DRS extent and solid blackouts skip bloom/AO post-FX");
 }
 
+void TestGpuScaleForcePolicyAndDynamicPool() {
+  using namespace Fast::Deko3d;
+
+  // 1. Default OFF flag and runtime config/gpu_scaleforce ("0"/"1") override.
+  Require(!Fast::Deko3d::GpuScaleForceWorldTextures(),
+          "GpuScaleForceWorldTextures defaults to false so non-opt-in titles are untouched");
+  Fast::Deko3d::SetGpuScaleForceWorldTextures(true);
+  Require(Fast::Deko3d::GpuScaleForceWorldTextures(),
+          "SetGpuScaleForceWorldTextures(true) enables GPU ScaleForce opt-in");
+  Fast::Deko3d::SetGpuScaleForceWorldTextures(false);
+  Require(!Fast::Deko3d::GpuScaleForceWorldTextures(),
+          "SetGpuScaleForceWorldTextures(false) restores default false");
+
+  Require(!ResolveGpuScaleForceWorldTextures(false, false, "") &&
+              ResolveGpuScaleForceWorldTextures(true, false, "") &&
+              ResolveGpuScaleForceWorldTextures(false, true, "1\n") &&
+              ResolveGpuScaleForceWorldTextures(false, true, "") &&
+              !ResolveGpuScaleForceWorldTextures(true, true, "0\n") &&
+              !ResolveGpuScaleForceWorldTextures(true, true, "  0  \r\n"),
+          "config/gpu_scaleforce cleanly overrides TitleHooks default with 0 or 1");
+
+  // 2. ShouldGpuScaleForceTexture eligibility matrix.
+  // Default OFF leaves every texture untouched.
+  Require(!ShouldGpuScaleForceTexture(false, false, false, 1024U, 1024U, false, 0U, 0U) &&
+              !ShouldGpuScaleForceTexture(false, false, false, 128U, 128U, false, 0U, 0U) &&
+              !ShouldGpuScaleForceTexture(false, false, false, 128U, 32U, true, 128U, 32U),
+          "disabled GPU ScaleForce leaves all world, dynamic atlas, and 1x pack textures untouched");
+
+  // Enabled ON accepts 1024x1024 dynamic atlas, 128x128 unreplaced actor, min/max
+  // bounds (16..1024), and 1.0x same-resolution pack replacements.
+  Require(ShouldGpuScaleForceTexture(true, false, false, 1024U, 1024U, false, 0U, 0U),
+          "accepts unreplaced 1024x1024 dynamic tileset atlas");
+  Require(ShouldGpuScaleForceTexture(true, false, false, 128U, 128U, false, 0U, 0U),
+          "accepts unreplaced 128x128 3D actor texture");
+  Require(ShouldGpuScaleForceTexture(true, false, false, 16U, 16U, false, 0U, 0U) &&
+              ShouldGpuScaleForceTexture(true, false, false, 1024U, 512U, false, 0U, 0U),
+          "accepts boundary native dimensions 16..1024");
+  Require(ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 128U, 32U) &&
+              ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, true, 256U, 256U),
+          "accepts 1.0x same-resolution denoised texture-pack replacements");
+
+  // Enabled ON rejects >= 2x HD pack replacements, UI textures, RTTs, and out-of-range dimensions.
+  Require(!ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 512U, 128U) &&
+              !ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 256U, 64U) &&
+              !ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 64U, 16U),
+          "rejects 4x/2x HD pack textures and mismatched-resolution replacements");
+  Require(!ShouldGpuScaleForceTexture(true, true, false, 128U, 128U, false, 0U, 0U) &&
+              !ShouldGpuScaleForceTexture(true, true, false, 128U, 32U, true, 128U, 32U),
+          "rejects 2D UI textures");
+  Require(!ShouldGpuScaleForceTexture(true, false, true, 256U, 256U, false, 0U, 0U) &&
+              !ShouldGpuScaleForceTexture(true, false, true, 1024U, 1024U, false, 0U, 0U),
+          "rejects render-target / framebuffer textures");
+  Require(!ShouldGpuScaleForceTexture(true, false, false, 8U, 64U, false, 0U, 0U) &&
+              !ShouldGpuScaleForceTexture(true, false, false, 64U, 15U, false, 0U, 0U) &&
+              !ShouldGpuScaleForceTexture(true, false, false, 2048U, 1024U, false, 0U, 0U) &&
+              !ShouldGpuScaleForceTexture(true, false, false, 1024U, 2048U, false, 0U, 0U),
+          "rejects textures below 16 px or above 1024 px");
+
+  // 3. Sampler keys, pass uniforms, and L1 texture key separation.
+  {
+    Fast::Renderer3ds::PicaTextureView tex{};
+    tex.PhysicalAddress = 0x18100000U;
+    tex.Width = 1024U;
+    tex.Height = 1024U;
+    tex.NativeFormat = 13U;
+    tex.NativeWrapS = 2U; // Repeat
+    tex.NativeWrapT = 3U; // MirroredRepeat
+    tex.MinLinear = false;
+    tex.MagLinear = false;
+
+    const PicaSamplerKey srcKey = MakeScaleForceSourceSamplerKey(tex);
+    Require(!srcKey.MinLinear && !srcKey.MagLinear && srcKey.Mip == PicaMipFilter::None &&
+                srcKey.WrapS == PicaWrap::Repeat && srcKey.WrapT == PicaWrap::MirroredRepeat &&
+                srcKey.MinLevel == 0U && srcKey.MaxLevel == 0U,
+            "ScaleForce source sampler is Nearest mip-0 while preserving Repeat/MirroredRepeat");
+
+    const PicaSamplerKey outKey = MakeScaleForceOutputSamplerKey(tex, 2048U, 2048U);
+    Require(outKey.MinLinear && outKey.MagLinear && outKey.Mip == PicaMipFilter::None &&
+                outKey.WrapS == PicaWrap::Repeat && outKey.WrapT == PicaWrap::MirroredRepeat,
+            "ScaleForce output sampler preserves wrap modes with Linear filtering");
+
+    const PicaScaleForcePassParams passParams = BuildPicaScaleForcePassParams(1024U, 512U, true);
+    Require(passParams.SrcWidth == 1024.0F && passParams.SrcHeight == 512.0F &&
+                std::fabs(passParams.InvSrcWidth - (1.0F / 1024.0F)) < 1.0e-7F &&
+                std::fabs(passParams.InvSrcHeight - (1.0F / 512.0F)) < 1.0e-7F &&
+                passParams.FlipY == 1.0F,
+            "BuildPicaScaleForcePassParams populates exact source dimensions, reciprocals, and Y-flip");
+
+    const auto tkNative = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(0U, 0));
+    const auto tkUi = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(1U, 0));
+    const auto tkCpuWorld = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(2U, 0));
+    const auto tkGpuSf = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(3U, 0));
+    Require(!(tkGpuSf == tkNative) && !(tkGpuSf == tkUi) && !(tkGpuSf == tkCpuWorld),
+            "PicaTextureKey distinguishes GPU ScaleForce mode 3 from native, UI, and CPU world modes");
+  }
+
+  // 4. Reusable dynamic-atlas slot pool: repeated mutations of the same
+  //    (addr, 1024, 1024, 13) reuse slot 0 with zero memory growth.
+  {
+    constexpr uint64_t kAtlas2xBytes = 16ULL << 20;
+    PicaScaleForceDynamicSlotPool pool(kPicaScaleForceDynamicBudgetBytes);
+    const PicaScaleForceDynamicKey atlasKey{0x18100000U, 1024U, 1024U, 13U};
+    const uint8_t wrapClamp = PicaScaleForceWrapFlags(PicaWrap::ClampToEdge, PicaWrap::ClampToEdge);
+
+    // First upload allocates slot 0 (16 MiB).
+    const auto first = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, kAtlas2xBytes);
+    Require(first.Action == PicaScaleForceSlotAction::AllocateNew && first.SlotIndex == 0U &&
+                !first.ReplacesExistingAllocation,
+            "first dynamic 1024x1024 atlas allocates slot 0");
+    pool.CommitAllocation(first.SlotIndex, atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, 2048U, 2048U, kAtlas2xBytes);
+    Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
+            "dynamic pool records 1 allocated 16 MiB slot");
+
+    // Unchanged hash on subsequent steady frames hits clean (0 GPU passes, 0 allocations).
+    for (uint64_t frame = 11U; frame <= 15U; ++frame) {
+      const auto hit = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, frame, kAtlas2xBytes);
+      Require(hit.Action == PicaScaleForceSlotAction::HitClean && hit.SlotIndex == 0U,
+              "steady frames with identical contentHash hit clean with zero ScaleForce passes");
+    }
+
+    // 100 rapid animation-strip mutations of the same (addr, 1024, 1024, 13)
+    // ALWAYS reuse slot 0 in place without allocating or growing memory.
+    for (uint64_t step = 0U; step < 100U; ++step) {
+      const uint64_t frame = 16U + step;
+      const uint64_t hash = 0xBBBB0000ULL + (step % 8U); // cyclic tile animation hashes
+      const auto mut = pool.Acquire(atlasKey, hash, 0U, wrapClamp, frame, kAtlas2xBytes);
+      Require(mut.Action == PicaScaleForceSlotAction::ReuseInPlace && mut.SlotIndex == 0U &&
+                  !mut.ReplacesExistingAllocation,
+              "repeated dynamic atlas mutations reuse slot 0 in place");
+      Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
+              "dynamic atlas slot pool memory never grows across repeated mutations");
+    }
+
+    // Level transition to a new guest address with identical 1024x1024 extent
+    // on a subsequent frame reuses the existing 2048x2048 slot 0 in place.
+    const PicaScaleForceDynamicKey nextLevelKey{0x18500000U, 1024U, 1024U, 13U};
+    const auto transition = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 200U, kAtlas2xBytes);
+    Require(transition.Action == PicaScaleForceSlotAction::ReuseInPlace && transition.SlotIndex == 0U &&
+                pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
+            "same-size dynamic atlas at a new address reuses idle slot 0 with zero allocation churn");
+
+    // A second simultaneous 1024x1024 atlas in the SAME frame (frame 200) must
+    // NOT steal active slot 0; it allocates slot 1 within the 32 MiB budget.
+    const PicaScaleForceDynamicKey secondSameFrameKey{0x18900000U, 1024U, 1024U, 13U};
+    const auto second = pool.Acquire(secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 200U, kAtlas2xBytes);
+    Require(second.Action == PicaScaleForceSlotAction::AllocateNew && second.SlotIndex == 1U &&
+                !second.ReplacesExistingAllocation,
+            "second simultaneous 1024x1024 atlas in same frame allocates slot 1 instead of clobbering slot 0");
+    pool.CommitAllocation(second.SlotIndex, secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 200U, 2048U, 2048U,
+                          kAtlas2xBytes);
+    Require(pool.AllocatedSlots() == 2U && pool.TotalBytes() == 2U * kAtlas2xBytes,
+            "two concurrent 2048x2048 slots fit inside 32 MiB dynamic pool budget");
+
+    // Touching slot 0 via its L1 LastUsedFrame pointer protects it from eviction on frame 201.
+    *pool.MutableLastUsedFrame(0U) = 201U;
+    const PicaScaleForceDynamicKey medKey{0x18B00000U, 512U, 512U, 13U};
+    const auto replace = pool.Acquire(medKey, 0xEEEE0001ULL, 0U, wrapClamp, 201U, 4ULL << 20);
+    Require(replace.Action == PicaScaleForceSlotAction::AllocateNew && replace.SlotIndex == 1U &&
+                replace.ReplacesExistingAllocation,
+            "L1-touched slot 0 stays protected while idle slot 1 is replaced under full budget");
+
+    // InvalidateSlotContent forces a re-render on the next acquisition of the same hash.
+    pool.InvalidateSlotContent(0U);
+    const auto reRender = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, kAtlas2xBytes);
+    Require(reRender.Action == PicaScaleForceSlotAction::ReuseInPlace && reRender.SlotIndex == 0U,
+            "invalidated dynamic slot re-renders on next acquisition even for identical hash");
+  }
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
   TestDrsMipLodBiasAndFxaaPolicy();
@@ -4034,6 +4203,7 @@ int main() {
   TestEarlySubmit();
   TestDeko3dLatencyDefaults();
   TestDeko3dHwCompressionSyncAndSlabPolicy();
+  TestGpuScaleForcePolicyAndDynamicPool();
   TestIs2dUiOrArtworkDrawPlan();
   TestCompiledDkshRamCache();
   TestCompactMipPlanAndLargeStagingPool();

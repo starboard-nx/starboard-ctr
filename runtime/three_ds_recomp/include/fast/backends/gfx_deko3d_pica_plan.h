@@ -115,7 +115,7 @@ inline constexpr float kPicaDrsMaxAnisotropy = 4.0F;
     return 0;
 }
 
-// Packs the 2-bit upscale mode (0..2) and 2-bit DRS LOD bias magnitude (0..3)
+// Packs the 2-bit upscale mode (0..3) and 2-bit DRS LOD bias magnitude (0..3)
 // into PicaTextureKey::UpscaleMode without growing the 32-byte L1 key.
 [[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode, int8_t drsLodBiasQuarters) noexcept {
     const int clamped = std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0);
@@ -233,7 +233,7 @@ struct PicaTextureKey {
     bool MinLinear = false;
     bool MagLinear = false;
     bool MipLinear = false;
-    uint8_t UpscaleMode = 0; // 0 = native, 1 = 2D UI upscale, 2 = 2D world artwork upscale
+    uint8_t UpscaleMode = 0; // 0 = native, 1 = 2D UI upscale, 2 = 2D world artwork upscale, 3 = GPU ScaleForce
     int16_t LodBiasRaw = 0;
     uint8_t MinMipLevel = 0;
     uint8_t MaxMipLevel = 0;
@@ -2539,6 +2539,350 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     }
     return true;
 }
+
+// ---- GPU 2x ScaleForce world texture upscaling policy ---------------------
+
+inline constexpr uint32_t kPicaScaleForceMinDim = 16U;
+inline constexpr uint32_t kPicaScaleForceMaxDim = 1024U;
+inline constexpr uint32_t kPicaScaleForceDynamicDimThreshold = 512U;
+inline constexpr size_t kPicaScaleForceDynamicMaxSlots = 8U;
+inline constexpr uint64_t kPicaScaleForceDynamicBudgetBytes = 32ULL << 20;
+inline constexpr uint64_t kPicaScaleForceStaticBudgetBytes = 64ULL << 20;
+inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
+
+// Runtime toggle resolution for GPU 2x ScaleForce: config/gpu_scaleforce ("0"
+// disables, "1" or empty enables) overrides the TitleHooks default.
+[[nodiscard]] constexpr bool ResolveGpuScaleForceWorldTextures(bool titleHookDefault, bool configPresent,
+                                                               std::string_view configText) noexcept {
+    if (!configPresent) {
+        return titleHookDefault;
+    }
+    const std::string_view trimmed = TrimAsciiWhitespace(configText);
+    return trimmed.empty() || trimmed.front() != '0';
+}
+
+// Pure eligibility gate for real-time GPU 2x ScaleForce texture upscaling:
+// - Requires opt-in enabled (default false so titles without opt-in stay untouched).
+// - Excludes 2D UI/HUD textures and render-target/framebuffer textures.
+// - Accepts native textures in [16..1024] on both axes (both unmipmapped
+//   dynamic tileset atlases and mipmapped 3D actor textures).
+// - Accepts 1.0x same-resolution texture-pack replacements (e.g. denoised-only
+//   pack files) so they upscale cleanly to 2x, while >= 2x HD pack replacements
+//   bypass ScaleForce untouched.
+[[nodiscard]] constexpr bool ShouldGpuScaleForceTexture(bool enabled, bool is2dUi, bool isRenderTarget,
+                                                        uint32_t nativeWidth, uint32_t nativeHeight,
+                                                        bool hasReplacement = false, uint32_t replacementWidth = 0U,
+                                                        uint32_t replacementHeight = 0U) noexcept {
+    if (!enabled || is2dUi || isRenderTarget) {
+        return false;
+    }
+    if (nativeWidth < kPicaScaleForceMinDim || nativeHeight < kPicaScaleForceMinDim ||
+        nativeWidth > kPicaScaleForceMaxDim || nativeHeight > kPicaScaleForceMaxDim) {
+        return false;
+    }
+    if (hasReplacement) {
+        return replacementWidth == nativeWidth && replacementHeight == nativeHeight;
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr uint8_t PicaScaleForceWrapCode(PicaWrap wrap) noexcept {
+    if (wrap == PicaWrap::Repeat) {
+        return 1U;
+    }
+    if (wrap == PicaWrap::MirroredRepeat) {
+        return 2U;
+    }
+    return 0U;
+}
+
+[[nodiscard]] constexpr uint8_t PicaScaleForceWrapFlags(PicaWrap wrapS, PicaWrap wrapT) noexcept {
+    return static_cast<uint8_t>(PicaScaleForceWrapCode(wrapS) | (PicaScaleForceWrapCode(wrapT) << 2U));
+}
+
+// Nearest mip-0 sampler used by scanout_scaleforce_fsh.glsl so Repeat and
+// MirroredRepeat textures stay seamless across tile boundaries.
+[[nodiscard]] constexpr PicaSamplerKey MakeScaleForceSourceSamplerKey(
+    const Renderer3ds::PicaTextureView& texture) noexcept {
+    PicaSamplerKey key{};
+    key.MinLinear = false;
+    key.MagLinear = false;
+    key.Mip = PicaMipFilter::None;
+    const PicaWrap wrapS = MapPicaWrap(texture.NativeWrapS);
+    const PicaWrap wrapT = MapPicaWrap(texture.NativeWrapT);
+    key.WrapS = (wrapS == PicaWrap::Repeat || wrapS == PicaWrap::MirroredRepeat) ? wrapS : PicaWrap::ClampToEdge;
+    key.WrapT = (wrapT == PicaWrap::Repeat || wrapT == PicaWrap::MirroredRepeat) ? wrapT : PicaWrap::ClampToEdge;
+    key.MinLevel = 0U;
+    key.MaxLevel = 0U;
+    return key;
+}
+
+// Output sampler for a 2x ScaleForce RGBA8 target: preserves the source
+// texture's wrap modes and border color while enabling smooth bilinear
+// filtering for non-integer 720p/1080p presentation.
+[[nodiscard]] constexpr PicaSamplerKey MakeScaleForceOutputSamplerKey(const Renderer3ds::PicaTextureView& texture,
+                                                                      uint32_t dstWidth,
+                                                                      uint32_t dstHeight) noexcept {
+    return MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, 1U, 0);
+}
+
+// Uniform block matching tools/sm3dl/deko3d_scanout/scanout_scaleforce_fsh.glsl.
+struct PicaScaleForcePassParams {
+    float SrcWidth = 1.0F;
+    float SrcHeight = 1.0F;
+    float InvSrcWidth = 1.0F;
+    float InvSrcHeight = 1.0F;
+    float FlipY = 0.0F;
+    float Reserved0 = 0.0F;
+    float Reserved1 = 0.0F;
+    float Reserved2 = 0.0F;
+};
+static_assert(sizeof(PicaScaleForcePassParams) == 32U);
+
+[[nodiscard]] constexpr PicaScaleForcePassParams BuildPicaScaleForcePassParams(uint32_t srcWidth, uint32_t srcHeight,
+                                                                               bool flipY) noexcept {
+    const float w = srcWidth > 0U ? static_cast<float>(srcWidth) : 1.0F;
+    const float h = srcHeight > 0U ? static_cast<float>(srcHeight) : 1.0F;
+    return {w, h, 1.0F / w, 1.0F / h, flipY ? 1.0F : 0.0F, 0.0F, 0.0F, 0.0F};
+}
+
+// Cache key for static (<= 512x512) GPU 2x ScaleForce targets. Distinguishes
+// unreplaced native textures (PackSourceId == 0) from 1.0x pack replacements
+// (PackSourceId != 0) and Repeat/Mirror wrap variants.
+struct PicaScaleForceStaticKey {
+    uint64_t ContentHash = 0U;
+    uint64_t PackSourceId = 0U;
+    uint16_t Width = 0U;
+    uint16_t Height = 0U;
+    uint8_t Format = 0U;
+    uint8_t WrapFlags = 0U;
+
+    constexpr bool operator==(const PicaScaleForceStaticKey&) const noexcept = default;
+};
+
+struct PicaScaleForceStaticKeyHash {
+    size_t operator()(const PicaScaleForceStaticKey& key) const noexcept {
+        uint64_t value = key.ContentHash;
+        const auto mix = [&](uint64_t part) noexcept {
+            value ^= part + 0x9E3779B97F4A7C15ULL + (value << 6U) + (value >> 2U);
+        };
+        mix(key.PackSourceId);
+        mix((static_cast<uint64_t>(key.Width) << 32U) | (static_cast<uint64_t>(key.Height) << 16U) |
+            (static_cast<uint64_t>(key.Format) << 8U) | key.WrapFlags);
+        return static_cast<size_t>(value ^ (value >> 32U));
+    }
+};
+
+// Reusable slot key for large (> 512 px, e.g. 1024x1024) and high-churn dynamic
+// VRAM atlases so repeated animation-strip mutations reuse the exact same GPU
+// RGBA8 render target in place with zero memory churn.
+struct PicaScaleForceDynamicKey {
+    uint32_t PhysicalAddress = 0U;
+    uint16_t Width = 0U;
+    uint16_t Height = 0U;
+    uint8_t NativeFormat = 0U;
+
+    constexpr bool operator==(const PicaScaleForceDynamicKey&) const noexcept = default;
+};
+
+struct PicaScaleForceDynamicSlotMeta {
+    PicaScaleForceDynamicKey Key{};
+    uint64_t LastContentHash = 0U;
+    uint64_t LastPackSourceId = 0U;
+    uint8_t LastWrapFlags = 0U;
+    uint64_t LastUsedFrame = 0U;
+    uint32_t DstWidth = 0U;
+    uint32_t DstHeight = 0U;
+    uint64_t Bytes = 0U;
+    bool Allocated = false;
+    bool Rendered = false;
+};
+
+enum class PicaScaleForceSlotAction : uint8_t {
+    HitClean = 0,     // Exact content already rendered in this slot (0 GPU passes).
+    ReuseInPlace = 1, // Reuses existing GPU DkImage of identical 2x extent (0 allocs).
+    AllocateNew = 2,  // Caller allocates a new GPU DkImage (retiring previous if ReplacesExisting).
+    Unavailable = 3,  // Budget/slots busy this frame; caller falls back to native/1x.
+};
+
+struct PicaScaleForceSlotDecision {
+    size_t SlotIndex = kPicaScaleForceDynamicMaxSlots;
+    PicaScaleForceSlotAction Action = PicaScaleForceSlotAction::Unavailable;
+    bool ReplacesExistingAllocation = false;
+};
+
+// Pure fixed-capacity dynamic ScaleForce slot pool planner (host-unit-tested).
+// Guarantees zero per-mutation DkMemBlock churn for animated 1024x1024 atlases
+// and reuses same-size idle slots across level transitions.
+class PicaScaleForceDynamicSlotPool {
+  public:
+    explicit constexpr PicaScaleForceDynamicSlotPool(
+        uint64_t budgetBytes = kPicaScaleForceDynamicBudgetBytes) noexcept
+        : mBudgetBytes(budgetBytes) {}
+
+    constexpr void Reset() noexcept {
+        mSlots.fill({});
+        mTotalBytes = 0U;
+        mAllocatedSlots = 0U;
+    }
+
+    [[nodiscard]] constexpr uint64_t BudgetBytes() const noexcept { return mBudgetBytes; }
+    [[nodiscard]] constexpr uint64_t TotalBytes() const noexcept { return mTotalBytes; }
+    [[nodiscard]] constexpr size_t AllocatedSlots() const noexcept { return mAllocatedSlots; }
+    [[nodiscard]] constexpr const PicaScaleForceDynamicSlotMeta& Slot(size_t index) const noexcept {
+        return mSlots[index];
+    }
+
+    [[nodiscard]] constexpr PicaScaleForceSlotDecision Acquire(const PicaScaleForceDynamicKey& key,
+                                                               uint64_t contentHash, uint64_t packSourceId,
+                                                               uint8_t wrapFlags, uint64_t frame,
+                                                               uint64_t requiredBytes) noexcept {
+        const uint32_t dstW = static_cast<uint32_t>(key.Width) * 2U;
+        const uint32_t dstH = static_cast<uint32_t>(key.Height) * 2U;
+        // 1) Exact (PhysicalAddress, Width, Height, NativeFormat) hit: reuse slot
+        //    in place across repeated dynamic mutations with zero allocations.
+        for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
+            PicaScaleForceDynamicSlotMeta& slot = mSlots[i];
+            if (!slot.Allocated || !(slot.Key == key) || slot.DstWidth != dstW || slot.DstHeight != dstH) {
+                continue;
+            }
+            slot.LastUsedFrame = frame;
+            if (slot.Rendered && slot.LastContentHash == contentHash && slot.LastPackSourceId == packSourceId &&
+                slot.LastWrapFlags == wrapFlags) {
+                return {i, PicaScaleForceSlotAction::HitClean, false};
+            }
+            slot.LastContentHash = contentHash;
+            slot.LastPackSourceId = packSourceId;
+            slot.LastWrapFlags = wrapFlags;
+            slot.Rendered = true;
+            return {i, PicaScaleForceSlotAction::ReuseInPlace, false};
+        }
+        // 2) Reuse an idle allocated slot with matching 2x dimensions (e.g. a
+        //    new level's 1024x1024 tileset loaded at a new guest address).
+        size_t bestSameDim = kPicaScaleForceDynamicMaxSlots;
+        uint64_t oldestSameDimFrame = ~0ULL;
+        for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
+            const PicaScaleForceDynamicSlotMeta& slot = mSlots[i];
+            if (slot.Allocated && slot.DstWidth == dstW && slot.DstHeight == dstH && slot.LastUsedFrame < frame &&
+                slot.LastUsedFrame < oldestSameDimFrame) {
+                oldestSameDimFrame = slot.LastUsedFrame;
+                bestSameDim = i;
+            }
+        }
+        if (bestSameDim < kPicaScaleForceDynamicMaxSlots) {
+            PicaScaleForceDynamicSlotMeta& slot = mSlots[bestSameDim];
+            slot.Key = key;
+            slot.LastContentHash = contentHash;
+            slot.LastPackSourceId = packSourceId;
+            slot.LastWrapFlags = wrapFlags;
+            slot.LastUsedFrame = frame;
+            slot.Rendered = true;
+            return {bestSameDim, PicaScaleForceSlotAction::ReuseInPlace, false};
+        }
+        // 3) Allocate into an empty slot when within the dynamic byte budget.
+        size_t freeIdx = kPicaScaleForceDynamicMaxSlots;
+        for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
+            if (!mSlots[i].Allocated) {
+                freeIdx = i;
+                break;
+            }
+        }
+        if (freeIdx < kPicaScaleForceDynamicMaxSlots && requiredBytes <= mBudgetBytes &&
+            mTotalBytes <= mBudgetBytes - requiredBytes) {
+            return {freeIdx, PicaScaleForceSlotAction::AllocateNew, false};
+        }
+        // 4) Replace the oldest idle slot whose freed storage makes room.
+        size_t lruIdx = kPicaScaleForceDynamicMaxSlots;
+        uint64_t oldestFrame = ~0ULL;
+        for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
+            const PicaScaleForceDynamicSlotMeta& slot = mSlots[i];
+            if (!slot.Allocated || slot.LastUsedFrame >= frame) {
+                continue;
+            }
+            const uint64_t afterFree = mTotalBytes >= slot.Bytes ? (mTotalBytes - slot.Bytes) : 0U;
+            if (requiredBytes <= mBudgetBytes && afterFree <= mBudgetBytes - requiredBytes &&
+                slot.LastUsedFrame < oldestFrame) {
+                oldestFrame = slot.LastUsedFrame;
+                lruIdx = i;
+            }
+        }
+        if (lruIdx < kPicaScaleForceDynamicMaxSlots) {
+            return {lruIdx, PicaScaleForceSlotAction::AllocateNew, true};
+        }
+        return {};
+    }
+
+    constexpr void CommitAllocation(size_t slotIndex, const PicaScaleForceDynamicKey& key, uint64_t contentHash,
+                                    uint64_t packSourceId, uint8_t wrapFlags, uint64_t frame, uint32_t dstWidth,
+                                    uint32_t dstHeight, uint64_t actualBytes) noexcept {
+        if (slotIndex >= kPicaScaleForceDynamicMaxSlots) {
+            return;
+        }
+        PicaScaleForceDynamicSlotMeta& slot = mSlots[slotIndex];
+        if (slot.Allocated) {
+            mTotalBytes -= std::min(mTotalBytes, slot.Bytes);
+        } else {
+            ++mAllocatedSlots;
+        }
+        slot.Key = key;
+        slot.LastContentHash = contentHash;
+        slot.LastPackSourceId = packSourceId;
+        slot.LastWrapFlags = wrapFlags;
+        slot.LastUsedFrame = frame;
+        slot.DstWidth = dstWidth;
+        slot.DstHeight = dstHeight;
+        slot.Bytes = actualBytes;
+        slot.Allocated = true;
+        slot.Rendered = true;
+        mTotalBytes += actualBytes;
+    }
+
+    constexpr void ReleaseSlot(size_t slotIndex) noexcept {
+        if (slotIndex >= kPicaScaleForceDynamicMaxSlots || !mSlots[slotIndex].Allocated) {
+            return;
+        }
+        mTotalBytes -= std::min(mTotalBytes, mSlots[slotIndex].Bytes);
+        if (mAllocatedSlots != 0U) {
+            --mAllocatedSlots;
+        }
+        mSlots[slotIndex] = {};
+    }
+
+    [[nodiscard]] constexpr size_t FindEvictableIdleSlot(uint64_t frame) const noexcept {
+        size_t best = kPicaScaleForceDynamicMaxSlots;
+        uint64_t oldest = ~0ULL;
+        for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
+            if (mSlots[i].Allocated && mSlots[i].LastUsedFrame < frame && mSlots[i].LastUsedFrame < oldest) {
+                oldest = mSlots[i].LastUsedFrame;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    constexpr void InvalidateSlotContent(size_t slotIndex) noexcept {
+        if (slotIndex < kPicaScaleForceDynamicMaxSlots && mSlots[slotIndex].Allocated) {
+            mSlots[slotIndex].Rendered = false;
+            mSlots[slotIndex].LastContentHash = 0U;
+        }
+    }
+
+    constexpr void TouchSlot(size_t slotIndex, uint64_t frame) noexcept {
+        if (slotIndex < kPicaScaleForceDynamicMaxSlots && mSlots[slotIndex].Allocated) {
+            mSlots[slotIndex].LastUsedFrame = frame;
+        }
+    }
+
+    [[nodiscard]] constexpr uint64_t* MutableLastUsedFrame(size_t slotIndex) noexcept {
+        return slotIndex < kPicaScaleForceDynamicMaxSlots ? &mSlots[slotIndex].LastUsedFrame : nullptr;
+    }
+
+  private:
+    uint64_t mBudgetBytes = kPicaScaleForceDynamicBudgetBytes;
+    uint64_t mTotalBytes = 0U;
+    size_t mAllocatedSlots = 0U;
+    std::array<PicaScaleForceDynamicSlotMeta, kPicaScaleForceDynamicMaxSlots> mSlots{};
+};
 
 // Pure 3D-world draw detector for 3D-only FXAA triggering. Never marks 2D UI
 // draws, framebuffer-copy wipe quads (anyCopyReference), or DepthCompare::Always
