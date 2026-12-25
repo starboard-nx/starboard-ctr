@@ -60,6 +60,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                                              std::string &mainBody,
                                              std::string *error = nullptr,
                                              Sm3dlPicaShaderBuildPurpose purpose = Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
-                                             bool parametric = false);
+                                             bool parametric = false,
+                                             bool fastMath = false);
 
 } // namespace Sm3dlNativeGame

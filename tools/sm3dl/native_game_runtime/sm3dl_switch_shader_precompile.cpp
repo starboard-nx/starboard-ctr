@@ -2915,8 +2915,8 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const std::string uamIdentity = Fast::Deko3d::ShaderCompilerIdentity();
     const std::string expectedStamp = BuildShaderPrecompileStamp(
         uamIdentity, fastMath, romfsSize, codeSize);
-    const uint32_t minCompatibleRecipe =
-        StarboardCtr::GetTitleIdentity().MinCompatibleShaderRecipeVersion;
+    const uint32_t minCompatibleRecipe = EffectiveMinCompatibleShaderRecipeVersion(
+        StarboardCtr::GetTitleIdentity().MinCompatibleShaderRecipeVersion, fastMath);
 
     // Fast path: stamp matches (or is within the title's compatible recipe range)
     // and pack file exists with a valid DKP1 header.

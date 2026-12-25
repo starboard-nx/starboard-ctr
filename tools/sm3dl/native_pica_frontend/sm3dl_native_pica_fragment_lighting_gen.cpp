@@ -170,6 +170,58 @@ std::string LightingLutDeclarations() {
          LightingLutSignedDeclaration();
 }
 
+// Fast-math Maxwell lighting helpers (used only when FragmentFastMath() is on
+// for specialized shaders; exact mode and parametric ubers stay bit-identical).
+// Eliminates `precise` FMA-blocking qualifiers, uses branchless vec3 normalize,
+// branchless IEEE-754 sign-bit LUT difference decode, and bitmask signed wrap.
+std::string LightingFastArithmeticDeclarations(bool needQuaternionRotate) {
+  std::string out =
+      "vec3 pica_lighting_normalize(vec3 value) {\n"
+      "    return value * inversesqrt(max(dot(value, value), 1.0e-30));\n"
+      "}\n"
+      "vec4 pica_lighting_normalize(vec4 value) {\n"
+      "    float length_sq = dot(value, value);\n"
+      "    return length_sq > 0.0 ? value * inversesqrt(length_sq) : vec4(0.0, 0.0, 0.0, 1.0);\n"
+      "}\n";
+  if (needQuaternionRotate) {
+    out +=
+        "vec3 pica_quaternion_rotate(vec4 q, vec3 v) {\n"
+        "    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);\n"
+        "}\n";
+  }
+  return out;
+}
+
+std::string LightingLutLookupDeclarationFast() {
+  return
+      "layout(set=0,binding=13) uniform usampler2D pica_lighting_lut;\n"
+      "float pica_lighting_lut_lookup(int table_index, int entry_index, float delta) {\n"
+      "    uint raw = texelFetch(pica_lighting_lut, ivec2(entry_index, table_index), 0).r;\n"
+      "    float value = float(raw & 0xFFFu) * (1.0 / 4095.0);\n"
+      "    float mag = float((raw >> 12u) & 0x7FFu) * (1.0 / 2047.0);\n"
+      "    float difference = uintBitsToFloat(floatBitsToUint(mag) | ((raw & 0x800000u) << 8u));\n"
+      "    return fma(difference, delta, value);\n"
+      "}\n";
+}
+
+std::string LightingLutUnsignedDeclarationFast() {
+  return
+      "float pica_lighting_lut_unsigned(int table_index, float position) {\n"
+      "    float scaled = position * 256.0;\n"
+      "    float idx_f = clamp(floor(scaled), 0.0, 255.0);\n"
+      "    return pica_lighting_lut_lookup(table_index, int(idx_f), scaled - idx_f);\n"
+      "}\n";
+}
+
+std::string LightingLutSignedDeclarationFast() {
+  return
+      "float pica_lighting_lut_signed(int table_index, float position) {\n"
+      "    float scaled = position * 128.0;\n"
+      "    float idx_f = clamp(floor(scaled), -128.0, 127.0);\n"
+      "    return pica_lighting_lut_lookup(table_index, int(idx_f) & 255, scaled - idx_f);\n"
+      "}\n";
+}
+
 } // namespace
 
 bool Sm3dlPicaFragmentLightingEnabled(const Sm3dlPicaDrawPacket &packet) {
@@ -356,7 +408,8 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                                              std::string &mainBody,
                                              std::string *error,
                                              Sm3dlPicaShaderBuildPurpose purpose,
-                                             bool parametric) {
+                                             bool parametric,
+                                             bool fastMath) {
   declarations.clear();
   mainBody.clear();
   if (!Fast::Sm3dl::IsPicaFragmentLightingEnabled(packet.Registers)) {
@@ -385,13 +438,13 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
   // bits, so a draw can swap between them.
   const std::string program = parametric ? "fragment_uniforms.lighting_program"
                                          : "pica_lighting_constant_program";
-  declarations = std::string(Fast::Renderer3ds::PicaLightingArithmeticFunctions) +
-      "vec3 pica_quaternion_rotate(vec4 q, vec3 v) {\n"
-      "    precise vec3 rotated = v + 2.0 * pica_lighting_cross(q.xyz, "
-      "pica_lighting_cross(q.xyz, v) + q.w * v);\n"
-      "    return rotated;\n"
-      "}\n";
   if (parametric) {
+    declarations = std::string(Fast::Renderer3ds::PicaLightingArithmeticFunctions) +
+        "vec3 pica_quaternion_rotate(vec4 q, vec3 v) {\n"
+        "    precise vec3 rotated = v + 2.0 * pica_lighting_cross(q.xyz, "
+        "pica_lighting_cross(q.xyz, v) + q.w * v);\n"
+        "    return rotated;\n"
+        "}\n";
     if (LightingUsesLuts(lighting)) {
       declarations += LightingLutDeclarations();
     } else {
@@ -428,8 +481,9 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
   }
 
   // Specialized lighting: unroll only active lights and enabled LUT samplers
-  // directly from the canonical BuildPicaLightingProgram state while preserving
-  // exact `precise` IEEE-754 evaluation order.
+  // directly from the canonical BuildPicaLightingProgram state. Exact mode
+  // preserves strict `precise` IEEE-754 order; fast-math mode unlocks Maxwell
+  // FFMA fusion, branchless LUT decode, and direct unit-quaternion Z-axis rotation.
   (void)&LightingProgramLiteral;
   const auto prog = Fast::Sm3dl::BuildPicaLightingProgram(lighting);
   const uint32_t lightCount = prog.Control[0];
@@ -480,32 +534,56 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
   noteSampler(5U, greenEnabled && lightCount > 0U);
   noteSampler(6U, redEnabled && lightCount > 0U);
 
-  if (anyUnsignedLut || anySignedLut) {
-    declarations += LightingLutLookupDeclaration();
-    if (anyUnsignedLut) declarations += LightingLutUnsignedDeclaration();
-    if (anySignedLut) declarations += LightingLutSignedDeclaration();
-  }
-
   const bool needTangent = envConfig == 8U && (globalInputMask & (1U << 5U)) != 0U;
   const bool needShadowFactor = shadowFactorEnabled &&
       (((shadowPrimary || shadowSecondary) && anyShadowLight) || shadowAlpha);
 
-  PicaShaderSourceBuilder source(4096U);
-  source << "    precise vec4 pica_diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);\n"
-            "    precise vec4 pica_specular_sum = vec4(0.0, 0.0, 0.0, 1.0);\n";
-  if (bumpMode == 1U) {
-    source << "    vec4 pica_bump_sample = " << bumpTextureSample << ";\n"
-              "    precise vec3 pica_surface_normal = 2.0 * pica_bump_sample.rgb - vec3(1.0);\n";
-    if (recalcBumpZ) {
-      source << "    pica_surface_normal.z = sqrt(max(1.0 - pica_lighting_dot("
-                "pica_surface_normal.xy, pica_surface_normal.xy), 0.0));\n";
+  if (fastMath) {
+    declarations = LightingFastArithmeticDeclarations(bumpMode == 1U || needTangent);
+    if (anyUnsignedLut || anySignedLut) {
+      declarations += LightingLutLookupDeclarationFast();
+      if (anyUnsignedLut) declarations += LightingLutUnsignedDeclarationFast();
+      if (anySignedLut) declarations += LightingLutSignedDeclarationFast();
     }
   } else {
+    declarations = std::string(Fast::Renderer3ds::PicaLightingArithmeticFunctions) +
+        "vec3 pica_quaternion_rotate(vec4 q, vec3 v) {\n"
+        "    precise vec3 rotated = v + 2.0 * pica_lighting_cross(q.xyz, "
+        "pica_lighting_cross(q.xyz, v) + q.w * v);\n"
+        "    return rotated;\n"
+        "}\n";
+    if (anyUnsignedLut || anySignedLut) {
+      declarations += LightingLutLookupDeclaration();
+      if (anyUnsignedLut) declarations += LightingLutUnsignedDeclaration();
+      if (anySignedLut) declarations += LightingLutSignedDeclaration();
+    }
+  }
+
+  const char *prec = fastMath ? "" : "precise ";
+  const char *dotFn = fastMath ? "dot" : "pica_lighting_dot";
+  const char *lenFn = fastMath ? "length" : "pica_lighting_length";
+
+  PicaShaderSourceBuilder source(4096U);
+  if (fastMath) {
+    source << "    vec4 pica_diffuse_sum = vec4(fragment_uniforms.lighting_global_ambient.rgb, 1.0);\n"
+              "    vec4 pica_specular_sum = vec4(0.0, 0.0, 0.0, 1.0);\n";
+  } else {
+    source << "    precise vec4 pica_diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);\n"
+              "    precise vec4 pica_specular_sum = vec4(0.0, 0.0, 0.0, 1.0);\n";
+  }
+  if (bumpMode == 1U) {
+    source << "    vec4 pica_bump_sample = " << bumpTextureSample << ";\n"
+           << "    " << prec << "vec3 pica_surface_normal = 2.0 * pica_bump_sample.rgb - vec3(1.0);\n";
+    if (recalcBumpZ) {
+      source << "    pica_surface_normal.z = sqrt(max(1.0 - " << dotFn
+             << "(pica_surface_normal.xy, pica_surface_normal.xy), 0.0));\n";
+    }
+  } else if (!fastMath) {
     source << "    vec3 pica_surface_normal = vec3(0.0, 0.0, 1.0);\n";
   }
   if (bumpMode == 2U) {
     source << "    vec4 pica_bump_sample = " << bumpTextureSample << ";\n"
-              "    precise vec3 pica_surface_tangent = 2.0 * pica_bump_sample.rgb - vec3(1.0);\n";
+           << "    " << prec << "vec3 pica_surface_tangent = 2.0 * pica_bump_sample.rgb - vec3(1.0);\n";
   } else if (needTangent) {
     source << "    vec3 pica_surface_tangent = vec3(1.0, 0.0, 0.0);\n";
   }
@@ -517,17 +595,29 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
       source << "    vec4 pica_shadow_factor = " << shadowTextureSample << ";\n";
     }
   }
-  source << "    precise vec4 pica_normal_quaternion = pica_lighting_normalize(pica_normquat);\n"
-            "    precise vec3 pica_lighting_normal = pica_quaternion_rotate("
-            "pica_normal_quaternion, pica_surface_normal);\n";
+  source << "    " << prec << "vec4 pica_normal_quaternion = pica_lighting_normalize(pica_normquat);\n";
+  if (fastMath && bumpMode != 1U) {
+    // Direct rotation of (0, 0, 1) by unit quaternion avoids two 3D cross products.
+    source << "    vec3 pica_lighting_normal = vec3("
+              "2.0 * (pica_normal_quaternion.x * pica_normal_quaternion.z + "
+              "pica_normal_quaternion.w * pica_normal_quaternion.y), "
+              "2.0 * (pica_normal_quaternion.y * pica_normal_quaternion.z - "
+              "pica_normal_quaternion.w * pica_normal_quaternion.x), "
+              "1.0 - 2.0 * (pica_normal_quaternion.x * pica_normal_quaternion.x + "
+              "pica_normal_quaternion.y * pica_normal_quaternion.y));\n";
+  } else {
+    source << "    " << prec << "vec3 pica_lighting_normal = pica_quaternion_rotate("
+              "pica_normal_quaternion, pica_surface_normal);\n";
+  }
   if (needTangent) {
-    source << "    precise vec3 pica_lighting_tangent = pica_quaternion_rotate("
+    source << "    " << prec << "vec3 pica_lighting_tangent = pica_quaternion_rotate("
               "pica_normal_quaternion, pica_surface_tangent);\n";
   }
   source << "    vec3 normal = pica_lighting_normal;\n"
-            "    precise vec3 pica_normalized_view = pica_lighting_normalize(pica_view);\n";
+         << "    " << prec << "vec3 pica_normalized_view = pica_lighting_normalize(pica_view);\n";
   if ((globalInputMask & (1U << 2U)) != 0U) {
-    source << "    precise float pica_lut_nv = pica_lighting_dot(pica_lighting_normal, pica_normalized_view);\n";
+    source << "    " << prec << "float pica_lut_nv = " << dotFn
+           << "(pica_lighting_normal, pica_normalized_view);\n";
   }
 
   for (uint32_t slot = 0U; slot < lightCount; ++slot) {
@@ -564,7 +654,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
     source << "        vec3 l = fragment_uniforms.lighting_position[" << i << "].xyz"
            << (directional ? ";\n" : " + pica_view;\n");
     if (distAtten) {
-      source << "        float distance_to_light = pica_lighting_length(l);\n";
+      source << "        float distance_to_light = " << lenFn << "(l);\n";
     }
     source << "        l = pica_lighting_normalize(l);\n";
     if (needSpotVec) {
@@ -576,24 +666,27 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
     if (needHNorm) {
       source << "        vec3 h_norm = pica_lighting_normalize(h);\n";
     }
-    source << "        float raw_ndotl = pica_lighting_dot(l, pica_lighting_normal);\n"
+    source << "        float raw_ndotl = " << dotFn << "(l, pica_lighting_normal);\n"
               "        float ndotl = "
            << (twoSided ? "abs(raw_ndotl)" : "max(raw_ndotl, 0.0)") << ";\n";
     if ((slotInputMask & (1U << 0U)) != 0U) {
-      source << "        precise float lut_nh = pica_lighting_dot(pica_lighting_normal, h_norm);\n";
+      source << "        " << prec << "float lut_nh = " << dotFn
+             << "(pica_lighting_normal, h_norm);\n";
     }
     if ((slotInputMask & (1U << 1U)) != 0U) {
-      source << "        precise float lut_vh = pica_lighting_dot(pica_normalized_view, h_norm);\n";
+      source << "        " << prec << "float lut_vh = " << dotFn
+             << "(pica_normalized_view, h_norm);\n";
     }
     if ((slotInputMask & (1U << 4U)) != 0U) {
-      source << "        precise float lut_ls = pica_lighting_dot(l, spot);\n";
+      source << "        " << prec << "float lut_ls = " << dotFn << "(l, spot);\n";
     }
     if ((slotInputMask & (1U << 5U)) != 0U && envConfig == 8U) {
-      source << "        precise float lut_cp = pica_lighting_dot(h_norm - pica_lighting_normal * "
-                "pica_lighting_dot(pica_lighting_normal, h_norm), pica_lighting_tangent);\n";
+      source << "        " << prec << "float lut_cp = " << dotFn
+             << "(h_norm - pica_lighting_normal * " << dotFn
+             << "(pica_lighting_normal, h_norm), pica_lighting_tangent);\n";
     }
     if (geo0 || geo1) {
-      source << "        float hlength = pica_lighting_dot(h, h);\n"
+      source << "        float hlength = " << dotFn << "(h, h);\n"
                 "        float geo = hlength == 0.0 ? 0.0 : min(ndotl / hlength, 1.0);\n";
     }
 
@@ -610,13 +703,16 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
       case 5U: xExpr = envConfig == 8U ? "lut_cp" : "0.0"; break;
       default: break;
       }
+      const bool unitScale = fastMath && cfg[2] == 1.0F;
+      source << "        " << prec << "float " << varName << " = ";
+      if (!unitScale) {
+        source << FloatLiteral(cfg[2]) << " * ";
+      }
       if (cfg[1] != 0.0F) {
         const std::string posExpr = twoSided ? ("abs(" + xExpr + ")") : ("max(" + xExpr + ", 0.0)");
-        source << "        precise float " << varName << " = " << FloatLiteral(cfg[2])
-               << " * pica_lighting_lut_unsigned(" << tableIdx << ", " << posExpr << ");\n";
+        source << "pica_lighting_lut_unsigned(" << tableIdx << ", " << posExpr << ");\n";
       } else {
-        source << "        precise float " << varName << " = " << FloatLiteral(cfg[2])
-               << " * pica_lighting_lut_signed(" << tableIdx << ", " << xExpr << ");\n";
+        source << "pica_lighting_lut_signed(" << tableIdx << ", " << xExpr << ");\n";
       }
     };
 
@@ -687,8 +783,13 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
       source << "        diffuse *= pica_shadow_factor.rgb;\n";
     }
     if (hasAtten) {
-      source << "        pica_diffuse_sum.rgb += diffuse * attenuation + "
-                "fragment_uniforms.lighting_ambient[" << i << "].rgb * attenuation;\n";
+      if (fastMath) {
+        source << "        pica_diffuse_sum.rgb += (diffuse + "
+                  "fragment_uniforms.lighting_ambient[" << i << "].rgb) * attenuation;\n";
+      } else {
+        source << "        pica_diffuse_sum.rgb += diffuse * attenuation + "
+                  "fragment_uniforms.lighting_ambient[" << i << "].rgb * attenuation;\n";
+      }
     } else {
       source << "        pica_diffuse_sum.rgb += diffuse + "
                 "fragment_uniforms.lighting_ambient[" << i << "].rgb;\n";
@@ -712,9 +813,11 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
     if ((fresnelSel & 1U) != 0U) source << "    pica_diffuse_sum.a *= pica_shadow_factor.a;\n";
     if ((fresnelSel & 2U) != 0U) source << "    pica_specular_sum.a *= pica_shadow_factor.a;\n";
   }
-  source << "    pica_diffuse_sum.rgb += "
-            "fragment_uniforms.lighting_global_ambient.rgb;\n"
-            "    primary_fragment_color = clamp(pica_diffuse_sum, vec4(0.0), "
+  if (!fastMath) {
+    source << "    pica_diffuse_sum.rgb += "
+              "fragment_uniforms.lighting_global_ambient.rgb;\n";
+  }
+  source << "    primary_fragment_color = clamp(pica_diffuse_sum, vec4(0.0), "
             "vec4(1.0));\n"
             "    secondary_fragment_color = clamp(pica_specular_sum, "
             "vec4(0.0), vec4(1.0));\n";

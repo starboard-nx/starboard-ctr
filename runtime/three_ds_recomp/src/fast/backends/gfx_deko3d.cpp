@@ -306,7 +306,9 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         if (!mResources.ToppedUpWarmSlabThisFrame()) {
             const bool wantPost = mFrameFxaaActive || (mFrameGradeActive && mScanoutPostFragment != nullptr);
             const bool wantBloom = mFrameGradeActive && mFrameBloomActive && mScanoutPostFragment != nullptr;
-            mTargets.PrewarmOnePostImage(wantPost, wantBloom);
+            const bool wantAo = mFrameGradeActive && mFrameAoActive && mPostTuning.Ao > 0.0F &&
+                                mScanoutPostFragment != nullptr && mScanoutAoFragment != nullptr;
+            mTargets.PrewarmOnePostImage(wantPost, wantBloom, wantAo);
         }
         // The 3D-only post pass (FXAA / remaster grade) is armed per target by
         // its first 3D draw and spent by its first HUD draw. A colour clear or

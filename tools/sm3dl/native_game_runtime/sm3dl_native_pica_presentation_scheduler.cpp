@@ -851,13 +851,16 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
     if (plan.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere) {
       continue;
     }
+    const auto alphaTest =
+        DecodeSm3dlPicaAlphaTest(plan.FragmentShader.Uniforms.FragmentControl[1]);
+    const bool effectiveAlphaTest = alphaTest.Enabled && alphaTest.Compare != 1U;
     if (!merger.Depth.TestEnabled || !merger.Depth.WriteEnabled ||
         (merger.Depth.Compare != Sm3dlPicaCompareFunction::Less &&
          merger.Depth.Compare != Sm3dlPicaCompareFunction::LessOrEqual) ||
         !OpaqueBlend(merger.Blend) || merger.ColorWriteMask != 0xFU ||
         (!merger.Blend.Enabled && merger.LogicOperation != Sm3dlPicaLogicOperation::Copy) ||
         merger.FragmentOperationMode != 0U ||
-        DecodeSm3dlPicaAlphaTest(plan.FragmentShader.Uniforms.FragmentControl[1]).Enabled ||
+        effectiveAlphaTest ||
         !plain(plan)) {
       continue;
     }

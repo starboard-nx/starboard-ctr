@@ -1,6 +1,7 @@
 #include "sm3dl_switch_shader_precompile.h"
 
 #include "fast/backends/gfx_deko3d_shader_pack.h"
+#include "fast/backends/pica_ab_cycle.h"
 #include "fast/renderer3ds/pica_gl_shader_dialect.h"
 #include "sm3dl_native_pica_fragment_shader_gen.h"
 
@@ -495,10 +496,61 @@ void RunSyntheticTests() {
 
     // 7. Host extraction emits both v6 and canonicalized VS variants for normquat
     //    vertex shaders (deduped to 1 when no normquat semantics are output), and
-    //    advances kSwitchShaderPrecompileRecipeVersion to 7U for CMB/LzS.
+    //    advances kSwitchShaderPrecompileRecipeVersion to 8U for Maxwell fast-math
+    //    fragment codegen (early_fragment_tests + branchless LUT + trivial alpha fold).
     {
-        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 7U,
-                "kSwitchShaderPrecompileRecipeVersion must be 7U");
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 8U,
+                "kSwitchShaderPrecompileRecipeVersion must be 8U");
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileFastCodegenMinVersion == 8U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true) == 8U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true) == 8U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(9U, true) == 9U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, false) == 2U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, false) == 0U,
+                "EffectiveMinCompatibleShaderRecipeVersion enforces v8 upgrade for fast-math packs");
+        // Verify fast-math specialized lit fragment shader translates cleanly to GL 4.3 with early_fragment_tests.
+        {
+            struct ScopedFastMath {
+                uint32_t Prev = 0U;
+                ScopedFastMath() {
+                    Prev = Fast::PicaAbCycle::gState.Bits.load(std::memory_order_relaxed);
+                    Fast::PicaAbCycle::gState.Bits.store(Prev ^ Fast::PicaAbCycle::kShader,
+                                                         std::memory_order_relaxed);
+                }
+                ~ScopedFastMath() {
+                    Fast::PicaAbCycle::gState.Bits.store(Prev, std::memory_order_relaxed);
+                }
+            } fastScope;
+            auto pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+            auto luts = std::make_shared<Sm3dlNativeGame::Sm3dlPicaLightingLutState>();
+            luts->ContentHash = 1ULL;
+            luts->ContentHashAvailable = true;
+            pkt->LightingLuts = luts;
+            pkt->Registers[0x08FU] = 1U;
+            pkt->Registers[0x0C0U] = 0x00010012U;
+            pkt->Registers[0x0C2U] = 0x00000001U;
+            for (uint16_t passBase : {uint16_t{0x0C8U}, uint16_t{0x0D0U}, uint16_t{0x0D8U},
+                                      uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+                pkt->Registers[passBase] = 0x000F000FU;
+            }
+            pkt->Registers[0x1C2U] = 1U;
+            pkt->Registers[0x1C3U] = 0x00000000U;
+            pkt->Registers[0x1C4U] = 0U;
+            pkt->Registers[0x1D0U] = 0x02222222U;
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+            st.Viewport.ZBuffering = true;
+            st.Viewport.DepthRange = -1.0F;
+            st.Viewport.NearPlane = 0.0F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFast;
+            std::string fsErr;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsFast, &fsErr),
+                    ("fast-math fragment shader generation failed: " + fsErr).c_str());
+            std::string gl43;
+            Require(Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(fsFast.Source, gl43, &fsErr),
+                    ("TranslatePicaShaderToOpenGl43 failed on fast-math fragment shader: " + fsErr).c_str());
+            Require(gl43.find("layout(early_fragment_tests) in;") != std::string::npos,
+                    "GL 4.3 translated fast-math opaque fragment shader must preserve layout(early_fragment_tests) in;");
+        }
         const auto pushLe32Local = [](std::vector<uint8_t>& out, uint32_t v) {
             out.push_back(static_cast<uint8_t>(v & 0xFFU));
             out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));

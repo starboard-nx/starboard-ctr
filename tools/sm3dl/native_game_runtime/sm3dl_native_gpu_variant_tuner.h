@@ -131,6 +131,22 @@ class GpuVariantTuner {
                 mSumA += gpuMs;
                 ++mCountA;
             }
+            if (mCountB == 0U && mCountA >= mConfig.TrialPictures * 2U) {
+                // Variant B produced zero eligible pictures across a full trial
+                // window (e.g. scenes with no prepass-eligible draws): settle on
+                // A cleanly instead of toggling Trial blocks indefinitely.
+                const double meanA = mSumA / static_cast<double>(mCountA);
+                mLastMeanA = meanA;
+                mLastMeanB = 0.0;
+                mChosenB = false;
+                mChoiceClear = false;
+                mHoldTarget = mConfig.HoldPictures;
+                mHoldMeanMs = meanA;
+                mState = State::Hold;
+                mHeld = 0U;
+                ++mTrials;
+                break;
+            }
             if (mConfig.TrialAbortRegressFraction > 0.0 &&
                 mCountA >= mConfig.BlockPictures && mCountB >= 2U) {
                 const double meanA = mSumA / static_cast<double>(mCountA);

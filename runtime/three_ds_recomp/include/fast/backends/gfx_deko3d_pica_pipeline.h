@@ -941,6 +941,26 @@ struct PicaTransferPlan {
     return plan;
 }
 
+// Whether a plain (non-TextureCopy, non-CopyDisplayTransfer) PICA display
+// transfer can ever be scanned out to one of the two physical 3DS LCD screens.
+// Deko3D's mDisplays map is strictly scanout-only (never sampled as a PICA
+// texture and never read back to guest RAM), so unpresented non-LCD transfers
+// such as 2x2 VRAM downsample copies (256x200 scaling=2, 32x64, or tiled
+// dont_swizzle outputs) can skip their offscreen blit and DkBarrier_Full pair.
+[[nodiscard]] constexpr bool IsPresentablePicaLcdDisplayTransfer(uint32_t flags, uint32_t outputWidth,
+                                                                 uint32_t outputHeight) noexcept {
+    if ((flags & 0x20U) != 0U) {
+        return false;
+    }
+    const uint32_t scaling = (flags >> 24U) & 3U;
+    if (outputWidth != 240U && outputWidth != 256U) {
+        return false;
+    }
+    const bool isUpperLcd = scaling <= 2U && (outputHeight == 400U || outputHeight == 416U);
+    const bool isLowerLcd = scaling <= 1U && outputHeight > 0U && outputHeight <= 320U;
+    return isUpperLcd || isLowerLcd;
+}
+
 struct PicaScanoutPlacement {
     PicaRect Viewport;
     bool CoversWindow = false;
@@ -1738,6 +1758,177 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
     const float sum = PicaAoPairOcclusion(d0, taps[0], taps[1], pivot, sign, gain, maxRelative, asymLimit) +
                       PicaAoPairOcclusion(d0, taps[2], taps[3], pivot, sign, gain, maxRelative, asymLimit);
     return std::clamp(sum * kPicaAoTwoPairWeight, 0.0F, 1.0F) * farW;
+}
+
+// Half-resolution depth crease AO plan: allocated from target.Alloc so
+// dynamic-resolution steps reuse the same RG16_Float image without reallocating,
+// rendering into the active [0, Width) x [0, Height) sub-rect where texel
+// (ax, ay) samples exact full-res depth texel (2*ax, 2*ay).
+struct PicaAoPlan {
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    uint32_t AllocWidth = 0;
+    uint32_t AllocHeight = 0;
+    uint32_t ContentWidth = 0;
+    uint32_t ContentHeight = 0;
+};
+
+[[nodiscard]] constexpr PicaAoPlan PlanPicaHalfResAo(uint32_t contentWidth, uint32_t contentHeight,
+                                                     uint32_t allocWidth = 0U, uint32_t allocHeight = 0U) noexcept {
+    PicaAoPlan plan;
+    if (contentWidth == 0U || contentHeight == 0U) {
+        return plan;
+    }
+    const uint32_t effectiveAllocW = std::max(contentWidth, allocWidth);
+    const uint32_t effectiveAllocH = std::max(contentHeight, allocHeight);
+    plan.AllocWidth = std::max<uint32_t>(1U, (effectiveAllocW + 1U) / 2U);
+    plan.AllocHeight = std::max<uint32_t>(1U, (effectiveAllocH + 1U) / 2U);
+    plan.Width = std::min(std::max<uint32_t>(1U, (contentWidth + 1U) / 2U), plan.AllocWidth);
+    plan.Height = std::min(std::max<uint32_t>(1U, (contentHeight + 1U) / 2U), plan.AllocHeight);
+    plan.ContentWidth = contentWidth;
+    plan.ContentHeight = contentHeight;
+    return plan;
+}
+
+// Relative depth-edge tolerance for the 4-tap bilateral upsample of half-res AO
+// in scanout_post_fsh.glsl: uses the tighter of AoMaxRelative * 0.5 and AoAsym
+// so foreground silhouettes drop to 0 weight (zero halo bleed) while sloped
+// surfaces interpolate smoothly.
+[[nodiscard]] constexpr float PicaAoBilateralInvTolerance(const PicaPostTuning& tuning) noexcept {
+    float tolRel = tuning.AoMaxRelative * 0.5F;
+    if (tuning.AoAsym > 0.0F && tuning.AoAsym < tolRel) {
+        tolRel = tuning.AoAsym;
+    }
+    return 1.0F / (tolRel > 1.0e-4F ? tolRel : 1.0e-4F);
+}
+
+// Uniform payload for tools/sm3dl/deko3d_scanout/scanout_ao_fsh.glsl (std140,
+// 112 bytes <= 256-byte UBO slot).
+struct PicaAoPassParams {
+    PicaScanoutUvParams Uv;        // 0..47: pica_params, pica_offset, pica_clamp
+    float Reserved0 = 0.0F;        // 48: pica_ao0.x
+    float AoGain = 0.0F;           // 52: pica_ao0.y
+    float AoMaxRelative = 0.0F;    // 56: pica_ao0.z
+    float Reserved1 = 0.0F;        // 60: pica_ao0.w
+    float AoStepU = 0.0F;          // 64: pica_ao1.x
+    float AoStepV = 0.0F;          // 68: pica_ao1.y
+    float AoPivot = 1.0F;          // 72: pica_ao1.z
+    float AoSign = 1.0F;           // 76: pica_ao1.w
+    float AoPairMode = 0.0F;       // 80: pica_ao2.x
+    float AoAsymLimit = 0.0F;      // 84: pica_ao2.y
+    float AoInvHalfGap = 0.0F;     // 88: pica_ao2.z
+    float AoInvHalfAsym = 0.0F;    // 92: pica_ao2.w
+    float Reserved2 = 0.0F;        // 96: pica_ao3.x
+    float Reserved3 = 0.0F;        // 100: pica_ao3.y
+    float AoFarInvSpan = 0.0F;     // 104: pica_ao3.z
+    float AoFarLo = 0.0F;          // 108: pica_ao3.w
+};
+static_assert(sizeof(PicaAoPassParams) == 112 && sizeof(PicaAoPassParams) <= 256);
+
+[[nodiscard]] inline PicaAoPassParams BuildPicaAoPassParams(bool flip, const PicaAoPlan& plan,
+                                                            uint32_t depthAllocWidth, uint32_t depthAllocHeight,
+                                                            const PicaPostTuning& tuning, float stepU,
+                                                            float stepV) noexcept {
+    PicaAoPassParams params;
+    const uint32_t allocW = std::max<uint32_t>(1U, depthAllocWidth);
+    const uint32_t allocH = std::max<uint32_t>(1U, depthAllocHeight);
+    const float rcpW = 1.0F / static_cast<float>(allocW);
+    const float rcpH = 1.0F / static_cast<float>(allocH);
+    const uint32_t contentW = std::clamp<uint32_t>(plan.ContentWidth, 1U, allocW);
+    const uint32_t contentH = std::clamp<uint32_t>(plan.ContentHeight, 1U, allocH);
+    // Maps half-res texel (ax, ay) -> full-res texel center (2*ax + 0.5, 2*ay + 0.5)
+    // inside [0.5, content - 0.5] / alloc so nearest depth fetches never hit ties.
+    params.Uv.Flip = flip ? 1.0F : 0.0F;
+    params.Uv.Reserved = 1.0F;
+    params.Uv.ScaleU = static_cast<float>(2U * std::max<uint32_t>(1U, plan.Width)) * rcpW;
+    params.Uv.ScaleV = static_cast<float>(2U * std::max<uint32_t>(1U, plan.Height)) * rcpH;
+    params.Uv.OffsetU = -0.5F * rcpW;
+    params.Uv.OffsetV = -0.5F * rcpH;
+    params.Uv.MinU = 0.5F * rcpW;
+    params.Uv.MinV = 0.5F * rcpH;
+    params.Uv.MaxU = std::max(params.Uv.MinU, (static_cast<float>(contentW) - 0.5F) * rcpW);
+    params.Uv.MaxV = std::max(params.Uv.MinV, (static_cast<float>(contentH) - 0.5F) * rcpH);
+    params.Uv.RcpTexU = rcpW;
+    params.Uv.RcpTexV = rcpH;
+
+    params.AoGain = tuning.AoGain * kPicaAoGainScale;
+    params.AoMaxRelative = tuning.AoMaxRelative;
+    params.AoStepU = stepU;
+    params.AoStepV = stepV;
+    params.AoPivot = tuning.AoDepthMode == 0U ? 1.0F : 0.0F;
+    params.AoSign = tuning.AoDepthMode == 1U ? -1.0F : 1.0F;
+    params.AoPairMode = tuning.AoPairs == 2U ? 1.0F : 0.0F;
+    params.AoAsymLimit = tuning.AoAsym;
+    params.AoInvHalfGap = 1.0F / std::max(params.AoMaxRelative * 0.5F, 1.0e-6F);
+    params.AoInvHalfAsym =
+        params.AoAsymLimit > 0.0F ? (1.0F / std::max(params.AoAsymLimit * 0.5F, 1.0e-6F)) : 0.0F;
+    const float farFade = tuning.AoDepthMode <= 1U ? tuning.AoFar : 0.0F;
+    params.AoFarLo = farFade * 0.4F;
+    params.AoFarInvSpan = farFade > 0.0F ? (1.0F / std::max(farFade * 0.6F, 1.0e-6F)) : 0.0F;
+    return params;
+}
+
+// Configures scanout_post_fsh.glsl to bilaterally upsample the half-res AO
+// target (binding 3, RG16_Float) rendered with PlanPicaHalfResAo. Packs the
+// upsample parameters into the AoGain/AoStep/AoInvHalf slots (zero UBO growth).
+inline void SetPicaScanoutPostHalfResAo(PicaScanoutPostParams& params, const PicaAoPlan& plan,
+                                        const PicaPostTuning& tuning) noexcept {
+    if (params.AoStrength <= 0.0F || plan.Width == 0U || plan.Height == 0U || plan.AllocWidth == 0U ||
+        plan.AllocHeight == 0U) {
+        return;
+    }
+    params.AoGain = PicaAoBilateralInvTolerance(tuning);
+    params.AoStepU = 0.5F * static_cast<float>(plan.ContentWidth);
+    params.AoStepV = 0.5F * static_cast<float>(plan.ContentHeight);
+    params.AoInvHalfGap = 1.0F / static_cast<float>(plan.AllocWidth);
+    params.AoInvHalfAsym = 1.0F / static_cast<float>(plan.AllocHeight);
+}
+
+// CPU reference of BilateralAo in scanout_post_fsh.glsl.
+// occs / signedEs follow GLSL textureGather order:
+//   [0]=(i0, j0+1), [1]=(i0+1, j0+1), [2]=(i0+1, j0), [3]=(i0, j0).
+[[nodiscard]] inline float PicaAoBilateralUpsample(float d0, float pivot, float sign, float farFade,
+                                                   float bilateralInvTol, float fx, float fy,
+                                                   const std::array<float, 4>& occs,
+                                                   const std::array<float, 4>& signedEs) noexcept {
+    const float signedE0 = (d0 - pivot) * sign;
+    const float e0 = std::fabs(signedE0);
+    if (farFade > 0.0F && e0 <= farFade * 0.4F) {
+        return 0.0F;
+    }
+    const std::array<float, 4> spatialW = {
+        (1.0F - fx) * fy,
+        fx * fy,
+        fx * (1.0F - fy),
+        (1.0F - fx) * (1.0F - fy),
+    };
+    const float invTol = bilateralInvTol / std::max(e0, 1.0e-6F);
+    float wSum = 0.0F;
+    float acc = 0.0F;
+    std::array<float, 4> diff{};
+    for (size_t k = 0U; k < 4U; ++k) {
+        diff[k] = std::fabs(signedEs[k] - signedE0);
+        const float u = std::clamp(1.0F - diff[k] * invTol, 0.0F, 1.0F);
+        const float w = spatialW[k] * (u * u);
+        wSum += w;
+        acc += occs[k] * w;
+    }
+    if (wSum > 1.0e-4F) {
+        return acc / wSum;
+    }
+    const float minDiff = std::min(std::min(diff[0], diff[1]), std::min(diff[2], diff[3]));
+    if (minDiff * invTol >= 2.0F) {
+        return 0.0F;
+    }
+    float bestSum = 0.0F;
+    float bestCount = 0.0F;
+    for (size_t k = 0U; k < 4U; ++k) {
+        if (diff[k] == minDiff) {
+            bestSum += occs[k];
+            bestCount += 1.0F;
+        }
+    }
+    return bestSum / std::max(bestCount, 1.0F);
 }
 
 // Uniforms of scanout_bloom_{down,blur}_fsh.glsl (std140, 208 bytes <= 256-byte UBO slot).

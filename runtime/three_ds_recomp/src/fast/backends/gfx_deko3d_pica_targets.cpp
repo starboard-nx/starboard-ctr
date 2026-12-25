@@ -317,6 +317,7 @@ void PicaTargets::RetireCopySurface(uint64_t identity) {
 
 void PicaTargets::Reset(bool preserveDisplays) noexcept {
     DestroyBloom(false);
+    DestroyAo(false);
     uint64_t carriedBytes = 0U;
     if (!preserveDisplays) {
         for (auto& [key, target] : mCarriedRttTargets) {
@@ -752,6 +753,79 @@ bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
     return true;
 }
 
+void PicaTargets::DestroyAo(bool retire) noexcept {
+    if (retire) {
+        if (mAo.Memory != nullptr || mAo.Slot < PicaResources::kMaxImages) {
+            mRetired.push_back({{mAo.Memory, {}}, mAo.Slot, mFrame});
+        }
+    } else {
+        if (mAo.Memory != nullptr) {
+            dkMemBlockDestroy(mAo.Memory);
+        }
+        if (mResources != nullptr) {
+            mResources->FreeImageSlot(mAo.Slot);
+        }
+    }
+    mAo.Memory = nullptr;
+    mAo.Slot = PicaResources::kMaxImages;
+    ReleasePicaGroupBytes(mStats.LiveTargetBytes, mAo.Bytes);
+    mAo.Width = 0U;
+    mAo.Height = 0U;
+}
+
+bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
+    if (mDevice == nullptr || mResources == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    if (mAo.Memory != nullptr && mAo.Slot < PicaResources::kMaxImages && mAo.Width == width &&
+        mAo.Height == height) {
+        return true;
+    }
+    DestroyAo(true);
+    // Keep the half-res RG16F AO target strictly uncompressed (kDefaultRenderFlags,
+    // no DkImageFlags_HwCompression) and cleared on creation with a full L2+Image
+    // barrier, preserving Tegra X1 cross-pass textureGather safety.
+    ImagePlacement image{
+        MakeLayout(mDevice->Handle(), DkImageFormat_RG16_Float, kDefaultRenderFlags, width, height)};
+    uint64_t bytes = 0U;
+    if (!Place({&image}, bytes)) {
+        ++mStats.Failures;
+        return false;
+    }
+    const uint32_t slot = mResources->AllocateImageSlot();
+    DkMemBlock memory = slot < PicaResources::kMaxImages
+                            ? mDevice->MakeBlock(static_cast<uint32_t>(bytes),
+                                                 DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "half-res ao")
+                            : nullptr;
+    if (memory == nullptr) {
+        mResources->FreeImageSlot(slot);
+        if (mStats.Failures++ < 10U) {
+            Log("targets: no memory or slot for a %ux%u half-res AO image", width, height);
+        }
+        return false;
+    }
+    mAo.Memory = memory;
+    mAo.Slot = slot;
+    dkImageInitialize(&mAo.Image, &image.Layout, memory, image.Offset);
+    dkImageViewDefaults(&mAo.View, &mAo.Image);
+    mResources->WriteImageDescriptor(slot, mAo.Image);
+    mAo.Width = width;
+    mAo.Height = height;
+    if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
+        const DkScissor scissor = {0, 0, width, height};
+        dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+        const DkImageView* colors[] = {&mAo.View};
+        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+        dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    }
+    CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mAo.Bytes, bytes);
+    Log("targets: half-res AO image %ux%u RG16F (%llu KiB)", width, height,
+        static_cast<unsigned long long>(mAo.Bytes >> 10));
+    return true;
+}
+
 bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
     if (mDevice == nullptr || mResources == nullptr || target.Memory == nullptr ||
         target.Alloc.Width == 0U || target.Alloc.Height == 0U) {
@@ -832,8 +906,8 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
     return true;
 }
 
-void PicaTargets::PrewarmOnePostImage(bool wantFxaa, bool wantBloom) {
-    if (mDevice == nullptr || mResources == nullptr || (!wantFxaa && !wantBloom)) {
+void PicaTargets::PrewarmOnePostImage(bool wantFxaa, bool wantBloom, bool wantAo) {
+    if (mDevice == nullptr || mResources == nullptr || (!wantFxaa && !wantBloom && !wantAo)) {
         return;
     }
     PicaTarget* topTarget = nullptr;
@@ -860,6 +934,15 @@ void PicaTargets::PrewarmOnePostImage(bool wantFxaa, bool wantBloom) {
             topTarget->Alloc.Width, topTarget->Alloc.Height);
         if (plan.AllocWidth > 0U && plan.AllocHeight > 0U) {
             (void)EnsureBloom(plan.AllocWidth, plan.AllocHeight);
+            return;
+        }
+    }
+    if (wantAo && topTarget != nullptr && (mAo.Memory == nullptr || mAo.Slot >= PicaResources::kMaxImages)) {
+        const PicaAoPlan plan = PlanPicaHalfResAo(
+            topTarget->Alloc.Width, topTarget->Alloc.Height,
+            topTarget->Alloc.Width, topTarget->Alloc.Height);
+        if (plan.AllocWidth > 0U && plan.AllocHeight > 0U) {
+            (void)EnsureAo(plan.AllocWidth, plan.AllocHeight);
         }
     }
 }

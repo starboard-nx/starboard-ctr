@@ -1,6 +1,7 @@
 #include "nihstro/shader_bytecode.h"
 #include "sm3dl_native_pica_draw_state.h"
 #include "sm3dl_native_pica_fragment_shader_gen.h"
+#include "sm3dl_native_pica_tev_expressions.h"
 #include "sm3dl_native_pica_frontend.h"
 #include "sm3dl_native_pica_program_descriptor.h"
 #include "sm3dl_native_pica_shader_gen.h"
@@ -3018,6 +3019,101 @@ int main(int argc, char** argv) {
         Require(postDrawIrqs.empty() && sink.Queued.size() == 1U &&
                     sink.Queued[0] == Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d,
                 "0-draw P3D after GPU work starts must queue through SubmitInterruptAfterGpuWork, not inline");
+    }
+
+    // Fast-math Maxwell fragment shader codegen (v8):
+    // - layout(early_fragment_tests) in; emitted for opaque raster-depth draws
+    //   and when alpha_test is enabled with ALWAYS (folding out discard),
+    //   omitted when real alpha-test discard or explicit gl_FragDepth is active.
+    // - Fast-math lighting drops precise, uses branchless LUT sign-bit decode,
+    //   direct Z-axis quaternion normal when bumpMode != 1, and translates to GL 4.3.
+    {
+        auto pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+        auto luts = std::make_shared<Sm3dlNativeGame::Sm3dlPicaLightingLutState>();
+        luts->ContentHash = 1ULL;
+        luts->ContentHashAvailable = true;
+        pkt->LightingLuts = luts;
+        pkt->Registers[0x08FU] = 1U;          // enable fragment lighting
+        pkt->Registers[0x1C2U] = 1U;          // 2 lights
+        pkt->Registers[0x1C3U] = 0x00000100U; // light0=0, light1=1
+        pkt->Registers[0x1C4U] = 0x00000000U; // enable LUTs (D0/D1)
+        pkt->Registers[0x1C6U] = 0x00000000U; // bumpMode = 0
+        pkt->Registers[0x1D0U] = 0x02222222U; // D0/D1 LUT signed mode
+        pkt->Registers[0x0C0U] = 0x00010012U; // TEV stage 0 reads Primary + Secondary fragment lighting
+        pkt->Registers[0x0C2U] = 0x00000001U; // color op = Modulate, alpha op = Replace
+        for (uint16_t passBase : {uint16_t{0x0C8U}, uint16_t{0x0D0U}, uint16_t{0x0D8U},
+                                  uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+            pkt->Registers[passBase] = 0x000F000FU; // stages 1..5 pass Previous through
+        }
+        pkt->Registers[0x104U] = 0x00000000U; // alpha test disabled
+        Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+        st.Viewport.ZBuffering = true;
+        st.Viewport.DepthRange = -1.0F;
+        st.Viewport.NearPlane = 0.0F;
+        std::string err;
+
+        // Exact mode (fastMath == false): unchanged (precise present, no early_fragment_tests).
+        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsExact;
+        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsExact, &err), err);
+        Require(fsExact.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                    fsExact.Source.find("precise ") != std::string::npos,
+                "exact mode fragment shader must remain unchanged");
+
+        struct ScopedFastMathToggle {
+            uint32_t PrevBits = 0U;
+            ScopedFastMathToggle() {
+                PrevBits = Fast::PicaAbCycle::gState.Bits.load(std::memory_order_relaxed);
+                Fast::PicaAbCycle::gState.Bits.store(PrevBits ^ Fast::PicaAbCycle::kShader,
+                                                     std::memory_order_relaxed);
+            }
+            ~ScopedFastMathToggle() {
+                Fast::PicaAbCycle::gState.Bits.store(PrevBits, std::memory_order_relaxed);
+            }
+        } fastGuard;
+        Require(Sm3dlNativeGame::TevExpressions::FragmentFastMath(),
+                "ScopedFastMathToggle must enable FragmentFastMath");
+
+        // Fast-math opaque draw: early_fragment_tests on, branchless LUT & quat normal, no precise.
+        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFast;
+        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsFast, &err), err);
+        Require(fsFast.Source.find("layout(early_fragment_tests) in;") != std::string::npos,
+                "fast-math opaque lit fragment shader missing layout(early_fragment_tests) in;");
+        Require(fsFast.Source.find("precise ") == std::string::npos,
+                "fast-math opaque lit fragment shader still contains precise");
+        Require(fsFast.Source.find("uintBitsToFloat(") != std::string::npos,
+                "fast-math opaque lit fragment shader missing branchless uintBitsToFloat LUT decode");
+        Require(fsFast.Source.find("& 255") != std::string::npos,
+                "fast-math opaque lit fragment shader missing branchless & 255 signed LUT wrap");
+        Require(fsFast.Source.find("pica_quaternion_rotate") == std::string::npos,
+                "fast-math opaque lit fragment shader without bump must not emit pica_quaternion_rotate");
+        Require(fsFast.Source.find("discard;") == std::string::npos,
+                "fast-math opaque lit fragment shader must not emit discard");
+
+        // Alpha test enabled with function ALWAYS (1): folded out -> no discard, keeps early_fragment_tests.
+        pkt->Registers[0x104U] = 1U | (1U << 4U) | (0x80U << 8U);
+        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsAlways;
+        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsAlways, &err), err);
+        Require(fsAlways.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                    fsAlways.Source.find("discard;") == std::string::npos,
+                "fast-math fragment shader must fold trivial alpha_test=ALWAYS and keep early_fragment_tests");
+
+        // Alpha test enabled with real compare GREATER (6): emits discard and omits early_fragment_tests.
+        pkt->Registers[0x104U] = 1U | (6U << 4U) | (0x80U << 8U);
+        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsAlphaCut;
+        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsAlphaCut, &err), err);
+        Require(fsAlphaCut.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                    fsAlphaCut.Source.find("discard;") != std::string::npos,
+                "fast-math alpha-tested fragment shader must omit early_fragment_tests and keep discard");
+
+        // Explicit depth buffer write (non-zero depth offset): omits early_fragment_tests.
+        pkt->Registers[0x104U] = 0U;
+        auto explicitSt = st;
+        explicitSt.Viewport.NearPlane = -3.0517578125e-05F;
+        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsDepthWrite;
+        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, explicitSt, fsDepthWrite, &err), err);
+        Require(fsDepthWrite.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                    fsDepthWrite.Source.find("gl_FragDepth") != std::string::npos,
+                "fast-math fragment shader writing gl_FragDepth must omit early_fragment_tests");
     }
 
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";

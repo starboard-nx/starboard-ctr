@@ -189,6 +189,20 @@ struct PicaBloomImages {
     uint64_t Bytes = 0;
 };
 
+// Half-resolution RG16F depth crease AO target (shared by every target: only
+// the top screen's 3D target runs AO once per frame). Kept uncompressed
+// (kDefaultRenderFlags) and cleared on creation so Tegra X1 hardware delta
+// compression never corrupts cross-pass textureGather reads.
+struct PicaAoImage {
+    DkMemBlock Memory = nullptr;
+    DkImage Image{};
+    DkImageView View{};
+    uint32_t Slot = PicaResources::kMaxImages;
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    uint64_t Bytes = 0;
+};
+
 class PicaTargets {
   public:
     // scale: config/resolution_scale(_docked); widescreenFactor: > 1 widens
@@ -207,11 +221,13 @@ class PicaTargets {
     // Image slot through which the post pass samples a depth target (kMaxImages: none free).
     uint32_t EnsureDepthSampleSlot(PicaDepthTarget& depth);
     bool EnsureBloom(uint32_t width, uint32_t height);
-    // Pre-allocates at most one post-process GPU image (FXAA alt or bloom) per
-    // frame on lightweight splash frames before the first 3D frame so the first
-    // 3D scanout never stalls on 3 synchronous dkMemBlockCreate calls at once.
-    void PrewarmOnePostImage(bool wantFxaa, bool wantBloom);
+    bool EnsureAo(uint32_t width, uint32_t height);
+    // Pre-allocates at most one post-process GPU image (FXAA alt, bloom, or
+    // half-res AO) per frame on lightweight splash frames before the first 3D
+    // frame so the first 3D scanout never stalls on synchronous dkMemBlockCreate.
+    void PrewarmOnePostImage(bool wantFxaa, bool wantBloom, bool wantAo = false);
     [[nodiscard]] PicaBloomImages& Bloom() noexcept { return mBloom; }
+    [[nodiscard]] PicaAoImage& Ao() noexcept { return mAo; }
     PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
     PicaDepthTarget* FindDepth(const PicaDepthTargetKey& key);
     void BumpTargetWrite(PicaTarget& target) noexcept {
@@ -410,6 +426,8 @@ class PicaTargets {
     PicaTargetStats mStats{};
     PicaBloomImages mBloom{};
     void DestroyBloom(bool retire) noexcept;
+    PicaAoImage mAo{};
+    void DestroyAo(bool retire) noexcept;
 };
 
 } // namespace Fast::Deko3d

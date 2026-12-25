@@ -239,6 +239,19 @@ void TestDepthPrepassDefaultTunerThresholds() {
     runWithLag(tuner, 8.0, 8.0, 400);
     CHECK(tuner.Trials() == trialsBefore);
   }
+
+  // Zero-eligible-B guard: if a heavy scene (13.5 ms) enters Trial but has zero
+  // prepass-eligible draws (every frame reports usedB=false), Trial must exit
+  // cleanly to Hold(A) instead of toggling prepass on/off indefinitely.
+  {
+    GpuVariantTuner tuner;
+    for (int i = 0; i < 80; ++i) {
+      (void)tuner.NextPicture();
+      tuner.Observe(false, 13.5);
+    }
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB() &&
+          tuner.Trials() == 1U);
+  }
 }
 
 } // namespace

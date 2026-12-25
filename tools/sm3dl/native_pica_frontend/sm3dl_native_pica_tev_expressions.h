@@ -16,13 +16,12 @@ inline constexpr const char* ByteRoundHelpers =
     "float byteround1(float value) { precise float scaled=value*255.0; precise float biased=scaled+0.5; return floor(biased)/255.0; }\n";
 // Fast fragment arithmetic (opt-in, FragmentFastMath()): colours are not
 // rounded to bytes between combiner stages (the colour target rounds the
-// final value; alpha keeps its rounding, so the alpha test and the blend
-// factor are unchanged) and textures are sampled with the GPU's own level
-// selection. The texts differ only in these helper definitions, so
-// port/fast-shader-texts.py derives them from the exact ones offline.
+// final value; alpha keeps exact byte rounding with FMA + reciprocal multiply
+// so the alpha test and the blend factor are unchanged) and textures are
+// sampled with the GPU's own level selection.
 inline constexpr const char* ByteRoundHelpersFast =
     "vec3 byteround3(vec3 value) { return value; }\n"
-    "float byteround1(float value) { precise float scaled=value*255.0; precise float biased=scaled+0.5; return floor(biased)/255.0; }\n";
+    "float byteround1(float value) { return floor(fma(value, 255.0, 0.5)) * (1.0 / 255.0); }\n";
 // Switch: on unless the file config/shader_fast starts with '0' (the default
 // since 2026-12-08 19:26: about 45% fewer fragment instructions, run in every
 // console session since 2026-11-28; the state is logged in deko3d.txt,

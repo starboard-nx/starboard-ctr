@@ -12,7 +12,24 @@
 
 namespace Sm3dlNativeGame {
 
-inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 7U;
+inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 8U;
+// Minimum compatible recipe version for fast-math packs (deko3d-fast.pack):
+// v8 changes specialized fast-math fragment codegen (hardware early_fragment_tests,
+// branchless lighting/LUT decode, FFMA fusion), so older fast packs must rebuild
+// incrementally on boot (reusing unchanged vertex + uber shaders from the old pack).
+inline constexpr uint32_t kSwitchShaderPrecompileFastCodegenMinVersion = 8U;
+
+[[nodiscard]] constexpr uint32_t EffectiveMinCompatibleShaderRecipeVersion(
+    uint32_t titleMinCompatibleRecipeVersion, bool fastMath) noexcept {
+    if (!fastMath) {
+        return titleMinCompatibleRecipeVersion;
+    }
+    if (titleMinCompatibleRecipeVersion == 0U ||
+        titleMinCompatibleRecipeVersion < kSwitchShaderPrecompileFastCodegenMinVersion) {
+        return kSwitchShaderPrecompileFastCodegenMinVersion;
+    }
+    return titleMinCompatibleRecipeVersion;
+}
 
 struct StaticPrecompileShaderJob {
     Fast::Deko3d::ShaderStage Stage = Fast::Deko3d::ShaderStage::Fragment;

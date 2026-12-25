@@ -21,24 +21,20 @@
 //   6. the qUINT_lightroom.fx palette of the same preset (per-hue-band hue
 //      targets and saturation scales, evaluated on the two bands a hue sits
 //      between, which is exactly what its 7-band weighted sum reduces to).
-//   7. (in the 3D target only, pica_post4.x > 0) a depth crease AO standing
-//      in for Glamarye's depth AO: the scene depth (still intact before the
-//      first HUD draw) at binding 2, four opposite tap pairs; a pair darkens
-//      the centre by how far the centre lies behind the pair's mean, in the
-//      buffer's own z/w (affine across a plane: flat surfaces give 0) over
-//      the distance to the far pivot; pairs that straddle a large depth gap
-//      are dropped so silhouettes get no halo. Applied after the GI fill and
-//      before the bloom, like the preset's order (Glamarye, then PD80).
-//      Must match PicaAoPairOcclusion in gfx_deko3d_pica_pipeline.h.
-//      Tegra X1 variants (pica_post6): x = 1 takes the two diagonal pairs at
-//      the full axis step (5 depth fetches instead of 9, -44.4% depth fetches,
-//      PicaAoDiagonalCreaseOcclusion); y > 0 drops a pair by its one-sided step
-//      (eliminates the silhouette halo round foreground blocks).
+//   7. (in the 3D target only, pica_post4.x > 0) a depth-aware bilateral
+//      upsample of the half-resolution crease AO rendered by scanout_ao_fsh.glsl
+//      into binding 3 (RG16_Float: .r = half-res occlusion [0, 1], .g = signed
+//      distance to the far pivot). The full-res scene depth at binding 2 guides
+//      the 4-tap textureGather bilateral weights so silhouettes stay crisp with
+//      zero halo bleed while cutting wide-stride depth fetches and crease ALU
+//      by 4x at 1080p. Must match PicaAoBilateralUpsample in
+//      gfx_deko3d_pica_pipeline.h.
 // Neighbour taps clamp to [minUv, maxUv] so padded or dynamic-resolution
 // targets never bleed outside valid pixels.
 layout(binding = 0) uniform sampler2D pica_scanout;
 layout(binding = 1) uniform sampler2D pica_bloom;
 layout(binding = 2) uniform sampler2D pica_depth;
+layout(binding = 3) uniform sampler2D pica_ao;
 layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_params; // x: flip (0/1), y: 0=transpose scanout, 1=in-target identity UV, zw: uv scale
     vec4 pica_offset; // xy: uv offset, zw: min uv clamp
@@ -49,27 +45,28 @@ layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_lr_hue[2]; // target hue of bands 0..6 plus band 7 wrapped to band 0
     vec4 pica_lr_sat[2]; // saturation scale (1 + LIGHTROOM_*_SATURATION) of bands 0..6 plus band 7 wrapped to band 0
     vec4 pica_post3;  // x: fake GI strength (0 = off), y: GI saturation [0,1], z: GI black-fade luma, w: debug view (0 off, 1 AO, 2 depth)
-    vec4 pica_post4;  // x: AO strength (0 = off), y: crease gain, z: max relative depth gap, w: AO reduction at luma 1
-    vec4 pica_post5;  // xy: AO tap radius in uv, z: far depth pivot, w: depth sign (+1: larger is farther)
-    vec4 pica_post6;  // x: AO pairs (0: four, 1: two diagonal), y: AO one-sided step limit (0 = off), z: 1/halfGap, w: 1/halfAsym
+    vec4 pica_post4;  // x: AO strength (0 = off), y: bilateral 1/tolRel, z: max relative depth gap, w: AO reduction at luma 1
+    vec4 pica_post5;  // xy: half-res AO content scale (0.5*contentW, 0.5*contentH), z: far depth pivot, w: depth sign (+1: larger is farther)
+    vec4 pica_post6;  // xy: AO pairs / asym (unused here), zw: (1/aoAllocW, 1/aoAllocH)
     vec4 pica_post7;  // xy: active bloom sub-rect UV scale, zw: active bloom max UV (min = xy - zw)
     vec4 pica_post8;  // x: precomputed CAS peak (-1/mix(8,5,cas)), y: 1/max(GiBlackFade,1/256), z: AO far invSpan, w: AO farLo
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
 
-float CasChannel(float c, float n, float s, float w0, float e) {
-    float mn = min(c, min(min(n, s), min(w0, e)));
-    float mx = max(c, max(max(n, s), max(w0, e)));
-    // Flat-channel early-out (sky, water, solid walls): sharp - c == 0 identically,
-    // skipping 2 RCP + 1 SQRT (3-4 MUFU ops) per flat channel.
-    if (mx <= mn) {
-        return 0.0;
+vec3 CasRgb(vec3 c, vec3 n, vec3 s, vec3 w0, vec3 e) {
+    vec3 mn = min(c, min(min(n, s), min(w0, e)));
+    vec3 mx = max(c, max(max(n, s), max(w0, e)));
+    vec3 span = mx - mn;
+    // Single warp-wide flat-region early-out (sky, water, solid walls) skips
+    // all 9 SFU ops without divergent per-channel branches.
+    if (max(span.r, max(span.g, span.b)) <= 0.0) {
+        return vec3(0.0);
     }
-    float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1.0 / 256.0), 0.0, 1.0));
-    float wt = amp * pica_post8.x;
-    float delta = ((n + s + w0 + e - 4.0 * c) * wt) / (1.0 + 4.0 * wt);
-    return clamp(delta, -pica_post0.z, pica_post0.z);
+    vec3 amp = sqrt(clamp(min(mn, vec3(1.0) - mx) / max(mx, vec3(1.0 / 256.0)), vec3(0.0), vec3(1.0)));
+    vec3 wt = amp * pica_post8.x;
+    vec3 delta = ((n + s + w0 + e - 4.0 * c) * wt) / (vec3(1.0) + 4.0 * wt);
+    return clamp(delta, vec3(-pica_post0.z), vec3(pica_post0.z));
 }
 
 float Luma(vec3 rgb) {
@@ -131,10 +128,9 @@ vec3 Lightroom(vec3 c) {
     float seg = min(floor(x), 6.0);
     float t = clamp(x - seg, 0.0, 1.0);
     int a = int(seg);
-    int b = a + 1; // slot 7 mirrors slot 0 (red wrap)
 
-    // No dynamic vec4 component indexing (uam quirk): compute each lane mask once
-    // and reuse it for both hue and saturation (halves Pick() ALU).
+    // No dynamic vec4 component indexing (uam quirk): compute laneA once and
+    // rotate cyclicly (laneA.wxyz) for b = a + 1 (saves 13 ops per pixel).
     // Exact cancellation of s = chroma / cRange:
     // cRange * clamp((chroma / cRange) * sat, 0, 1) == min(chroma * sat, cRange)
     // eliminates 1 MUFU.RCP and 2 MULs per pixel, and hoisting "+ l" saves 3 ADDs.
@@ -144,8 +140,8 @@ vec3 Lightroom(vec3 c) {
     float sa = dot(hiA ? pica_lr_sat[1] : pica_lr_sat[0], laneA);
     vec3 ca = HueUnitOffset(ha) * min(chroma * sa, cRange);
 
-    vec4 laneB = vec4(equal(ivec4(b & 3), ivec4(0, 1, 2, 3)));
-    bool hiB = b >= 4;
+    vec4 laneB = laneA.wxyz;
+    bool hiB = a >= 3;
     float hb = dot(hiB ? pica_lr_hue[1] : pica_lr_hue[0], laneB);
     float sb = dot(hiB ? pica_lr_sat[1] : pica_lr_sat[0], laneB);
     vec3 cb = HueUnitOffset(hb) * min(chroma * sb, cRange);
@@ -153,76 +149,52 @@ vec3 Lightroom(vec3 c) {
     return mix(ca, cb, t) + l;
 }
 
-float AoPairEval(float ra, float rb) {
-    float crease = -(ra + rb) * (0.5 * pica_post4.y);
-    float gap = max(abs(ra), abs(rb));
-    float gt = clamp((gap - pica_post4.z * 0.5) * pica_post6.z, 0.0, 1.0);
-    float range = 1.0 - gt * gt * (3.0 - 2.0 * gt);
-    // Uniform branch: no divergence, nothing when aoasym is off.
-    if (pica_post6.y > 0.0) {
-        float hi = max(-ra, -rb);
-        float lo = min(-ra, -rb);
-        float stepRel = hi - max(lo, 0.0);
-        float ut = clamp((stepRel - pica_post6.y * 0.5) * pica_post6.w, 0.0, 1.0);
-        range *= 1.0 - ut * ut * (3.0 - 2.0 * ut);
+// 4-tap depth-aware bilateral upsample of half-res crease AO (pica_ao, RG16F:
+// .r = half-res occlusion [0, 1], .g = signed distance to far pivot).
+// Integer-snapped gather coordinates (i0 + 1) / aoAlloc guarantee hardware TLD4
+// fetches the exact 2x2 neighbourhood matching fract weights f with zero edge
+// bleed outside active DRS content. Must match PicaAoBilateralUpsample.
+float BilateralAo(vec2 baseUv, vec2 bUv) {
+    float d0 = texture(pica_depth, baseUv).r;
+    float signedE0 = (d0 - pica_post5.z) * pica_post5.w;
+    float e0 = abs(signedE0);
+    // Far-plane early-out before issuing any AO textureGather fetches.
+    if (pica_post8.z > 0.0 && e0 <= pica_post8.w) {
+        return 0.0;
     }
-    return clamp(crease, 0.0, 1.0) * range;
-}
+    vec2 halfContent = pica_post5.xy;
+    vec2 maxIdx = max(vec2(0.0), floor(halfContent + 0.5) - 2.0);
+    vec2 tc = bUv * halfContent - 0.25;
+    vec2 i0 = clamp(floor(tc), vec2(0.0), maxIdx);
+    vec2 f = clamp(tc - i0, vec2(0.0), vec2(1.0));
+    vec2 gatherUv = (i0 + 1.0) * pica_post6.zw;
 
-// Occlusion [0, 1] before the strength.
-float CreaseAo(vec2 uv) {
-    float d0 = texture(pica_depth, uv).r;
-    float e0 = abs(d0 - pica_post5.z);
-    // Distance fade (PicaAoFarWeight): the sky dome and the far town get none.
-    // Precomputed invSpan/farLo avoid smoothstep's per-pixel RCP and early-out
-    // before issuing any neighbour depth fetches.
-    float farW = 1.0;
-    if (pica_post8.z > 0.0) {
-        if (e0 <= pica_post8.w) {
-            return 0.0;
-        }
-        float ft = clamp((e0 - pica_post8.w) * pica_post8.z, 0.0, 1.0);
-        farW = ft * ft * (3.0 - 2.0 * ft);
+    // GLSL textureGather order: x=(i0,j0+1), y=(i0+1,j0+1), z=(i0+1,j0), w=(i0,j0).
+    vec4 occs = textureGather(pica_ao, gatherUv, 0);
+    vec4 es = textureGather(pica_ao, gatherUv, 1);
+
+    vec4 spatialW = vec4(
+        (1.0 - f.x) * f.y,
+        f.x * f.y,
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * (1.0 - f.y)
+    );
+    float invTol = pica_post4.y / max(e0, 1.0e-6);
+    vec4 diff = abs(es - vec4(signedE0));
+    vec4 u = clamp(vec4(1.0) - diff * invTol, vec4(0.0), vec4(1.0));
+    vec4 w = spatialW * (u * u);
+    float wSum = dot(w, vec4(1.0));
+    if (wSum > 1.0e-4) {
+        return dot(occs, w) / wSum;
     }
-    float depthScale = pica_post5.w / max(e0, 1.0e-6);
-    vec2 r = pica_post5.xy;
-
-    if (pica_post6.x != 0.0) {
-        // Two diagonal pairs at the full axis step (kPicaAoTwoPairWeight):
-        // issue all 4 depth TEX fetches back-to-back before any ALU/branch
-        // with directional 1-axis clamps (8 ops instead of 16).
-        float d0a = texture(pica_depth, min(uv + r, pica_clamp.xy)).r;
-        float d0b = texture(pica_depth, max(uv - r, pica_offset.zw)).r;
-        float d1a = texture(pica_depth, vec2(min(uv.x + r.x, pica_clamp.x), max(uv.y - r.y, pica_offset.w))).r;
-        float d1b = texture(pica_depth, vec2(max(uv.x - r.x, pica_offset.z), min(uv.y + r.y, pica_clamp.y))).r;
-        float ra0 = (d0a - d0) * depthScale;
-        float rb0 = (d0b - d0) * depthScale;
-        float ra1 = (d1a - d0) * depthScale;
-        float rb1 = (d1b - d0) * depthScale;
-        // Flat floor / flat wall / convex warp early-out (0 occlusion identically).
-        if (max(-(ra0 + rb0), -(ra1 + rb1)) <= 0.0) {
-            return 0.0;
-        }
-        float sum2 = AoPairEval(ra0, rb0) + AoPairEval(ra1, rb1);
-        return clamp(sum2 * 0.40236893, 0.0, 1.0) * farW;
+    // Steep-slope fallback: accept closest-depth neighbour within 2x tolerance;
+    // reject >2x discontinuities so thin silhouettes over distant walls get 0 halo.
+    float minDiff = min(min(diff.x, diff.y), min(diff.z, diff.w));
+    if (minDiff * invTol >= 2.0) {
+        return 0.0;
     }
-
-    // Four-pair path: batch 4 cardinal depth fetches, then 4 diagonal fetches.
-    float dxP = texture(pica_depth, vec2(min(uv.x + r.x, pica_clamp.x), uv.y)).r;
-    float dxM = texture(pica_depth, vec2(max(uv.x - r.x, pica_offset.z), uv.y)).r;
-    float dyP = texture(pica_depth, vec2(uv.x, min(uv.y + r.y, pica_clamp.y))).r;
-    float dyM = texture(pica_depth, vec2(uv.x, max(uv.y - r.y, pica_offset.w))).r;
-    float sum = AoPairEval((dxP - d0) * depthScale, (dxM - d0) * depthScale) +
-                AoPairEval((dyP - d0) * depthScale, (dyM - d0) * depthScale);
-
-    vec2 d = r * 0.70710678;
-    float d2a = texture(pica_depth, min(uv + d, pica_clamp.xy)).r;
-    float d2b = texture(pica_depth, max(uv - d, pica_offset.zw)).r;
-    float d3a = texture(pica_depth, vec2(min(uv.x + d.x, pica_clamp.x), max(uv.y - d.y, pica_offset.w))).r;
-    float d3b = texture(pica_depth, vec2(max(uv.x - d.x, pica_offset.z), min(uv.y + d.y, pica_clamp.y))).r;
-    sum += AoPairEval((d2a - d0) * depthScale, (d2b - d0) * depthScale) +
-           AoPairEval((d3a - d0) * depthScale, (d3b - d0) * depthScale);
-    return clamp(sum * (1.0 / 3.0), 0.0, 1.0) * farW;
+    vec4 best = vec4(equal(diff, vec4(minDiff)));
+    return dot(occs, best) / max(dot(best, vec4(1.0)), 1.0);
 }
 
 void main() {
@@ -280,21 +252,19 @@ void main() {
             float rangeMax = max(lumaMax, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
             color = (lumaB < rangeMin || lumaB > rangeMax) ? rgbA : rgbB;
         } else if (pica_post0.y > 0.0) {
-            color.r += CasChannel(color.r, cN.r, cS.r, cW.r, cE.r);
-            color.g += CasChannel(color.g, cN.g, cS.g, cW.g, cE.g);
-            color.b += CasChannel(color.b, cN.b, cS.b, cW.b, cE.b);
+            color += CasRgb(color, cN, cS, cW, cE);
         }
     }
     if (pica_post0.w != 0.0) {
         color = Grade(color);
     }
     if (pica_post2.y > 0.0 || pica_post3.x > 0.0 || pica_post4.x > 0.0) {
+        // Recompute oriented viewport uv once here for both bloom and half-res AO
+        // so uv does not occupy 2 GPRs across the FXAA/CAS/Grade peak.
+        vec2 bUv = (pica_params.y != 0.0) ? pica_uv : vec2(pica_uv.y, pica_uv.x);
+        if (pica_params.x != 0.0) bUv.y = 1.0 - bUv.y;
         vec4 bloom = vec4(0.0);
         if (pica_post2.y > 0.0 || pica_post3.x > 0.0) {
-            // Recompute oriented viewport uv from pica_uv here so uv does not occupy
-            // 2 GPRs across the FXAA/CAS/Grade peak, and avoid the 2 RCPs of unmapping baseUv.
-            vec2 bUv = (pica_params.y != 0.0) ? pica_uv : vec2(pica_uv.y, pica_uv.x);
-            if (pica_params.x != 0.0) bUv.y = 1.0 - bUv.y;
             vec2 bloomMin = pica_post7.xy - pica_post7.zw;
             vec2 bloomUv = clamp(bUv * pica_post7.xy, bloomMin, pica_post7.zw);
             bloom = texture(pica_bloom, bloomUv);
@@ -314,17 +284,15 @@ void main() {
             color = color * (1.0 + fillHue) + vec3(fill * (1.0 - giSat));
         }
         if (pica_post4.x > 0.0) {
-            float occ = CreaseAo(baseUv);
-            if (pica_post3.w != 0.0) {
-                if (pica_post3.w == 1.0) {
-                    pica_color = vec4(vec3(1.0 - occ), rgbaM.a);
-                    return;
-                }
-                if (pica_post3.w == 2.0) {
-                    float dv = texture(pica_depth, baseUv).r;
-                    pica_color = vec4(dv, fract(dv * 32.0), clamp(abs(dv - pica_post5.z) * 16.0, 0.0, 1.0), rgbaM.a);
-                    return;
-                }
+            if (pica_post3.w == 2.0) {
+                float dv = texture(pica_depth, baseUv).r;
+                pica_color = vec4(dv, fract(dv * 32.0), clamp(abs(dv - pica_post5.z) * 16.0, 0.0, 1.0), rgbaM.a);
+                return;
+            }
+            float occ = BilateralAo(baseUv, bUv);
+            if (pica_post3.w == 1.0) {
+                pica_color = vec4(vec3(1.0 - occ), rgbaM.a);
+                return;
             }
             color = clamp(color, 0.0, 1.0);
             if (occ > 0.0) {

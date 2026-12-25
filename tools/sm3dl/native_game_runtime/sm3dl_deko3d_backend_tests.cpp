@@ -3590,9 +3590,135 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
           "ResolveSwitchTexturePackLimits preserves 1080p UI/panoramas while capping 3D world sheets to 1024px");
 }
 
+void TestHalfResAoAndNonLcdTransferSkip() {
+  using namespace Fast::Deko3d;
+  // 1. PlanPicaHalfResAo sizing and DRS alloc invariance.
+  {
+    const auto p1080 = PlanPicaHalfResAo(1080U, 1920U, 1080U, 1920U);
+    Require(p1080.Width == 540U && p1080.Height == 960U && p1080.AllocWidth == 540U && p1080.AllocHeight == 960U,
+            "half-res AO 1080p dimensions match exact half");
+    const auto p720 = PlanPicaHalfResAo(720U, 1280U, 720U, 1280U);
+    Require(p720.Width == 360U && p720.Height == 640U && p720.AllocWidth == 360U && p720.AllocHeight == 640U,
+            "half-res AO 720p dimensions match exact half");
+    const auto pDrsOdd = PlanPicaHalfResAo(781U, 1387U, 1080U, 1920U);
+    Require(pDrsOdd.Width == 391U && pDrsOdd.Height == 694U &&
+                pDrsOdd.AllocWidth == p1080.AllocWidth && pDrsOdd.AllocHeight == p1080.AllocHeight,
+            "half-res AO keeps AllocWidth/AllocHeight invariant across DRS steps and rounds odd content up");
+    const auto pSsaa = PlanPicaHalfResAo(1080U, 1920U, 1152U, 1920U);
+    Require(pSsaa.Width == 540U && pSsaa.Height == 960U && pSsaa.AllocWidth == 576U && pSsaa.AllocHeight == 960U,
+            "half-res AO supports padded SSAA half-X targets");
+    const auto pInvalid = PlanPicaHalfResAo(0U, 1920U, 1080U, 1920U);
+    Require(pInvalid.Width == 0U && pInvalid.AllocWidth == 0U, "zero content produces empty AO plan");
+  }
+  // 2. BuildPicaAoPassParams exact full-res depth texel centers + std140 UBO layout.
+  {
+    static_assert(sizeof(PicaAoPassParams) == 112U);
+    const auto tuning = ParsePicaPostTuning("");
+    const auto plan = PlanPicaHalfResAo(781U, 1387U, 1080U, 1920U);
+    const auto pp = BuildPicaAoPassParams(true, plan, 1080U, 1920U, tuning, 0.005F, 0.003F);
+    // Half-res texel center ax=0 -> u_ao = 0.5/plan.Width -> depth u = 0.5 / 1080.0
+    const float uAo0 = 0.5F / static_cast<float>(plan.Width);
+    const float depthU0 = uAo0 * pp.Uv.ScaleU + pp.Uv.OffsetU;
+    Require(std::fabs(depthU0 - (0.5F / 1080.0F)) < 1e-6F,
+            "half-res AO texel 0 maps to exact full-res depth texel 0 center");
+    // Half-res texel center ax=390 -> depth texel 2*390 = 780 (last valid odd texel)
+    const float uAoLast = 390.5F / static_cast<float>(plan.Width);
+    const float depthULast = uAoLast * pp.Uv.ScaleU + pp.Uv.OffsetU;
+    Require(std::fabs(depthULast - (780.5F / 1080.0F)) < 1e-5F && depthULast <= pp.Uv.MaxU + 1e-6F,
+            "half-res AO last odd texel maps inside active full-res content");
+    Require(pp.AoPairMode == 1.0F && std::fabs(pp.AoAsymLimit - 0.03F) < 1e-6F &&
+                pp.AoFarInvSpan > 0.0F,
+            "half-res AO pass forwards pair mode, asym limit, and far-fade span");
+  }
+  // 3. SetPicaScanoutPostHalfResAo preserves PicaScanoutPostParams size/offsets and packs bilateral params.
+  {
+    const auto tuning = ParsePicaPostTuning("");
+    const auto uv = PlanPicaScanoutUv(true, 1080U, 1920U, 1080U, 1920U);
+    const auto plan = PlanPicaHalfResAo(1080U, 1920U, 1080U, 1920U);
+    auto post = BuildPicaScanoutPostParams(uv, true, true, true);
+    EnablePicaScanoutPostAo(post, tuning, 0.01F, 0.01F);
+    SetPicaScanoutPostHalfResAo(post, plan, tuning);
+    Require(post.AoStrength > 0.0F &&
+                std::fabs(post.AoGain - PicaAoBilateralInvTolerance(tuning)) < 1e-5F &&
+                std::fabs(post.AoStepU - 540.0F) < 1e-5F &&
+                std::fabs(post.AoStepV - 960.0F) < 1e-5F &&
+                std::fabs(post.AoInvHalfGap - (1.0F / 540.0F)) < 1e-6F &&
+                std::fabs(post.AoInvHalfAsym - (1.0F / 960.0F)) < 1e-6F,
+            "SetPicaScanoutPostHalfResAo packs bilateral tolerance, half-content scale, and rcp AO alloc");
+  }
+  // 4. PicaAoBilateralUpsample CPU reference: flat interpolation, silhouette halo rejection, far fade, FP16 near-far.
+  {
+    const auto tuning = ParsePicaPostTuning("");
+    const float invTol = PicaAoBilateralInvTolerance(tuning);
+    const float farFade = tuning.AoFar;
+    // Flat surface: matches smooth bilinear interpolation.
+    const float eFlat = 0.9F - 1.0F;
+    const std::array<float, 4> occFlat = {0.2F, 0.4F, 0.6F, 0.8F};
+    const std::array<float, 4> eArrFlat = {eFlat, eFlat, eFlat, eFlat};
+    const float upFlat = PicaAoBilateralUpsample(0.9F, 1.0F, 1.0F, farFade, invTol, 0.5F, 0.5F, occFlat, eArrFlat);
+    Require(std::fabs(upFlat - 0.5F) < 1e-5F, "bilateral AO upsample matches bilinear on flat depth");
+    // Silhouette depth cliff: wall at z=10.5 next to foreground block at z=10.0 (5% depth cliff).
+    const auto zw = [](float z) { return 1.0F - 1.0F / z; };
+    const float dWall = zw(10.5F);
+    const float dBlock = zw(10.0F);
+    const float eWall = dWall - 1.0F;
+    const float eBlock = dBlock - 1.0F;
+    // Two taps on wall (occ=0), two taps on foreground block (occ=0.8): wall must get 0.0 halo.
+    const float upWall = PicaAoBilateralUpsample(
+        dWall, 1.0F, 1.0F, farFade, invTol, 0.5F, 0.5F, {0.0F, 0.8F, 0.0F, 0.8F}, {eWall, eBlock, eWall, eBlock});
+    Require(upWall < 0.01F, "bilateral AO rejects 5% silhouette depth cliff without halo bleed");
+    // Thin foreground sliver over distant wall (all 4 taps far away >= 2x tolerance): returns 0.0.
+    const float dNear = zw(2.0F);
+    const float upSliver = PicaAoBilateralUpsample(
+        dNear, 1.0F, 1.0F, farFade, invTol, 0.5F, 0.5F, {0.9F, 0.9F, 0.9F, 0.9F}, {eWall, eWall, eWall, eWall});
+    Require(upSliver == 0.0F, "bilateral AO returns 0 on thin foreground over distant wall instead of bleeding");
+    // Steep continuous slope (< 2x tolerance): nearest-depth fallback preserves AO.
+    const float eSlope = eWall * 1.045F;
+    const float upSlope = PicaAoBilateralUpsample(
+        dWall, 1.0F, 1.0F, farFade, invTol, 0.5F, 0.5F, {0.6F, 0.6F, 0.6F, 0.6F}, {eSlope, eSlope, eSlope, eSlope});
+    Require(upSlope > 0.55F, "bilateral AO preserves crease on steep slope within 2x tolerance");
+    // Far-plane sky early-out.
+    Require(PicaAoBilateralUpsample(0.9999F, 1.0F, 1.0F, farFade, invTol, 0.5F, 0.5F,
+                                    {0.8F, 0.8F, 0.8F, 0.8F}, {-0.0001F, -0.0001F, -0.0001F, -0.0001F}) == 0.0F,
+            "bilateral AO early-outs cleanly on sky / far plane");
+    // Near-far precision (d=0.995, signedE=-0.005, just inside far-fade):
+    // raw FP16 d has ~1e-3 ULP (would collapse a 6% step), while signedE has ~7e-6 ULP.
+    const float dFar = 0.995F;
+    const float eFarA = dFar - 1.0F;        // -0.005
+    const float eFarB = eFarA * 1.06F;      // 6% closer
+    const float upFar = PicaAoBilateralUpsample(
+        dFar, 1.0F, 1.0F, farFade, invTol, 0.5F, 0.5F, {0.1F, 0.9F, 0.1F, 0.9F}, {eFarA, eFarB, eFarA, eFarB});
+    Require(std::fabs(upFar - 0.1F) < 0.01F, "bilateral AO signedE keeps crisp edge separation at d=0.995");
+  }
+  // 5. IsPresentablePicaLcdDisplayTransfer skips dead non-LCD VRAM blits (256x200 / 32x64 / tiled).
+  {
+    const uint32_t scale0 = 0U;
+    const uint32_t scale1 = 1U << 24U;
+    const uint32_t scale2 = 2U << 24U;
+    const uint32_t tiled = 0x20U;
+    Require(IsPresentablePicaLcdDisplayTransfer(scale0, 240U, 400U) &&
+                IsPresentablePicaLcdDisplayTransfer(scale1, 240U, 400U) &&
+                IsPresentablePicaLcdDisplayTransfer(scale2, 240U, 400U) &&
+                IsPresentablePicaLcdDisplayTransfer(scale0, 256U, 416U),
+            "top LCD display transfers are presentable");
+    Require(IsPresentablePicaLcdDisplayTransfer(scale0, 240U, 320U) &&
+                IsPresentablePicaLcdDisplayTransfer(scale1, 256U, 320U) &&
+                IsPresentablePicaLcdDisplayTransfer(scale0, 240U, 240U),
+            "bottom LCD display transfers (scaling <= 1) are presentable");
+    Require(!IsPresentablePicaLcdDisplayTransfer(scale2, 256U, 200U) &&
+                !IsPresentablePicaLcdDisplayTransfer(scale2, 240U, 200U) &&
+                !IsPresentablePicaLcdDisplayTransfer(scale0, 32U, 64U) &&
+                !IsPresentablePicaLcdDisplayTransfer(scale1, 32U, 64U) &&
+                !IsPresentablePicaLcdDisplayTransfer(tiled | scale0, 240U, 400U) &&
+                !IsPresentablePicaLcdDisplayTransfer(tiled | scale0, 240U, 320U),
+            "non-LCD 2x2 VRAM downscales (256x200), small buffers (32x64), and tiled outputs are skipped");
+  }
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
   TestDrsMipLodBiasAndFxaaPolicy();
+  TestHalfResAoAndNonLcdTransferSkip();
   TestPendingFragmentPolicyAndZeroPopIn();
   TestBloomBytesAndPostSettle();
   TestPostPassSceneComposite();

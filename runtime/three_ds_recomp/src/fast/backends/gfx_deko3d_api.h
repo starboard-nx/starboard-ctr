@@ -258,6 +258,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // bloom this frame) when a shader or the images are missing.
     bool RenderPicaBloom(uint32_t sourceSlot, const Deko3d::PicaScanoutUvParams& sourceUv,
                          Deko3d::PicaBloomPlan* planOut = nullptr);
+    // Half-resolution depth crease AO pass (config/post_grade + config/post_ao):
+    // evaluates crease AO at 1/4 pixel count into mTargets.Ao() (uncompressed
+    // RG16F), then scanout_post_fsh.glsl bilaterally upsamples it against full-res depth.
+    bool RenderPicaHalfResAo(uint32_t depthSlot, const Deko3d::PicaTargetExtent& extent,
+                             const Deko3d::PicaTargetExtent& alloc, Deko3d::PicaAoPlan* planOut = nullptr);
     // FXAA and/or the remaster grade run in the 3D-only post pass this frame.
     [[nodiscard]] bool FramePostPassActive() const noexcept {
         return mScanoutVertex != nullptr &&
@@ -338,6 +343,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutFxaaFragment = nullptr;
     const DkShader* mScanoutRoundFragment = nullptr; // PresentRoundMask
     const DkShader* mScanoutPostFragment = nullptr;  // config/post_grade
+    const DkShader* mScanoutAoFragment = nullptr;    // config/post_ao (half-res crease AO)
     const DkShader* mScanoutBloomDownFragment = nullptr;
     const DkShader* mScanoutBloomBlurFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
