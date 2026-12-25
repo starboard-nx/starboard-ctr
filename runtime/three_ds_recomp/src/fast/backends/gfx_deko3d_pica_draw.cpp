@@ -2051,6 +2051,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     const bool allowSubRectDirect =
         source->SecondaryLowerScreen && !source->HasPrimaryTopTransfer;
+    // 512x400 half-X SSAA targets carry 32 native pixels of PoT X stride
+    // padding (e.g. 1152x1920 vs 1080x1920 output); PlanPicaScanoutUv already
+    // clamps U to [0.5/allocW, (contentW - 0.5)/allocW], so full-height primary
+    // scanouts can read target.Color directly without a 1080p blit copy.
+    const bool allowPaddedPrimaryDirect =
+        source->Alloc.SsaaHalfX &&
+        transfer.PresentationMode == GfxNativePicaPresentationMode::Replace &&
+        plan.AllocWidth <= source->Alloc.Width &&
+        plan.AllocHeight == source->Alloc.Height;
     PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
     // A target that recently fed a second (lower/overlay) output shares its
     // VRAM colour buffer between screens: the other screen's pass can land in
@@ -2069,7 +2078,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         !(!transfer.Present && displayInvalidated) &&
         CanDirectScanoutPicaTransfer(mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
                                      source->Alloc.Width, source->Alloc.Height) &&
-        (allowSubRectDirect ||
+        (allowSubRectDirect || allowPaddedPrimaryDirect ||
          (plan.AllocWidth == source->Alloc.Width && plan.AllocHeight == source->Alloc.Height));
     const PicaDirectSnapshotAction action = PlanPicaDirectSnapshot(
         canDirect, transfer.Present, transfer.CompletionId,

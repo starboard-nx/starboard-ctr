@@ -12,6 +12,7 @@
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "sm3dl_host_audio_stream.h"
 #include "sm3dl_native_a32_dsp_hle.h"
+#include "starboard_async_file_writer.h"
 #include "starboard_cjk_font_policy.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_runtime_toggles.h"
@@ -63,6 +64,13 @@ using namespace SettingsMenu;
 using namespace Detail;
 namespace Ab = Fast::PicaAbCycle;
 
+// Persistent joinable background writer for setting flag files so UI toggles
+// never stall Core 0 on Switch FAT32 SD writes (50-90 ms per synchronous write).
+StarboardCtr::CoalescingAsyncFileWriter& SettingWriter() {
+    static StarboardCtr::CoalescingAsyncFileWriter writer;
+    return writer;
+}
+
 // What a switch's file (console) or environment variable (desktop) says:
 // the first line, or nullopt when there is none.
 std::optional<std::string> ReadSetting(const char* file, const char* env) {
@@ -71,9 +79,9 @@ std::optional<std::string> ReadSetting(const char* file, const char* env) {
     if (file == nullptr || !Sm3dlNativeGame::SwitchBootConfigFilePresent(file)) {
         return std::nullopt;
     }
-    std::ifstream in(
-        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file),
-        std::ios::binary);
+    const std::string path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file);
+    SettingWriter().FlushIfPending(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in) return std::nullopt;
     std::string text;
     std::getline(in, text);
@@ -92,9 +100,9 @@ std::optional<std::string> ReadMultilineSetting(const char* file, const char* en
     if (file == nullptr || !Sm3dlNativeGame::SwitchBootConfigFilePresent(file)) {
         return std::nullopt;
     }
-    std::ifstream in(
-        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file),
-        std::ios::binary);
+    const std::string path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file);
+    SettingWriter().FlushIfPending(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in) return std::nullopt;
     std::ostringstream ss;
     ss << in.rdbuf();
@@ -203,21 +211,15 @@ Row OnOff(std::string key, std::string label, Applies when, bool configuredOn, u
     return row;
 }
 
-// A row's file written or deleted at once, on the frame loop's thread: one
-// small file per change, made while the player is in the menu. (Not on a
-// detached thread: libnx has no thread detach, std::thread::detach throws on
-// the Switch and ended the program at the first change.)
+// Enqueue a setting flag write or delete on the persistent joinable worker
+// (coalescing rapid toggles to the same path; never detached for libnx safety)
+// and update the in-memory config index immediately on Core 0.
 void WriteSettingFile(const std::string& path, const std::optional<std::string>& text) {
-    if (text.has_value()) {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out << *text;
-    } else {
-        std::remove(path.c_str());
-    }
 #if defined(__SWITCH__)
     Sm3dlNativeGame::NoteSwitchBootConfigFileChange(path, text.has_value());
     Fast::Deko3d::NoteConfigFileChange(path, text.has_value());
 #endif
+    SettingWriter().Enqueue(path, text);
 }
 
 // Where the running title's game data is (Init), for ReadTitleGameFile.
@@ -5349,6 +5351,7 @@ void Shutdown() {
     State& state = Get();
     Sm3dlNativeGame::ReleaseAutoSavestateResources();
     FlushPendingTexturePackFile(state);
+    SettingWriter().Shutdown();
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     state.UpdaterCancel.store(true, std::memory_order_release);
     JoinUpdaterThread(state);

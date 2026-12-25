@@ -900,7 +900,6 @@ struct PicaTransferPlan {
         const uint32_t firstRow = sourceNativeHeight - transfer.InputLineOffset - readRows;
         plan.SourceY = std::min<uint32_t>(scaledY(firstRow), targetHeight);
     }
-    plan.Linear = scaling != 0U;
     // Dynamic resolution (gl_pica_dynamic_scale.h): the source may be drawn
     // below its allocation scale. The display image keeps the allocation's
     // extent (never reallocated as the scale moves) and the copy fills its
@@ -921,6 +920,10 @@ struct PicaTransferPlan {
     plan.SourceWidth = std::min<uint32_t>(ScaledExtent(plan.OutputWidth * horizontalSamples, scale), targetWidth);
     const uint32_t availHeight = targetHeight > plan.SourceY ? targetHeight - plan.SourceY : 0U;
     plan.SourceHeight = std::min<uint32_t>(scaledY(plan.OutputHeight * verticalSamples), availHeight);
+    // Only request a 2:1 box-filter blit when host extents actually downsample;
+    // half-X SSAA targets already match output pixels 1:1 and can scan out directly.
+    plan.Linear =
+        scaling != 0U && (plan.SourceWidth != plan.ContentWidth || plan.SourceHeight != plan.ContentHeight);
     plan.Flip = PicaTransferFlipFromFlags(transfer.Flags);
     plan.Valid = plan.SourceWidth > 0U && plan.SourceHeight > 0U;
     return plan;

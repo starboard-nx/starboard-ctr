@@ -3,6 +3,7 @@
 // changing a value, the comparison-cycle bits and the file action, closing.
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
+#include "starboard_async_file_writer.h"
 #include "starboard_cjk_font_policy.h"
 #include "starboard_title_hooks.h"
 #include "starboard_ui_i18n.h"
@@ -12,6 +13,8 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <utility>
 
 using namespace Sm3dlNativeGame::SettingsMenu;
@@ -3991,6 +3994,42 @@ int main() {
                         "cutscene skip i18n: zh-Hant covered by Big5 L1 and UI glyph corpus");
             }
         }
+    }
+
+    // CoalescingAsyncFileWriter: background write coalescing, delete, FlushIfPending,
+    // clean joinable Shutdown drain, and post-shutdown synchronous fallback.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path tmpDir = fs::temp_directory_path(ec) / "starboard_async_writer_test";
+        fs::remove_all(tmpDir, ec);
+        fs::create_directories(tmpDir, ec);
+        const std::string pA = (tmpDir / "setting_a").string();
+        const std::string pB = (tmpDir / "setting_b").string();
+        const auto readAll = [](const std::string& p) -> std::optional<std::string> {
+            std::ifstream in(p, std::ios::binary);
+            if (!in) return std::nullopt;
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        {
+            StarboardCtr::CoalescingAsyncFileWriter writer;
+            writer.Enqueue(pA, std::string("1"));
+            writer.Enqueue(pA, std::string("2"));
+            writer.Enqueue(pA, std::string("3"));
+            writer.Enqueue(pB, std::string("on"));
+            writer.FlushIfPending(pA);
+            Require(readAll(pA) == std::optional<std::string>("3"),
+                    "async writer: coalesced latest value visible after FlushIfPending");
+            writer.Enqueue(pB, std::nullopt);
+            writer.Shutdown();
+            Require(!readAll(pB).has_value(),
+                    "async writer: delete drains cleanly on Shutdown");
+            // Post-shutdown fallback writes synchronously so late saves are never dropped.
+            writer.Enqueue(pB, std::string("post"));
+            Require(readAll(pB) == std::optional<std::string>("post"),
+                    "async writer: post-shutdown fallback writes synchronously");
+        }
+        fs::remove_all(tmpDir, ec);
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

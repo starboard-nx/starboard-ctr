@@ -1507,8 +1507,26 @@ void TestTransferAndScanout() {
         ssaa3x.Scale, ssaa3x.ScaleY, ssaa3x.SsaaHalfX);
     Require(xferPlan.Valid && xferPlan.SourceWidth == 720U && xferPlan.ContentWidth == 720U &&
                 xferPlan.AllocWidth == 720U && xferPlan.SourceHeight == 1280U &&
-                xferPlan.ContentHeight == 1280U,
-            "2x-SSAA display transfer matches 720x1280 1:1 without redundant 2x oversampling");
+                xferPlan.ContentHeight == 1280U && !xferPlan.Linear,
+            "2x-SSAA display transfer matches 720x1280 1:1 without redundant 2x oversampling or linear blit");
+    Require(Fast::Deko3d::CanDirectScanoutPicaTransfer(true, true, xferPlan, ssaa3x.Width, ssaa3x.Height),
+            "2x-SSAA 512x400 handheld transfer qualifies for zero-copy direct scanout");
+    const auto xferPlan45x = Fast::Deko3d::PlanPicaTransfer(
+        xfer, 512U, 400U, ssaa45x.Scale, ssaa45x.ScaleY, ssaa45x.Width, ssaa45x.Height,
+        ssaa45x.Scale, ssaa45x.ScaleY, ssaa45x.SsaaHalfX);
+    Require(xferPlan45x.Valid && xferPlan45x.SourceWidth == 1080U && xferPlan45x.ContentWidth == 1080U &&
+                xferPlan45x.AllocWidth == 1080U && xferPlan45x.SourceHeight == 1920U &&
+                xferPlan45x.ContentHeight == 1920U && !xferPlan45x.Linear &&
+                Fast::Deko3d::CanDirectScanoutPicaTransfer(true, true, xferPlan45x, ssaa45x.Width, ssaa45x.Height),
+            "2x-SSAA 512x400 docked 1080p transfer qualifies for zero-copy direct scanout");
+    const auto xferPlanDrs = Fast::Deko3d::PlanPicaTransfer(
+        xfer, 512U, 400U, ssaa3x.Scale, ssaa3x.ScaleY, ssaa3x.Width, ssaa3x.Height,
+        ssaa45x.Scale, ssaa45x.ScaleY, ssaa45x.SsaaHalfX);
+    Require(xferPlanDrs.Valid && xferPlanDrs.SourceWidth == 720U && xferPlanDrs.ContentWidth == 720U &&
+                xferPlanDrs.AllocWidth == 1080U && xferPlanDrs.SourceHeight == 1280U &&
+                xferPlanDrs.ContentHeight == 1280U && xferPlanDrs.AllocHeight == 1920U && !xferPlanDrs.Linear &&
+                Fast::Deko3d::CanDirectScanoutPicaTransfer(true, true, xferPlanDrs, ssaa45x.Width, ssaa45x.Height),
+            "2x-SSAA DRS sub-rect transfer inside 4.5x alloc keeps zero-copy direct scanout");
   }
   Fast::Deko3d::SetTexturePackLivePreviewBoost(true);
   Require(Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns on");
