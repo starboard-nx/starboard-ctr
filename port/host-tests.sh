@@ -44,6 +44,7 @@ TESTS=(
   sm3dl_native_settings_menu_tests
   sm3dl_pica_draw_copy_equivalence_tests
   starboard_build_signature_tests
+  starboard_shared_primitives_tests
 )
 # Existing tests of the code the single-screen and raw-copy work touches.
 NEIGHBOURS=(

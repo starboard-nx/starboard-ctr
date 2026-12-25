@@ -411,6 +411,15 @@ add_executable(starboard_build_signature_tests EXCLUDE_FROM_ALL
 target_compile_features(starboard_build_signature_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(starboard_build_signature_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
+# Shared title UI i18n lookup and lock-free guest snapshot/SPSC action channels.
+add_executable(starboard_shared_primitives_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/starboard_shared_primitives_tests.cpp)
+target_compile_features(starboard_shared_primitives_tests PRIVATE cxx_std_20)
+if (UNIX AND NOT APPLE AND NOT CMAKE_CROSSCOMPILING)
+    target_link_libraries(starboard_shared_primitives_tests PRIVATE pthread)
+endif()
+sm3dl_target_defaults(starboard_shared_primitives_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
 # Developer diagnostics: one-shot UI draw dumper (ctr_ui_draw_dumper.h) and
 # live HUD tuning INI overrides (ctr_hud_tune.h).
 add_executable(ctr_dev_diagnostics_tests EXCLUDE_FROM_ALL
