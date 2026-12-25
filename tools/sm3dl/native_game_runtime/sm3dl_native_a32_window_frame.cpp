@@ -976,7 +976,7 @@ bool NativeA32WindowSession::RunFrame() {
         (widescreenFilterStorage->LastMatchedLowerHudMask() != 0U ||
          (bottomScreenBootMenuOpened &&
           ((widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
-            widescreenFilterStorage->EmptyLowerTransferStreak() >= 6U) ||
+            widescreenFilterStorage->EmptyLowerTransferStreak() >= 20U) ||
            widescreenFilterStorage->LowerSubtitleStripActive())))) {
       const bool preTitleOnlyDialog =
           widescreenFilterStorage->LastMatchedLowerHudMask() == 0U &&
@@ -3073,6 +3073,7 @@ bool NativeA32WindowSession::RunFrame() {
           std::min(1.0F, centeredOverlayOpenProgress + animDt * 9.0F);
       centeredOverlayWasAutoModal = ovPost.AutoModalActive;
     } else if (!settingsMenuOpen && centeredOverlayWasAutoModal &&
+               !lastAutoModalChromeSpec.HasUpperCard &&
                centeredOverlayOpenProgress > 0.01F) {
       centeredOverlayOpenProgress =
           std::max(0.0F, centeredOverlayOpenProgress - animDt * 8.5F);
@@ -3243,7 +3244,8 @@ bool NativeA32WindowSession::RunFrame() {
             ovList->AddText(hintFont, hintSize, ImVec2(hx, hy), IM_COL32(242, 238, 224, 245), hintText);
           }
         }
-      } else if (centeredOverlayWasAutoModal && centeredOverlayOpenProgress > 0.01F &&
+      } else if (centeredOverlayWasAutoModal && !lastAutoModalChromeSpec.HasUpperCard &&
+                 centeredOverlayOpenProgress > 0.01F &&
                  titleProfile.OverlayStyledModalChrome) {
         auto fadeSpec = lastAutoModalChromeSpec;
         fadeSpec.WindowWidth = width;
