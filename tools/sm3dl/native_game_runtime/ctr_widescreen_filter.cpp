@@ -417,7 +417,9 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperWideOverlaySeenThisPass = false;
         const bool upperFullscreenFadeCover = mUpperFullscreenFadeCoverSeenThisPass;
         mUpperFullscreenFadeCoverSeenThisPass = false;
-        mUpperFullscreenFadeActive.store(upperFullscreenFadeCover, std::memory_order_relaxed);
+        mUpperFullscreenFadeActive.store(
+            mLowerHudSuppressOnFullscreenFade && upperFullscreenFadeCover,
+            std::memory_order_relaxed);
         const bool hudComposeReady =
             mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
             !mLowerHudSuppressed.load(std::memory_order_relaxed) &&
@@ -1649,6 +1651,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
                         const uint32_t tex0H = tex0Dim & 0x7FFU;
                         const bool isCaptureFadeQuad =
+                            mLowerHudSuppressOnFullscreenFade &&
                             texEnabled &&
                             ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
                         const bool isOpaquePost3dFade =
@@ -1855,6 +1858,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
                 const uint32_t tex0H = tex0Dim & 0x7FFU;
                 const bool isCaptureFadeQuad =
+                    mLowerHudSuppressOnFullscreenFade &&
                     texEnabled &&
                     ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
                 const bool isPost3dFade =
