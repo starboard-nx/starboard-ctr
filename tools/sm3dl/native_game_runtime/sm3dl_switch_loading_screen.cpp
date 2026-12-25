@@ -1,4 +1,7 @@
 #include "sm3dl_switch_loading_screen.h"
+#if defined(__SWITCH__)
+#include "fast/backends/gfx_deko3d.h"
+#endif
 #include "starboard_cjk_font_policy.h"
 #include "starboard_title_identity.h"
 #include "starboard_ui_i18n.h"
@@ -1312,26 +1315,32 @@ bool SwitchLoadingScreen::Start() {
 
     constexpr uint32_t kWidth = 1280U;
     constexpr uint32_t kHeight = 720U;
-    NWindow* const win = nwindowGetDefault();
-    nwindowSetDimensions(win, kWidth, kHeight);
-    nwindowSetCrop(win, 0, 0, 0, 0);
-    Result rc = framebufferCreate(&mFramebuffer, win, kWidth, kHeight,
-                                  PIXEL_FORMAT_RGBA_8888, 2U);
-    if (R_FAILED(rc)) {
-        std::fprintf(stderr, "SM3DL_LOADING_SCREEN framebufferCreate failed rc=0x%x\n",
-                     static_cast<unsigned>(rc));
-        return false;
-    }
-    rc = framebufferMakeLinear(&mFramebuffer);
-    if (R_FAILED(rc)) {
-        std::fprintf(stderr, "SM3DL_LOADING_SCREEN framebufferMakeLinear failed rc=0x%x\n",
-                     static_cast<unsigned>(rc));
-        framebufferClose(&mFramebuffer);
-        return false;
+    bool usingEarlyDeko3d = false;
+    if (Fast::Deko3d::EarlyBootStart(kWidth, kHeight)) {
+        usingEarlyDeko3d = true;
+    } else {
+        NWindow* const win = nwindowGetDefault();
+        nwindowSetDimensions(win, kWidth, kHeight);
+        nwindowSetCrop(win, 0, 0, 0, 0);
+        Result rc = framebufferCreate(&mFramebuffer, win, kWidth, kHeight,
+                                      PIXEL_FORMAT_RGBA_8888, 2U);
+        if (R_FAILED(rc)) {
+            std::fprintf(stderr, "SM3DL_LOADING_SCREEN framebufferCreate failed rc=0x%x\n",
+                         static_cast<unsigned>(rc));
+            return false;
+        }
+        rc = framebufferMakeLinear(&mFramebuffer);
+        if (R_FAILED(rc)) {
+            std::fprintf(stderr, "SM3DL_LOADING_SCREEN framebufferMakeLinear failed rc=0x%x\n",
+                         static_cast<unsigned>(rc));
+            framebufferClose(&mFramebuffer);
+            return false;
+        }
     }
 
     {
         std::scoped_lock lock(mMutex);
+        mUsingEarlyDeko3d = usingEarlyDeko3d;
         mFramebufferInitialized = true;
     }
     mFramebufferActive.store(true, std::memory_order_release);
@@ -1390,14 +1399,25 @@ void SwitchLoadingScreen::RenderThreadMain() {
         const auto frameStart = Clock::now();
 
         u32 stride = 0U;
-        void* raw = framebufferBegin(&mFramebuffer, &stride);
-        if (raw == nullptr) {
-            nextFrameAt = Clock::now() + kFramePeriod;
-            continue;
+        uint8_t* pixels = nullptr;
+        if (mUsingEarlyDeko3d) {
+            pixels = Fast::Deko3d::EarlyBootBeginFrame(&stride);
+            if (pixels == nullptr) {
+                nextFrameAt = Clock::now() + kFramePeriod;
+                continue;
+            }
+            (void)mRenderer.RenderRgba8888Incremental(pixels, kWidth, kHeight, stride, snap);
+            Fast::Deko3d::EarlyBootEndFrame();
+        } else {
+            void* raw = framebufferBegin(&mFramebuffer, &stride);
+            if (raw == nullptr) {
+                nextFrameAt = Clock::now() + kFramePeriod;
+                continue;
+            }
+            pixels = static_cast<uint8_t*>(raw);
+            (void)mRenderer.RenderRgba8888Incremental(pixels, kWidth, kHeight, stride, snap);
+            framebufferEnd(&mFramebuffer);
         }
-        auto* pixels = static_cast<uint8_t*>(raw);
-        (void)mRenderer.RenderRgba8888Incremental(pixels, kWidth, kHeight, stride, snap);
-        framebufferEnd(&mFramebuffer);
 
         const auto afterPresent = Clock::now();
         nextFrameAt = std::max(afterPresent, frameStart + kFramePeriod);
@@ -1484,6 +1504,7 @@ void WaitForSingleDisplayVsyncBeforeHandoff() noexcept {
 void SwitchLoadingScreen::StopAndClose() noexcept {
 #if defined(__SWITCH__)
     bool shouldClose = false;
+    bool usingEarlyDeko3d = false;
     {
         std::scoped_lock lock(mMutex);
         if (!mFramebufferInitialized) {
@@ -1491,28 +1512,38 @@ void SwitchLoadingScreen::StopAndClose() noexcept {
         }
         mStopRequested = true;
         shouldClose = true;
+        usingEarlyDeko3d = mUsingEarlyDeko3d;
     }
     mWakeCv.notify_all();
     if (mRenderThread.joinable()) {
         mRenderThread.join();
     }
     if (shouldClose) {
-        // Free CPU font memory and log stats while the last CPU loading frame
+        // Free CPU font memory and log stats while the last loading frame
         // is still scanning out cleanly on nwindowGetDefault().
         const std::string fontSource = FontSource();
         mRenderer.ReleaseFontResources();
-        std::fprintf(stderr, "SM3DL_LOADING_SCREEN closed frames=%llu distinct=%llu font=%s\n",
+        std::fprintf(stderr, "SM3DL_LOADING_SCREEN closed frames=%llu distinct=%llu font=%s early_deko3d=%d\n",
                      static_cast<unsigned long long>(mFramesPresented.load(std::memory_order_acquire)),
                      static_cast<unsigned long long>(mDistinctFrameHashes.load(std::memory_order_acquire)),
-                     fontSource.c_str());
-        // Synchronize framebufferClose() right after a hardware VSync edge so
-        // Deko3D's dkSwapchainCreate + frame 1 present completes within the
-        // same 16.67 ms refresh period (zero black VBlank).
-        WaitForSingleDisplayVsyncBeforeHandoff();
-        framebufferClose(&mFramebuffer);
+                     fontSource.c_str(), usingEarlyDeko3d ? 1 : 0);
+        if (usingEarlyDeko3d) {
+            // Stop only the early staging/queue presenter (leaving the adopted
+            // Deko3D device + swapchain untouched -> zero bqDisconnect / zero
+            // 1-frame black flash). If Device::Create() never adopted it (error
+            // or startup notice path), EarlyBootStop tears down the swapchain
+            // cleanly so nwindowGetDefault() is free again.
+            Fast::Deko3d::EarlyBootStop(/*destroyIfUnadopted=*/true);
+        } else {
+            // Legacy CPU framebuffer fallback (OpenGL or present_thread mode):
+            // synchronize framebufferClose() right after a hardware VSync edge.
+            WaitForSingleDisplayVsyncBeforeHandoff();
+            framebufferClose(&mFramebuffer);
+        }
         {
             std::scoped_lock lock(mMutex);
             mFramebufferInitialized = false;
+            mUsingEarlyDeko3d = false;
         }
         mFramebufferActive.store(false, std::memory_order_release);
     }

@@ -270,10 +270,13 @@ State& Get() {
     return *state;
 }
 
-void SetStatusToast(State& state, std::string message, float durationSeconds) {
+void SetStatusToast(State& state, std::string message, float durationSeconds,
+                    SettingsMenuRuntime::StatusToastStyle style =
+                        SettingsMenuRuntime::StatusToastStyle::Default) {
     std::lock_guard<std::mutex> lock(state.StatusToastMutex);
     if (message.empty() || durationSeconds <= 0.0F) {
         state.StatusToastText.clear();
+        state.StatusToastPlacement = SettingsMenuRuntime::StatusToastStyle::Default;
         state.StatusToastStartedAt = {};
         state.StatusToastExpiresAt = {};
         return;
@@ -281,8 +284,10 @@ void SetStatusToast(State& state, std::string message, float durationSeconds) {
     const auto now = std::chrono::steady_clock::now();
     const float clampedSec = std::clamp(durationSeconds, 0.25F, 30.0F);
     const bool alreadyVisible =
-        !state.StatusToastText.empty() && now < state.StatusToastExpiresAt;
+        !state.StatusToastText.empty() && now < state.StatusToastExpiresAt &&
+        state.StatusToastPlacement == style;
     state.StatusToastText = std::move(message);
+    state.StatusToastPlacement = style;
     if (!alreadyVisible) {
         state.StatusToastStartedAt = now;
     }
@@ -292,6 +297,10 @@ void SetStatusToast(State& state, std::string message, float durationSeconds) {
 }
 
 void RefreshSavestateSlotCache(State& state) {
+    const bool hadSnapshots = !state.RewindSnapshots.empty();
+    const bool wasOnNewest =
+        hadSnapshots &&
+        IsLatestRewindSnapshotIndex(state.RewindSelectedIndex, state.RewindSnapshots.size());
     for (auto& info : state.SavestateSlotInfos) {
         info.Occupied = false;
         info.StatusText = "Empty";
@@ -352,9 +361,13 @@ void RefreshSavestateSlotCache(State& state) {
         }
     }
     if (anyAutoFilePresent) {
+        // Chronological Rewind strip order: oldest on the left (0) -> newest on
+        // the right (N - 1), matching Switch Online Rewind so Left scrubs back
+        // in time and Right moves forward in time.
         const auto autoEntries = state.Savestates->ListAutoSavesNewestFirst(state.AutoSaveMaxKeep);
         state.RewindSnapshots.reserve(autoEntries.size());
-        for (const auto& entry : autoEntries) {
+        for (auto it = autoEntries.rbegin(); it != autoEntries.rend(); ++it) {
+            const auto& entry = *it;
             if (!entry.Occupied) continue;
             State::AutoSavestateSlotInfo info;
             info.Occupied = true;
@@ -370,9 +383,15 @@ void RefreshSavestateSlotCache(State& state) {
         state.RewindSelectedIndex = 0;
         state.RewindScrollPos = 0.0F;
     } else {
-        const int maxIdx = static_cast<int>(state.RewindSnapshots.size()) - 1;
-        state.RewindSelectedIndex = std::clamp(state.RewindSelectedIndex, 0, maxIdx);
-        state.RewindScrollPos = std::clamp(state.RewindScrollPos, 0.0F, static_cast<float>(maxIdx));
+        const int newestIdx = DefaultRewindSelectedIndex(state.RewindSnapshots.size());
+        if (!hadSnapshots || wasOnNewest) {
+            state.RewindSelectedIndex = newestIdx;
+            state.RewindScrollPos = static_cast<float>(newestIdx);
+        } else {
+            state.RewindSelectedIndex = std::clamp(state.RewindSelectedIndex, 0, newestIdx);
+            state.RewindScrollPos =
+                std::clamp(state.RewindScrollPos, 0.0F, static_cast<float>(newestIdx));
+        }
     }
 }
 
@@ -1095,6 +1114,25 @@ std::vector<Row> MakeRows() {
             keepRow.DefaultValue = AutoSaveMaxKeepChoiceIndex(kDefaultAutoSaveMaxKeep);
             keepRow.Resettable = true;
             rows.push_back(std::move(keepRow));
+        }
+        {
+            Row toastRow;
+            toastRow.Key = toastRow.File = "autosave_toast";
+            toastRow.Label = "Auto-save notice";
+            toastRow.When = Applies::Now;
+            toastRow.Hidden = !hasSavestates;
+            toastRow.Values = {
+                {"off", std::nullopt, 0U},
+                {"on", std::string("1"), 0U},
+            };
+            const auto toastText = ReadSetting("autosave_toast", "SM3DL_AUTOSAVE_TOAST");
+            const bool toastEnabled = ParseAutoSaveToastEnabled(
+                toastText.has_value() ? std::optional<std::string_view>(*toastText) : std::nullopt);
+            Get().AutoSaveToast = toastEnabled;
+            toastRow.Configured = toastRow.Current = toastEnabled ? 1 : 0;
+            toastRow.DefaultValue = 0;
+            toastRow.Resettable = true;
+            rows.push_back(std::move(toastRow));
         }
         Row shortcutsRow;
         shortcutsRow.Key = shortcutsRow.File = "savestate_shortcuts";
@@ -3105,6 +3143,9 @@ void Apply(State& state, const Change& change) {
             RefreshSavestateSlotCache(state);
         }
     }
+    if (row.Key == "autosave_toast") {
+        state.AutoSaveToast = (row.Current == 1);
+    }
     if (row.Key == "savestate_shortcuts") {
         state.SavestateShortcuts = (row.Current == 1);
     }
@@ -4055,7 +4096,7 @@ bool Sample(Buttons buttons) {
                 // inactive Save states sub-views so Reset all leaves zero stale overrides.
                 for (const char* hiddenKey :
                      {"gyro_sensitivity", "invert_gyro", "savestate_shortcuts",
-                      "autosave_interval_sec", "autosave_max_keep"}) {
+                      "autosave_interval_sec", "autosave_max_keep", "autosave_toast"}) {
                     const auto& curRows = state.TheMenu.Rows();
                     for (size_t i = 0U; i < curRows.size(); ++i) {
                         if (curRows[i].Key == hiddenKey) {
@@ -4596,6 +4637,10 @@ bool Sample(Buttons buttons) {
                 ApplySavestateSubViewVisibility(state.TheMenu, true, state.ActiveSavestateSubView);
                 if (switchToRewind) {
                     RefreshSavestateSlotCache(state);
+                    const int newestIdx =
+                        DefaultRewindSelectedIndex(state.RewindSnapshots.size());
+                    state.RewindSelectedIndex = newestIdx;
+                    state.RewindScrollPos = static_cast<float>(newestIdx);
                     state.RewindAtlasDirty = true;
                 } else {
                     ReleaseRewindAtlas(state);
@@ -4628,8 +4673,8 @@ bool Sample(Buttons buttons) {
                 }
                 state.RewindMoveDir = dir;
                 if (scrub && state.RewindSnapshots.size() > 1U) {
-                    const int maxIdx = static_cast<int>(state.RewindSnapshots.size()) - 1;
-                    const int nextIdx = std::clamp(state.RewindSelectedIndex + dir, 0, maxIdx);
+                    const int nextIdx = StepRewindSelectedIndex(
+                        state.RewindSelectedIndex, dir, state.RewindSnapshots.size());
                     if (nextIdx != state.RewindSelectedIndex) {
                         state.RewindSelectedIndex = nextIdx;
                         StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
@@ -5138,6 +5183,7 @@ int AutoSaveIntervalMinutes() noexcept {
     return sec <= 0 ? 0 : std::max(1, (sec + 59) / 60);
 }
 int AutoSaveMaxKeep() noexcept { return Get().AutoSaveMaxKeep; }
+bool AutoSaveToastOn() noexcept { return Get().AutoSaveToast; }
 const char* MenuShortcutLabel() { return ShortcutComboLabel(Get().TheMenu.ActiveShortcutCombo()); }
 bool IsShortcutComboHeld(const SettingsMenu::Buttons& buttons) {
     return Get().TheMenu.IsComboHeld(buttons);
@@ -5164,8 +5210,9 @@ void NoteBindingCaptureObserved(bool active, bool completedOrCancelled) {
     if (!state.ButtonMapCapturing) return;
     PollBindingCaptureState(state, completedOrCancelled);
 }
-void NotifyStatusToast(std::string message, float durationSeconds) {
-    SetStatusToast(Get(), std::move(message), durationSeconds);
+void NotifyStatusToast(std::string message, float durationSeconds,
+                       StatusToastStyle style) {
+    SetStatusToast(Get(), std::move(message), durationSeconds, style);
 }
 float HudScale() {
     const State& state = Get();

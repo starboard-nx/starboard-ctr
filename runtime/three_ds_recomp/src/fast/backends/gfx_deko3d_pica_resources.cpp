@@ -1839,12 +1839,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 entry.PackPending = false;
                 return 0U;
             }
-            const uint32_t syncWaitMs =
-                transitionBlockingWait
-                    ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                    : ((preferSyncPack || is2dUi)
-                           ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                           : kLiveFrameSyncPackWaitBudgetMs);
+            const uint32_t syncWaitMs = EffectiveSyncPackWaitBudgetMs(
+                transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ::Sm3dl::Renderer::AzaharTextureResolveResult resolved;
@@ -1919,14 +1915,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         // any 2D UI texture, or true opaque transitions so native low-res art
         // never flashes before the installed HD pack finishes decoding.
         const bool alreadyHasReplacement = (entry.PackSourceId != 0U && entry.ReplacementWidth != 0U);
-        const bool allowSyncPoll =
-            !alreadyHasReplacement &&
-            (transitionBlockingWait || preferSyncPack || is2dUi);
         const uint32_t pollWaitMs =
-            allowSyncPoll
-                ? (transitionBlockingWait ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                                          : RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame))
-                : kLiveFrameSyncPackWaitBudgetMs;
+            alreadyHasReplacement
+                ? kLiveFrameSyncPackWaitBudgetMs
+                : EffectiveSyncPackWaitBudgetMs(transitionBlockingWait, preferSyncPack, is2dUi,
+                                                mSyncPackWaitUsedNsThisFrame);
         const auto pollWaitStart =
             pollWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto polled = packRuntime.PollQueued(entry.PackHash, pollWaitMs);
@@ -2202,12 +2195,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         } else if (packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures() && !mDumpTextures) {
             const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
             if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
-                const uint32_t syncWaitMs =
-                    transitionBlockingWait
-                        ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                        : ((preferSyncPack || is2dUi)
-                               ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                               : kLiveFrameSyncPackWaitBudgetMs);
+                const uint32_t syncWaitMs = EffectiveSyncPackWaitBudgetMs(
+                    transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
                 const auto waitStart =
                     syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
@@ -2337,12 +2326,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
             const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
             const bool syncWaitBootPrewarmOnly = false;
-            const uint32_t syncWaitMs =
-                transitionBlockingWait
-                    ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                    : ((preferSyncPack || is2dUi)
-                           ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                           : kLiveFrameSyncPackWaitBudgetMs);
+            const uint32_t syncWaitMs = EffectiveSyncPackWaitBudgetMs(
+                transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{

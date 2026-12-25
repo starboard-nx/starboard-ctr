@@ -403,6 +403,236 @@ bool FlushV4SavestateSnapshotToDisk(
     std::string* error,
     V4FlushReusableBuffers* reusableBuffers = nullptr);
 
+#if defined(__SWITCH__)
+constexpr uint64_t kAutoSaveHotCacheMinHeadroomBytes = 256ULL << 20U;
+
+bool QuerySwitchAutoSaveAvailableRamBytes(uint64_t* outAvailableBytes) noexcept {
+    if (outAvailableBytes == nullptr) {
+        return false;
+    }
+    uint64_t usedMem = 0U;
+    uint64_t totalMem = 0U;
+    if (R_FAILED(svcGetInfo(&usedMem, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) ||
+        R_FAILED(svcGetInfo(&totalMem, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0))) {
+        return false;
+    }
+    const uint64_t heapCapBytes =
+        fake_heap_end > fake_heap_start
+            ? static_cast<uint64_t>(fake_heap_end - fake_heap_start)
+            : 0U;
+    const uint64_t heapArenaBytes =
+        (&__malloc_current_mallinfo != nullptr)
+            ? static_cast<uint64_t>(__malloc_current_mallinfo.arena)
+            : 0U;
+    *outAvailableBytes = ComputeSwitchAutoSaveAvailableRamBytes(
+        totalMem, usedMem, heapCapBytes, heapArenaBytes);
+    return true;
+}
+
+bool HasAutoSaveHotCacheRamHeadroom(size_t entryBytes) noexcept {
+    uint64_t availableBytes = 0U;
+    if (!QuerySwitchAutoSaveAvailableRamBytes(&availableBytes)) {
+        return true;
+    }
+    return availableBytes >=
+           static_cast<uint64_t>(entryBytes) + kAutoSaveHotCacheMinHeadroomBytes;
+}
+#else
+bool HasAutoSaveHotCacheRamHeadroom(size_t) noexcept {
+    return true;
+}
+#endif
+
+// Streaming non-temporal page copy: on ARM64 (Switch Cortex-A57), uses `stnp`
+// (Store Non-Temporal Pair) to bypass L1/L2 write-allocate RFO when copying
+// guest RAM into auto-save staging slabs, cutting DRAM traffic and avoiding
+// Core-0 L2 eviction during live 60 FPS gameplay.
+inline void StreamCopyPageNonTemporal(uint8_t* dst, const uint8_t* src,
+                                      size_t len) noexcept {
+#if defined(__aarch64__)
+    if (len >= 64U &&
+        (reinterpret_cast<uintptr_t>(dst) & 15U) == 0U &&
+        (reinterpret_cast<uintptr_t>(src) & 7U) == 0U) {
+        size_t remaining = len & ~size_t{63U};
+        uint8_t* d = dst;
+        const uint8_t* s = src;
+        while (remaining != 0U) {
+            uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
+            asm volatile(
+                "prfm pldl1strm, [%[s], #256]\n"
+                "ldp %[a0], %[a1], [%[s], #0]\n"
+                "ldp %[a2], %[a3], [%[s], #16]\n"
+                "ldp %[a4], %[a5], [%[s], #32]\n"
+                "ldp %[a6], %[a7], [%[s], #48]\n"
+                "stnp %[a0], %[a1], [%[d], #0]\n"
+                "stnp %[a2], %[a3], [%[d], #16]\n"
+                "stnp %[a4], %[a5], [%[d], #32]\n"
+                "stnp %[a6], %[a7], [%[d], #48]\n"
+                : [a0] "=&r"(a0), [a1] "=&r"(a1), [a2] "=&r"(a2), [a3] "=&r"(a3),
+                  [a4] "=&r"(a4), [a5] "=&r"(a5), [a6] "=&r"(a6), [a7] "=&r"(a7)
+                : [s] "r"(s), [d] "r"(d)
+                : "memory");
+            s += 64U;
+            d += 64U;
+            remaining -= 64U;
+        }
+        const size_t tail = len & 63U;
+        if (tail != 0U) {
+            std::memcpy(d, s, tail);
+        }
+        return;
+    }
+#endif
+    std::memcpy(dst, src, len);
+}
+
+class PersistentParallelCopyPool {
+  public:
+    using WorkerFn = void (*)(void* ctx, size_t workerIndex, size_t totalWorkers);
+
+    ~PersistentParallelCopyPool() { Shutdown(); }
+
+    template <typename Fn>
+    void Run(unsigned maxHelpers, Fn&& fn) {
+        if (maxHelpers == 0U) {
+            fn(0U, 1U);
+            return;
+        }
+        std::unique_lock<std::mutex> callLock(mCallMutex);
+        EnsureHelpersStarted(maxHelpers);
+        const size_t activeHelpers = std::min<size_t>(maxHelpers, mHelpers.size());
+        const size_t totalWorkers = activeHelpers + 1U;
+        if (activeHelpers == 0U) {
+            fn(0U, 1U);
+            return;
+        }
+        auto trampoline = [](void* raw, size_t idx, size_t total) {
+            (*static_cast<std::remove_reference_t<Fn>*>(raw))(idx, total);
+        };
+        {
+            std::scoped_lock lock(mDispatchMutex);
+            mActiveFn = trampoline;
+            mActiveCtx = &fn;
+            mActiveHelpers = activeHelpers;
+            mTotalWorkers = totalWorkers;
+            mCompletedHelpers.store(0U, std::memory_order_relaxed);
+            ++mGeneration;
+        }
+        mWorkCv.notify_all();
+        fn(0U, totalWorkers);
+        if (mCompletedHelpers.load(std::memory_order_acquire) < activeHelpers) {
+            std::unique_lock<std::mutex> lock(mDispatchMutex);
+            mDoneCv.wait(lock, [this, activeHelpers]() {
+                return mCompletedHelpers.load(std::memory_order_acquire) >= activeHelpers;
+            });
+        }
+        {
+            std::scoped_lock lock(mDispatchMutex);
+            mActiveFn = nullptr;
+            mActiveCtx = nullptr;
+        }
+    }
+
+    void Shutdown() noexcept {
+        std::vector<std::thread> toJoin;
+        {
+            std::scoped_lock callLock(mCallMutex);
+            {
+                std::scoped_lock lock(mDispatchMutex);
+                mStop = true;
+                ++mGeneration;
+            }
+            mWorkCv.notify_all();
+            toJoin = std::move(mHelpers);
+        }
+        for (auto& thread : toJoin) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    }
+
+  private:
+    void EnsureHelpersStarted(unsigned want) {
+        const size_t target = std::min<size_t>(want, size_t{3U});
+        if (mHelpers.size() >= target) {
+            return;
+        }
+        uint64_t initialGen = 0U;
+        {
+            std::scoped_lock lock(mDispatchMutex);
+            mStop = false;
+            initialGen = mGeneration;
+        }
+        while (mHelpers.size() < target) {
+            const size_t helperIdx = mHelpers.size() + 1U;
+            try {
+                mHelpers.emplace_back([this, helperIdx, initialGen]() {
+                    HelperLoop(helperIdx, initialGen);
+                });
+            } catch (...) {
+                break;
+            }
+        }
+    }
+
+    void HelperLoop(size_t helperIdx, uint64_t seenGen) {
+#if defined(__SWITCH__)
+        const Handle self = threadGetCurHandle();
+        const s32 idealCore = (helperIdx == 1U) ? 1 : 2;
+        const u64 coreMask = (helperIdx == 1U) ? (1ULL << 1U) : (1ULL << 2U);
+        (void)svcSetThreadCoreMask(self, idealCore, coreMask);
+        (void)svcSetThreadPriority(self, 0x2C);
+#endif
+        for (;;) {
+            WorkerFn fn = nullptr;
+            void* ctx = nullptr;
+            size_t totalWorkers = 1U;
+            size_t activeHelpers = 0U;
+            {
+                std::unique_lock<std::mutex> lock(mDispatchMutex);
+                mWorkCv.wait(lock, [this, seenGen]() {
+                    return mStop || mGeneration != seenGen;
+                });
+                if (mStop) {
+                    return;
+                }
+                seenGen = mGeneration;
+                fn = mActiveFn;
+                ctx = mActiveCtx;
+                totalWorkers = mTotalWorkers;
+                activeHelpers = mActiveHelpers;
+            }
+            if (fn != nullptr && helperIdx <= activeHelpers) {
+                fn(ctx, helperIdx, totalWorkers);
+                if (mCompletedHelpers.fetch_add(1U, std::memory_order_acq_rel) + 1U >=
+                    activeHelpers) {
+                    std::scoped_lock lock(mDispatchMutex);
+                    mDoneCv.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex mCallMutex;
+    std::mutex mDispatchMutex;
+    std::condition_variable mWorkCv;
+    std::condition_variable mDoneCv;
+    std::vector<std::thread> mHelpers;
+    WorkerFn mActiveFn = nullptr;
+    void* mActiveCtx = nullptr;
+    size_t mActiveHelpers = 0U;
+    size_t mTotalWorkers = 1U;
+    uint64_t mGeneration = 0U;
+    bool mStop = false;
+    std::atomic<size_t> mCompletedHelpers{0U};
+};
+
+PersistentParallelCopyPool& GlobalParallelCopyPool() noexcept {
+    static PersistentParallelCopyPool pool;
+    return pool;
+}
+
 struct AutoSavestateManager {
     std::mutex JobMutex;
     std::condition_variable JobCv;
@@ -411,6 +641,8 @@ struct AutoSavestateManager {
     bool WorkerStarted = false;
     bool StopRequested = false;
     bool HasJob = false;
+    bool HasWarmJob = false;
+    bool StagingWarmed = false;
     std::atomic<bool> Busy{false};
     std::atomic<bool> CompletedPending{false};
 
@@ -419,6 +651,7 @@ struct AutoSavestateManager {
     CapturedV4SavestateSnapshot StagingSnapshot;
     V4FlushReusableBuffers FlushBuffers;
 
+    std::vector<size_t> PendingWarmRegionSizes;
     std::filesystem::path PendingPath;
     std::vector<uint8_t> PendingThumbRgba;
     uint32_t PendingThumbWidth = 0U;
@@ -475,24 +708,70 @@ struct AutoSavestateManager {
         }
 #endif
         for (;;) {
+            std::vector<size_t> warmSizes;
+            bool isWarmJob = false;
             std::filesystem::path path;
             uint32_t testDelayMs = 0U;
             bool reuseBuffers = true;
             std::function<void()> onWriteSucceeded;
             {
                 std::unique_lock lock(JobMutex);
-                JobCv.wait(lock, [this]() { return StopRequested || HasJob; });
+                JobCv.wait(lock, [this]() { return StopRequested || HasJob || HasWarmJob; });
                 if (StopRequested && !HasJob) {
+                    HasWarmJob = false;
+                    PendingWarmRegionSizes.clear();
 #if defined(__SWITCH__)
                     WorkerHandle = INVALID_HANDLE;
 #endif
                     return;
                 }
-                path = PendingPath;
-                testDelayMs = PendingTestDelayMs;
-                reuseBuffers = PendingReuseBuffers;
-                onWriteSucceeded = std::move(PendingOnWriteSucceeded);
-                PendingOnWriteSucceeded = nullptr;
+                if (HasWarmJob && !HasJob) {
+                    isWarmJob = true;
+                    warmSizes = std::move(PendingWarmRegionSizes);
+                    PendingWarmRegionSizes.clear();
+                } else {
+                    path = PendingPath;
+                    testDelayMs = PendingTestDelayMs;
+                    reuseBuffers = PendingReuseBuffers;
+                    onWriteSucceeded = std::move(PendingOnWriteSucceeded);
+                    PendingOnWriteSucceeded = nullptr;
+                }
+            }
+
+            if (isWarmJob) {
+                // Pre-allocate and demand-touch auto-save staging slabs on Core 2
+                // so the very first periodic auto-save incurs zero page-fault
+                // stalls on Core 0.
+                try {
+                    if (StagingSnapshot.Regions.size() < warmSizes.size()) {
+                        StagingSnapshot.Regions.resize(warmSizes.size());
+                    }
+                    for (size_t i = 0U; i < warmSizes.size(); ++i) {
+                        const size_t sz = warmSizes[i];
+                        if (sz == 0U) {
+                            continue;
+                        }
+                        auto& slab = StagingSnapshot.Regions[i].NonZeroPageBytes;
+                        bool allocatedFresh = false;
+                        if (slab.ReserveAndResize(sz, &allocatedFresh) && allocatedFresh) {
+                            uint8_t* const ptr = slab.data();
+                            for (size_t off = 0U; off < sz; off += kStateV4PageSize) {
+                                ptr[off] = 0U;
+                            }
+                            slab.SetSizeWithoutRealloc(0U);
+                        }
+                    }
+                } catch (...) {
+                }
+                {
+                    std::scoped_lock lock(JobMutex);
+                    HasWarmJob = false;
+                    if (!HasJob) {
+                        Busy.store(false, std::memory_order_release);
+                    }
+                }
+                DoneCv.notify_all();
+                continue;
             }
 
             if (testDelayMs > 0U) {
@@ -523,11 +802,22 @@ struct AutoSavestateManager {
                 ok = FinalizeDeferredV4SnapshotDocument(StagingSnapshot,
                                                         &workerError);
                 if (ok) {
+                    const bool cacheInline = !reuseBuffers &&
+                                             HasAutoSaveHotCacheRamHeadroom(kMaxHotSavestateCacheBytes);
                     ok = FlushV4SavestateSnapshotToDisk(
                         path, StagingSnapshot, /*tickHangWatch=*/false,
-                        /*cacheCompressedFile=*/false, &fileBytes, &fingerprint,
+                        /*cacheCompressedFile=*/cacheInline, &fileBytes, &fingerprint,
                         &encodeSeconds, &ioSeconds, &workerError,
                         reuseBuffers ? &FlushBuffers : nullptr);
+                    // Cache the compressed auto-save in the multi-slot RAM ring so
+                    // Rewind LoadState restores directly from RAM (0 ms SD read).
+                    if (ok && reuseBuffers && !FlushBuffers.CompressedFile.empty() &&
+                        FlushBuffers.CompressedFile.size() <= kMaxHotSavestateCacheBytes &&
+                        HasAutoSaveHotCacheRamHeadroom(FlushBuffers.CompressedFile.size())) {
+                        auto cachedCopy = std::make_shared<std::vector<uint8_t>>(
+                            FlushBuffers.CompressedFile);
+                        GlobalHotSavestateCache().Store(path, std::move(cachedCopy));
+                    }
                 }
                 if (ok) {
                     auto thumbPath = path;
@@ -617,11 +907,11 @@ struct AutoSavestateManager {
 
     bool Join(std::string* error) noexcept {
         std::unique_lock lock(JobMutex);
-        if (HasJob || Busy.load(std::memory_order_acquire)) {
+        if (HasJob || HasWarmJob || Busy.load(std::memory_order_acquire)) {
             BoostWorkerForSyncWaitLocked();
             HangWatch::Advance();
             DoneCv.wait(lock, [this]() {
-                return !HasJob && !Busy.load(std::memory_order_acquire);
+                return !HasJob && !HasWarmJob && !Busy.load(std::memory_order_acquire);
             });
             HangWatch::Advance();
         }
@@ -639,11 +929,11 @@ struct AutoSavestateManager {
         std::thread toJoin;
         {
             std::unique_lock lock(JobMutex);
-            if (HasJob || Busy.load(std::memory_order_acquire)) {
+            if (HasJob || HasWarmJob || Busy.load(std::memory_order_acquire)) {
                 BoostWorkerForSyncWaitLocked();
                 HangWatch::Advance();
                 DoneCv.wait(lock, [this]() {
-                    return !HasJob && !Busy.load(std::memory_order_acquire);
+                    return !HasJob && !HasWarmJob && !Busy.load(std::memory_order_acquire);
                 });
                 HangWatch::Advance();
             }
@@ -657,8 +947,11 @@ struct AutoSavestateManager {
         if (toJoin.joinable()) {
             toJoin.join();
         }
+        GlobalParallelCopyPool().Shutdown();
         std::scoped_lock lock(JobMutex);
         StagingSnapshot = {};
+        StagingWarmed = false;
+        PendingWarmRegionSizes.clear();
         std::vector<uint8_t>{}.swap(PendingThumbRgba);
         PendingThumbWidth = 0U;
         PendingThumbHeight = 0U;
@@ -1947,6 +2240,75 @@ size_t CaptureNonZeroPagesParallel(std::span<const uint8_t> bytes,
     return chunkOffsets[chunkCount];
 }
 
+// Single-pass parallel sparse capture with ARM64 non-temporal stores (`stnp`):
+// splits `bytes` into byte-aligned (multiple-of-8-pages) disjoint partitions
+// across the calling thread + persistent helper pool so each page is read ONCE
+// and only non-zero pages are streamed into `out` without L1/L2 write-allocate
+// RFO or a post-pass Core-0 memmove compaction.
+size_t CaptureNonZeroPagesParallelSegmented(
+    std::span<const uint8_t> bytes,
+    std::vector<uint8_t>& bitset,
+    uint8_t* out,
+    std::array<PackedByteSegment, 4>& outSegments,
+    size_t& outSegmentCount,
+    unsigned helpers) {
+    const size_t pageSize = kStateV4PageSize;
+    const size_t pageCount = bytes.empty() ? 0U : ((bytes.size() - 1U) / pageSize) + 1U;
+    bitset.assign((pageCount + 7U) / 8U, 0U);
+    outSegments = {};
+    outSegmentCount = 0U;
+    if (pageCount == 0U) {
+        return 0U;
+    }
+    const size_t desiredWorkers = std::min<size_t>(
+        {static_cast<size_t>(helpers) + 1U, outSegments.size(),
+         std::max<size_t>(size_t{1U}, pageCount / 32U)});
+    const unsigned activeHelpers =
+        desiredWorkers > 1U ? static_cast<unsigned>(desiredWorkers - 1U) : 0U;
+    std::array<size_t, 4> cuts{};
+    auto runPartition = [&](size_t workerIndex, size_t totalWorkers) {
+        const size_t effectiveWorkers = std::min(totalWorkers, outSegments.size());
+        if (workerIndex >= effectiveWorkers) {
+            return;
+        }
+        const size_t firstPage = (workerIndex == 0U) ? 0U : cuts[workerIndex - 1U];
+        const size_t endPage =
+            (workerIndex + 1U == effectiveWorkers) ? pageCount : cuts[workerIndex];
+        if (firstPage >= endPage) {
+            outSegments[workerIndex] = {0U, 0U};
+            return;
+        }
+        const size_t dstBase = firstPage * pageSize;
+        size_t cursor = dstBase;
+        for (size_t page = firstPage; page < endPage; ++page) {
+            const size_t pageStart = page * pageSize;
+            const size_t pageLen = std::min(pageSize, bytes.size() - pageStart);
+            if (!IsAllZeroPage(bytes.subspan(pageStart, pageLen))) {
+                bitset[page >> 3U] |= static_cast<uint8_t>(1U << (page & 7U));
+                StreamCopyPageNonTemporal(out + cursor, bytes.data() + pageStart, pageLen);
+                cursor += pageLen;
+            }
+        }
+#if defined(__aarch64__)
+        asm volatile("dmb ishst" ::: "memory");
+#endif
+        outSegments[workerIndex] = {dstBase, cursor - dstBase};
+    };
+    const size_t clampedWorkers = static_cast<size_t>(activeHelpers) + 1U;
+    for (size_t w = 0U; w + 1U < clampedWorkers; ++w) {
+        const size_t rawCut = (pageCount * (w + 1U)) / clampedWorkers;
+        const size_t alignedCut = std::min(pageCount, (rawCut + 7U) & ~size_t{7U});
+        cuts[w] = (w > 0U && alignedCut < cuts[w - 1U]) ? cuts[w - 1U] : alignedCut;
+    }
+    GlobalParallelCopyPool().Run(activeHelpers, runPartition);
+    outSegmentCount = clampedWorkers;
+    size_t totalWritten = 0U;
+    for (size_t w = 0U; w < outSegmentCount; ++w) {
+        totalWritten += outSegments[w].Length;
+    }
+    return totalWritten;
+}
+
 bool CaptureV4SavestateSnapshot(
     const NativeA32SavestateCompatibility& compatibility,
     const NativeA32SavestateRuntimeState& runtime,
@@ -2022,27 +2384,12 @@ bool CaptureV4SavestateSnapshot(
         }
 #if defined(__SWITCH__)
         if (incrementalAllocBytes > 0U) {
-            uint64_t usedMem = 0U;
-            uint64_t totalMem = 0U;
             const uint64_t effectiveHeadroom =
                 minFreeHeadroomBytes > 0U
                     ? minFreeHeadroomBytes
                     : kDefaultSwitchAutoSaveMinHeadroomBytes;
-            if (R_SUCCEEDED(svcGetInfo(&usedMem, InfoType_UsedMemorySize,
-                                       CUR_PROCESS_HANDLE, 0)) &&
-                R_SUCCEEDED(svcGetInfo(&totalMem, InfoType_TotalMemorySize,
-                                       CUR_PROCESS_HANDLE, 0))) {
-                const uint64_t heapCapBytes =
-                    fake_heap_end > fake_heap_start
-                        ? static_cast<uint64_t>(fake_heap_end - fake_heap_start)
-                        : 0U;
-                const uint64_t heapArenaBytes =
-                    (&__malloc_current_mallinfo != nullptr)
-                        ? static_cast<uint64_t>(__malloc_current_mallinfo.arena)
-                        : 0U;
-                const uint64_t availableBytes =
-                    ComputeSwitchAutoSaveAvailableRamBytes(
-                        totalMem, usedMem, heapCapBytes, heapArenaBytes);
+            uint64_t availableBytes = 0U;
+            if (QuerySwitchAutoSaveAvailableRamBytes(&availableBytes)) {
                 if (availableBytes <
                     incrementalAllocBytes + effectiveHeadroom) {
                     if (outSkippedLowRam != nullptr) {
@@ -2128,6 +2475,7 @@ bool CaptureV4SavestateSnapshot(
             auto& dst = outSnapshot.Regions[index];
             dst.ReadOnlyOmitted = false;
             dst.RawUnpacked = false;
+            dst.PackedSegmentCount = 0U;
             dst.RegionHash64 = 0U;
             dst.RegionSize = bytes.size();
             if (bytes.empty()) {
@@ -2198,14 +2546,34 @@ bool CaptureV4SavestateSnapshot(
                 ++(*outSlabAllocations);
             }
 
-            // Zero-stutter auto-save path: perform ONLY one contiguous memcpy
-            // on Core 0 and defer all 4 KiB zero-page scanning and bitset
-            // construction to the Core-2 background worker thread.
+            // Zero-stutter auto-save path: for large non-overlaid RAM regions
+            // (>= 1 MiB), run a single-pass 3-core parallel NEON zero-page-skip
+            // + ARM64 non-temporal (`stnp`) streaming copy into disjoint
+            // segments so Core 0 pays ~8-12 ms instead of ~55 ms single-core
+            // write-allocate memcpy, with zero L2 thrash and zero compaction.
             if (deferHeavyWorkForAuto) {
+                constexpr size_t kParallelAutoCaptureMinimumBytes = size_t{1U} << 20U;
+#if defined(__SWITCH__)
+                constexpr unsigned kAutoCaptureHelpers = 2U;
+#else
+                constexpr unsigned kAutoCaptureHelpers = 3U;
+#endif
+                if (!regionHasOverlay && bytes.size() >= kParallelAutoCaptureMinimumBytes) {
+                    dst.RawUnpacked = false;
+                    (void)CaptureNonZeroPagesParallelSegmented(
+                        bytes, dst.Bitset, dst.NonZeroPageBytes.data(),
+                        dst.PackedSegments, dst.PackedSegmentCount,
+                        kAutoCaptureHelpers);
+                    return true;
+                }
                 dst.RawUnpacked = true;
+                dst.PackedSegmentCount = 0U;
                 dst.Bitset.clear();
-                std::memcpy(dst.NonZeroPageBytes.data(), bytes.data(),
-                            bytes.size());
+                StreamCopyPageNonTemporal(dst.NonZeroPageBytes.data(), bytes.data(),
+                                          bytes.size());
+#if defined(__aarch64__)
+                asm volatile("dmb ishst" ::: "memory");
+#endif
                 if (regionHasOverlay) {
                     for (const auto& overlay : runtime.GuestMemoryOverlays) {
                         if (overlay.Bytes.empty()) {
@@ -2614,15 +2982,36 @@ bool FlushV4SavestateSnapshotToDisk(
                             true)) {
             return false;
         }
-        for (size_t off = 0U; off < region.NonZeroPageBytes.size();
-             off += kStreamingChunkBytes) {
-            const size_t chunkLen = std::min(
-                kStreamingChunkBytes, region.NonZeroPageBytes.size() - off);
-            if (!streamToBuffer(
-                    std::span<const uint8_t>(
-                        region.NonZeroPageBytes.data() + off, chunkLen),
-                    ZSTD_e_continue, ramCompSize, true)) {
-                return false;
+        if (region.PackedSegmentCount > 0U) {
+            for (size_t segIdx = 0U;
+                 segIdx < region.PackedSegmentCount &&
+                 segIdx < region.PackedSegments.size();
+                 ++segIdx) {
+                const auto& seg = region.PackedSegments[segIdx];
+                for (size_t off = 0U; off < seg.Length;
+                     off += kStreamingChunkBytes) {
+                    const size_t chunkLen =
+                        std::min(kStreamingChunkBytes, seg.Length - off);
+                    if (!streamToBuffer(
+                            std::span<const uint8_t>(
+                                region.NonZeroPageBytes.data() + seg.Offset + off,
+                                chunkLen),
+                            ZSTD_e_continue, ramCompSize, true)) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            for (size_t off = 0U; off < region.NonZeroPageBytes.size();
+                 off += kStreamingChunkBytes) {
+                const size_t chunkLen = std::min(
+                    kStreamingChunkBytes, region.NonZeroPageBytes.size() - off);
+                if (!streamToBuffer(
+                        std::span<const uint8_t>(
+                            region.NonZeroPageBytes.data() + off, chunkLen),
+                        ZSTD_e_continue, ramCompSize, true)) {
+                    return false;
+                }
             }
         }
     }
@@ -3169,6 +3558,76 @@ bool ConsumeAsyncSavestateCompleted(bool* outSuccess,
 void ClearHotSavestateCache() noexcept {
     GlobalHotSavestateCache().Clear();
     ClearHotRawSavestateCache();
+}
+
+size_t HotSavestateCacheEntryCountForTest() noexcept {
+    return GlobalHotSavestateCache().EntryCount();
+}
+
+void WarmAutoSavestateStagingAsync(const NativeA32Process& process) noexcept {
+    try {
+        auto& mgr = GlobalAutoSavestate();
+        std::unique_lock lock(mgr.JobMutex, std::try_to_lock);
+        if (!lock.owns_lock() || mgr.StagingWarmed || mgr.HasJob ||
+            mgr.HasWarmJob || mgr.Busy.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::vector<size_t> regionSizes;
+        uint64_t totalBytes = 0U;
+        (void)process.Memory().ForEachRegionBytes(
+            [&](size_t, const NativeA32MemoryRegionInfo& info,
+                std::span<const uint8_t> bytes) -> bool {
+                if (bytes.empty() || IsImmutableStaticCodeRegion(info)) {
+                    regionSizes.push_back(0U);
+                } else {
+                    regionSizes.push_back(bytes.size());
+                    totalBytes += bytes.size();
+                }
+                return true;
+            });
+        if (totalBytes == 0U || totalBytes > kDefaultMaxAutoSavestateStagingBytes) {
+            mgr.StagingWarmed = true;
+            return;
+        }
+#if defined(__SWITCH__)
+        uint64_t avail = 0U;
+        if (QuerySwitchAutoSaveAvailableRamBytes(&avail) &&
+            avail < totalBytes + kDefaultSwitchAutoSaveMinHeadroomBytes) {
+            return;
+        }
+#endif
+        mgr.EnsureWorkerStartedLocked();
+        mgr.PendingWarmRegionSizes = std::move(regionSizes);
+        mgr.StagingWarmed = true;
+        mgr.HasWarmJob = true;
+        mgr.Busy.store(true, std::memory_order_release);
+        lock.unlock();
+        mgr.JobCv.notify_one();
+    } catch (...) {
+    }
+}
+
+size_t CaptureSavestateNonZeroPagesSegmentedForTest(std::span<const uint8_t> bytes,
+                                                    unsigned helpers,
+                                                    std::vector<uint8_t>& bitset,
+                                                    std::vector<uint8_t>& packed) {
+    UninitializedByteSlab slab;
+    if (!slab.Allocate(bytes.size())) {
+        packed.clear();
+        return 0U;
+    }
+    std::array<PackedByteSegment, 4> segments{};
+    size_t segCount = 0U;
+    const size_t total = CaptureNonZeroPagesParallelSegmented(
+        bytes, bitset, slab.data(), segments, segCount, helpers);
+    packed.clear();
+    packed.reserve(total);
+    for (size_t i = 0U; i < segCount; ++i) {
+        packed.insert(packed.end(),
+                      slab.data() + segments[i].Offset,
+                      slab.data() + segments[i].Offset + segments[i].Length);
+    }
+    return total;
 }
 
 size_t CaptureSavestateNonZeroPagesForTest(std::span<const uint8_t> bytes,

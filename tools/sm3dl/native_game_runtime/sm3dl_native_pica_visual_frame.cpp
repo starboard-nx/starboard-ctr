@@ -14432,14 +14432,40 @@ struct CarryBlinkHistory {
     }
 };
 
+bool IsMatchedParticleCarryCandidate(const Sm3dlPicaVulkanDrawPlan& draw, uint32_t topInput) {
+    if (draw.State.Framebuffer.ColorPhysicalAddress != topInput || draw.State.FlatRows.Known ||
+        draw.State.OutputMerger.Stencil.Enabled) {
+        return false;
+    }
+    const auto& program = draw.VertexShader.TemporalProgram;
+    if (!program || program->UsesWorldProjectionRows || !program->UsesAddressRegister) {
+        return false;
+    }
+    const bool knownWorld = CarryWorldLayer(draw);
+    return knownWorld || (CarryUnknownWorldLayer(draw) && !NonNw4cFlatOrthoDraw(draw));
+}
+
 void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisualFrame& current,
                                const VisualDrawMatching& matching, VisualUnmatchedCarry& carry,
                                const CarryBlinkHistory* blinkHistory = nullptr) {
     carry.Clear();
     carry.Stats.UnmatchedPrevious = matching.UnmatchedPrevious;
     carry.Stats.UnmatchedCurrent = matching.UnmatchedCurrent;
-    if (matching.UnmatchedPrevious == 0U && matching.UnmatchedCurrent == 0U) return;
     const uint32_t topInput = current.TopTransfer.InputPhysicalAddress;
+    const bool carryParticles = CarryParticlesEnabled();
+    const bool nw4cCarry = gNw4cViewMatrixUniforms.load(std::memory_order_relaxed);
+    if (matching.UnmatchedPrevious == 0U && matching.UnmatchedCurrent == 0U) {
+        bool hasMatchedParticleCandidate = false;
+        if (carryParticles && nw4cCarry) {
+            for (size_t c = 0; c < current.Draws.size(); ++c) {
+                if (matching.PreviousByCurrent[c] && IsMatchedParticleCarryCandidate(current.Draws[c], topInput)) {
+                    hasMatchedParticleCandidate = true;
+                    break;
+                }
+            }
+        }
+        if (!hasMatchedParticleCandidate) return;
+    }
     const bool sameTop = previous.TopTransfer.InputPhysicalAddress == topInput;
 
     // The camera motion: Delta = previous view-model x inverse(current) on
@@ -14619,11 +14645,10 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
     }
 
     constexpr float kBlinkAttachmentRadiusSq = 160.0F * 160.0F;
-    const bool nw4cCarry = gNw4cViewMatrixUniforms.load(std::memory_order_relaxed);
     std::optional<PlaceView> curViewInv;
     std::optional<PlaceView> prevViewInv;
     std::vector<std::array<float, 3>> curUnmatchedSkeletalPos;
-    if (nw4cCarry) {
+    if (nw4cCarry && matching.UnmatchedCurrent != 0U) {
         for (size_t c = 0; c < current.Draws.size(); ++c) {
             if (matching.PreviousByCurrent[c]) continue;
             const auto& draw = current.Draws[c];
@@ -14638,11 +14663,35 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
     }
 
-    const bool carryParticles = CarryParticlesEnabled();
+    const bool matchedParticleCameraMoving =
+        carryParticles && nw4cCarry && carry.Camera &&
+        (CarryCameraMoved(carry.Forward) || carry.ProjectionCurrent != carry.ProjectionPrevious);
     carry.CarryCurrent.assign(current.Draws.size(), 0U);
     for (size_t c = 0; c < current.Draws.size(); ++c) {
-        if (matching.PreviousByCurrent[c]) continue;
         const auto& draw = current.Draws[c];
+        if (matching.PreviousByCurrent[c]) {
+            // Matched NW4C particle batches (e.g. steady-state torch flames whose
+            // vertex count does not change between 30 Hz steps) have
+            // !UsesWorldProjectionRows so VertexUniformBlendAllowed() is false.
+            // Without camera-carrying their view-space particle matrices, they stay
+            // at View(1.0) on alpha=0.5 frames while the world and glow halos sit at
+            // View(0.5), causing flames to oscillate left/right off braziers during
+            // camera motion. Carry them with the same scene-projection + matrix-base
+            // proof used for unpaired particles (HUD 3D icons and 1/120 effects stay
+            // excluded).
+            if (matchedParticleCameraMoving && IsMatchedParticleCarryCandidate(draw, topInput)) {
+                const auto projPerm =
+                    MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionCurrent);
+                if (projPerm) {
+                    const uint64_t bases = CollectParticleMatrixBases(draw);
+                    if (bases != 0ULL) {
+                        carry.CarryCurrent[c] = 2U;
+                        carry.ParticleCurrent.push_back({static_cast<uint32_t>(c), bases, *projPerm});
+                    }
+                }
+            }
+            continue;
+        }
         // On this title every draw has layer Unknown, and the two particle programs
         // (4f045738..., e610d159...) also draw HUD 3D icons (clock, Star Medals) with
         // a fixed HUD camera (c3 = {289.706, -1, 0, 0}). MatchParticleSceneProjection

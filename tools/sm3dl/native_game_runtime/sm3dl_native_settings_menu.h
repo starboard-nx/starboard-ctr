@@ -302,6 +302,43 @@ inline constexpr std::array<int, 5> kAutoSaveIntervalMinutes{0, 1, 3, 5, 10};
     return kAutoSaveIntervalPresetsSec.back();
 }
 
+// Optional "Auto-saved" toast notice (default OFF). Persisted in
+// config/autosave_toast (desktop: SM3DL_AUTOSAVE_TOAST); only explicit "1"/on
+// enables the subtle neutral top-right notice.
+[[nodiscard]] inline bool ParseAutoSaveToastEnabled(
+    std::optional<std::string_view> valueText) noexcept {
+    if (!valueText.has_value() || valueText->empty()) {
+        return false;
+    }
+    std::string_view s = *valueText;
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.remove_prefix(1U);
+    }
+    return !s.empty() && s.front() != '0' && s.front() != 'f' && s.front() != 'F';
+}
+
+// Chronological Rewind timeline helpers: index 0 = oldest, count - 1 = newest.
+// Opening Rewind starts on the newest snapshot (rightmost) so Left (-1)
+// rewinds back in time and Right (+1) steps forward in time.
+[[nodiscard]] constexpr int DefaultRewindSelectedIndex(size_t snapshotCount) noexcept {
+    return snapshotCount == 0U ? 0 : static_cast<int>(snapshotCount - 1U);
+}
+
+[[nodiscard]] constexpr bool IsLatestRewindSnapshotIndex(int index, size_t snapshotCount) noexcept {
+    return snapshotCount > 0U && index == static_cast<int>(snapshotCount - 1U);
+}
+
+[[nodiscard]] constexpr int StepRewindSelectedIndex(int currentIndex, int direction,
+                                                    size_t snapshotCount) noexcept {
+    if (snapshotCount == 0U) {
+        return 0;
+    }
+    const int maxIdx = static_cast<int>(snapshotCount - 1U);
+    const int clamped = currentIndex < 0 ? 0 : (currentIndex > maxIdx ? maxIdx : currentIndex);
+    const int next = clamped + direction;
+    return next < 0 ? 0 : (next > maxIdx ? maxIdx : next);
+}
+
 // Configurable max rolling rewind snapshots kept on disk (1..20, default 10).
 // Persisted in config/autosave_max_keep (desktop: SM3DL_AUTOSAVE_MAX_KEEP).
 inline constexpr int kMinAutoSaveMaxKeep = 1;
@@ -1929,8 +1966,9 @@ inline void ApplySavestateSubViewVisibility(Menu& menu, bool hasSavestates,
         "savestate_slot_0", "savestate_slot_1", "savestate_slot_2",
         "savestate_slot_3", "savestate_slot_4", "savestate_shortcuts",
     };
-    static constexpr std::array<const char*, 3> kRewindKeys{
+    static constexpr std::array<const char*, 4> kRewindKeys{
         "savestate_rewind_strip", "autosave_interval_sec", "autosave_max_keep",
+        "autosave_toast",
     };
     if (!hasSavestates) {
         for (const char* key : kManualKeys) (void)menu.SetRowHidden(key, true);
@@ -2100,6 +2138,8 @@ struct StandardPlacementProfile {
                           "Left/Right for presets, or press A for custom minutes & seconds"});
     placements.push_back({"autosave_max_keep", "Save states",
                           "Maximum rolling rewind snapshots kept on disk"});
+    placements.push_back({"autosave_toast", "Save states",
+                          "Show a subtle notice when a background auto-save completes"});
 
     // --- System (2-5 top-level rows + Updates sub-page, zero scrollbar) ---
     if (p.HasMultiLanguage) {
@@ -2204,7 +2244,7 @@ struct RewindFilmstripLayout {
     float CaptionY = 0.0F;
     float CaptionHeight = 0.0F;
     float DividerY = 0.0F;
-    std::array<float, 2> ControlRowY{};
+    std::array<float, 3> ControlRowY{};
     float ControlRowHeight = 0.0F;
     bool FitsWithoutOverflow = false;
 };
@@ -2217,22 +2257,25 @@ struct RewindFilmstripLayout {
     const float innerW = std::max(240.0F, rowRight - rowLeft);
     L.ViewportTop = rowsTop;
     L.ViewportBottom = rowsTop + viewportH;
-    L.ControlRowHeight = metrics.RowHeight;
 
-    // Anchor the 2 compact control rows cleanly at the bottom of the viewport.
-    const float controlsBlockH = metrics.RowStep * 2.0F;
+    // Anchor the 3 compact control rows cleanly at the bottom of the viewport
+    // while keeping the 16:9 hero filmstrip generous at both 720p and 1080p.
+    L.ControlRowHeight = std::max(32.0F, std::round(metrics.RowHeight * 0.84F));
+    const float ctrlStep = std::max(L.ControlRowHeight + 4.0F, std::round(metrics.RowStep * 0.84F));
+    const float controlsBlockH = ctrlStep * 2.0F + L.ControlRowHeight;
     L.ControlRowY[0] = std::round(L.ViewportBottom - controlsBlockH);
-    L.ControlRowY[1] = std::round(L.ControlRowY[0] + metrics.RowStep);
+    L.ControlRowY[1] = std::round(L.ControlRowY[0] + ctrlStep);
+    L.ControlRowY[2] = std::round(L.ControlRowY[1] + ctrlStep);
 
-    const float stripBottomGap = std::max(8.0F, std::round(screenHeight * 0.014F));
+    const float stripBottomGap = std::max(8.0F, std::round(screenHeight * 0.012F));
     L.DividerY = std::round(L.ControlRowY[0] - stripBottomGap * 0.50F);
     L.HeroTop = rowsTop;
     L.HeroBottom = std::round(L.ControlRowY[0] - stripBottomGap);
 
     const float heroH = std::max(80.0F, L.HeroBottom - L.HeroTop);
-    const float topPad = std::max(4.0F, std::round(heroH * 0.03F));
-    L.CaptionHeight = std::max(22.0F, std::round(screenHeight * 0.036F));
-    const float cardGapToCaption = std::max(4.0F, std::round(screenHeight * 0.008F));
+    const float topPad = std::max(2.0F, std::round(heroH * 0.025F));
+    L.CaptionHeight = std::max(20.0F, std::round(screenHeight * 0.032F));
+    const float cardGapToCaption = std::max(4.0F, std::round(screenHeight * 0.007F));
     const float availCardH = std::max(64.0F, heroH - topPad - cardGapToCaption - L.CaptionHeight);
     const float maxCardW = std::floor(innerW * 0.44F);
     const float maxCardHFromW = std::floor(maxCardW * (9.0F / 16.0F));
@@ -2257,7 +2300,7 @@ struct RewindFilmstripLayout {
         (L.HeroCardY >= L.HeroTop) &&
         (L.CaptionY + L.CaptionHeight <= L.HeroBottom + 1.0F) &&
         (L.HeroBottom <= L.ControlRowY[0]) &&
-        (L.ControlRowY[1] + L.ControlRowHeight <= L.ViewportBottom + 1.0F);
+        (L.ControlRowY[2] + L.ControlRowHeight <= L.ViewportBottom + 1.0F);
     return L;
 }
 

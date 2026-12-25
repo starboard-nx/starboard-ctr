@@ -242,6 +242,12 @@ bool SaveNativeA32StateFastStreamingAsync(
 // (including a pending async save snapshot) and can be loaded immediately
 // without disk I/O or a blocking "Loading state..." banner frame.
 [[nodiscard]] bool HasHotSavestateCache(const std::filesystem::path& path) noexcept;
+[[nodiscard]] size_t HotSavestateCacheEntryCountForTest() noexcept;
+
+// Pre-allocates and touches the auto-savestate staging slabs on the background
+// worker thread so the first periodic auto-save never incurs demand page faults
+// on Core 0. Safe, non-blocking, idempotent.
+void WarmAutoSavestateStagingAsync(const NativeA32Process& process) noexcept;
 
 // JoinPendingAsyncSavestate() and ClearHotSavestateCache() are declared in
 // starboard_runtime_toggles.h (included above).
@@ -489,6 +495,15 @@ size_t CaptureSavestateNonZeroPagesForTest(std::span<const uint8_t> bytes,
                                            bool parallel, unsigned helpers,
                                            std::vector<uint8_t>& bitset,
                                            std::vector<uint8_t>& packed);
+
+// Test hook for single-pass multi-core segmented sparse capture + non-temporal
+// page copy (used on Switch auto-saves to avoid Core-0 L2 thrash and memmove).
+// Flattens the produced segments into `packed` so callers can verify exact
+// bit-for-bit equality against the serial pass.
+size_t CaptureSavestateNonZeroPagesSegmentedForTest(std::span<const uint8_t> bytes,
+                                                    unsigned helpers,
+                                                    std::vector<uint8_t>& bitset,
+                                                    std::vector<uint8_t>& packed);
 
 bool LoadNativeA32State(
     const std::filesystem::path& path,

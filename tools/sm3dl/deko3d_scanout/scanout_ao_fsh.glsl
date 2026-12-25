@@ -1,7 +1,7 @@
 #version 460
 // Half-resolution depth crease AO pass for the 3D-only remaster pipeline
 // (config/post_grade + config/post_ao). Runs on (contentW+1)/2 x (contentH+1)/2
-// pixels into an uncompressed RG16_Float target so wide-stride Z24S8 depth
+// pixels into an uncompressed RGBA16_Float target so wide-stride Z24S8 depth
 // fetches and AoPairEval ALU run at 1/4 pixel count (-75% AO cost at 1080p),
 // then scanout_post_fsh.glsl upsamples with a 4-tap depth-aware bilateral
 // filter (BilateralAo).
@@ -53,7 +53,7 @@ void main() {
     float farW = 1.0;
     if (pica_ao3.z > 0.0) {
         if (e0 <= pica_ao3.w) {
-            pica_color = vec4(0.0, signedE, 0.0, 0.0);
+            pica_color = vec4(0.0, signedE, 0.0, 1.0);
             return;
         }
         float ft = clamp((e0 - pica_ao3.w) * pica_ao3.z, 0.0, 1.0);
@@ -97,5 +97,5 @@ void main() {
         occ = clamp(sum * (1.0 / 3.0), 0.0, 1.0) * farW;
     }
 
-    pica_color = vec4(occ, signedE, 0.0, 0.0);
+    pica_color = vec4(occ, signedE, 0.0, 1.0);
 }

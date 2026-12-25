@@ -1444,15 +1444,32 @@ void TestTransferAndScanout() {
   Require(!Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(false) clears installed pack flag");
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost defaults to off");
   Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live 3D frames never block on texture-pack waits");
-  Require(Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs >= 150U &&
-              Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs <= 250U &&
-              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs >= 150'000'000ULL &&
-              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs <= 250'000'000ULL &&
+  Require(Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs == 2U &&
+              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs == 2'000'000ULL &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(0ULL) == Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs -
                                                           1'000'000ULL) == 1U &&
-              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U,
-          "Title/UI sync pack wait budget waits cleanly (150-250 ms) and decays monotonically to zero");
+              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, false, 0ULL) == 0U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, false, 0ULL) == 2U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, true, 0ULL) == 2U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 2'000'000ULL) == 0U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, false, false, 0ULL) ==
+                  Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 199'000'000ULL) == 1U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 200'000'000ULL) == 0U,
+          "live UI/Title pack waits are capped at <=2 ms while opaque blackouts allow 200 ms");
+  Require(!Fast::Deko3d::ResolveDeko3dFbCompression(false, "") &&
+              !Fast::Deko3d::ResolveDeko3dFbCompression(true, "") &&
+              !Fast::Deko3d::ResolveDeko3dFbCompression(true, "0\n") &&
+              Fast::Deko3d::ResolveDeko3dFbCompression(true, " 1\r\n"),
+          "FB HwCompression defaults OFF to prevent Maxwell DRS CBC tile blowouts");
+  Require(Fast::Deko3d::ResolveDeko3dEarlyBootSwapchain(true, false, false, "") &&
+              Fast::Deko3d::ResolveDeko3dEarlyBootSwapchain(true, false, true, "1") &&
+              !Fast::Deko3d::ResolveDeko3dEarlyBootSwapchain(true, false, true, "0\n") &&
+              !Fast::Deko3d::ResolveDeko3dEarlyBootSwapchain(false, false, false, "") &&
+              !Fast::Deko3d::ResolveDeko3dEarlyBootSwapchain(true, true, false, ""),
+          "persistent early-boot Deko3D swapchain policy defaults ON for standard Deko3D");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 16U, "normal pack resolves/frame is 16");
   Require(Fast::Deko3d::kNormalModernPackResolvesPerFrame == 32U &&
               Fast::Deko3d::kTransitionSyncPackResolvesPerFrame == 64U,

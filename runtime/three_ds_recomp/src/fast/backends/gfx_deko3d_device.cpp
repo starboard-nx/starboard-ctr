@@ -223,11 +223,150 @@ void DebugCallback(void*, const char* context, DkResult result, const char* mess
 thread_local MemoryPolicy::BlockAllocHandoff tBlockAllocHandoff;
 
 void* AlignedAllocOrNull(size_t alignment, size_t size) noexcept {
-    return std::aligned_alloc(alignment, MemoryPolicy::AlignAllocationBytes(size, alignment));
+    void* mem = std::aligned_alloc(alignment, MemoryPolicy::AlignAllocationBytes(size, alignment));
+    return mem;
 }
 
 void FreeAllocation(void* mem) noexcept {
     std::free(mem);
+}
+
+std::atomic<uint32_t> gBlockFailures{0U};
+
+DkMemBlock MakeDeviceBlock(DkDevice device, uint32_t size, uint32_t flags, const char* what) {
+    static_assert(MemoryPolicy::kBlockStorageAlignment == DK_MEMBLOCK_ALIGNMENT);
+    if (device == nullptr) {
+        return nullptr;
+    }
+    const uint32_t bytes = AlignUp(size, DK_MEMBLOCK_ALIGNMENT);
+    // Reserve the object and the storage first: a heap that cannot give them
+    // fails here as a nullptr; inside dkMemBlockCreate it would end the program.
+    tBlockAllocHandoff = MemoryPolicy::ReserveBlockAlloc(bytes, AlignedAllocOrNull, FreeAllocation);
+    if (!tBlockAllocHandoff.Armed()) {
+        const uint32_t failures = gBlockFailures.fetch_add(1U, std::memory_order_relaxed);
+        if (failures < 16U || (failures & 255U) == 0U) {
+            Log("memory block for %s (%u KiB) failed: heap exhausted (%u failures)", what != nullptr ? what : "?",
+                bytes >> 10, failures + 1U);
+        }
+        return nullptr;
+    }
+    DkMemBlockMaker maker;
+    dkMemBlockMakerDefaults(&maker, device, bytes);
+    maker.flags = flags;
+    DkMemBlock block = dkMemBlockCreate(&maker);
+    if (MemoryPolicy::ReleaseBlockAllocLeftovers(tBlockAllocHandoff, FreeAllocation)) {
+        static std::atomic<bool> sLogged{false};
+        if (!sLogged.exchange(true, std::memory_order_relaxed)) {
+            Log("memory block for %s: deko3d did not take the reserved storage", what != nullptr ? what : "?");
+        }
+    }
+    return block;
+}
+
+bool ReadShortDeko3dConfig(const char* relativePath, std::string* contentOut) {
+    contentOut->clear();
+    if (!ConfigFilePresent(relativePath)) {
+        return false;
+    }
+    std::FILE* file = std::fopen(SwitchPath(relativePath).c_str(), "rb");
+    if (file == nullptr) {
+        return false;
+    }
+    char buf[64]{};
+    const size_t readBytes = std::fread(buf, 1U, sizeof(buf) - 1U, file);
+    std::fclose(file);
+    contentOut->assign(buf, readBytes);
+    return true;
+}
+
+struct EarlyBootState {
+    std::atomic<bool> Active{false};
+    bool Adopted = false;
+    DkDevice Device = nullptr;
+    DkMemBlock SwapchainMemory = nullptr;
+    std::array<DkImage, kMaxSwapchainImages> SwapchainImages{};
+    std::array<DkImageView, kMaxSwapchainImages> SwapchainViews{};
+    DkSwapchain Swapchain = nullptr;
+    uint32_t SwapchainCount = 0U;
+    uint32_t SwapWidth = 0U;
+    uint32_t SwapHeight = 0U;
+    uint32_t ImageSize = 0U;
+    bool WindowCompression = false;
+    // Tiny presenter resources freed as soon as Device acquires Frame 1.
+    DkQueue Queue = nullptr;
+    DkMemBlock CmdMemory = nullptr;
+    DkCmdBuf Cmd = nullptr;
+    DkMemBlock StagingMemory = nullptr;
+    uint8_t* StagingCpu = nullptr;
+    DkGpuAddr StagingGpu = DK_GPU_ADDR_INVALID;
+    uint32_t StagingBytes = 0U;
+    DkMemBlock SrcImageMemory = nullptr;
+    DkImage SrcImage{};
+    DkImageView SrcImageView{};
+    DkFence Fence{};
+    bool FenceArmed = false;
+    uint32_t CanvasWidth = 0U;
+    uint32_t CanvasHeight = 0U;
+};
+
+std::mutex gEarlyBootMutex;
+EarlyBootState gEarlyBoot;
+
+void DestroyEarlyBootPresenterLocked() noexcept {
+    if (gEarlyBoot.Queue != nullptr) {
+        dkQueueWaitIdle(gEarlyBoot.Queue);
+    }
+    gEarlyBoot.FenceArmed = false;
+    if (gEarlyBoot.Cmd != nullptr) {
+        dkCmdBufDestroy(gEarlyBoot.Cmd);
+        gEarlyBoot.Cmd = nullptr;
+    }
+    if (gEarlyBoot.CmdMemory != nullptr) {
+        dkMemBlockDestroy(gEarlyBoot.CmdMemory);
+        gEarlyBoot.CmdMemory = nullptr;
+    }
+    if (gEarlyBoot.Queue != nullptr) {
+        dkQueueDestroy(gEarlyBoot.Queue);
+        gEarlyBoot.Queue = nullptr;
+    }
+    if (gEarlyBoot.SrcImageMemory != nullptr) {
+        dkMemBlockDestroy(gEarlyBoot.SrcImageMemory);
+        gEarlyBoot.SrcImageMemory = nullptr;
+    }
+    if (gEarlyBoot.StagingMemory != nullptr) {
+        dkMemBlockDestroy(gEarlyBoot.StagingMemory);
+        gEarlyBoot.StagingMemory = nullptr;
+    }
+    gEarlyBoot.StagingCpu = nullptr;
+    gEarlyBoot.StagingGpu = DK_GPU_ADDR_INVALID;
+    gEarlyBoot.StagingBytes = 0U;
+    gEarlyBoot.CanvasWidth = 0U;
+    gEarlyBoot.CanvasHeight = 0U;
+    gEarlyBoot.Active.store(false, std::memory_order_release);
+}
+
+void DestroyEarlyBootAllLocked() noexcept {
+    DestroyEarlyBootPresenterLocked();
+    if (!gEarlyBoot.Adopted) {
+        if (gEarlyBoot.Swapchain != nullptr) {
+            dkSwapchainDestroy(gEarlyBoot.Swapchain);
+        }
+        if (gEarlyBoot.SwapchainMemory != nullptr) {
+            dkMemBlockDestroy(gEarlyBoot.SwapchainMemory);
+        }
+        if (gEarlyBoot.Device != nullptr) {
+            dkDeviceDestroy(gEarlyBoot.Device);
+        }
+    }
+    gEarlyBoot.Device = nullptr;
+    gEarlyBoot.SwapchainMemory = nullptr;
+    gEarlyBoot.Swapchain = nullptr;
+    gEarlyBoot.SwapchainCount = 0U;
+    gEarlyBoot.SwapWidth = 0U;
+    gEarlyBoot.SwapHeight = 0U;
+    gEarlyBoot.ImageSize = 0U;
+    gEarlyBoot.WindowCompression = false;
+    gEarlyBoot.Adopted = false;
 }
 
 DkResult AllocCallback(void*, size_t alignment, size_t size, void** out) {
@@ -242,8 +381,6 @@ DkResult AllocCallback(void*, size_t alignment, size_t size, void** out) {
 void FreeCallback(void*, void* mem) {
     FreeAllocation(mem);
 }
-
-std::atomic<uint32_t> gBlockFailures{0U};
 } // namespace
 
 // Lines are written by the caller itself (no writer thread) until the 60th
@@ -319,30 +456,243 @@ Device::~Device() {
 }
 
 DkMemBlock Device::MakeBlock(uint32_t size, uint32_t flags, const char* what) {
-    static_assert(MemoryPolicy::kBlockStorageAlignment == DK_MEMBLOCK_ALIGNMENT);
-    const uint32_t bytes = AlignUp(size, DK_MEMBLOCK_ALIGNMENT);
-    // Reserve the object and the storage first: a heap that cannot give them
-    // fails here as a nullptr; inside dkMemBlockCreate it would end the program.
-    tBlockAllocHandoff = MemoryPolicy::ReserveBlockAlloc(bytes, AlignedAllocOrNull, FreeAllocation);
-    if (!tBlockAllocHandoff.Armed()) {
-        const uint32_t failures = gBlockFailures.fetch_add(1U, std::memory_order_relaxed);
-        if (failures < 16U || (failures & 255U) == 0U) {
-            Log("memory block for %s (%u KiB) failed: heap exhausted (%u failures)", what != nullptr ? what : "?",
-                bytes >> 10, failures + 1U);
+    return MakeDeviceBlock(mDevice, size, flags, what);
+}
+
+bool EarlyBootStart(uint32_t canvasWidth, uint32_t canvasHeight) noexcept {
+    if (canvasWidth == 0U || canvasHeight == 0U) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(gEarlyBootMutex);
+    if (gEarlyBoot.Active.load(std::memory_order_acquire)) {
+        return true;
+    }
+    bool presentThreaded = false;
+    if (ConfigFilePresent("deko3d_present_thread")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_present_thread").c_str(), "rb")) {
+            std::fclose(file);
+            presentThreaded = true;
         }
+    }
+    std::string earlyBootText;
+    const bool earlyBootPresent = ReadShortDeko3dConfig("config/deko3d_early_boot", &earlyBootText);
+    if (!ResolveDeko3dEarlyBootSwapchain(Fast::Deko3dRendererSelected(), presentThreaded, earlyBootPresent,
+                                         earlyBootText)) {
+        return false;
+    }
+
+    std::string countText;
+    const bool countPresent = ReadShortDeko3dConfig("config/deko3d_swapchain_images", &countText);
+    std::string forceFourText;
+    const bool forceFourPresent = ReadShortDeko3dConfig("config/deko3d_swapchain_4", &forceFourText);
+    const uint32_t swapchainCount =
+        ResolveDeko3dSwapchainImages(countPresent, countText, forceFourPresent, forceFourText, nullptr);
+
+    std::string compText;
+    const bool compPresent = ReadShortDeko3dConfig("config/deko3d_window_compression", &compText);
+    const bool windowCompression = ResolveDeko3dWindowCompression(compPresent, compText);
+
+    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+    const uint32_t swapWidth = docked ? 1920U : 1280U;
+    const uint32_t swapHeight = docked ? 1080U : 720U;
+
+    DkDeviceMaker deviceMaker;
+    dkDeviceMakerDefaults(&deviceMaker);
+    deviceMaker.cbDebug = &DebugCallback;
+    deviceMaker.cbAlloc = &AllocCallback;
+    deviceMaker.cbFree = &FreeCallback;
+    deviceMaker.flags = DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginUpperLeft;
+    gEarlyBoot.Device = dkDeviceCreate(&deviceMaker);
+    if (gEarlyBoot.Device == nullptr) {
+        return false;
+    }
+
+    DkImageLayoutMaker layoutMaker;
+    dkImageLayoutMakerDefaults(&layoutMaker, gEarlyBoot.Device);
+    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
+    if (windowCompression) {
+        layoutMaker.flags |= DkImageFlags_HwCompression;
+    }
+    layoutMaker.format = DkImageFormat_RGBA8_Unorm;
+    layoutMaker.dimensions[0] = swapWidth;
+    layoutMaker.dimensions[1] = swapHeight;
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &layoutMaker);
+    const uint32_t imageAlignment = dkImageLayoutGetAlignment(&layout);
+    const uint32_t imageSize = AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)), imageAlignment);
+    gEarlyBoot.SwapchainMemory = MakeDeviceBlock(
+        gEarlyBoot.Device, imageSize * swapchainCount, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+        "early window images");
+    if (gEarlyBoot.SwapchainMemory == nullptr) {
+        DestroyEarlyBootAllLocked();
+        return false;
+    }
+    std::array<const DkImage*, kMaxSwapchainImages> images{};
+    for (uint32_t i = 0U; i < swapchainCount; ++i) {
+        dkImageInitialize(&gEarlyBoot.SwapchainImages[i], &layout, gEarlyBoot.SwapchainMemory, i * imageSize);
+        dkImageViewDefaults(&gEarlyBoot.SwapchainViews[i], &gEarlyBoot.SwapchainImages[i]);
+        images[i] = &gEarlyBoot.SwapchainImages[i];
+    }
+    NWindow* const win = nwindowGetDefault();
+    nwindowSetDimensions(win, swapWidth, swapHeight);
+    nwindowSetCrop(win, 0, 0, 0, 0);
+    DkSwapchainMaker swapchainMaker;
+    dkSwapchainMakerDefaults(&swapchainMaker, gEarlyBoot.Device, win, images.data(), swapchainCount);
+    gEarlyBoot.Swapchain = dkSwapchainCreate(&swapchainMaker);
+    if (gEarlyBoot.Swapchain == nullptr) {
+        DestroyEarlyBootAllLocked();
+        return false;
+    }
+    dkSwapchainSetSwapInterval(gEarlyBoot.Swapchain, 1);
+
+    DkQueueMaker queueMaker;
+    dkQueueMakerDefaults(&queueMaker, gEarlyBoot.Device);
+    queueMaker.flags = DkQueueFlags_Graphics | DkQueueFlags_MediumPrio | DkQueueFlags_DisableZcull;
+    queueMaker.commandMemorySize = 64U << 10;
+    queueMaker.flushThreshold = 16U << 10;
+    queueMaker.perWarpScratchMemorySize = 0U;
+    gEarlyBoot.Queue = dkQueueCreate(&queueMaker);
+    if (gEarlyBoot.Queue == nullptr) {
+        DestroyEarlyBootAllLocked();
+        return false;
+    }
+    constexpr uint32_t kEarlyCmdBytes = 64U << 10;
+    gEarlyBoot.CmdMemory = MakeDeviceBlock(
+        gEarlyBoot.Device, kEarlyCmdBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+        "early cmd memory");
+    if (gEarlyBoot.CmdMemory == nullptr) {
+        DestroyEarlyBootAllLocked();
+        return false;
+    }
+    DkCmdBufMaker cmdMaker;
+    dkCmdBufMakerDefaults(&cmdMaker, gEarlyBoot.Device);
+    gEarlyBoot.Cmd = dkCmdBufCreate(&cmdMaker);
+    if (gEarlyBoot.Cmd == nullptr) {
+        DestroyEarlyBootAllLocked();
+        return false;
+    }
+
+    const uint32_t stagingBytes = AlignUp(canvasWidth * canvasHeight * 4U, DK_MEMBLOCK_ALIGNMENT);
+    gEarlyBoot.StagingMemory = MakeDeviceBlock(
+        gEarlyBoot.Device, stagingBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
+        "early staging");
+    if (gEarlyBoot.StagingMemory == nullptr) {
+        DestroyEarlyBootAllLocked();
+        return false;
+    }
+    gEarlyBoot.StagingCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(gEarlyBoot.StagingMemory));
+    gEarlyBoot.StagingGpu = dkMemBlockGetGpuAddr(gEarlyBoot.StagingMemory);
+    gEarlyBoot.StagingBytes = stagingBytes;
+
+    DkImageLayoutMaker srcMaker;
+    dkImageLayoutMakerDefaults(&srcMaker, gEarlyBoot.Device);
+    srcMaker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+    srcMaker.format = DkImageFormat_RGBA8_Unorm;
+    srcMaker.dimensions[0] = canvasWidth;
+    srcMaker.dimensions[1] = canvasHeight;
+    DkImageLayout srcLayout;
+    dkImageLayoutInitialize(&srcLayout, &srcMaker);
+    const uint32_t srcAlign = dkImageLayoutGetAlignment(&srcLayout);
+    const uint32_t srcSize = AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&srcLayout)), srcAlign);
+    gEarlyBoot.SrcImageMemory = MakeDeviceBlock(
+        gEarlyBoot.Device, srcSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "early src image");
+    if (gEarlyBoot.SrcImageMemory == nullptr) {
+        DestroyEarlyBootAllLocked();
+        return false;
+    }
+    dkImageInitialize(&gEarlyBoot.SrcImage, &srcLayout, gEarlyBoot.SrcImageMemory, 0U);
+    dkImageViewDefaults(&gEarlyBoot.SrcImageView, &gEarlyBoot.SrcImage);
+
+    gEarlyBoot.SwapchainCount = swapchainCount;
+    gEarlyBoot.SwapWidth = swapWidth;
+    gEarlyBoot.SwapHeight = swapHeight;
+    gEarlyBoot.ImageSize = imageSize;
+    gEarlyBoot.WindowCompression = windowCompression;
+    gEarlyBoot.CanvasWidth = canvasWidth;
+    gEarlyBoot.CanvasHeight = canvasHeight;
+    gEarlyBoot.Adopted = false;
+    gEarlyBoot.FenceArmed = false;
+    gEarlyBoot.Active.store(true, std::memory_order_release);
+    std::fprintf(stderr, "SM3DL_LOADING_SCREEN early_deko3d=1 swapchain=%ux%ux%u canvas=%ux%u\n",
+                 swapWidth, swapHeight, swapchainCount, canvasWidth, canvasHeight);
+    return true;
+}
+
+uint8_t* EarlyBootBeginFrame(uint32_t* outStrideBytes) noexcept {
+    if (!gEarlyBoot.Active.load(std::memory_order_acquire) || gEarlyBoot.StagingCpu == nullptr) {
         return nullptr;
     }
-    DkMemBlockMaker maker;
-    dkMemBlockMakerDefaults(&maker, mDevice, bytes);
-    maker.flags = flags;
-    DkMemBlock block = dkMemBlockCreate(&maker);
-    if (MemoryPolicy::ReleaseBlockAllocLeftovers(tBlockAllocHandoff, FreeAllocation)) {
-        static std::atomic<bool> sLogged{false};
-        if (!sLogged.exchange(true, std::memory_order_relaxed)) {
-            Log("memory block for %s: deko3d did not take the reserved storage", what != nullptr ? what : "?");
-        }
+    if (gEarlyBoot.FenceArmed) {
+        (void)dkFenceWait(&gEarlyBoot.Fence, 2'000'000'000LL);
+        gEarlyBoot.FenceArmed = false;
     }
-    return block;
+    if (outStrideBytes != nullptr) {
+        *outStrideBytes = gEarlyBoot.CanvasWidth * 4U;
+    }
+    return gEarlyBoot.StagingCpu;
+}
+
+void EarlyBootEndFrame() noexcept {
+    if (!gEarlyBoot.Active.load(std::memory_order_acquire) || gEarlyBoot.Queue == nullptr ||
+        gEarlyBoot.Swapchain == nullptr || gEarlyBoot.Cmd == nullptr) {
+        return;
+    }
+    if (dkQueueIsInErrorState(gEarlyBoot.Queue)) {
+        return;
+    }
+    (void)dkMemBlockFlushCpuCache(gEarlyBoot.StagingMemory, 0U, gEarlyBoot.StagingBytes);
+    const int slot = dkQueueAcquireImage(gEarlyBoot.Queue, gEarlyBoot.Swapchain);
+    if (slot < 0 || slot >= static_cast<int>(gEarlyBoot.SwapchainCount)) {
+        return;
+    }
+    constexpr uint32_t kEarlyCmdBytes = 64U << 10;
+    dkCmdBufClear(gEarlyBoot.Cmd);
+    dkCmdBufAddMemory(gEarlyBoot.Cmd, gEarlyBoot.CmdMemory, 0U, kEarlyCmdBytes);
+    const DkCopyBuf srcBuf{gEarlyBoot.StagingGpu, 0U, 0U};
+    const DkImageRect canvasRect{0U, 0U, 0U, gEarlyBoot.CanvasWidth, gEarlyBoot.CanvasHeight, 1U};
+    dkCmdBufCopyBufferToImage(gEarlyBoot.Cmd, &srcBuf, &gEarlyBoot.SrcImageView, &canvasRect, 0U);
+    dkCmdBufBarrier(gEarlyBoot.Cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    if (gEarlyBoot.SwapWidth == gEarlyBoot.CanvasWidth && gEarlyBoot.SwapHeight == gEarlyBoot.CanvasHeight) {
+        dkCmdBufCopyImage(gEarlyBoot.Cmd, &gEarlyBoot.SrcImageView, &canvasRect,
+                          &gEarlyBoot.SwapchainViews[static_cast<size_t>(slot)], &canvasRect, 0U);
+    } else {
+        const DkImageRect swapRect{0U, 0U, 0U, gEarlyBoot.SwapWidth, gEarlyBoot.SwapHeight, 1U};
+        dkCmdBufBlitImage(gEarlyBoot.Cmd, &gEarlyBoot.SrcImageView, &canvasRect,
+                          &gEarlyBoot.SwapchainViews[static_cast<size_t>(slot)], &swapRect,
+                          DkBlitFlag_FilterLinear, 0U);
+    }
+    dkCmdBufBarrier(gEarlyBoot.Cmd, DkBarrier_Full, 0U);
+    dkCmdBufSignalFence(gEarlyBoot.Cmd, &gEarlyBoot.Fence, true);
+    const DkCmdList list = dkCmdBufFinishList(gEarlyBoot.Cmd);
+    dkQueueSubmitCommands(gEarlyBoot.Queue, list);
+    dkQueueFlush(gEarlyBoot.Queue);
+    dkQueuePresentImage(gEarlyBoot.Queue, gEarlyBoot.Swapchain, slot);
+    gEarlyBoot.FenceArmed = true;
+}
+
+void EarlyBootStop(bool destroyIfUnadopted) noexcept {
+    std::lock_guard<std::mutex> lock(gEarlyBootMutex);
+    if (destroyIfUnadopted && !gEarlyBoot.Adopted) {
+        DestroyEarlyBootAllLocked();
+        return;
+    }
+    DestroyEarlyBootPresenterLocked();
+    if (gEarlyBoot.Adopted) {
+        // Ownership of Device, SwapchainMemory, and Swapchain already moved to
+        // Fast::Deko3d::Device; clear our non-owning view pointers now that the
+        // loading thread and early queue are stopped.
+        gEarlyBoot.Swapchain = nullptr;
+        gEarlyBoot.SwapWidth = 0U;
+        gEarlyBoot.SwapHeight = 0U;
+        gEarlyBoot.SwapchainCount = 0U;
+        gEarlyBoot.ImageSize = 0U;
+        gEarlyBoot.WindowCompression = false;
+        gEarlyBoot.Adopted = false;
+    }
+}
+
+bool EarlyBootActive() noexcept {
+    return gEarlyBoot.Active.load(std::memory_order_acquire);
 }
 
 bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
@@ -358,16 +708,6 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     mHeight = height;
     Log("deko3d: creating device for a %ux%u window", width, height);
 
-    DkDeviceMaker deviceMaker;
-    dkDeviceMakerDefaults(&deviceMaker);
-    deviceMaker.cbDebug = &DebugCallback;
-    deviceMaker.cbAlloc = &AllocCallback;
-    deviceMaker.cbFree = &FreeCallback;
-    deviceMaker.flags = DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginUpperLeft;
-    mDevice = dkDeviceCreate(&deviceMaker);
-    if (mDevice == nullptr) {
-        return fail("dkDeviceCreate");
-    }
     if (ConfigFilePresent("deko3d_log_sync")) {
         if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_log_sync").c_str(), "rb")) {
             std::fclose(file);
@@ -379,7 +719,6 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
             FlushDirectLog();
         }
     }
-    Log("deko3d: device created");
 
     // Window images: render target + present, compressed (not on the
     // present thread: dkQueuePresentImage decompresses them, nwindow alone
@@ -396,26 +735,11 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
             }
         }
     }
-    const auto readShortConfig = [](const char* relativePath, std::string* contentOut) -> bool {
-        contentOut->clear();
-        if (!ConfigFilePresent(relativePath)) {
-            return false;
-        }
-        std::FILE* file = std::fopen(SwitchPath(relativePath).c_str(), "rb");
-        if (file == nullptr) {
-            return false;
-        }
-        char buf[64]{};
-        const size_t readBytes = std::fread(buf, 1U, sizeof(buf) - 1U, file);
-        std::fclose(file);
-        contentOut->assign(buf, readBytes);
-        return true;
-    };
     {
         std::string countText;
-        const bool countPresent = readShortConfig("config/deko3d_swapchain_images", &countText);
+        const bool countPresent = ReadShortDeko3dConfig("config/deko3d_swapchain_images", &countText);
         std::string forceFourText;
-        const bool forceFourPresent = readShortConfig("config/deko3d_swapchain_4", &forceFourText);
+        const bool forceFourPresent = ReadShortDeko3dConfig("config/deko3d_swapchain_4", &forceFourText);
         bool ignoredLegacyFour = false;
         mSwapchainCount = ResolveDeko3dSwapchainImages(countPresent, countText, forceFourPresent, forceFourText,
                                                        &ignoredLegacyFour);
@@ -433,53 +757,104 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     // config/deko3d_window_compression containing "1" to re-enable for A/B.
     {
         std::string compText;
-        const bool compPresent = readShortConfig("config/deko3d_window_compression", &compText);
+        const bool compPresent = ReadShortDeko3dConfig("config/deko3d_window_compression", &compText);
         mWindowCompression = ResolveDeko3dWindowCompression(compPresent, compText);
     }
     // config/deko3d_early_tail: on by default (see SubmitTail); "0" disables.
     {
         std::string tailText;
-        const bool tailPresent = readShortConfig("config/deko3d_early_tail", &tailText);
+        const bool tailPresent = ReadShortDeko3dConfig("config/deko3d_early_tail", &tailText);
         mEarlyTail = ResolveDeko3dEarlyTail(tailPresent, tailText);
     }
     Log("deko3d: window images %s, scanout submitted %s the pacer's wait",
         mPresentThreaded || !mWindowCompression ? "uncompressed" : "compressed", mEarlyTail ? "before" : "after");
-    DkImageLayoutMaker layoutMaker;
-    dkImageLayoutMakerDefaults(&layoutMaker, mDevice);
-    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
-    if (!mPresentThreaded && mWindowCompression) {
-        layoutMaker.flags |= DkImageFlags_HwCompression;
-    }
-    layoutMaker.format = DkImageFormat_RGBA8_Unorm;
-    layoutMaker.dimensions[0] = width;
-    layoutMaker.dimensions[1] = height;
-    DkImageLayout layout;
-    dkImageLayoutInitialize(&layout, &layoutMaker);
-    const uint32_t imageAlignment = dkImageLayoutGetAlignment(&layout);
-    const uint32_t imageSize = AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)), imageAlignment);
-    mSwapchainMemory = MakeBlock(imageSize * mSwapchainCount, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
-                                 "window images");
-    if (mSwapchainMemory == nullptr) {
-        return fail("window image memory");
-    }
-    for (uint32_t index = 0; index < mSwapchainCount; ++index) {
-        dkImageInitialize(&mSwapchainImages[index], &layout, mSwapchainMemory, index * imageSize);
-        dkImageViewDefaults(&mSwapchainViews[index], &mSwapchainImages[index]);
-    }
-    SetSwapchainImageCount(mSwapchainCount);
-    mLastTailFinishedBeforeSwap = false;
-    mPreHandoffRenderPending = false;
-    SetLastTailFinishedBeforeSwap(false);
-    // When a pre-swapchain handoff callback is registered (CPU loading screen),
-    // defer dkSwapchainCreate() until the very first AcquireWindow() or Resize()
-    // so the CPU loading screen keeps animating smoothly on nwindowGetDefault()
-    // during shader-pack loading, warm reserve allocation, audio, and font setup.
-    if (GetPreSwapchainCreateCallback() == nullptr) {
-        if (!EnsureSwapchain()) {
-            return fail("dkSwapchainCreate");
+
+    bool adoptedEarlyBoot = false;
+    uint32_t imageSize = 0U;
+    DkImageLayoutMaker layoutMaker{};
+    {
+        std::lock_guard<std::mutex> lock(gEarlyBootMutex);
+        if (gEarlyBoot.Active.load(std::memory_order_acquire) && !gEarlyBoot.Adopted &&
+            gEarlyBoot.Device != nullptr && gEarlyBoot.Swapchain != nullptr && !mPresentThreaded &&
+            gEarlyBoot.SwapchainCount == mSwapchainCount && gEarlyBoot.WindowCompression == mWindowCompression &&
+            gEarlyBoot.SwapWidth == width && gEarlyBoot.SwapHeight == height) {
+            mDevice = gEarlyBoot.Device;
+            mSwapchainMemory = gEarlyBoot.SwapchainMemory;
+            mSwapchainImages = gEarlyBoot.SwapchainImages;
+            mSwapchainViews = gEarlyBoot.SwapchainViews;
+            mSwapchain = gEarlyBoot.Swapchain;
+            imageSize = gEarlyBoot.ImageSize;
+            gEarlyBoot.Device = nullptr;
+            gEarlyBoot.SwapchainMemory = nullptr;
+            gEarlyBoot.Adopted = true;
+            mAdoptedEarlyBootSwapchain = true;
+            adoptedEarlyBoot = true;
         }
+    }
+    if (!adoptedEarlyBoot && EarlyBootActive()) {
+        // Rare mid-boot dock/config change: tear down early-boot swapchain cleanly
+        // before creating a fresh device/swapchain at the requested dimensions.
+        if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+            preAcquire();
+        } else {
+            EarlyBootStop(true);
+        }
+    }
+    if (adoptedEarlyBoot) {
+        Log("deko3d: adopted persistent early-boot device + swapchain (%ux%u x %u)", mWidth, mHeight, mSwapchainCount);
+        SetSwapchainImageCount(mSwapchainCount);
+        mLastTailFinishedBeforeSwap = false;
+        mPreHandoffRenderPending = false;
+        SetLastTailFinishedBeforeSwap(false);
     } else {
-        Log("deko3d: deferring swapchain of %u images until first present", mSwapchainCount);
+        DkDeviceMaker deviceMaker;
+        dkDeviceMakerDefaults(&deviceMaker);
+        deviceMaker.cbDebug = &DebugCallback;
+        deviceMaker.cbAlloc = &AllocCallback;
+        deviceMaker.cbFree = &FreeCallback;
+        deviceMaker.flags = DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginUpperLeft;
+        mDevice = dkDeviceCreate(&deviceMaker);
+        if (mDevice == nullptr) {
+            return fail("dkDeviceCreate");
+        }
+        Log("deko3d: device created");
+
+        dkImageLayoutMakerDefaults(&layoutMaker, mDevice);
+        layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
+        if (!mPresentThreaded && mWindowCompression) {
+            layoutMaker.flags |= DkImageFlags_HwCompression;
+        }
+        layoutMaker.format = DkImageFormat_RGBA8_Unorm;
+        layoutMaker.dimensions[0] = width;
+        layoutMaker.dimensions[1] = height;
+        DkImageLayout layout;
+        dkImageLayoutInitialize(&layout, &layoutMaker);
+        const uint32_t imageAlignment = dkImageLayoutGetAlignment(&layout);
+        imageSize = AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)), imageAlignment);
+        mSwapchainMemory = MakeBlock(imageSize * mSwapchainCount, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                     "window images");
+        if (mSwapchainMemory == nullptr) {
+            return fail("window image memory");
+        }
+        for (uint32_t index = 0; index < mSwapchainCount; ++index) {
+            dkImageInitialize(&mSwapchainImages[index], &layout, mSwapchainMemory, index * imageSize);
+            dkImageViewDefaults(&mSwapchainViews[index], &mSwapchainImages[index]);
+        }
+        SetSwapchainImageCount(mSwapchainCount);
+        mLastTailFinishedBeforeSwap = false;
+        mPreHandoffRenderPending = false;
+        SetLastTailFinishedBeforeSwap(false);
+        // When a pre-swapchain handoff callback is registered (CPU loading screen),
+        // defer dkSwapchainCreate() until the very first AcquireWindow() or Resize()
+        // so the CPU loading screen keeps animating smoothly on nwindowGetDefault()
+        // during shader-pack loading, warm reserve allocation, audio, and font setup.
+        if (GetPreSwapchainCreateCallback() == nullptr) {
+            if (!EnsureSwapchain()) {
+                return fail("dkSwapchainCreate");
+            }
+        } else {
+            Log("deko3d: deferring swapchain of %u images until first present", mSwapchainCount);
+        }
     }
 
     // One queue; zcull off by default (it lost tiles of decals in Aurora's
@@ -612,6 +987,14 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         mRawReadbackBytes = 0U;
     }
     DestroyMailbox();
+    if (mAdoptedEarlyBootSwapchain) {
+        if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+            preAcquire();
+        } else {
+            EarlyBootStop(false);
+        }
+        mAdoptedEarlyBootSwapchain = false;
+    }
     if (gHandoffLogBatchActive) {
         gHandoffLogBatchActive = false;
         EndLogBatch();
@@ -858,6 +1241,14 @@ bool Device::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
 }
 
 void Device::Destroy() noexcept {
+    if (mAdoptedEarlyBootSwapchain) {
+        if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+            preAcquire();
+        } else {
+            EarlyBootStop(false);
+        }
+        mAdoptedEarlyBootSwapchain = false;
+    }
     mPreSubmitCallback = nullptr;
     mPreSubmitUser = nullptr;
     StopPresentThread();
@@ -1205,6 +1596,18 @@ const DkImageView& Device::AcquireWindow(AcquireHook hook) {
                                       mTimestampsGpu + mSlot * kTimestampSlotBytes + kTimestampBytes);
             }
             Submit();
+            if (mAdoptedEarlyBootSwapchain) {
+                // Join the early-boot loading screen thread and wait for its
+                // tiny 2D-blit queue to finish presenting the last loading
+                // frame on this exact swapchain before mQueue acquires the
+                // next slot (zero framebufferClose / zero bqDisconnect).
+                if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+                    preAcquire();
+                } else {
+                    EarlyBootStop(false);
+                }
+                mAdoptedEarlyBootSwapchain = false;
+            }
         }
         if (hook != nullptr) {
             hook(false);
@@ -1304,7 +1707,19 @@ void Device::EndFrame(AcquireHook hook) {
         }
     }
     const uint64_t presentBegin = NowNanoseconds();
-    if (mPreHandoffRenderPending) {
+    const bool queueErrorBeforePresent = dkQueueIsInErrorState(mQueue);
+    if (queueErrorBeforePresent) {
+        static bool reportedBeforePresent = false;
+        if (!reportedBeforePresent) {
+            reportedBeforePresent = true;
+            Log("frame %llu: queue entered error state before present (submits %llu, slot %d); skipping present",
+                static_cast<unsigned long long>(mFrame), static_cast<unsigned long long>(mStats.Submits), mWindowSlot);
+            FlushDirectLog();
+        }
+    }
+    if (queueErrorBeforePresent) {
+        mPreHandoffRenderPending = false;
+    } else if (mPreHandoffRenderPending) {
         mPreHandoffRenderPending = false;
         // Finish Frame 1 GPU rendering into mSwapchainImages[0] while the CPU
         // loading screen is still live so the bqDisconnect -> present gap is

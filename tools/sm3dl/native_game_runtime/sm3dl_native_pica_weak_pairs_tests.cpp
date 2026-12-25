@@ -2984,6 +2984,58 @@ int main() {
                 Check(okOrtho, "B48 Unknown-layer particle vs HUD: screen-space 1/120 orthographic draw untouched");
                 Check(okNoHudInsert, "B48 Unknown-layer particle vs HUD: previous HUD 3D icon not inserted");
             }
+            // Matched steady-state NW4C particle batch (same vertex count on prev and cur,
+            // zero unmatched draws in the whole frame!): must still be camera-carried on
+            // moving cameras so torch flames never oscillate horizontally off braziers,
+            // while matched HUD 3D icons stay completely untouched.
+            {
+                Sm3dlPicaVisualFrame prevMatched, curMatched;
+                makeBaseFrames(prevMatched, curMatched);
+                prevMatched.Draws.push_back(
+                    makeTitleParticleDraw(410U, 0x4F045738F1B3B5F0ULL, permuteWzyx(sceneProjPrev), worldPPrev));
+                curMatched.Draws.push_back(
+                    makeTitleParticleDraw(410U, 0x4F045738F1B3B5F0ULL, permuteWzyx(sceneProjCur), worldPCur));
+                prevMatched.Draws.push_back(
+                    makeTitleParticleDraw(411U, 0x4F045738F1B3B5F1ULL, hudFixedCameraProj, hudIconMat));
+                curMatched.Draws.push_back(
+                    makeTitleParticleDraw(411U, 0x4F045738F1B3B5F1ULL, hudFixedCameraProj, hudIconMat));
+
+                const Sm3dlPicaVisualTransitionOptions opts{.ExactStep = true, .CarryUnmatched = true};
+                Sm3dlPicaPreparedVisualTransition tr;
+                tr.SetOptions(opts);
+                Check(tr.Prepare(prevMatched, curMatched),
+                      "matched particle carry: transition prepares with 0 unmatched draws");
+                Check(tr.UnmatchedStats().UnmatchedCurrent == 0U && tr.UnmatchedStats().UnmatchedPrevious == 0U &&
+                          tr.UnmatchedStats().CameraMeasured && tr.UnmatchedStats().CarriedCurrent == 0U,
+                      "matched particle carry: measures camera without perturbing unmatched CarriedCurrent count");
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Sample(prevMatched, curMatched, 0.5F, sample) &&
+                          sample.Draws.size() == curMatched.Draws.size(),
+                      "matched particle carry: sample succeeds");
+
+                const auto midOf = [](const Rows3& a, const Rows3& b) -> Rows3 {
+                    Rows3 out{};
+                    for (size_t r = 0; r < 3U; ++r)
+                        for (size_t c = 0; c < 4U; ++c) out[r][c] = 0.5F * (a[r][c] + b[r][c]);
+                    return out;
+                };
+                const Rows3 expectMatchedCur = midOf(mulAffine(deltaForward, worldPCur), worldPCur);
+                bool okMatchedFlame = false;
+                bool okMatchedHud = false;
+                for (const auto& d : sample.Draws) {
+                    if (d.BasePlan->SubmissionId == 410U && d.VertexUniforms.has_value()) {
+                        const auto& fl = d.VertexUniforms->Floats;
+                        okMatchedFlame = rowsNear(readRows3(fl, 32U), expectMatchedCur) &&
+                                         std::abs(fl[0][2] - 2.300000F) < 1.0e-3F;
+                    } else if (d.BasePlan->SubmissionId == 411U) {
+                        okMatchedHud = !d.VertexUniforms.has_value();
+                    }
+                }
+                Check(okMatchedFlame,
+                      "matched particle carry: steady-state torch flame batch stays locked to camera at alpha=0.5");
+                Check(okMatchedHud,
+                      "matched particle carry: matched HUD 3D icon with fixed HUD camera remains untouched");
+            }
             SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
             SetSm3dlPicaVisualCarryParticlesOverride(-1);
         }

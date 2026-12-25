@@ -255,6 +255,7 @@ void InitContextForDemo(const Args& args) {
 void DestroyContextForDemo() noexcept {
 #if defined(__SWITCH__)
     Fast::Deko3d::SetPreSwapchainCreateCallback(nullptr);
+    Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
 #endif
     if (auto* context = Ship::Context::GetRawInstance(); context != nullptr && context->GetControlDeck() != nullptr) {
         context->GetControlDeck()->GetConnectedPhysicalDeviceManager()->Shutdown();

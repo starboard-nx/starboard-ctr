@@ -459,6 +459,20 @@ void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelForm
     return bootPrewarmActive ? 0x32 : 0x3B;
 }
 
+#if defined(__SWITCH__)
+inline constexpr uint64_t kAzaharProactivePrewarmBudgetBytes = 48ULL << 20;
+#else
+inline constexpr uint64_t kAzaharProactivePrewarmBudgetBytes = 64ULL << 20;
+#endif
+inline constexpr uint16_t kAzaharProactiveSmallMaxDimension = 512U;
+
+// Matches HD texture pack paths belonging to UI/HUD/menu/font/icon/title/file
+// folders or filenames (word-boundary aware so world names like "fluid" or
+// "fruit" are not misclassified). Used to prioritize proactive background
+// predecoding so File Select, menus, and HUD icons resolve in 0 ms without
+// live-frame stalls or native-before-HD pop-in.
+[[nodiscard]] bool IsProactiveUiTexturePath(std::string_view genericPath) noexcept;
+
 class AzaharTexturePackRuntime final {
   public:
     AzaharTexturePackRuntime();
@@ -559,6 +573,10 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] uint64_t PackGeneration() const noexcept;
     [[nodiscard]] uint64_t LoadedTexturesCount() const noexcept;
     [[nodiscard]] bool HasPendingLoads() const noexcept;
+    [[nodiscard]] size_t ProactivePrewarmLoadedCount() const noexcept;
+    [[nodiscard]] uint64_t ProactivePrewarmResidentBytes() const noexcept;
+    void SetProactivePrewarmBudgetBytesForTest(uint64_t budgetBytes) noexcept;
+    void WaitForProactivePrewarm();
     [[nodiscard]] std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const;
     // Image imports share the existing pack worker; no file decoding in UI/frame code.
     [[nodiscard]] std::future<AzaharImageLoadResult> LoadEditorImage(std::filesystem::path path);

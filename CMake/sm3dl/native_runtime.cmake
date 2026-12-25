@@ -8,6 +8,7 @@ add_library(sm3dl_switch_loading_screen STATIC EXCLUDE_FROM_ALL
 )
 target_include_directories(sm3dl_switch_loading_screen PUBLIC
     tools/sm3dl/native_game_runtime
+    runtime/three_ds_recomp/include
 )
 target_include_directories(sm3dl_switch_loading_screen PRIVATE
     $<TARGET_PROPERTY:ImGui,INTERFACE_INCLUDE_DIRECTORIES>

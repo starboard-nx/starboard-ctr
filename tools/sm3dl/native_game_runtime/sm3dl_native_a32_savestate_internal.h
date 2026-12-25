@@ -216,6 +216,13 @@ struct SavestateByteSource {
     }
 };
 
+constexpr size_t kMaxHotSavestateCacheEntries = 10U;
+#if defined(__SWITCH__)
+constexpr uint64_t kMaxHotSavestateCacheTotalBytes = 256ULL << 20U;
+#else
+constexpr uint64_t kMaxHotSavestateCacheTotalBytes = 128ULL << 20U;
+#endif
+
 struct HotSavestateCacheEntry {
     std::filesystem::path NormalizedPath;
     uint64_t FileSize = 0U;
@@ -225,7 +232,9 @@ struct HotSavestateCacheEntry {
 
 struct HotSavestateCache {
     std::mutex Mutex;
-    std::optional<HotSavestateCacheEntry> Slot;
+    std::vector<HotSavestateCacheEntry> Entries;
+    uint64_t TotalBytes = 0U;
+    uint64_t MaxTotalBytes = kMaxHotSavestateCacheTotalBytes;
 
     static bool StatFileKey(const std::filesystem::path& path,
                             std::filesystem::path& normalized,
@@ -255,12 +264,26 @@ struct HotSavestateCache {
             return nullptr;
         }
         std::scoped_lock lock(Mutex);
-        if (!Slot.has_value() || Slot->NormalizedPath != norm ||
-            Slot->FileSize != sz || Slot->LastWriteTimeTicks != mtimeTicks ||
-            !Slot->FileBytes || Slot->FileBytes->size() != sz) {
-            return nullptr;
+        for (size_t i = 0U; i < Entries.size(); ++i) {
+            if (Entries[i].NormalizedPath != norm) {
+                continue;
+            }
+            if (Entries[i].FileSize != sz ||
+                Entries[i].LastWriteTimeTicks != mtimeTicks ||
+                !Entries[i].FileBytes || Entries[i].FileBytes->size() != sz) {
+                TotalBytes -= std::min(TotalBytes, Entries[i].FileSize);
+                Entries.erase(Entries.begin() + static_cast<std::ptrdiff_t>(i));
+                return nullptr;
+            }
+            auto hit = Entries[i].FileBytes;
+            if (i + 1U < Entries.size()) {
+                HotSavestateCacheEntry moved = std::move(Entries[i]);
+                Entries.erase(Entries.begin() + static_cast<std::ptrdiff_t>(i));
+                Entries.push_back(std::move(moved));
+            }
+            return hit;
         }
-        return Slot->FileBytes;
+        return nullptr;
     }
 
     void Store(const std::filesystem::path& path,
@@ -276,25 +299,57 @@ struct HotSavestateCache {
             return;
         }
         std::scoped_lock lock(Mutex);
-        Slot = HotSavestateCacheEntry{
+        if (sz > MaxTotalBytes) {
+            return;
+        }
+        for (size_t i = 0U; i < Entries.size(); ++i) {
+            if (Entries[i].NormalizedPath == norm) {
+                TotalBytes -= std::min(TotalBytes, Entries[i].FileSize);
+                Entries.erase(Entries.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+        while (!Entries.empty() &&
+               (Entries.size() >= kMaxHotSavestateCacheEntries ||
+                TotalBytes + sz > MaxTotalBytes)) {
+            TotalBytes -= std::min(TotalBytes, Entries.front().FileSize);
+            Entries.erase(Entries.begin());
+        }
+        TotalBytes += sz;
+        Entries.push_back(HotSavestateCacheEntry{
             std::move(norm),
             sz,
             mtimeTicks,
             std::move(bytes),
-        };
+        });
     }
 
     void Invalidate(const std::filesystem::path& path) {
         const auto norm = path.lexically_normal();
         std::scoped_lock lock(Mutex);
-        if (Slot.has_value() && Slot->NormalizedPath == norm) {
-            Slot.reset();
+        for (size_t i = 0U; i < Entries.size(); ++i) {
+            if (Entries[i].NormalizedPath == norm) {
+                TotalBytes -= std::min(TotalBytes, Entries[i].FileSize);
+                Entries.erase(Entries.begin() + static_cast<std::ptrdiff_t>(i));
+                return;
+            }
         }
     }
 
     void Clear() {
         std::scoped_lock lock(Mutex);
-        Slot.reset();
+        Entries.clear();
+        TotalBytes = 0U;
+    }
+
+    [[nodiscard]] size_t EntryCount() {
+        std::scoped_lock lock(Mutex);
+        return Entries.size();
+    }
+
+    [[nodiscard]] uint64_t CachedBytes() {
+        std::scoped_lock lock(Mutex);
+        return TotalBytes;
     }
 };
 
@@ -336,12 +391,22 @@ struct UninitializedByteSlab {
         return *this;
     }
 
+    static uint8_t* AllocAligned(size_t bytes) noexcept {
+#if !defined(_WIN32)
+        const size_t aligned = (bytes + 63U) & ~size_t{63U};
+        if (void* ptr = std::aligned_alloc(64U, aligned)) {
+            return static_cast<uint8_t*>(ptr);
+        }
+#endif
+        return static_cast<uint8_t*>(std::malloc(bytes));
+    }
+
     bool Allocate(size_t bytes) noexcept {
         Reset();
         if (bytes == 0U) {
             return true;
         }
-        Ptr = static_cast<uint8_t*>(std::malloc(bytes));
+        Ptr = AllocAligned(bytes);
         if (Ptr == nullptr) {
             return false;
         }
@@ -364,7 +429,7 @@ struct UninitializedByteSlab {
             Size = bytes;
             return true;
         }
-        uint8_t* fresh = static_cast<uint8_t*>(std::malloc(bytes));
+        uint8_t* fresh = AllocAligned(bytes);
         if (fresh == nullptr) {
             return false;
         }
@@ -413,6 +478,11 @@ struct UninitializedByteSlab {
     [[nodiscard]] size_t capacity() const noexcept { return Capacity; }
 };
 
+struct PackedByteSegment {
+    size_t Offset = 0U;
+    size_t Length = 0U;
+};
+
 struct CapturedV4RegionSnapshot {
     bool ReadOnlyOmitted = false;
     bool RawUnpacked = false;
@@ -420,6 +490,22 @@ struct CapturedV4RegionSnapshot {
     size_t RegionSize = 0U;
     std::vector<uint8_t> Bitset;
     UninitializedByteSlab NonZeroPageBytes;
+    // Optional disjoint packed byte ranges inside NonZeroPageBytes produced by
+    // single-pass multi-core sparse capture (zero post-pass memmove on Core 0).
+    // PackedSegmentCount == 0 means the single contiguous range [0, NonZeroPageBytes.size()).
+    std::array<PackedByteSegment, 4> PackedSegments{};
+    size_t PackedSegmentCount = 0U;
+
+    [[nodiscard]] size_t PackedTotalBytes() const noexcept {
+        if (PackedSegmentCount == 0U) {
+            return NonZeroPageBytes.size();
+        }
+        size_t total = 0U;
+        for (size_t i = 0U; i < PackedSegmentCount && i < PackedSegments.size(); ++i) {
+            total += PackedSegments[i].Length;
+        }
+        return total;
+    }
 };
 
 struct CapturedV4SavestateSnapshot {
@@ -441,7 +527,7 @@ inline size_t SnapshotStoredRamBytes(
     const CapturedV4SavestateSnapshot& snapshot) noexcept {
     size_t total = snapshot.MetaBytes.size();
     for (const auto& region : snapshot.Regions) {
-        total += region.Bitset.size() + region.NonZeroPageBytes.size();
+        total += region.Bitset.size() + region.PackedTotalBytes();
     }
     return total;
 }

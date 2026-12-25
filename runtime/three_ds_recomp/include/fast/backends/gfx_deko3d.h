@@ -138,6 +138,25 @@ inline void SetPreSwapchainCreateCallback(PreSwapchainCreateCallbackFn fn) noexc
     return detail::PreSwapchainCreateCallbackSlot().exchange(nullptr, std::memory_order_acq_rel);
 }
 
+#if defined(__SWITCH__)
+// Persistent early-boot Deko3D presentation for the Switch loading screen:
+// initializes one DkDevice + DkSwapchain on nwindowGetDefault() at launch so
+// Device::Create() adopts the exact same swapchain without ever calling
+// framebufferClose() / bqDisconnect(), eliminating the 1-frame Horizon OS
+// black flash across the loading -> game handoff.
+bool EarlyBootStart(uint32_t canvasWidth, uint32_t canvasHeight) noexcept;
+uint8_t* EarlyBootBeginFrame(uint32_t* outStrideBytes) noexcept;
+void EarlyBootEndFrame() noexcept;
+void EarlyBootStop(bool destroyIfUnadopted) noexcept;
+[[nodiscard]] bool EarlyBootActive() noexcept;
+#else
+inline bool EarlyBootStart(uint32_t, uint32_t) noexcept { return false; }
+inline uint8_t* EarlyBootBeginFrame(uint32_t*) noexcept { return nullptr; }
+inline void EarlyBootEndFrame() noexcept {}
+inline void EarlyBootStop(bool) noexcept {}
+[[nodiscard]] inline bool EarlyBootActive() noexcept { return false; }
+#endif
+
 inline void SetSwapchainImageCount(uint32_t count) noexcept {
     detail::SwapchainImageCountValue().store(count, std::memory_order_release);
 }

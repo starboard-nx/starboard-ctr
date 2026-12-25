@@ -180,6 +180,8 @@ bool SetTitleSetting(std::string_view key, int valueIndex);
 [[nodiscard]] int AutoSaveIntervalMinutes() noexcept;
 // Configured maximum rolling rewind snapshots kept on disk (1..20, default 10).
 [[nodiscard]] int AutoSaveMaxKeep() noexcept;
+// Optional subtle "Auto-saved" notification pill (config/autosave_toast, OFF by default).
+[[nodiscard]] bool AutoSaveToastOn() noexcept;
 // Human-readable label of the currently configured Settings menu shortcut combo.
 [[nodiscard]] const char* MenuShortcutLabel();
 // True while every button of the configured Settings menu shortcut combo is held.
@@ -206,8 +208,14 @@ void MarkSavestateBannerShown() noexcept;
 [[nodiscard]] bool BindingCaptureActive();
 // Notifies the menu after the host input poll observes binding capture state.
 void NoteBindingCaptureObserved(bool active, bool completedOrCancelled);
+enum class StatusToastStyle : uint8_t {
+    Default = 0,
+    SubtleTopRight = 1,
+};
+
 // Displays a transient corner status pill (fading out cleanly over the last 0.4s).
-void NotifyStatusToast(std::string message, float durationSeconds = 2.6F);
+void NotifyStatusToast(std::string message, float durationSeconds = 2.6F,
+                       StatusToastStyle style = StatusToastStyle::Default);
 // Syncs the active display mode (docked vs handheld) so HUD size tracks each
 // mode's saved preference live.
 void SetDockedMode(bool docked);

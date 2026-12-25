@@ -1025,8 +1025,11 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
         if (Sm3dlNativeGame::SettingsMenuRuntime::IsOpen()) {
           Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
         }
-        Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast("Auto-saved",
-                                                                1.8F);
+        if (Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveToastOn()) {
+          Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(
+              "Auto-saved", 1.8F,
+              Sm3dlNativeGame::SettingsMenuRuntime::StatusToastStyle::SubtleTopRight);
+        }
       } else {
         std::cerr << "sm3dl_native_game: background auto-savestate failed: "
                   << autoErr << '\n';
@@ -1129,6 +1132,14 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   };
 
   if (!autoSavestateScheduler.Tick(dtSeconds, signals)) {
+    if (!signals.BootOrTitlePhase && !signals.LoadingPhase &&
+        !signals.FatalOrShuttingDown && !signals.ScriptedSession &&
+        !signals.AsyncSaveInFlight) {
+      // Pre-allocate and demand-touch auto-save staging slabs on Core 2 once
+      // active gameplay starts so the first periodic auto-save pays zero
+      // demand page faults on Core 0.
+      Sm3dlNativeGame::WarmAutoSavestateStagingAsync(process);
+    }
     if (signals.BootOrTitlePhase || signals.LoadingPhase ||
         signals.MenuOrPaused || signals.AppletOrModalOpen ||
         signals.FatalOrShuttingDown) {

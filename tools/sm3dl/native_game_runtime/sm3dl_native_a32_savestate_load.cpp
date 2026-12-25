@@ -2698,6 +2698,10 @@ bool LoadNativeA32StateFromRawSnapshot(
             rollbackSubsystems();
             return false;
         }
+        const size_t totalPackedBytes = regSnap.PackedTotalBytes();
+        const size_t segCount = regSnap.PackedSegmentCount;
+        size_t segIndex = 0U;
+        size_t segOffset = 0U;
         size_t srcCursor = 0U;
         size_t p = 0U;
         while (p < pageCount) {
@@ -2725,24 +2729,56 @@ bool LoadNativeA32StateFromRawSnapshot(
                     return false;
                 }
             } else {
-                if (runBytes > regSnap.NonZeroPageBytes.size() - srcCursor) {
+                if (runBytes > totalPackedBytes - srcCursor) {
                     SetError(error, "cached savestate page data truncated");
                     rollbackSubsystems();
                     return false;
                 }
-                if (!process.Memory().WriteInPlaceRestoreSlice(
-                        r, regionOffset,
-                        std::span<const uint8_t>(
-                            regSnap.NonZeroPageBytes.data() + srcCursor,
-                            runBytes),
-                        error)) {
-                    rollbackSubsystems();
-                    return false;
+                if (segCount == 0U) {
+                    if (!process.Memory().WriteInPlaceRestoreSlice(
+                            r, regionOffset,
+                            std::span<const uint8_t>(
+                                regSnap.NonZeroPageBytes.data() + srcCursor,
+                                runBytes),
+                            error)) {
+                        rollbackSubsystems();
+                        return false;
+                    }
+                    srcCursor += runBytes;
+                } else {
+                    size_t remaining = runBytes;
+                    size_t writeOffset = regionOffset;
+                    while (remaining > 0U) {
+                        while (segIndex < segCount &&
+                               segOffset >= regSnap.PackedSegments[segIndex].Length) {
+                            ++segIndex;
+                            segOffset = 0U;
+                        }
+                        if (segIndex >= segCount) {
+                            SetError(error, "cached savestate segmented page data truncated");
+                            rollbackSubsystems();
+                            return false;
+                        }
+                        const auto& seg = regSnap.PackedSegments[segIndex];
+                        const size_t take = std::min(remaining, seg.Length - segOffset);
+                        if (!process.Memory().WriteInPlaceRestoreSlice(
+                                r, writeOffset,
+                                std::span<const uint8_t>(
+                                    regSnap.NonZeroPageBytes.data() + seg.Offset + segOffset,
+                                    take),
+                                error)) {
+                            rollbackSubsystems();
+                            return false;
+                        }
+                        segOffset += take;
+                        writeOffset += take;
+                        srcCursor += take;
+                        remaining -= take;
+                    }
                 }
-                srcCursor += runBytes;
             }
         }
-        if (srcCursor != regSnap.NonZeroPageBytes.size()) {
+        if (srcCursor != totalPackedBytes) {
             SetError(error, "cached savestate page data length mismatch");
             rollbackSubsystems();
             return false;

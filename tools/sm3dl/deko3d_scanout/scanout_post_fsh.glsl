@@ -23,11 +23,12 @@
 //      between, which is exactly what its 7-band weighted sum reduces to).
 //   7. (in the 3D target only, pica_post4.x > 0) a depth-aware bilateral
 //      upsample of the half-resolution crease AO rendered by scanout_ao_fsh.glsl
-//      into binding 3 (RG16_Float: .r = half-res occlusion [0, 1], .g = signed
+//      into binding 3 (RGBA16_Float: .r = half-res occlusion [0, 1], .g = signed
 //      distance to the far pivot). The full-res scene depth at binding 2 guides
-//      the 4-tap textureGather bilateral weights so silhouettes stay crisp with
-//      zero halo bleed while cutting wide-stride depth fetches and crease ALU
-//      by 4x at 1080p. Must match PicaAoBilateralUpsample in
+//      the 4-tap bilateral weights so silhouettes stay crisp with zero halo
+//      bleed while cutting wide-stride depth fetches and crease ALU by 4x at
+//      1080p. Uses 4 standard TEX fetches (no TLD4S textureGather) for Tegra X1
+//      Maxwell safety. Must match PicaAoBilateralUpsample in
 //      gfx_deko3d_pica_pipeline.h.
 // Neighbour taps clamp to [minUv, maxUv] so padded or dynamic-resolution
 // targets never bleed outside valid pixels.
@@ -149,16 +150,17 @@ vec3 Lightroom(vec3 c) {
     return mix(ca, cb, t) + l;
 }
 
-// 4-tap depth-aware bilateral upsample of half-res crease AO (pica_ao, RG16F:
+// 4-tap depth-aware bilateral upsample of half-res crease AO (pica_ao, RGBA16F:
 // .r = half-res occlusion [0, 1], .g = signed distance to far pivot).
-// Integer-snapped gather coordinates (i0 + 1) / aoAlloc guarantee hardware TLD4
-// fetches the exact 2x2 neighbourhood matching fract weights f with zero edge
-// bleed outside active DRS content. Must match PicaAoBilateralUpsample.
+// Samples the exact 2x2 half-res texel centers with standard TEX fetches
+// (matching fract weights f with zero edge bleed outside active DRS content
+// and avoiding Maxwell uam TLD4S gather hazards). Must match
+// PicaAoBilateralUpsample.
 float BilateralAo(vec2 baseUv, vec2 bUv) {
     float d0 = texture(pica_depth, baseUv).r;
     float signedE0 = (d0 - pica_post5.z) * pica_post5.w;
     float e0 = abs(signedE0);
-    // Far-plane early-out before issuing any AO textureGather fetches.
+    // Far-plane early-out before issuing any AO texture fetches.
     if (pica_post8.z > 0.0 && e0 <= pica_post8.w) {
         return 0.0;
     }
@@ -167,11 +169,19 @@ float BilateralAo(vec2 baseUv, vec2 bUv) {
     vec2 tc = bUv * halfContent - 0.25;
     vec2 i0 = clamp(floor(tc), vec2(0.0), maxIdx);
     vec2 f = clamp(tc - i0, vec2(0.0), vec2(1.0));
-    vec2 gatherUv = (i0 + 1.0) * pica_post6.zw;
 
-    // GLSL textureGather order: x=(i0,j0+1), y=(i0+1,j0+1), z=(i0+1,j0), w=(i0,j0).
-    vec4 occs = textureGather(pica_ao, gatherUv, 0);
-    vec4 es = textureGather(pica_ao, gatherUv, 1);
+    // Tap order matches GLSL gather convention:
+    // x=(i0,j0+1), y=(i0+1,j0+1), z=(i0+1,j0), w=(i0,j0).
+    vec2 uv00 = (i0 + vec2(0.5, 0.5)) * pica_post6.zw;
+    vec2 uv10 = uv00 + vec2(pica_post6.z, 0.0);
+    vec2 uv01 = uv00 + vec2(0.0, pica_post6.w);
+    vec2 uv11 = uv00 + pica_post6.zw;
+    vec2 t01 = texture(pica_ao, uv01).rg;
+    vec2 t11 = texture(pica_ao, uv11).rg;
+    vec2 t10 = texture(pica_ao, uv10).rg;
+    vec2 t00 = texture(pica_ao, uv00).rg;
+    vec4 occs = vec4(t01.r, t11.r, t10.r, t00.r);
+    vec4 es = vec4(t01.g, t11.g, t10.g, t00.g);
 
     vec4 spatialW = vec4(
         (1.0 - f.x) * f.y,

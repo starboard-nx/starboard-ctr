@@ -1684,6 +1684,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                 targetFocusY = rewindLayout.ControlRowY[0];
             } else if (rows[selIdx].Key == "autosave_max_keep") {
                 targetFocusY = rewindLayout.ControlRowY[1];
+            } else if (rows[selIdx].Key == "autosave_toast") {
+                targetFocusY = rewindLayout.ControlRowY[2];
             } else {
                 targetFocusY = rewindLayout.ControlRowY[0];
             }
@@ -1752,15 +1754,16 @@ void DrawMenuImpl(State& state, float width, float height) {
                        ImVec2(panelMax.x - 1.0F, bottomBandTop - 1.0F), true);
 
     // --- Elevated Focus Card (drawn behind rows, zero unselected pill clutter!) ---
-    const float cardRadius = std::round(rowH * 0.22F);
+    const float activeRowH = isRewindSubView ? rewindLayout.ControlRowHeight : rowH;
+    const float cardRadius = std::round(activeRowH * 0.22F);
     const float focusPadX = std::round(contentPadX * 0.34F);
     const float focusBarW = std::max(3.5F, std::round(height * 0.0040F));
-    const float focusBarInset = std::round(rowH * 0.16F);
+    const float focusBarInset = std::round(activeRowH * 0.16F);
     if (!listedRows.empty() && !sidebarFocused && !rewindStripFocused) {
         const bool selDisabled = state.TheMenu.Selected() < rows.size() &&
                                  rows[state.TheMenu.Selected()].Disabled;
         const ImVec2 fMin(drawRowLeft - focusPadX, std::round(state.MenuAnim.FocusY));
-        const ImVec2 fMax(drawRowRight + focusPadX, std::round(state.MenuAnim.FocusY + rowH));
+        const ImVec2 fMax(drawRowRight + focusPadX, std::round(state.MenuAnim.FocusY + activeRowH));
         const float fMidY = (fMin.y + fMax.y) * 0.5F;
         list->AddRectFilled(ImVec2(fMin.x, fMin.y + 2.0F), ImVec2(fMax.x, fMax.y + 3.5F),
                             ScaleAlpha(kShadow, (selDisabled ? 0.16F : 0.28F) * pageAlpha), cardRadius);
@@ -1768,7 +1771,7 @@ void DrawMenuImpl(State& state, float width, float height) {
                             cardRadius);
         list->AddRect(fMin, fMax, ScaleAlpha(kSelectRim, (selDisabled ? 0.42F : 1.0F) * pageAlpha),
                       cardRadius, 0, std::max(1.6F, std::round(height * 0.0019F)));
-        const float barH = std::round(rowH * 0.52F);
+        const float barH = std::round(activeRowH * 0.52F);
         const float barX = fMin.x + focusBarInset;
         list->AddRectFilled(ImVec2(barX, std::round(fMidY - barH * 0.5F)),
                             ImVec2(barX + focusBarW, std::round(fMidY + barH * 0.5F)),
@@ -1948,8 +1951,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                                         std::round((pbMin.y + pbMax.y - badgeSz) * 0.50F)),
                                  IM_COL32(246, 250, 255, 255), posBuf);
 
-                    // Top-left "Latest" accent tag on the newest snapshot.
-                    if (idx == 0) {
+                    // Top-left "Latest" accent tag on the newest snapshot (rightmost).
+                    if (IsLatestRewindSnapshotIndex(idx, snapCount)) {
                         const char* latestLbl = TranslateUiCStr("Latest", uiLang);
                         const float latW = TextWidth(BodyFont(fonts, badgeSz), badgeSz, latestLbl);
                         const ImVec2 lbMin(std::round(cMin.x + bMargin), std::round(cMin.y + bMargin));
@@ -2089,13 +2092,15 @@ void DrawMenuImpl(State& state, float width, float height) {
                 y = rewindLayout.ControlRowY[0];
             } else if (row.Key == "autosave_max_keep") {
                 y = rewindLayout.ControlRowY[1];
+            } else if (row.Key == "autosave_toast") {
+                y = rewindLayout.ControlRowY[2];
             }
         }
-        const float midY = y + rowH * 0.5F;
+        const float midY = y + activeRowH * 0.5F;
 
         // Crisp 1px hairline between unselected rows (never touching the elevated focus card).
         if (slot + 1U < visibleEndSlot && (sidebarFocused || (slot != selectedSlot && (slot + 1U) != selectedSlot))) {
-            const float divY = std::round(y + rowH + rowGap * 0.5F);
+            const float divY = std::round(y + activeRowH + (isRewindSubView ? 2.0F : rowGap * 0.5F));
             list->AddLine(ImVec2(drawRowLeft, divY), ImVec2(drawRowRight, divY),
                           ScaleAlpha(kDivider, 0.68F * pageAlpha), 1.0F);
         }
@@ -4237,12 +4242,15 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
                          bool overlayTopLeft, float extraStackOffset, float offsetX,
                          float avoidHeight, float shortcutBottomLeftRightX) {
     std::string text;
+    SettingsMenuRuntime::StatusToastStyle toastStyle =
+        SettingsMenuRuntime::StatusToastStyle::Default;
     std::chrono::steady_clock::time_point startedAt{};
     std::chrono::steady_clock::time_point expiresAt{};
     {
         std::lock_guard<std::mutex> lock(state.StatusToastMutex);
         if (state.StatusToastText.empty()) return;
         text = state.StatusToastText;
+        toastStyle = state.StatusToastPlacement;
         startedAt = state.StatusToastStartedAt;
         expiresAt = state.StatusToastExpiresAt;
     }
@@ -4269,53 +4277,71 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
         return static_cast<int>(std::lround(static_cast<float>(base) * alpha));
     };
     const auto hud = ComputeCornerHudPillMetrics(height);
-    const float textSize = std::max(16.0F, std::round(height * 0.025F));
+    const bool subtleTopRight =
+        (toastStyle == SettingsMenuRuntime::StatusToastStyle::SubtleTopRight);
+    const float textSize = subtleTopRight
+        ? std::max(14.0F, std::round(height * 0.021F))
+        : std::max(16.0F, std::round(height * 0.025F));
     ImFont* toastFont = BodyFont(state.Fonts, textSize);
     if (!HasAllFontGlyphs(toastFont, text.c_str())) {
         text = rawEnglish;
     }
-    const float padX = textSize * 0.80F;
-    const float padY = textSize * 0.42F;
-    const float dotR = textSize * 0.22F;
-    const float dotGap = textSize * 0.46F;
+    const float padX = textSize * (subtleTopRight ? 0.72F : 0.80F);
+    const float padY = textSize * (subtleTopRight ? 0.34F : 0.42F);
+    const float dotR = textSize * (subtleTopRight ? 0.19F : 0.22F);
+    const float dotGap = textSize * 0.44F;
     const float rawTextW = TextWidth(toastFont, textSize, text.c_str());
-    const bool shiftRightOfBottomLeft = !overlayTopLeft && offsetX > hud.MarginX;
-    const float pMinX = shiftRightOfBottomLeft ? std::round(offsetX) : hud.MarginX;
-    const float pillW =
-        std::min(std::max(80.0F, width - pMinX - hud.MarginX),
-                 padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
-    const float pillH = std::max(hud.PillHeight, textSize + padY * 2.0F);
-    float cornerPillStack = 0.0F;
-    const bool collidesWithShortcut =
-        shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
-        pMinX < shortcutBottomLeftRightX + hud.Gap;
-    if (!shiftRightOfBottomLeft || collidesWithShortcut) {
-        if (state.FpsCounterPosition == 1) cornerPillStack += hud.PillHeight + hud.Gap;
-        if (!state.TheMenu.Open() && state.GpuTime) cornerPillStack += hud.PillHeight + hud.Gap;
+    float pMinX = 0.0F;
+    float pMinY = 0.0F;
+    float pillW = 0.0F;
+    float pillH = 0.0F;
+    if (subtleTopRight) {
+        pillW = std::min(std::max(80.0F, width - hud.MarginX * 2.0F),
+                         padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
+        pillH = std::max(textSize + padY * 2.0F, hud.PillHeight * 0.84F);
+        pMinX = std::round(width - hud.MarginX - pillW);
+        pMinY = std::round(hud.MarginY);
+    } else {
+        const bool shiftRightOfBottomLeft = !overlayTopLeft && offsetX > hud.MarginX;
+        pMinX = shiftRightOfBottomLeft ? std::round(offsetX) : hud.MarginX;
+        pillW = std::min(std::max(80.0F, width - pMinX - hud.MarginX),
+                         padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
+        pillH = std::max(hud.PillHeight, textSize + padY * 2.0F);
+        float cornerPillStack = 0.0F;
+        const bool collidesWithShortcut =
+            shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
+            pMinX < shortcutBottomLeftRightX + hud.Gap;
+        if (!shiftRightOfBottomLeft || collidesWithShortcut) {
+            if (state.FpsCounterPosition == 1) cornerPillStack += hud.PillHeight + hud.Gap;
+            if (!state.TheMenu.Open() && state.GpuTime) cornerPillStack += hud.PillHeight + hud.Gap;
+        }
+        const float stack = SettingsMenu::ComputeStatusToastBottomStack(
+            bottomHudLift, cornerPillStack, avoidHeight, extraStackOffset,
+            overlayTopLeft, shiftRightOfBottomLeft, pMinX,
+            shortcutBottomLeftRightX, hud.Gap);
+        pMinY = overlayTopLeft
+            ? std::round(hud.MarginY + stack)
+            : std::round(height - hud.MarginY - stack - pillH);
     }
-    const float stack = SettingsMenu::ComputeStatusToastBottomStack(
-        bottomHudLift, cornerPillStack, avoidHeight, extraStackOffset,
-        overlayTopLeft, shiftRightOfBottomLeft, pMinX,
-        shortcutBottomLeftRightX, hud.Gap);
-    const float pMinY = overlayTopLeft
-        ? std::round(hud.MarginY + stack)
-        : std::round(height - hud.MarginY - stack - pillH);
     const ImVec2 pMin(pMinX, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
     const float radius = pillH * 0.5F;
     ImDrawList* list = ImGui::GetForegroundDrawList();
     list->AddRectFilled(ImVec2(pMin.x + 2.0F, pMin.y + 3.0F), ImVec2(pMax.x + 2.0F, pMax.y + 3.0F),
-                        IM_COL32(0, 0, 0, aByte(115)), radius);
-    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, aByte(238)), radius);
-    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(205)), radius, 0, std::max(1.5F, height * 0.002F));
+                        IM_COL32(0, 0, 0, aByte(subtleTopRight ? 72 : 115)), radius);
+    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, aByte(subtleTopRight ? 204 : 238)), radius);
+    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(subtleTopRight ? 92 : 205)), radius, 0,
+                  std::max(1.2F, height * (subtleTopRight ? 0.0014F : 0.002F)));
     const ImVec2 dotC(pMin.x + padX + dotR, (pMin.y + pMax.y) * 0.5F);
-    const ImU32 accentDot = StarboardCtr::GetTitleHooks().MenuTheme.SelectRim;
+    const ImU32 accentDot = subtleTopRight
+        ? IM_COL32(226, 232, 240, 232)
+        : StarboardCtr::GetTitleHooks().MenuTheme.SelectRim;
     list->AddCircleFilled(dotC, dotR, ScaleAlpha(accentDot, alpha), 16);
     const float maxTextW = std::max(40.0F, pillW - (padX * 2.0F + dotR * 2.0F + dotGap));
     const float drawSz = rawTextW > maxTextW ? std::max(11.0F, textSize * (maxTextW / rawTextW)) : textSize;
     DrawBodyText(list, state.Fonts, drawSz,
                  ImVec2(dotC.x + dotR + dotGap, std::round(pMin.y + (pillH - drawSz) * 0.5F)),
-                 IM_COL32(248, 250, 255, aByte(255)), text.c_str());
+                 IM_COL32(248, 250, 255, aByte(subtleTopRight ? 242 : 255)), text.c_str());
 }
 
 

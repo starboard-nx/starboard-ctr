@@ -66,18 +66,21 @@ constexpr uint32_t kDefaultRenderFlags = DkImageFlags_UsageRender | DkImageFlags
 bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, float widescreenFactor) {
     mDevice = &device;
     mResources = &resources;
-    // Enable Maxwell ROP delta colour compression by default on both handheld
-    // (460.8 MHz GPU) and docked (768 MHz GPU) to cut colour target bandwidth
-    // across all Switch models; config/deko3d_fb_compression containing "0"
-    // disables it explicitly.
-    mRenderFlags = kDefaultRenderFlags | DkImageFlags_HwCompression;
+    // Keep Maxwell ROP delta colour compression OFF by default across both
+    // handheld and docked modes: unaligned DRS sub-rect viewports, FXAA
+    // ping-pong targets, and early submits can corrupt Maxwell CBC compression
+    // tags into solid-white/CMY GOB tile blowouts on real Tegra X1 hardware.
+    // config/deko3d_fb_compression containing "1" opts in explicitly for A/B.
+    mRenderFlags = kDefaultRenderFlags;
     if (ConfigFilePresent("deko3d_fb_compression")) {
         if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
-            const int first = std::fgetc(comp);
+            char buf[32]{};
+            const size_t n = std::fread(buf, 1U, sizeof(buf) - 1U, comp);
             std::fclose(comp);
-            mCompressionFile = first != '0' ? 1 : 0;
-            if (first == '0') {
-                mRenderFlags &= ~DkImageFlags_HwCompression;
+            const bool enableComp = ResolveDeko3dFbCompression(true, std::string_view(buf, n));
+            mCompressionFile = enableComp ? 1 : 0;
+            if (enableComp) {
+                mRenderFlags |= DkImageFlags_HwCompression;
             }
         }
     }
@@ -186,11 +189,9 @@ bool PicaTargets::SetNamespaceScale(uint64_t targetNamespace, float scale) {
 }
 
 void PicaTargets::SetDocked(bool docked) {
-    if (mCompressionFile >= 0) return;  // the file decides
-    if (mCompressionConfigured) return;
-    mCompressionConfigured = true;
-    // BeginFrame turns the flag and makes the top-screen targets again.
-    Log("targets: fb compression on by default (%s)", docked ? "docked" : "handheld");
+    (void)docked;
+    // Framebuffer compression stays controlled strictly by ResolveDeko3dFbCompression
+    // (off by default on both handheld and docked for Maxwell CBC tile safety).
 }
 
 void PicaTargets::ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays) {
@@ -782,11 +783,11 @@ bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
         return true;
     }
     DestroyAo(true);
-    // Keep the half-res RG16F AO target strictly uncompressed (kDefaultRenderFlags,
-    // no DkImageFlags_HwCompression) and cleared on creation with a full L2+Image
-    // barrier, preserving Tegra X1 cross-pass textureGather safety.
+    // Keep the half-res AO target strictly uncompressed in proven-safe
+    // RGBA16_Float (matching EnsureBloom) and cleared on creation with a full
+    // Image+L2+Descriptors barrier for Tegra X1 Maxwell cross-pass safety.
     ImagePlacement image{
-        MakeLayout(mDevice->Handle(), DkImageFormat_RG16_Float, kDefaultRenderFlags, width, height)};
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, kDefaultRenderFlags, width, height)};
     uint64_t bytes = 0U;
     if (!Place({&image}, bytes)) {
         ++mStats.Failures;
@@ -816,12 +817,13 @@ bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         const DkImageView* colors[] = {&mAo.View};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
-        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
     }
     CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mAo.Bytes, bytes);
-    Log("targets: half-res AO image %ux%u RG16F (%llu KiB)", width, height,
+    Log("targets: half-res AO image %ux%u RGBA16F (%llu KiB)", width, height,
         static_cast<unsigned long long>(mAo.Bytes >> 10));
     return true;
 }

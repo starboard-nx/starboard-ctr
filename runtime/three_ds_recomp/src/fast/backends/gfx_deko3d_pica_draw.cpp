@@ -2390,10 +2390,11 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     }
     DkCmdBuf cmd = mDevice.Cmd();
     const bool descriptorWritten = mResources.TakeDescriptorWritten();
+    const bool codeWritten = mShaders.TakeCodeWritten();
     const uint32_t barrierFlags =
-        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
-        (descriptorWritten ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U);
-    dkCmdBufBarrier(cmd, DkBarrier_Fragments, barrierFlags);
+        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors |
+        (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
+    dkCmdBufBarrier(cmd, (descriptorWritten || codeWritten) ? DkBarrier_Full : DkBarrier_Fragments, barrierFlags);
 
     DkRasterizerState rasterizer;
     dkRasterizerStateDefaults(&rasterizer);
@@ -2473,10 +2474,11 @@ bool GfxRenderingAPIDeko3d::RenderPicaHalfResAo(uint32_t depthSlot, const PicaTa
 
     DkCmdBuf cmd = mDevice.Cmd();
     const bool descriptorWritten = mResources.TakeDescriptorWritten();
+    const bool codeWritten = mShaders.TakeCodeWritten();
     const uint32_t barrierFlags =
-        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
-        (descriptorWritten ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U);
-    dkCmdBufBarrier(cmd, DkBarrier_Fragments, barrierFlags);
+        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors |
+        (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
+    dkCmdBufBarrier(cmd, (descriptorWritten || codeWritten) ? DkBarrier_Full : DkBarrier_Fragments, barrierFlags);
 
     const DkImageView* colors[] = {&mTargets.Ao().View};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
@@ -2563,7 +2565,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     PicaBloomPlan bloomPlan{};
     const bool bloomRendered = needBloomImage && RenderPicaBloom(target.ColorSlot, uvParams, &bloomPlan);
     const bool bloomPost = bloomMode && (!needBloomImage || bloomRendered);
-    // Depth crease AO: evaluated at half resolution into mTargets.Ao() (RG16F)
+    // Depth crease AO: evaluated at half resolution into mTargets.Ao() (RGBA16F)
     // and bilaterally upsampled against full-res sceneDepth in scanout_post_fsh.glsl.
     uint32_t aoSlot = PicaResources::kMaxImages;
     PicaAoPlan aoPlan{};
@@ -2587,12 +2589,16 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     }
     DkCmdBuf cmd = mDevice.Cmd();
     const bool descriptorWritten = mResources.TakeDescriptorWritten();
+    const bool codeWritten = mShaders.TakeCodeWritten();
     const uint32_t barrierFlags =
         DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
-        (descriptorWritten ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U);
-    // Preserve Tegra X1 cross-pass safety: full barrier + Image + L2Cache after
-    // writing the half-res RG16F AO target before textureGather reads it.
-    dkCmdBufBarrier(cmd, aoRendered ? DkBarrier_Full : DkBarrier_Fragments, barrierFlags);
+        ((descriptorWritten || aoRendered) ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U) |
+        (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
+    // Preserve Tegra X1 cross-pass safety: full barrier + Image + L2Cache +
+    // Descriptors after writing the half-res RGBA16F AO target before the post
+    // pass samples it.
+    dkCmdBufBarrier(cmd, (aoRendered || descriptorWritten || codeWritten) ? DkBarrier_Full : DkBarrier_Fragments,
+                    barrierFlags);
 
     const DkImageView* colors[] = {&target.FxaaAltView};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);

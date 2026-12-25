@@ -3719,6 +3719,70 @@ int main() {
                     "1m live auto-save must persist and appear in Rewind snapshot list");
         }
 
+        // Single-pass multi-core segmented sparse non-temporal capture must match
+        // serial sparse capture bit-for-bit across sparse, dense, and odd-tail sizes.
+        {
+            const size_t totalBytes = size_t{2U} * 1024U * 1024U + 137U;
+            std::vector<uint8_t> raw(totalBytes, 0U);
+            for (size_t p = 0U; p * 4096U < totalBytes; ++p) {
+                if ((p % 3U) == 0U || (p % 17U) == 5U) {
+                    const size_t off = p * 4096U;
+                    const size_t len = std::min<size_t>(4096U, totalBytes - off);
+                    for (size_t i = 0U; i < len; i += 64U) {
+                        raw[off + i] = static_cast<uint8_t>((p * 37U + i) & 0xFFU);
+                    }
+                    raw[off + len - 1U] = static_cast<uint8_t>((p ^ 0x5AU) | 1U);
+                }
+            }
+            std::vector<uint8_t> serialBits, serialPacked;
+            std::vector<uint8_t> segBits, segPacked;
+            const size_t nSerial =
+                CaptureSavestateNonZeroPagesForTest(raw, false, 0U, serialBits, serialPacked);
+            const size_t nSeg =
+                CaptureSavestateNonZeroPagesSegmentedForTest(raw, 2U, segBits, segPacked);
+            Require(nSeg == nSerial && segBits == serialBits && segPacked == serialPacked,
+                    "single-pass parallel non-temporal segmented capture matches serial bit-for-bit");
+        }
+
+        // Multi-slot HotSavestateCache keeps multiple auto-save Rewind snapshots
+        // resident in RAM simultaneously so Rewind LoadState skips SD reads.
+        {
+            ClearHotSavestateCache();
+            const auto multiDir = root / "rewind_ram_cache";
+            std::filesystem::create_directories(multiDir / "saves", cleanupError);
+            std::filesystem::create_directories(multiDir / "thumbs", cleanupError);
+            auto multiLib = std::make_shared<SavestateLibrary>(
+                multiDir / "prefs.json", multiDir / "saves", multiDir / "thumbs");
+            std::vector<std::filesystem::path> savedPaths;
+            NativeA32SavestateRuntimeState rt{};
+            for (int i = 0; i < 4; ++i) {
+                rt.FrameCount = static_cast<uint64_t>(4000 + i * 600);
+                int ringIdx = -1;
+                const auto p = multiLib->NextAutoSavePath(10, &ringIdx);
+                AutoSavestateOptions opts{};
+                opts.ReuseStagingBuffers = true;
+                opts.OnWriteSucceededBackground = [multiLib, ringIdx]() {
+                    multiLib->NoteAutoSaveWritten(ringIdx);
+                };
+                std::string err;
+                const auto st = TrySaveNativeA32StateAutoAsync(
+                    p, benchCompat, rt, benchProcess, benchHost, benchFrontend,
+                    benchSubmission, benchDsp, opts, nullptr, &err);
+                Require(st == AutoSavestateStatus::Started,
+                        "multi-slot RAM cache auto-save must start: " + err);
+                Require(JoinPendingAutoSavestate(&err),
+                        "multi-slot RAM cache auto-save must succeed: " + err);
+                (void)ConsumeAutoSavestateCompleted();
+                savedPaths.push_back(p);
+            }
+            Require(HotSavestateCacheEntryCountForTest() >= 4U,
+                    "HotSavestateCache keeps all 4 recent Rewind snapshots in RAM");
+            for (const auto& p : savedPaths) {
+                Require(HasHotSavestateCache(p),
+                        "each recent Rewind snapshot must be a RAM cache hit");
+            }
+        }
+
         ReleaseAutoSavestateResources();
     }
 

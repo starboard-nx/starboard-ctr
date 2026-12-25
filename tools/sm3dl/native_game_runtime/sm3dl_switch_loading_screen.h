@@ -257,6 +257,7 @@ class SwitchLoadingScreen {
 #if defined(__SWITCH__)
     Framebuffer mFramebuffer{};
     bool mFramebufferInitialized = false;
+    bool mUsingEarlyDeko3d = false;
     std::thread mRenderThread;
     LoadingScreenSoftwareRenderer mRenderer;
 #endif

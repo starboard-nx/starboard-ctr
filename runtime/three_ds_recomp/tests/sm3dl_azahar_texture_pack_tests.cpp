@@ -3255,3 +3255,91 @@ TEST_F(AzaharTexturePackTests, Switch1080pTextureLimitsAndConfigParsing) {
     EXPECT_EQ(world512.MaxDimension, 512U);
     EXPECT_EQ(world512.MaxBytes, 1ULL << 20);
 }
+
+TEST_F(AzaharTexturePackTests, ProactiveUiAndSmallTexturePredecodeRespectsBudget) {
+    using namespace Sm3dl::Renderer;
+
+    EXPECT_TRUE(IsProactiveUiTexturePath("UI/file_select_card.png"));
+    EXPECT_TRUE(IsProactiveUiTexturePath("pack/HUD/coin_icon.png"));
+    EXPECT_TRUE(IsProactiveUiTexturePath("fonts/main_font_0.png"));
+    EXPECT_TRUE(IsProactiveUiTexturePath("title/logo_badge.png"));
+    EXPECT_FALSE(IsProactiveUiTexturePath("World/castle_brick_01.png"));
+    EXPECT_FALSE(IsProactiveUiTexturePath("characters/mario_cap.png"));
+
+    const auto loadDir = Root / "proactive_ui_predecode";
+    const auto uiDir = loadDir / "UI";
+    const auto worldDir = loadDir / "World";
+    std::filesystem::create_directories(uiDir);
+    std::filesystem::create_directories(worldDir);
+    {
+        std::ofstream packJson(loadDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Proactive UI Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    const std::vector<uint8_t> uiNative(32U * 32U * 4U, 0x22U);
+    const std::vector<uint8_t> worldSmallNative(32U * 32U * 4U, 0x44U);
+    const uint64_t uiHash = AzaharCityHash64(uiNative);
+    const uint64_t worldSmallHash = AzaharCityHash64(worldSmallNative);
+    const std::vector<uint8_t> uiHd(64U * 64U * 4U, 210U);
+    const std::vector<uint8_t> worldHd(64U * 64U * 4U, 95U);
+
+    WriteAzaharTexturePng(uiDir / MakeAzaharTextureFilename(32U, 32U, uiHash, 0U, 0U), 64U, 64U, uiHd);
+    WriteAzaharTexturePng(worldDir / MakeAzaharTextureFilename(32U, 32U, worldSmallHash, 0U, 0U),
+                          64U, 64U, worldHd);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.SetProactivePrewarmBudgetBytesForTest(256ULL * 1024ULL);
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    runtime.WaitForPendingLoads();
+    runtime.WaitForProactivePrewarm();
+
+    EXPECT_GE(runtime.ProactivePrewarmLoadedCount(), 2U);
+    EXPECT_LE(runtime.ProactivePrewarmResidentBytes(), 256ULL * 1024ULL);
+
+    // Zero-wait live resolve immediately hits RAM (0 ms stall, zero native-before-HD pop-in).
+    const auto uiRes = runtime.ResolveOrQueue({
+        .Width = 32U,
+        .Height = 32U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = uiNative,
+        .UiTexture = true,
+        .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(uiRes.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(uiRes.Replacement, nullptr);
+    EXPECT_EQ(uiRes.Replacement->Width, 64U);
+
+    const auto worldRes = runtime.ResolveOrQueue({
+        .Width = 32U,
+        .Height = 32U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = worldSmallNative,
+        .UiTexture = false,
+        .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(worldRes.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(worldRes.Replacement, nullptr);
+
+    // Strict RAM budget cap: with budget = 16 KiB (exact size of one 64x64 RGBA8),
+    // only 1 proactive texture stays resident.
+    AzaharTexturePackRuntime capped;
+    capped.SetProactivePrewarmBudgetBytesForTest(64U * 64U * 4U);
+    capped.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    capped.WaitForPendingLoads();
+    capped.WaitForProactivePrewarm();
+    EXPECT_EQ(capped.ProactivePrewarmLoadedCount(), 1U);
+    EXPECT_LE(capped.ProactivePrewarmResidentBytes(), 64U * 64U * 4U);
+}

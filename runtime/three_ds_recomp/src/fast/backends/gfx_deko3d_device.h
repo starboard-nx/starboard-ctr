@@ -339,6 +339,7 @@ class Device {
     uint32_t mSlot = 0;
     uint64_t mFrame = 0;
     int mWindowSlot = -1;
+    bool mAdoptedEarlyBootSwapchain = false;
     bool mPreHandoffRenderPending = false;
     bool mFrameOpen = false;
     bool mRecorded = false;

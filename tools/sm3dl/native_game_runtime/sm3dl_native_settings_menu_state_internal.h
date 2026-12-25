@@ -409,6 +409,7 @@ struct State {
     bool ListAllSettings = false;
     int AutoSaveIntervalSeconds = 0;
     int AutoSaveMaxKeep = kDefaultAutoSaveMaxKeep;
+    bool AutoSaveToast = false;
     AutoSaveCustomModalState AutoSaveCustomModal{};
     bool SavestateShortcuts = false;
     std::optional<SavestateRequest> PendingSavestateRequest;
@@ -450,6 +451,8 @@ struct State {
     bool PendingOpenRequest = false;
     std::mutex StatusToastMutex;
     std::string StatusToastText;
+    SettingsMenuRuntime::StatusToastStyle StatusToastPlacement =
+        SettingsMenuRuntime::StatusToastStyle::Default;
     std::chrono::steady_clock::time_point StatusToastStartedAt{};
     std::chrono::steady_clock::time_point StatusToastExpiresAt{};
     std::vector<GameLanguage> AvailableLanguages;

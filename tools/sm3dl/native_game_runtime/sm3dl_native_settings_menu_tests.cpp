@@ -2645,6 +2645,7 @@ int main() {
             }
             rows.push_back(makeBoolRow("autosave_interval_sec", "Auto-save interval", false, 0U));
             rows.push_back(makeBoolRow("autosave_max_keep", "Snapshots kept", false, 0U));
+            rows.push_back(makeBoolRow("autosave_toast", "Auto-save notice", false, 0U));
             rows.push_back(makeBoolRow("savestate_shortcuts", "Quick slot shortcuts", false, 0U));
             rows.push_back(makeBoolRow("language", "Language", false, 0U));
             rows.push_back(makeBoolRow("mii", "Active Mii", false, 0U));
@@ -2973,9 +2974,9 @@ int main() {
             ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Rewind);
             Require(menu.ActiveCategory() == saveCatIdx &&
                         menu.Categories()[menu.ActiveCategory()] == "Save states" &&
-                        countInCategory(menu, "Save states") == 3U &&
+                        countInCategory(menu, "Save states") == 4U &&
                         menu.Rows()[menu.Selected()].Key == "savestate_rewind_strip",
-                    "savestates: switching to Rewind keeps category active with 3 stops starting at filmstrip");
+                    "savestates: switching to Rewind keeps category active with 4 stops starting at filmstrip");
             requireZeroScrollAllTabsAndSubPages(menu, "single-screen-rewind");
 
             ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
@@ -3469,7 +3470,7 @@ int main() {
         {
             for (const size_t maxCatRows : {size_t{6U}, size_t{7U}, size_t{8U}}) {
                 const auto checkRes = [&](float w, float h, const char* tag) {
-                    const auto m = ComputeMenuLayoutMetrics(w, h, true, maxCatRows, 3U);
+                    const auto m = ComputeMenuLayoutMetrics(w, h, true, maxCatRows, 4U);
                     const float contentX = std::round((w - m.PanelWidth) * 0.5F) + m.SidebarWidth;
                     const float contentW = m.PanelWidth - m.SidebarWidth;
                     const float contentPadX = std::round(contentW * 0.042F);
@@ -3482,8 +3483,10 @@ int main() {
                                 rw.FitsWithoutOverflow &&
                                 aspect > 1.75F && aspect < 1.80F &&
                                 rw.HeroBottom <= rw.ControlRowY[0] &&
-                                rw.ControlRowY[1] + rw.ControlRowHeight <= rw.ViewportBottom + 1.0F,
-                            (std::string("rewind layout ") + tag + " must fit with 16:9 hero & zero scrollbar").c_str());
+                                rw.ControlRowY[1] > rw.ControlRowY[0] &&
+                                rw.ControlRowY[2] > rw.ControlRowY[1] &&
+                                rw.ControlRowY[2] + rw.ControlRowHeight <= rw.ViewportBottom + 1.0F,
+                            (std::string("rewind layout ") + tag + " must fit 3 control rows + 16:9 hero & zero scrollbar").c_str());
                     if (maxCatRows == 7U) {
                         std::printf("sm3dl_native_settings_menu_tests: rewind layout %s hero=%.0fx%.0f side=%.0fx%.0f ctrlH=%.0f overflow=0\n",
                                     tag, static_cast<double>(rw.HeroCardW), static_cast<double>(rw.HeroCardH),
@@ -3503,6 +3506,26 @@ int main() {
                         FormatRewindSnapshotTimestamp(185, 3, 32, 15, 11, 25, true) == "3m ago - 03:32:15" &&
                         FormatRewindSnapshotTimestamp(7200, 1, 35, 20, 11, 25, true) == "2h ago - 01:35:20",
                     "rewind: FormatRewindSnapshotTimestamp produces exact relative + HH:MM:SS text");
+
+            // Auto-save notice defaults OFF and Rewind timeline starts on newest (rightmost)
+            // so Left (-1) rewinds back in time and Right (+1) moves forward in time.
+            Require(!ParseAutoSaveToastEnabled(std::nullopt) &&
+                        !ParseAutoSaveToastEnabled(std::string_view("")) &&
+                        !ParseAutoSaveToastEnabled(std::string_view("0")) &&
+                        !ParseAutoSaveToastEnabled(std::string_view("false")) &&
+                        ParseAutoSaveToastEnabled(std::string_view("1")) &&
+                        ParseAutoSaveToastEnabled(std::string_view(" 1\n")),
+                    "autosave_toast defaults OFF and parses explicit opt-in cleanly");
+            Require(DefaultRewindSelectedIndex(0U) == 0 &&
+                        DefaultRewindSelectedIndex(5U) == 4 &&
+                        IsLatestRewindSnapshotIndex(4, 5U) &&
+                        !IsLatestRewindSnapshotIndex(0, 5U) &&
+                        StepRewindSelectedIndex(4, -1, 5U) == 3 &&
+                        StepRewindSelectedIndex(3, -1, 5U) == 2 &&
+                        StepRewindSelectedIndex(0, -1, 5U) == 0 &&
+                        StepRewindSelectedIndex(3, +1, 5U) == 4 &&
+                        StepRewindSelectedIndex(4, +1, 5U) == 4,
+                    "rewind timeline: starts on newest (rightmost), Left rewinds back in time, Right goes forward");
 
             using namespace Sm3dlNativeGame;
             constexpr std::array<const char*, 11> kNonEnLangs{

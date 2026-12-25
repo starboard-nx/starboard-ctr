@@ -1154,6 +1154,19 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
     return !trimmed.empty() && trimmed.front() == '1';
 }
 
+// config/deko3d_fb_compression: off by default on Tegra X1 Maxwell. Unaligned
+// DRS sub-rect viewports (e.g. 4.50 -> 4.00 -> 3.75), Color<->FxaaAlt ping-pong,
+// and early mid-frame submits can desynchronize Maxwell CBC compression tags
+// into solid-white / inverted-CMY 128x128 GOB tile blowouts on hardware.
+// Create config/deko3d_fb_compression containing "1" to opt in for A/B testing.
+[[nodiscard]] constexpr bool ResolveDeko3dFbCompression(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return false;
+    }
+    const std::string_view trimmed = TrimAsciiWhitespace(text);
+    return !trimmed.empty() && trimmed.front() == '1';
+}
+
 // config/deko3d_early_tail: on by default so scanout + overlay are submitted to
 // the GPU before the pacer's wait instead of after it; "0" disables for A/B
 // comparison.
@@ -1903,14 +1916,16 @@ constexpr uint64_t kNormalReplacementBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kTransitionSyncPackBytesPerFrame = 48ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
-// Live 3D world gameplay textures decode asynchronously without blocking,
-// while confirmed HD replacements during Title/File Select/Menus
-// (preferSyncPack), ANY 2D UI element (is2dUi), or true opaque transitions
-// (transitionBlockingWait) wait cleanly so native low-res textures never flash
-// before installed HD packs finish decoding.
+// Live 3D world gameplay textures decode asynchronously without blocking (0 ms).
+// Visible live frames (Title, File Select, Level Start, Mid-Level HUD) cap
+// synchronous pack waits strictly to <= 2 ms so a visible 60 FPS frame never
+// stalls for 124-212 ms decoding PNGs on SD while proactive background UI
+// predecoding keeps UI/HUD sheets already decoded in RAM (0 ms wait, 0 pop-in).
+// True opaque fullscreen blackouts (UpperOpaqueFullscreenFadeActive) and the
+// Boot Loading Screen keep full <= 200 ms sync waits for instant HD transitions.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
-constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 200U;
-constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 200'000'000ULL;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 2U;
+constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 2'000'000ULL;
 constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 200U;
 constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 200'000'000ULL;
 constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 24'000'000ULL;
@@ -1937,6 +1952,19 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
     const uint64_t remainingNs = kTransitionSyncPackFrameWaitBudgetNs - usedWaitNsThisFrame;
     const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
     return std::min(remainingMs, kTransitionSyncPackWaitBudgetMs);
+}
+
+[[nodiscard]] constexpr uint32_t EffectiveSyncPackWaitBudgetMs(bool transitionBlockingWait,
+                                                               bool preferSyncPack,
+                                                               bool is2dUi,
+                                                               uint64_t usedWaitNsThisFrame) noexcept {
+    if (transitionBlockingWait) {
+        return RemainingTransitionSyncPackWaitBudgetMs(usedWaitNsThisFrame);
+    }
+    if (preferSyncPack || is2dUi) {
+        return RemainingSyncPackWaitBudgetMs(usedWaitNsThisFrame);
+    }
+    return kLiveFrameSyncPackWaitBudgetMs;
 }
 
 [[nodiscard]] constexpr uint64_t RemainingTransitionShaderWaitNs(uint64_t spentNs) noexcept {
@@ -2367,6 +2395,31 @@ class CompiledDkshRamCache {
     std::unordered_map<uint64_t, std::vector<uint8_t>> mEntries;
     size_t mTotalBytes = 0U;
 };
+
+// Persistent early-boot Deko3D swapchain: initializes one DkDevice + DkSwapchain
+// at SwitchLoadingScreen::Start() and hands it directly to Device::Create()
+// without ever calling framebufferClose() / bqDisconnect(), permanently
+// eliminating the 1-frame Horizon OS black flash across the loading -> game
+// renderer handoff. Disabled automatically when config/deko3d_present_thread is
+// present or config/deko3d_early_boot contains "0".
+[[nodiscard]] constexpr bool ResolveDeko3dEarlyBootSwapchain(bool deko3dSelected,
+                                                             bool presentThreadConfigured,
+                                                             bool earlyBootConfigPresent,
+                                                             std::string_view earlyBootConfigText) noexcept {
+    if (!deko3dSelected || presentThreadConfigured) {
+        return false;
+    }
+    if (!earlyBootConfigPresent) {
+        return true;
+    }
+    for (const char ch : earlyBootConfigText) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            continue;
+        }
+        return ch != '0';
+    }
+    return true;
+}
 
 // ---- ImGui ortho projection transform -------------------------------------
 
