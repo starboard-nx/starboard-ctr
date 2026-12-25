@@ -1001,6 +1001,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     void RestoreGpuColorRenderTargetOwnership(
         std::span<const uint32_t> colorPhysicalAddresses);
     bool RenderTargetWrittenSinceDraw(uint32_t physicalAddress) const;
+    struct RawStateSnapshot;
+    std::shared_ptr<const RawStateSnapshot> CaptureRawStateSnapshot(
+        bool includeSoftCaches = true) const;
+    static nlohmann::json EncodeRawStateSnapshot(const RawStateSnapshot& raw);
     nlohmann::json CaptureState(bool includeSoftCaches = true) const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);

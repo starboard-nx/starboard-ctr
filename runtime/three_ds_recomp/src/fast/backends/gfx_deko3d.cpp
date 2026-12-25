@@ -361,6 +361,7 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
         if (mWindowClearColor) {
             dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, mWindowClearRgba[0], mWindowClearRgba[1],
                                     mWindowClearRgba[2], mWindowClearRgba[3]);
+            mDevice.NoteRenderTargetWrite();
             ++mCounters.WindowClears;
         }
     }

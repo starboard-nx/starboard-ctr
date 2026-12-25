@@ -970,6 +970,7 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         Submit();
         mFrameOpen = false;
     }
+    mRenderTargetDirty = false;
     mCompressedTargetDirty = false;
     StopPresentThread();
     WaitIdle();
@@ -1202,6 +1203,7 @@ void Device::RecordPendingAsyncThumbnailIfRequested() {
     // copy the tiny 240x135 image into CPU-readable staging and signal
     // mThumbFence in the active frame's command list (zero dkQueueWaitIdle).
     dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    mRenderTargetDirty = false;
     mCompressedTargetDirty = false;
     const DkImageRect srcRect{0U, 0U, 0U, mWidth, mHeight, 1U};
     const DkImageRect dstRect{0U, 0U, 0U, kDeko3dAsyncThumbWidth, kDeko3dAsyncThumbHeight, 1U};
@@ -1333,6 +1335,7 @@ void Device::Destroy() noexcept {
     }
     mFrameOpen = false;
     mWindowSlot = -1;
+    mRenderTargetDirty = false;
     mCompressedTargetDirty = false;
 }
 
@@ -1442,6 +1445,7 @@ void Device::BeginFrame() {
     slot.TailSubmitGpuTicks = 0;
     mWindowSlot = -1;
     mRecorded = false;
+    mRenderTargetDirty = false;
     mCompressedTargetDirty = false;
     mFrameOpen = true;
     mFrameStartSubmits = mStats.Submits;
@@ -1468,11 +1472,12 @@ void Device::Submit() {
     if (mPreSubmitCallback != nullptr) {
         mPreSubmitCallback(mPreSubmitUser);
     }
-    if (ShouldEmitPreSubmitCompressedBarrier(mCompressedTargetDirty) && mCmd != nullptr) {
-        // Drain in-flight 3D ROP writes to C32_2CRA compressed render targets
-        // before dkQueueFlush emits Queue::postSubmitFlush()'s un-WFI'd
-        // Subch-6 MemOpB(L2SysmemInvalidate).
+    if (ShouldEmitPreSubmitRenderBarrier(mRenderTargetDirty || mCompressedTargetDirty) && mCmd != nullptr) {
+        // Drain all in-flight 3D ROP writes (uncompressed AND compressed) before
+        // dkQueueFlush emits Queue::postSubmitFlush()'s un-WFI'd Subch-6
+        // MemOpB(L2SysmemInvalidate), preventing Maxwell L2/GOB tile corruption.
         dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
+        mRenderTargetDirty = false;
         mCompressedTargetDirty = false;
     }
     const DkCmdList list = dkCmdBufFinishList(mCmd);

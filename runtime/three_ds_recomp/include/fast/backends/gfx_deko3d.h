@@ -79,6 +79,10 @@ inline std::atomic<uint32_t>& SwapchainImageCountValue() noexcept {
     static std::atomic<uint32_t> count{3U};
     return count;
 }
+inline std::atomic<bool>& OpaqueBlackoutActiveFlag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
 using DirectRttPortraitOverrideFn = bool (*)(uint32_t colorAddress,
                                              uint32_t sortedSlotIndex,
                                              uint64_t writeSerial,
@@ -468,6 +472,15 @@ Deko3dSwapTimes Deko3dLastSwapTimes();
 // Active deko3d swapchain image count (2-4; default 3). Lock-free.
 [[nodiscard]] inline uint32_t Deko3dSwapchainImageCount() noexcept {
     return Deko3d::detail::SwapchainImageCountValue().load(std::memory_order_acquire);
+}
+
+// Solid opaque fullscreen blackout hint (non-blended or >=99% opacity fade
+// covers). Lets deko3d skip wasted Bloom + Half-Res AO passes on black frames.
+inline void SetDeko3dOpaqueBlackoutActive(bool active) noexcept {
+    Deko3d::detail::OpaqueBlackoutActiveFlag().store(active, std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool Deko3dOpaqueBlackoutActive() noexcept {
+    return Deko3d::detail::OpaqueBlackoutActiveFlag().load(std::memory_order_relaxed);
 }
 
 // config/grass (mod, off without the file): grass sources and placements on

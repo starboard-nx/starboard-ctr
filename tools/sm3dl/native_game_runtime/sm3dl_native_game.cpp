@@ -293,7 +293,8 @@ int main(int argc, char** argv) {
             std::vector<Sm3dl::Renderer::AzaharBootPrewarmSeed> seeds;
             seeds.reserve(titleHooks.BootPrewarmTextures.size());
             for (const auto& seed : titleHooks.BootPrewarmTextures) {
-                seeds.push_back({seed.Hash, seed.UseNewHash, seed.Width, seed.Height, seed.NativeFormat});
+                seeds.push_back({seed.Hash, seed.UseNewHash, seed.Width, seed.Height, seed.NativeFormat,
+                                 seed.UiTexture, seed.Blocking});
             }
             Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetBootPrewarmSeeds(seeds);
         }

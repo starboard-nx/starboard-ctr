@@ -586,6 +586,7 @@ bool GfxRenderingAPIDeko3d::RecordUiDraw(const float* vertices, size_t floats, s
                             dkMakeTextureHandle(texture->ImageSlot, mResources.SamplerSlot(texture->Sampler)));
     }
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, static_cast<uint32_t>(vertexCount), 1, 0, 0);
+    mDevice.NoteRenderTargetWrite();
     const bool swizzleSet = mDrawState.ViewportSwizzleSet;
     mDrawState.Reset();
     mDrawState.ViewportSwizzleSet = swizzleSet;
@@ -852,6 +853,7 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
             const uint32_t firstIndex = listIdxBase + command.IdxOffset;
             const int32_t vertexOffset = static_cast<int32_t>(listVtxBase + command.VtxOffset);
             dkCmdBufDrawIndexed(cmd, DkPrimitive_Triangles, command.ElemCount, 1U, firstIndex, vertexOffset, 0U);
+            mDevice.NoteRenderTargetWrite();
             ++mCounters.ImGuiCommands;
         }
         listVtxBase += vtxCount;

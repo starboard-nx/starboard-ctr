@@ -1400,6 +1400,82 @@ bool NativeA32Process::DecodeStateWithoutMemory(
     }
 }
 
+struct NativeA32Process::RawStateSnapshot {
+    NativeA32Memory::RawMetadataSnapshot MemoryMeta;
+    sm3dl::recomp::a32::GuestState PrimaryThreadState{};
+    NativeA32ThreadStatus PrimaryThreadStatus = NativeA32ThreadStatus::Ready;
+    uint32_t PrimaryThreadPriority = 0U;
+    uint32_t PrimaryThreadEntryAddress = 0U;
+    uint32_t PrimaryThreadArgument = 0U;
+    uint32_t CurrentThreadId = 0U;
+    uint32_t TlsBaseAddress = 0U;
+    size_t TlsSize = 0U;
+    size_t NextTlsOffset = 0U;
+    std::vector<SecondaryThread> SecondaryThreads;
+    PendingFallback Fallback;
+};
+
+std::shared_ptr<const NativeA32Process::RawStateSnapshot>
+NativeA32Process::CaptureRawStateSnapshotWithoutMemory() const {
+    auto raw = std::make_shared<RawStateSnapshot>();
+    raw->MemoryMeta = mMemory.CaptureRawMetadata();
+    raw->PrimaryThreadState = mPrimaryThreadState;
+    raw->PrimaryThreadStatus = mPrimaryThreadStatus;
+    raw->PrimaryThreadPriority = mPrimaryThreadPriority;
+    raw->PrimaryThreadEntryAddress = mPrimaryThreadEntryAddress;
+    raw->PrimaryThreadArgument = mPrimaryThreadArgument;
+    raw->CurrentThreadId = mCurrentThreadId;
+    raw->TlsBaseAddress = mTlsBaseAddress;
+    raw->TlsSize = mTlsSize;
+    raw->NextTlsOffset = mNextTlsOffset;
+    raw->SecondaryThreads.assign(mSecondaryThreads.begin(), mSecondaryThreads.end());
+    raw->Fallback = mPendingFallback;
+    return raw;
+}
+
+nlohmann::json NativeA32Process::EncodeRawStateSnapshotWithoutMemory(
+    const RawStateSnapshot& raw) {
+    nlohmann::json secondaryThreads = nlohmann::json::array();
+    for (const auto& thread : raw.SecondaryThreads) {
+        secondaryThreads.push_back({
+            {"id", thread.Id},
+            {"priority", thread.Priority},
+            {"entry_address", thread.EntryAddress},
+            {"argument", thread.Argument},
+            {"state", EncodeGuestState(thread.State)},
+            {"status", static_cast<uint32_t>(thread.Status)},
+        });
+    }
+    nlohmann::json pendingFallback{
+        {"active", raw.Fallback.Active},
+        {"action", static_cast<uint32_t>(raw.Fallback.Result.Action)},
+        {"resume_pc", raw.Fallback.Result.ResumePc.has_value()
+                          ? nlohmann::json(*raw.Fallback.Result.ResumePc)
+                          : nlohmann::json(nullptr)},
+        {"detail", raw.Fallback.Result.Detail},
+        {"error", raw.Fallback.Result.Error},
+        {"exit_kind", static_cast<uint32_t>(raw.Fallback.Exit.kind)},
+        {"exit_pc", raw.Fallback.Exit.pc},
+        {"exit_reason", static_cast<uint32_t>(raw.Fallback.Exit.fallback)},
+        {"exit_detail", raw.Fallback.Exit.detail},
+    };
+    return {
+        {"format", "sm3dl_native_a32_process_state_v1"},
+        {"memory", NativeA32Memory::EncodeRawMetadata(raw.MemoryMeta)},
+        {"primary_thread_state", EncodeGuestState(raw.PrimaryThreadState)},
+        {"primary_thread_status", static_cast<uint32_t>(raw.PrimaryThreadStatus)},
+        {"primary_thread_priority", raw.PrimaryThreadPriority},
+        {"primary_thread_entry_address", raw.PrimaryThreadEntryAddress},
+        {"primary_thread_argument", raw.PrimaryThreadArgument},
+        {"current_thread_id", raw.CurrentThreadId},
+        {"tls_base_address", raw.TlsBaseAddress},
+        {"tls_size", raw.TlsSize},
+        {"next_tls_offset", raw.NextTlsOffset},
+        {"secondary_threads", std::move(secondaryThreads)},
+        {"pending_fallback", std::move(pendingFallback)},
+    };
+}
+
 nlohmann::json NativeA32Process::CaptureState() const {
     return CaptureStateWithMemory(mMemory.CaptureState());
 }

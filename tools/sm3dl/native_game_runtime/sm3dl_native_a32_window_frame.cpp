@@ -1075,6 +1075,12 @@ bool NativeA32WindowSession::RunFrame() {
            singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
           (widescreenFilterStorage.has_value() &&
            widescreenFilterStorage->UpperOpaqueFullscreenFadeActive());
+      const bool solidBlackoutActive =
+          (singleScreenComposerStorage.has_value() &&
+           singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
+          (widescreenFilterStorage.has_value() &&
+           widescreenFilterStorage->UpperSolidBlackoutActive());
+      Fast::SetDeko3dOpaqueBlackoutActive(solidBlackoutActive);
       const Fast::Deko3d::SceneTransitionSyncSignals signals{
           .UpperFadeActive = upperFadeActive,
           .LoadingPhase = !preparationScreen.Done() ||
@@ -2654,22 +2660,21 @@ bool NativeA32WindowSession::RunFrame() {
       : Fast::Renderer3ds::PicaPreparationStatus{};
   {
     // Hold the boot loading screen while installed HD texture packs finish
-    // indexing and decoding their critical blocking boot set (title seeds +
-    // UI sheets; non-UI 3D prewarm entries continue decoding in the background).
-    // Capped at 6.0 s so cold index/prewarm completes cleanly on the loading
-    // screen without flashing native title textures.
+    // indexing and decoding their critical blocking boot set (blocking UI/title
+    // seeds; non-blocking world seeds continue decoding in the background).
+    // Capped at 2.5 s so cold boot stays snappy instead of stalling for 6 s.
     static const auto kPackPrewarmBootStart = std::chrono::steady_clock::now();
     static bool sPackPrewarmDoneRecorded = false;
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - kPackPrewarmBootStart).count();
     uint32_t packDone = 0U;
     uint32_t packTotal = 0U;
-    if (elapsedMs < 6000 &&
+    if (elapsedMs < 2500 &&
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().BootPrewarmProgress(
             packDone, packTotal)) {
-      preparationStatus.Parts += static_cast<size_t>(packTotal);
-      preparationStatus.PreparedParts += static_cast<size_t>(packDone);
-      preparationStatus.ProgramsReady = false;
+      preparationStatus.TextureParts = static_cast<size_t>(packTotal);
+      preparationStatus.PreparedTextureParts = static_cast<size_t>(packDone);
+      preparationStatus.TexturesReady = false;
     } else if (!sPackPrewarmDoneRecorded) {
       sPackPrewarmDoneRecorded = true;
       (void)Sm3dlNativeGame::RecordBootTimelineStage("pack_prewarm_done");

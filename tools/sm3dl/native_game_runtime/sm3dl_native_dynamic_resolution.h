@@ -109,15 +109,41 @@ struct DynamicResolutionConfig {
 // Default lowest scale: three steps below the configured one (3 -> 2.25).
 inline constexpr float kDynamicResolutionDefaultSteps = 3.0F;
 
+[[nodiscard]] inline bool IsPausedModeMarker(const char *modeMarker) noexcept {
+  if (modeMarker == nullptr || modeMarker[0] == '\0')
+    return false;
+  const std::string_view view(modeMarker);
+  constexpr std::string_view kNeedle = "pause";
+  if (view.size() < kNeedle.size())
+    return false;
+  for (size_t i = 0U; i + kNeedle.size() <= view.size(); ++i) {
+    bool match = true;
+    for (size_t j = 0U; j < kNeedle.size(); ++j) {
+      const char c = view[i + j];
+      const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+      if (lower != kNeedle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match)
+      return true;
+  }
+  return false;
+}
+
 // Suppresses dynamic resolution sampling while FastLoad GPU throttling (76.8 MHz)
-// or its post-release clock-ramp grace window is active, or during stage=none
+// or its post-release clock-ramp grace window is active, while paused (Settings
+// overlay, Title overlay, native Pause/MapPause, upper pause/dim scrim) or
+// during pause-resume / post-auto-save grace frames, or during stage=none
 // loading screens on titles that publish CurrentStageName. Active 3D non-stage
-// scenes (such as World Map / MapPause where CurrentStageName is null) must NOT
-// be suppressed, otherwise DRS stays frozen at MaxScale and drops interpolation.
+// scenes (such as World Map where CurrentStageName is null) must NOT be
+// suppressed, otherwise DRS stays frozen at MaxScale and drops interpolation.
 [[nodiscard]] inline bool ShouldSuppressDynamicResolutionSample(
     bool fastLoadActive, bool hasStageNameHook, const char *stageName,
-    bool activeNonStageScene = false) noexcept {
-  if (fastLoadActive)
+    bool activeNonStageScene = false,
+    bool pausedOrAutoSaveActive = false) noexcept {
+  if (fastLoadActive || pausedOrAutoSaveActive)
     return true;
   if (hasStageNameHook && !activeNonStageScene &&
       (stageName == nullptr || stageName[0] == '\0'))
@@ -248,8 +274,12 @@ public:
   // interpolation/cadence governor is dropping in-between frames now.
   // tailLate: the GPU missed the display swap deadline on this frame (early_tail_late).
   // Returns true when the scale changed.
+  // - governorShedding: the interpolation pacing governor is shedding.
+  // - tailLate: Deko3D early-tail fence had not finished before swap.
+  // - freezeUp: blocks upward resolution steps (e.g. during low-draw pause/dim
+  //   frames) so resuming gameplay keeps the active gameplay DRS scale.
   bool ObservePair(double pairMs, bool governorShedding = false,
-                   bool tailLate = false) noexcept {
+                   bool tailLate = false, bool freezeUp = false) noexcept {
     // The exponent bits, not std::isfinite: the Switch build (GCC, -ffast-math, so
     // -ffinite-math-only) folds isfinite to true and `!(x > 0)` to `x <= 0`, which let a
     // NaN or infinite sample through (sm3dl_native_dynamic_resolution_tests, built the same way).
@@ -337,7 +367,7 @@ public:
       return false;
     }
     mOver = 0U;
-    if (mLevel == 0U) {
+    if (mLevel == 0U || freezeUp) {
       mUnder = 0U;
       return false;
     }

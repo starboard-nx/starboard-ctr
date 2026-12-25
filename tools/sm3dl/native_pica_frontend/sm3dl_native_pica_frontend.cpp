@@ -3127,45 +3127,94 @@ size_t Sm3dlNativePicaFrontend::DrainPendingInterrupts(
     return inlineCount;
 }
 
-nlohmann::json Sm3dlNativePicaFrontend::CaptureState() const {
-    std::vector<std::pair<uint32_t, uint32_t>> hardwareRegisters(
-        mHardwareRegisters.begin(), mHardwareRegisters.end());
+struct Sm3dlNativePicaFrontend::RawStateSnapshot {
+    std::vector<std::pair<uint32_t, uint32_t>> HardwareRegisters;
+    std::array<uint32_t, 0x300> PicaRegisters{};
+    Sm3dlPicaShaderState VertexShader;
+    std::array<std::array<float, 4>, 96> VertexFloatUniforms{};
+    bool GeometryShaderMirrored = true;
+    Sm3dlPicaShaderState GeometryShader;
+    std::array<std::array<float, 4>, 96> GeometryFloatUniforms{};
+    Sm3dlPicaFogLutState FogLut;
+    Sm3dlPicaProcTexLutState ProcTexLuts;
+    std::array<uint32_t, Sm3dlPicaLightingLutState::PackedEntryCount> LightingLuts{};
+    std::array<std::array<float, 4>, 16> DefaultAttributes{};
+    PackedAttributeQueue VertexUniformQueue{};
+    PackedAttributeQueue GeometryUniformQueue{};
+    PackedAttributeQueue DefaultAttributeQueue{};
+    std::vector<Sm3dlPicaInterruptId> PendingInterrupts;
+    size_t HardwareWriteCount = 0U;
+    bool DiagnosticHistoryEnabled = false;
+};
+
+std::shared_ptr<const Sm3dlNativePicaFrontend::RawStateSnapshot>
+Sm3dlNativePicaFrontend::CaptureRawStateSnapshot() const {
+    auto raw = std::make_shared<RawStateSnapshot>();
+    raw->HardwareRegisters.assign(mHardwareRegisters.begin(), mHardwareRegisters.end());
+    raw->PicaRegisters = mPicaRegisters;
+    raw->VertexShader = mVertexShader;
+    raw->VertexFloatUniforms = mVertexFloatUniforms;
+    raw->GeometryShaderMirrored = mGeometryShaderMirrored;
+    if (!mGeometryShaderMirrored) {
+        raw->GeometryShader = mGeometryShader;
+        raw->GeometryFloatUniforms = mGeometryFloatUniforms;
+    }
+    raw->FogLut = mFogLut;
+    raw->ProcTexLuts = mProcTexLuts;
+    raw->LightingLuts = LightingLutEntriesWithPending();
+    raw->DefaultAttributes = mDefaultAttributes;
+    raw->VertexUniformQueue = mVertexUniformQueue;
+    raw->GeometryUniformQueue = mGeometryUniformQueue;
+    raw->DefaultAttributeQueue = mDefaultAttributeQueue;
+    raw->PendingInterrupts = mPendingInterrupts;
+    raw->HardwareWriteCount = mHardwareWriteCount;
+    raw->DiagnosticHistoryEnabled = mDiagnosticHistoryEnabled;
+    return raw;
+}
+
+nlohmann::json Sm3dlNativePicaFrontend::EncodeRawStateSnapshot(
+    const RawStateSnapshot& raw) {
+    std::vector<std::pair<uint32_t, uint32_t>> hardwareRegisters = raw.HardwareRegisters;
     std::sort(hardwareRegisters.begin(), hardwareRegisters.end());
     nlohmann::json interrupts = nlohmann::json::array();
-    for (const auto interrupt : mPendingInterrupts) {
+    for (const auto interrupt : raw.PendingInterrupts) {
         interrupts.push_back(static_cast<uint32_t>(interrupt));
     }
     return {
         {"format", "sm3dl_native_pica_frontend_state_v1"},
         {"hardware_registers", std::move(hardwareRegisters)},
-        {"pica_registers", mPicaRegisters},
-        {"vertex_shader", EncodeShaderState(mVertexShader, mVertexFloatUniforms)},
+        {"pica_registers", raw.PicaRegisters},
+        {"vertex_shader", EncodeShaderState(raw.VertexShader, raw.VertexFloatUniforms)},
         {"geometry_shader",
-         mGeometryShaderMirrored
-             ? EncodeShaderState(mVertexShader, mVertexFloatUniforms)
-             : EncodeShaderState(mGeometryShader, mGeometryFloatUniforms)},
-        {"fog_lut", mFogLut.Values()},
+         raw.GeometryShaderMirrored
+             ? EncodeShaderState(raw.VertexShader, raw.VertexFloatUniforms)
+             : EncodeShaderState(raw.GeometryShader, raw.GeometryFloatUniforms)},
+        {"fog_lut", raw.FogLut.Values()},
         {"proctex_luts",
-         {{"noise", mProcTexLuts.Noise.Values()},
-          {"color_map", mProcTexLuts.ColorMap.Values()},
-          {"alpha_map", mProcTexLuts.AlphaMap.Values()},
-          {"color", mProcTexLuts.Color.Values()},
-          {"color_difference", mProcTexLuts.ColorDifference.Values()}}},
-        {"lighting_luts", LightingLutEntriesWithPending()},
-        {"default_attributes", mDefaultAttributes},
+         {{"noise", raw.ProcTexLuts.Noise.Values()},
+          {"color_map", raw.ProcTexLuts.ColorMap.Values()},
+          {"alpha_map", raw.ProcTexLuts.AlphaMap.Values()},
+          {"color", raw.ProcTexLuts.Color.Values()},
+          {"color_difference", raw.ProcTexLuts.ColorDifference.Values()}}},
+        {"lighting_luts", raw.LightingLuts},
+        {"default_attributes", raw.DefaultAttributes},
         {"vertex_uniform_queue",
-         {{"words", mVertexUniformQueue.Words},
-          {"count", mVertexUniformQueue.Count}}},
+         {{"words", raw.VertexUniformQueue.Words},
+          {"count", raw.VertexUniformQueue.Count}}},
         {"geometry_uniform_queue",
-         {{"words", mGeometryUniformQueue.Words},
-          {"count", mGeometryUniformQueue.Count}}},
+         {{"words", raw.GeometryUniformQueue.Words},
+          {"count", raw.GeometryUniformQueue.Count}}},
         {"default_attribute_queue",
-         {{"words", mDefaultAttributeQueue.Words},
-          {"count", mDefaultAttributeQueue.Count}}},
+         {{"words", raw.DefaultAttributeQueue.Words},
+          {"count", raw.DefaultAttributeQueue.Count}}},
         {"pending_interrupts", std::move(interrupts)},
-        {"hardware_write_count", mHardwareWriteCount},
-        {"diagnostic_history_enabled", mDiagnosticHistoryEnabled},
+        {"hardware_write_count", raw.HardwareWriteCount},
+        {"diagnostic_history_enabled", raw.DiagnosticHistoryEnabled},
     };
+}
+
+nlohmann::json Sm3dlNativePicaFrontend::CaptureState() const {
+    return EncodeRawStateSnapshot(*CaptureRawStateSnapshot());
 }
 
 bool Sm3dlNativePicaFrontend::RestoreState(const nlohmann::json& state,

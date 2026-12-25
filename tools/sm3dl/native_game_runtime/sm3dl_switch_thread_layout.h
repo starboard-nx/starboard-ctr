@@ -101,7 +101,12 @@ struct SwitchThreadLayoutConfig {
 
 [[nodiscard]] constexpr int DefaultSwitchPacerSpinMicroseconds(
     SwitchThreadLayout layout) noexcept {
-    return layout == SwitchThreadLayout::Legacy ? 500 : 350;
+    // Horizon OS svcSleepThread wake jitter is ~0.4-0.85 ms; waking 1000 us
+    // (1.0 ms) before the refresh deadline and spinning with ARM64 yield
+    // eliminates 17.0-17.4 ms frame overshoots while staying well inside
+    // period / 8 (2.08 ms at 60 Hz).
+    (void)layout;
+    return 1000;
 }
 
 // Content of the config/thread_layout file. Empty = fixed.

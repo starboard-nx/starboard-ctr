@@ -15,6 +15,10 @@
 #include <Windows.h>
 #endif
 
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
 namespace Sm3dlNativeGame {
 namespace {
 
@@ -119,6 +123,19 @@ void NativeRealtimeRefreshPacer::SleepUntil(
             return;
         }
     }
+#endif
+#ifdef __SWITCH__
+    const auto now = std::chrono::steady_clock::now();
+    if (deadline <= now) {
+        return;
+    }
+    const int64_t remainingNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now)
+            .count();
+    if (remainingNs > 0) {
+        svcSleepThread(remainingNs);
+    }
+    return;
 #endif
     std::this_thread::sleep_until(deadline);
 }

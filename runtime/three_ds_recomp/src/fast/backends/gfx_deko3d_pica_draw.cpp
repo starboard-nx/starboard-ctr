@@ -213,12 +213,19 @@ void GfxRenderingAPIDeko3d::InitPica() {
     }
     {
         // ReadConfigFirstLine gives nothing for an empty file (the switches above
-        // need content; port/stage-switch.sh writes "1"). This one counts an
-        // empty file as on, as the guide says of it.
-        const bool present = ConfigFilePresent("deko3d_early_submit") &&
-                             std::ifstream(SwitchPath("config/deko3d_early_submit")).good();
-        const auto early = present ? ReadConfigFirstLine("deko3d_early_submit") : std::nullopt;
-        mEarlySubmitDraws = Deko3d::ParseEarlySubmitDraws(present, early.has_value() ? *early : std::string());
+        // need content; port/stage-switch.sh writes "1"). Support both
+        // config/deko3d_early_submit_draws (preferred diagnostic override) and
+        // config/deko3d_early_submit (legacy); default is 0U (disabled).
+        const bool drawsPresent = ConfigFilePresent("deko3d_early_submit_draws") &&
+                                  std::ifstream(SwitchPath("config/deko3d_early_submit_draws")).good();
+        const bool legacyPresent = !drawsPresent && ConfigFilePresent("deko3d_early_submit") &&
+                                   std::ifstream(SwitchPath("config/deko3d_early_submit")).good();
+        const bool present = drawsPresent || legacyPresent;
+        const auto early = drawsPresent
+                               ? ReadConfigFirstLine("deko3d_early_submit_draws")
+                               : (legacyPresent ? ReadConfigFirstLine("deko3d_early_submit") : std::nullopt);
+        mEarlySubmitDraws =
+            Deko3d::ResolveDeko3dEarlySubmitDraws(present, early.has_value() ? *early : std::string());
         Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece)",
                     mEarlySubmitDraws);
     }
@@ -574,6 +581,7 @@ void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView
     mDrawState.ScissorValid = false;
     const auto color = DecodePicaClearColor(fill, key.ColorFormat);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, color[0], color[1], color[2], color[3]);
+    mDevice.NoteRenderTargetWrite();
     if (target.HwCompressed) {
         mDevice.NoteCompressedTargetWrite();
     }
@@ -588,12 +596,16 @@ void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView
                                                PicaDepthTarget& depth) {
     const auto [depthValue, stencil] = DecodePicaClearDepthStencil(fill, key.DepthFormat);
     const uint8_t stencilMask = PicaDepthFillClearsStencil(key.DepthFormat) ? 0xFF : 0x00;
+    const Deko3d::PicaRect clearRect = Deko3d::PlanPicaDepthClearRect(
+        depth.Alloc.Width, depth.Alloc.Height, depth.ActiveWidth, depth.ActiveHeight);
+    const uint32_t clearW = static_cast<uint32_t>(clearRect.Width);
+    const uint32_t clearH = static_cast<uint32_t>(clearRect.Height);
     // Exactly the previous clear and no draw into the depth surface since: the
-    // buffer already holds these values.
+    // buffer already holds these values (covering at least the active DRS rect).
     const bool repeated = mDepthFillDedupe && depth.DepthClearValid &&
                           std::memcmp(&depth.DepthClearDepth, &depthValue, sizeof(depthValue)) == 0 &&
                           depth.DepthClearStencilMask == stencilMask && depth.DepthClearStencil == stencil &&
-                          depth.DepthClearWidth == depth.Alloc.Width && depth.DepthClearHeight == depth.Alloc.Height;
+                          depth.DepthClearWidth >= clearW && depth.DepthClearHeight >= clearH;
     if (repeated) {
         ++mCounters.PicaDepthFillsRepeated;
         ++mCounters.PicaFills;
@@ -602,16 +614,17 @@ void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView
     BindPicaDepthOnly(depth);
     DkCmdBuf cmd = mDevice.Cmd();
     MarkDrawRun();
-    const DkScissor scissor = {0, 0, depth.Alloc.Width, depth.Alloc.Height};
+    const DkScissor scissor = {0, 0, clearW, clearH};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     mDrawState.ScissorValid = false;
     dkCmdBufClearDepthStencil(cmd, true, depthValue, stencilMask, stencil);
+    mDevice.NoteRenderTargetWrite();
     depth.DepthClearValid = true;
     depth.DepthClearDepth = depthValue;
     depth.DepthClearStencilMask = stencilMask;
     depth.DepthClearStencil = stencil;
-    depth.DepthClearWidth = depth.Alloc.Width;
-    depth.DepthClearHeight = depth.Alloc.Height;
+    depth.DepthClearWidth = clearW;
+    depth.DepthClearHeight = clearH;
     ++mCounters.PicaFills;
     mDevice.Mark(Deko3d::Device::GpuMark::Fill);
     mDevice.Checkpoint("fill.depth", fill.StartPhysicalAddress, fill.EndPhysicalAddress);
@@ -830,8 +843,28 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     if (target->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
         ApplyPendingPicaColorFills(colorKey, *target);
     }
+    depth->ActiveWidth = target->Extent.Width;
+    depth->ActiveHeight = target->Extent.Height;
     if (depth->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
         ApplyPendingPicaDepthFills(depthKey, *depth);
+    }
+    // If DRS grew after an earlier active-extent depth clear (e.g. an eager
+    // SubmitPicaMemoryFill before DRS changed), extend the clear over the newly
+    // exposed depth pixels so grown borders never read stale Z/S values.
+    if (depth->DepthClearValid &&
+        (depth->DepthClearWidth < target->Extent.Width || depth->DepthClearHeight < target->Extent.Height)) {
+        const uint32_t clearW = std::min(target->Extent.Width, depth->Alloc.Width);
+        const uint32_t clearH = std::min(target->Extent.Height, depth->Alloc.Height);
+        BindPicaDepthOnly(*depth);
+        DkCmdBuf clearCmd = mDevice.Cmd();
+        const DkScissor clearScissor = {0, 0, clearW, clearH};
+        dkCmdBufSetScissors(clearCmd, 0, &clearScissor, 1);
+        mDrawState.ScissorValid = false;
+        dkCmdBufClearDepthStencil(clearCmd, true, depth->DepthClearDepth, depth->DepthClearStencilMask,
+                                  depth->DepthClearStencil);
+        mDevice.NoteRenderTargetWrite();
+        depth->DepthClearWidth = clearW;
+        depth->DepthClearHeight = clearH;
     }
     if (draw.FragmentOperationMode == 3U) {
         // Shadow2D producer: writes an R32UI image through image stores,
@@ -1808,6 +1841,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         dkCmdBufBindColorState(cmd, &colorState);
     }
     issueDraw();
+    mDevice.NoteRenderTargetWrite();
     if (target.HwCompressed && merger.ColorMask != 0U) {
         mDevice.NoteCompressedTargetWrite();
     }
@@ -2462,7 +2496,8 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     const uint32_t inputs[3] = {sourceSlot, images.Slot[0], images.Slot[1]};
     for (int pass = 0; pass < 3; ++pass) {
         if (pass > 0) {
-            dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            mDevice.ClearRenderTargetDirty();
         }
         const DkImageView* colors[] = {&images.View[outputs[pass]]};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
@@ -2474,6 +2509,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
                                   DK_UNIFORM_BUF_ALIGNMENT);
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(inputs[pass], mLinearClampSampler));
         dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        mDevice.NoteRenderTargetWrite();
     }
     ++mCounters.PicaBloomPasses;
     const bool swizzleSet = mDrawState.ViewportSwizzleSet;
@@ -2555,6 +2591,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaHalfResAo(uint32_t depthSlot, const PicaTa
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(depthSlot, mNearestClampSampler));
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    mDevice.NoteRenderTargetWrite();
 
     const bool swizzleSet = mDrawState.ViewportSwizzleSet;
     mBoundTarget = nullptr;
@@ -2604,8 +2641,9 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     if (mDrawRunStencil) {
         MarkDrawRun();
     }
+    const bool skipBlackoutPostFx = Deko3d::ShouldSkipBlackoutPostEffects(Deko3dOpaqueBlackoutActive());
     const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr;
-    const bool bloomMode = grade && mFrameBloomActive;
+    const bool bloomMode = grade && mFrameBloomActive && !skipBlackoutPostFx;
     const bool needBloomImage = bloomMode && PicaPostNeedsBloomImage(mPostTuning);
     PicaBloomPlan bloomPlan{};
     const bool bloomRendered =
@@ -2616,8 +2654,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     uint32_t aoSlot = PicaResources::kMaxImages;
     PicaAoPlan aoPlan{};
     bool aoRendered = false;
-    if (grade && mFrameAoActive && mPostTuning.Ao > 0.0F && sceneDepth != nullptr && sceneDepth->Alloc.Width == allocW &&
-        sceneDepth->Alloc.Height == allocH) {
+    if (grade && mFrameAoActive && !skipBlackoutPostFx && mPostTuning.Ao > 0.0F && sceneDepth != nullptr &&
+        sceneDepth->Alloc.Width == allocW && sceneDepth->Alloc.Height == allocH) {
         aoSlot = mTargets.EnsureDepthSampleSlot(*sceneDepth);
         if (aoSlot != PicaResources::kMaxImages) {
             aoRendered = RenderPicaHalfResAo(aoSlot, target.Extent, target.Alloc, &aoPlan);
@@ -2710,6 +2748,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 3, dkMakeTextureHandle(halfAoSlot, mNearestClampSampler));
     }
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    mDevice.NoteRenderTargetWrite();
     if (target.HwCompressed) {
         mDevice.NoteCompressedTargetWrite();
     }
@@ -2849,6 +2888,7 @@ void GfxRenderingAPIDeko3d::DrawTargetBottomScrim(PicaTarget& target, float alph
     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, params.Gpu,
                               AlignUp(kUiParamsBytes, DK_UNIFORM_BUF_ALIGNMENT));
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 18, 1, 0, 0);
+    mDevice.NoteRenderTargetWrite();
     if (target.HwCompressed) {
         mDevice.NoteCompressedTargetWrite();
     }
@@ -2884,6 +2924,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     bool scanoutBloomMode = false;
     PicaBloomPlan scanoutBloomPlan{};
     if (!overlay && !pip && !centeredOverlay && !roundMask && display.Saw3dDraws && !display.FxaaApplied &&
+        !Deko3d::ShouldSkipBlackoutPostEffects(Deko3dOpaqueBlackoutActive()) &&
         mScanoutPostFragment != nullptr && PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo).Bloom) {
         scanoutBloomMode = true;
         if (PicaPostNeedsBloomImage(mPostTuning)) {
@@ -3041,6 +3082,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    mDevice.NoteRenderTargetWrite();
     const bool swizzleSet = mDrawState.ViewportSwizzleSet;
     mDrawState.Reset();
     mDrawState.ViewportSwizzleSet = swizzleSet;
@@ -3073,6 +3115,11 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
         if (target.PendingDirectSnapshot.has_value()) [[unlikely]] {
             PreservePicaDirectSnapshot(target);
         }
+        if (mTargets.ApplyDynamicScaleAtColorClear(key, target)) {
+            mBoundTarget = nullptr;
+            mBoundDepth = nullptr;
+            mDrawState.ScissorValid = false;
+        }
         PicaDepthTarget* depth = target.LastDepthKey.has_value() ? mTargets.FindDepth(*target.LastDepthKey) : nullptr;
         BindPicaTarget(target, depth);
         DkCmdBuf cmd = mDevice.Cmd();
@@ -3083,13 +3130,21 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         mDrawState.ScissorValid = false;
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+        mDevice.NoteRenderTargetWrite();
         if (target.HwCompressed) {
             mDevice.NoteCompressedTargetWrite();
         }
         Deko3d::RearmPicaTargetPostPass(target);
         if (depth != nullptr) {
+            depth->ActiveWidth = target.Extent.Width;
+            depth->ActiveHeight = target.Extent.Height;
             dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFF, 0);
-            depth->DepthClearValid = false;
+            depth->DepthClearValid = true;
+            depth->DepthClearDepth = 1.0F;
+            depth->DepthClearStencilMask = 0xFF;
+            depth->DepthClearStencil = 0;
+            depth->DepthClearWidth = static_cast<uint32_t>(clearRect.Width);
+            depth->DepthClearHeight = static_cast<uint32_t>(clearRect.Height);
         }
         mTargets.BumpTargetWrite(target);
         ++mCounters.PicaClears;

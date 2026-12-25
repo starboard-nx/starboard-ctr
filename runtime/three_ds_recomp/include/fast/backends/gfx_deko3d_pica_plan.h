@@ -105,19 +105,14 @@ constexpr uint32_t kMaxPicaMipLevels = 16U;
 inline constexpr int8_t kPicaMinDrsLodBiasQuarters = -3; // -0.75 mip levels max
 inline constexpr float kPicaDrsMaxAnisotropy = 4.0F;
 
-// Quantized negative mip LOD bias (in 1/4-mip units, [-3..0]) compensating for
-// wider UV derivatives when dynamic resolution renders below the target's
-// allocated scale, so mipmapped HD texture packs stay crisp during DRS dips.
+// Negative DRS mip LOD bias is disabled globally: real Switch hardware traces
+// proved -0.75 negative bias at DRS 2.50x caused sparkling/shimmering grass and
+// floors AND L1/L2 texture cache thrashing on 4K packs (+2-4 ms draw_ms).
 [[nodiscard]] inline int8_t ComputePicaDrsLodBiasQuarters(float currentNominalScale,
                                                           float allocNominalScale) noexcept {
-    if (!(currentNominalScale > 0.0F) || !(allocNominalScale > 0.0F) ||
-        currentNominalScale >= allocNominalScale * 0.96F) {
-        return 0;
-    }
-    const float ratio = currentNominalScale / allocNominalScale;
-    const float bias = std::clamp(std::log2(ratio), -0.75F, 0.0F);
-    const int rounded = static_cast<int>(std::lround(bias * 4.0F));
-    return static_cast<int8_t>(std::clamp(rounded, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0));
+    (void)currentNominalScale;
+    (void)allocNominalScale;
+    return 0;
 }
 
 // Packs the 2-bit upscale mode (0..2) and 2-bit DRS LOD bias magnitude (0..3)
@@ -1232,21 +1227,28 @@ enum class Deko3dImageSurfaceRole : uint8_t {
     return false;
 }
 
-// GM20B ROP -> TEX barrier mode: when HwCompression is active on a target,
-// never emit DkBarrier_Fragments + L2Cache (which can race un-WFI'd Subch-6
-// MemOpB flushes against in-flight C32_2CRA ROP writes); always upgrade to
-// DkBarrier_Full + Image | L2Cache.
+// GM20B ROP -> TEX barrier mode: ALWAYS upgrade to DkBarrier_Full + Image | L2Cache.
+// Hardware traces proved that even with HwCompression OFF, libdeko3d's
+// DkBarrier_Fragments + L2Cache emits an un-WFI'd Subch-6 MemOpB(L2SysmemInvalidate)
+// that races live 3D ROP writes in exact 128/256-texel Maxwell L2/GOB tiles.
 [[nodiscard]] constexpr bool ShouldUseFullRopToTexBarrier(bool targetHwCompressed,
                                                           bool extraFullReason) noexcept {
-    return targetHwCompressed || extraFullReason;
+    (void)targetHwCompressed;
+    (void)extraFullReason;
+    return true;
 }
 
-// Pre-submit WFI guard: emit DkBarrier_Full right before dkCmdBufFinishList /
-// dkQueueFlush whenever a compressed render target was written since the last
-// full barrier so libdeko3d Queue::postSubmitFlush()'s un-WFI'd Subch-6 MemOpB
-// cannot race live 3D ROP writes to C32_2CRA tiles.
+// Pre-submit WFI guard: emit DkBarrier_Full unconditionally before
+// dkCmdBufFinishList / dkQueueFlush whenever ANY 3D draw or render-target clear
+// occurred since the last full barrier (compressed OR uncompressed), so
+// libdeko3d Queue::postSubmitFlush()'s un-WFI'd Subch-6 MemOpB(L2SysmemInvalidate)
+// can never race live Maxwell 3D ROP writes.
+[[nodiscard]] constexpr bool ShouldEmitPreSubmitRenderBarrier(bool renderTargetDirty) noexcept {
+    return renderTargetDirty;
+}
+
 [[nodiscard]] constexpr bool ShouldEmitPreSubmitCompressedBarrier(bool compressedTargetDirty) noexcept {
-    return compressedTargetDirty;
+    return ShouldEmitPreSubmitRenderBarrier(compressedTargetDirty);
 }
 
 // Any DRS change (shrink OR grow) must full-clear FxaaAltView behind
@@ -1258,12 +1260,22 @@ enum class Deko3dImageSurfaceRole : uint8_t {
     return hasFxaaAlt && chosenScale != previousScale;
 }
 
-// 2D engine (FERMI_TWOD_A) blits reading a 3D ROP target require DkBarrier_Full
-// + Image | L2Cache whenever HwCompression is active on the source or when
-// config/deko3d_blit_barrier is enabled.
+// 2D engine (FERMI_TWOD_A, Subch 3) blits reading a 3D ROP target (Subch 0)
+// always emit DkBarrier_Full + Image | L2Cache unconditionally on GM20B so
+// cross-subchannel reads never race live ROP writes on uncompressed or
+// compressed targets.
 [[nodiscard]] constexpr bool ShouldEmit2dBlitPreBarrier(bool sourceHwCompressed,
                                                         bool blitBarrierConfig) noexcept {
-    return sourceHwCompressed || blitBarrierConfig;
+    (void)sourceHwCompressed;
+    (void)blitBarrierConfig;
+    return true;
+}
+
+// Skip multi-pass Bloom and Half-Res AO during solid opaque screen blackouts
+// (fade covers with >= 99% opacity or non-blended solid covers), avoiding
+// wasted post-FX passes + barriers when no 3D pixels are visible.
+[[nodiscard]] constexpr bool ShouldSkipBlackoutPostEffects(bool solidBlackoutActive) noexcept {
+    return solidBlackoutActive;
 }
 
 // config/deko3d_early_tail: on by default so scanout + overlay are submitted to
@@ -1323,23 +1335,19 @@ constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 14'000'000ULL;
 
 // ---- early submit and the scene's GPU marks -------------------------------
 
-// config/deko3d_early_submit: the scene of a picture is handed to the GPU in
-// parts while the render thread still records the rest. Without it the GPU
-// receives a picture's scene in one piece, after its last draw was recorded,
-// so it sits idle for the whole recording (7 to 14 ms of the render thread
-// per step picture on the console) and each picture is finished that much
-// later than it could be.
-//
-// The setting's first line: "0" off; empty or "1" on with the default part
-// size; a number from 2 on is the number of draws per part (kept within
-// 4..512). No file: on with the default part size (64 draws).
+// config/deko3d_early_submit (and config/deko3d_early_submit_draws):
+// Disabled by default (0U) because mid-scene dkQueueFlush() triggers
+// libdeko3d Queue::postSubmitFlush()'s un-WFI'd Subch-6 MemOpB(L2SysmemInvalidate),
+// which races draws 1..64 on GM20B even with HwCompression OFF (producing
+// white/cyan/yellow/red Maxwell L2/GOB tile blowouts). Explicit config files
+// remain supported for diagnostics ("0" off; empty/"1"/"on" -> 64; N -> 4..512).
 constexpr uint32_t kEarlySubmitDefaultDraws = 64U;
 constexpr uint32_t kEarlySubmitMinDraws = 4U;
 constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 
 [[nodiscard]] constexpr uint32_t ParseEarlySubmitDraws(bool present, std::string_view firstLine) noexcept {
     if (!present) {
-        return kEarlySubmitDefaultDraws;
+        return 0U;
     }
     uint64_t value = 0U;
     bool digits = false;
@@ -1362,6 +1370,10 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
         return 0U;
     }
     return static_cast<uint32_t>(std::clamp<uint64_t>(value, kEarlySubmitMinDraws, kEarlySubmitMaxDraws));
+}
+
+[[nodiscard]] constexpr uint32_t ResolveDeko3dEarlySubmitDraws(bool present, std::string_view firstLine) noexcept {
+    return ParseEarlySubmitDraws(present, firstLine);
 }
 
 // The comparison cycle and the settings menu turn the switch around: on
@@ -2012,27 +2024,33 @@ constexpr uint32_t kUiMenuPackResolvesPerFrame = 24U;
 constexpr uint32_t kTransitionSyncPackResolvesPerFrame = 64U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
 constexpr uint64_t kNormalReplacementBytesPerFrame = 8ULL << 20;
-constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 8ULL << 20;
-constexpr uint64_t kTransitionSyncPackBytesPerFrame = 48ULL << 20;
+constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 32ULL << 20;
+constexpr uint64_t kTransitionSyncPackBytesPerFrame = 24ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live 3D world gameplay textures decode asynchronously without blocking (0 ms).
-// Visible live frames (Title, File Select, Level Start, Mid-Level HUD) cap
-// synchronous pack waits strictly to <= 2 ms so a visible 60 FPS frame never
-// stalls for 124-212 ms decoding PNGs on SD while proactive background UI
-// predecoding keeps UI/HUD sheets already decoded in RAM (0 ms wait, 0 pop-in).
-// True opaque fullscreen blackouts (UpperOpaqueFullscreenFadeActive) and the
-// Boot Loading Screen keep full <= 200 ms sync waits for instant HD transitions.
+// Mid-gameplay 2D UI draws cap synchronous waits to <= 2 ms so active 60 FPS
+// gameplay never stalls on SD PNG decoding. Dedicated Title / File Select / Menu
+// screens (preferSyncPack=true) restore the v0.2.0 45 ms per-texture / 60 ms
+// per-frame sync wait budgets (and 32 MiB / 32 ms upload budgets) so first-frame
+// HD title logos and File Select cards render crisply with zero blurry flash.
+// Opaque fullscreen blackouts (UpperOpaqueFullscreenFadeActive) and loading
+// phases strictly cap per-frame sync waits to <= 6 ms (and upload budget to
+// <= 4 ms, shader wait to <= 6 ms) so EVERY fade/loading frame stays under
+// 16.67 ms (60 Hz) and DSP audio never conceals or glitches while 0x32 workers
+// drain replacements smoothly across consecutive 16.7 ms frames.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
-constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 2U;
-constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 2'000'000ULL;
-constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 200U;
-constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 200'000'000ULL;
-constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 24'000'000ULL;
+constexpr uint32_t kLive2dUiPackWaitBudgetMs = 2U;
+constexpr uint64_t kLive2dUiPackFrameWaitBudgetNs = 2'000'000ULL;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 45U;
+constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 60'000'000ULL;
+constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 6U;
+constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 6'000'000ULL;
+constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 6'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'500'000ULL;
-constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 3'000'000ULL;
-constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 6'000'000ULL;
+constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 32'000'000ULL;
+constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 4'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
@@ -2042,6 +2060,15 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
     const uint64_t remainingNs = kPreferSyncUiPackFrameWaitBudgetNs - usedWaitNsThisFrame;
     const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
     return std::min(remainingMs, kPreferSyncUiPackWaitBudgetMs);
+}
+
+[[nodiscard]] constexpr uint32_t RemainingLive2dUiPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
+    if (usedWaitNsThisFrame >= kLive2dUiPackFrameWaitBudgetNs) {
+        return 0U;
+    }
+    const uint64_t remainingNs = kLive2dUiPackFrameWaitBudgetNs - usedWaitNsThisFrame;
+    const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
+    return std::min(remainingMs, kLive2dUiPackWaitBudgetMs);
 }
 
 [[nodiscard]] constexpr uint32_t RemainingTransitionSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
@@ -2060,8 +2087,11 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
     if (transitionBlockingWait) {
         return RemainingTransitionSyncPackWaitBudgetMs(usedWaitNsThisFrame);
     }
-    if (preferSyncPack || is2dUi) {
+    if (preferSyncPack) {
         return RemainingSyncPackWaitBudgetMs(usedWaitNsThisFrame);
+    }
+    if (is2dUi) {
+        return RemainingLive2dUiPackWaitBudgetMs(usedWaitNsThisFrame);
     }
     return kLiveFrameSyncPackWaitBudgetMs;
 }
@@ -2087,6 +2117,7 @@ struct SceneTransitionSyncSignals {
 class SceneTransitionSyncTracker {
   public:
     static constexpr uint32_t kHoldFrames = 8U;
+    static constexpr uint32_t kMaxBlockingFramesPerTransition = 2U;
     static constexpr uint64_t kFsBurstBytesThreshold = 128ULL << 10;
     static constexpr uint64_t kFsBurstCallsThreshold = 12U;
 
@@ -2100,17 +2131,34 @@ class SceneTransitionSyncTracker {
         } else if (mHoldFrames > 0U) {
             --mHoldFrames;
         }
-        // Only allow blocking texture/shader waits while the screen is hidden
-        // behind an opaque fade or loading phase; visible post-cutscene and
-        // live RomFS-burst frames drain replacements asynchronously so 60 FPS
-        // pacing never stalls for 100+ ms.
-        mBlockingWaitActive = signals.UpperFadeActive || signals.LoadingPhase;
+        // Only allow bounded blocking waits on entry to an opaque fade or
+        // loading phase (at most kMaxBlockingFramesPerTransition consecutive
+        // frames at <= 16 ms each) so multi-frame cutscene fades never stall
+        // VSync or starve DSP audio while async transition draining continues.
+        const bool blockingSignal = signals.UpperFadeActive || signals.LoadingPhase;
+        if (blockingSignal) {
+            if (!mPrevBlockingSignal) {
+                mBlockingWaitFramesUsed = 0U;
+            }
+            if (mBlockingWaitFramesUsed < kMaxBlockingFramesPerTransition) {
+                ++mBlockingWaitFramesUsed;
+                mBlockingWaitActive = true;
+            } else {
+                mBlockingWaitActive = false;
+            }
+        } else {
+            mBlockingWaitFramesUsed = 0U;
+            mBlockingWaitActive = false;
+        }
+        mPrevBlockingSignal = blockingSignal;
         return mHoldFrames > 0U;
     }
 
     void Trigger() noexcept { mHoldFrames = kHoldFrames; }
     void Reset() noexcept {
         mHoldFrames = 0U;
+        mBlockingWaitFramesUsed = 0U;
+        mPrevBlockingSignal = false;
         mBlockingWaitActive = false;
     }
     [[nodiscard]] bool Active() const noexcept { return mHoldFrames > 0U; }
@@ -2119,6 +2167,8 @@ class SceneTransitionSyncTracker {
 
   private:
     uint32_t mHoldFrames = 0U;
+    uint32_t mBlockingWaitFramesUsed = 0U;
+    bool mPrevBlockingSignal = false;
     bool mBlockingWaitActive = false;
 };
 

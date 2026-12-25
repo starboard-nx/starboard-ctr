@@ -1902,7 +1902,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 resolved.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 if (const DkResHandle handle =
-                        UploadReplacement(view, replacementKey, resolved.Replacement, is2dUi)) {
+                        UploadReplacement(view, replacementKey, resolved.Replacement, is2dUi,
+                                          /*alreadyTimed=*/false, resolved.UpgradePending)) {
                     entry.PackPending = false;
                     return handle;
                 }
@@ -1930,7 +1931,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .count());
         }
         if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && polled.Replacement != nullptr) {
-            if (alreadyHasReplacement && polled.Replacement->PendingAlphaGlyphPatch) {
+            if (alreadyHasReplacement &&
+                (polled.Replacement->PendingAlphaGlyphPatch ||
+                 (polled.UpgradePending && polled.Replacement->SourceId == entry.PackSourceId))) {
                 return replacementEntryHandle(entry);
             }
             if (alreadyHasReplacement && polled.Replacement->SourceId == entry.PackSourceId) {
@@ -1940,7 +1943,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
             if (const DkResHandle handle =
-                    UploadReplacement(view, replacementKey, polled.Replacement, is2dUi)) {
+                    UploadReplacement(view, replacementKey, polled.Replacement, is2dUi,
+                                      /*alreadyTimed=*/false, polled.UpgradePending)) {
                 if (!alreadyHasReplacement) {
                     entry.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
                 }
@@ -2232,7 +2236,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                     if (const DkResHandle handle =
                             UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
-                                              /*alreadyTimed=*/true)) {
+                                              /*alreadyTimed=*/true, pack.UpgradePending)) {
                         return handle;
                     }
                 }
@@ -2312,7 +2316,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
-                                          /*alreadyTimed=*/true)) {
+                                          /*alreadyTimed=*/true, pack.UpgradePending)) {
                     return handle;
                 }
             }
@@ -2358,7 +2362,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
-                                          /*alreadyTimed=*/true)) {
+                                          /*alreadyTimed=*/true, pack.UpgradePending)) {
                     return handle;
                 }
             }
@@ -2565,7 +2569,7 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
 DkResHandle PicaResources::UploadReplacement(
     const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
     std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr, bool is2dUi,
-    bool alreadyTimed) {
+    bool alreadyTimed, bool upgradePending) {
     if (replacementPtr == nullptr) {
         return 0U;
     }
@@ -2583,7 +2587,7 @@ DkResHandle PicaResources::UploadReplacement(
     const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
     const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
     const bool bypassUploadCap =
-        livePreviewBoosted || transitionBlockingWait || preferSyncPack || is2dUi;
+        livePreviewBoosted || preferSyncPack || is2dUi;
     const bool boosted = bypassUploadCap || transitionSync;
     const uint64_t replacementBytesPerFrame =
         livePreviewBoosted
@@ -2699,7 +2703,8 @@ DkResHandle PicaResources::UploadReplacement(
             }
         }
     }
-    if (!AllowsReplacementTextureUpload(usedBytesThisFrame, stagingBytes, replacementBytesPerFrame,
+    if (!bypassUploadCap &&
+        !AllowsReplacementTextureUpload(usedBytesThisFrame, stagingBytes, replacementBytesPerFrame,
                                         mReplacementUploadNsThisFrame, replacementUploadBudgetNs)) {
         return 0U; // the native texture is drawn this frame; the next frames upload it
     }
@@ -2851,9 +2856,10 @@ DkResHandle PicaResources::UploadReplacement(
     ++mStats.TextureReplacements;
     const uint64_t retiredHash = replacement.NativeHash;
     const bool pendingAlphaPatch = replacement.PendingAlphaGlyphPatch;
+    const bool keepPending = pendingAlphaPatch || upgradePending;
     texture.PackHash = retiredHash;
     texture.PackNeedsResolve = false;
-    texture.PackPending = pendingAlphaPatch;
+    texture.PackPending = keepPending;
     uint32_t finalImageSlot = texture.ImageSlot;
     if (const auto existing = mTextures.find(key); existing != mTextures.end()) {
         mTextureBytes -= std::min(mTextureBytes, existing->second.Bytes);
@@ -2867,7 +2873,7 @@ DkResHandle PicaResources::UploadReplacement(
         finalImageSlot = inserted->second.ImageSlot;
     }
     InvalidateTextureL1();
-    if (!pendingAlphaPatch) {
+    if (!keepPending) {
         ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().RetireReplacement(
             retiredHash, std::move(replacementPtr));
     }

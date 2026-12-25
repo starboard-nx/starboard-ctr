@@ -1255,6 +1255,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   case Sm3dlNativeGame::AutoSavestateStatus::Started:
     inFlightAutoSaveRingIndex = ringIdx;
     autoSavestateScheduler.NoteStarted();
+    autoSaveCaptureGeneration.fetch_add(1U, std::memory_order_release);
     break;
   case Sm3dlNativeGame::AutoSavestateStatus::SkippedBusy:
     // Stay armed and retry cleanly at the next quiescent gameplay boundary.

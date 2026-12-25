@@ -215,6 +215,8 @@ struct BootPrewarmTextureSeed {
     uint16_t Width = 0;
     uint16_t Height = 0;
     uint8_t NativeFormat = 0xFFU;
+    bool UiTexture = false;
+    bool Blocking = true;
 };
 
 struct TextureColorTransformHooks {
@@ -438,6 +440,9 @@ struct TitleHooks {
     // upgraders and fresh installs receive title defaults without overwriting
     // existing user edits (handled by starboard_config_defaults.h).
     std::span<const TitleDefaultConfigFile> DefaultConfigFiles{};
+    // Optional default pre-filled text for the Switch software keyboard applet
+    // when the guest passes an empty initial string (e.g. a title's default name).
+    const char* DefaultKeyboardInitialText = nullptr;
 };
 
 namespace detail {

@@ -2738,6 +2738,7 @@ struct BootPrewarmEntry {
     uint16_t Height = 0U;
     uint8_t NativeFormat = 0xFFU;
     bool UiTexture = false;
+    bool Blocking = true;
 
     bool operator==(const BootPrewarmEntry&) const = default;
 };
@@ -3501,12 +3502,17 @@ class AzaharTexturePackRuntime::Impl {
     void SetBootPrewarmSeeds(std::span<const AzaharBootPrewarmSeed> seeds) {
         std::vector<BootPrewarmEntry> entries;
         entries.reserve(std::min(seeds.size(), kMaxBootPrewarmEntries));
-        std::unordered_set<uint64_t> seen;
+        std::unordered_map<uint64_t, size_t> seenIndex;
         for (const auto& s : seeds) {
-            if (entries.size() >= kMaxBootPrewarmEntries) break;
-            if (s.Hash != 0U && seen.insert(s.Hash).second) {
-                entries.push_back({s.Hash, s.UseNewHash, s.Width, s.Height, s.NativeFormat});
+            if (s.Hash == 0U) continue;
+            if (const auto it = seenIndex.find(s.Hash); it != seenIndex.end()) {
+                entries[it->second].UiTexture = entries[it->second].UiTexture || s.UiTexture;
+                entries[it->second].Blocking = entries[it->second].Blocking || s.Blocking;
+                continue;
             }
+            if (entries.size() >= kMaxBootPrewarmEntries) break;
+            seenIndex.emplace(s.Hash, entries.size());
+            entries.push_back({s.Hash, s.UseNewHash, s.Width, s.Height, s.NativeFormat, s.UiTexture, s.Blocking});
         }
         std::scoped_lock lock(mMutex);
         mBootPrewarmSeeds = std::move(entries);
@@ -4414,15 +4420,25 @@ class AzaharTexturePackRuntime::Impl {
 
     AzaharTextureResolveResult PollLocked(uint64_t hash) const {
         if (!mConfigured || !mConfiguration.LoadCustomTextures) return {};
-        if (const auto pending = mPendingLoadGenerations.find(hash); pending != mPendingLoadGenerations.end())
-            return {AzaharTextureResolveState::Pending, hash, nullptr, mIndexReady, pending->second.UseNewHash};
+        if (const auto pending = mPendingLoadGenerations.find(hash); pending != mPendingLoadGenerations.end()) {
+            // If an already-decoded same-generation HD replacement exists (e.g.
+            // upgrading from UiTexture=false to UiTexture=true), keep returning
+            // the cached HD replacement with UpgradePending=true so the blurry
+            // native texture never flashes while the upgrade decodes.
+            if (const auto cached = mReplacementCache.find(hash);
+                cached != mReplacementCache.end() && cached->second != nullptr &&
+                cached->second->Generation == mGeneration) {
+                return {AzaharTextureResolveState::Ready, hash, cached->second, true, cached->second->UseNewHash, true};
+            }
+            return {AzaharTextureResolveState::Pending, hash, nullptr, mIndexReady, pending->second.UseNewHash, false};
+        }
         if (const auto cached = mReplacementCache.find(hash); cached != mReplacementCache.end())
-            return {AzaharTextureResolveState::Ready, hash, cached->second, true, cached->second->UseNewHash};
+            return {AzaharTextureResolveState::Ready, hash, cached->second, true, cached->second->UseNewHash, false};
         if (const auto failed = mFailedLoadHashes.find(hash); failed != mFailedLoadHashes.end())
-            return {AzaharTextureResolveState::Failed, hash, nullptr, true, failed->second};
+            return {AzaharTextureResolveState::Failed, hash, nullptr, true, failed->second, false};
         if (!mIndexReady)
-            return {AzaharTextureResolveState::Pending, hash, nullptr, false, mUseNewHash};
-        return {AzaharTextureResolveState::Missing, hash, nullptr, true, mUseNewHash};
+            return {AzaharTextureResolveState::Pending, hash, nullptr, false, mUseNewHash, false};
+        return {AzaharTextureResolveState::Missing, hash, nullptr, true, mUseNewHash, false};
     }
     void RequestRebuildLocked() {
         ++mRebuildSerial;
@@ -4619,9 +4635,9 @@ class AzaharTexturePackRuntime::Impl {
                             backgroundItems.push_back({e, foundTex, false});
                         }
                     };
-                    // 1a. Matched built-in UI title seeds first.
+                    // 1a. Matched built-in blocking UI title seeds first.
                     for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
-                        if (e.UiTexture) {
+                        if (e.UiTexture && e.Blocking) {
                             enqueueEntry(e, true);
                         }
                     }
@@ -4632,15 +4648,22 @@ class AzaharTexturePackRuntime::Impl {
                             enqueueEntry(e, true);
                         }
                     }
-                    // 1c. Remaining matched built-in non-UI title seeds fill any
-                    //     remaining blocking slots, then overflow to background.
+                    // 1c. Remaining matched built-in blocking non-UI title seeds
+                    //     fill any remaining blocking slots, then overflow to background.
                     for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
-                        if (!e.UiTexture) {
+                        if (!e.UiTexture && e.Blocking) {
                             enqueueEntry(e, true);
                         }
                     }
-                    // 2. Remaining matched persisted manifest 3D/world textures
-                    //    decode asynchronously in the background after boot starts.
+                    // 2a. Explicit non-blocking title seeds (e.g. world textures)
+                    //     decode asynchronously in the background after boot starts.
+                    for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
+                        if (!e.Blocking) {
+                            enqueueEntry(e, false);
+                        }
+                    }
+                    // 2b. Remaining matched persisted manifest 3D/world textures
+                    //     decode asynchronously in the background after boot starts.
                     for (const BootPrewarmEntry& e : prewarmEntries) {
                         if (!e.UiTexture) {
                             enqueueEntry(e, false);
@@ -4790,6 +4813,23 @@ class AzaharTexturePackRuntime::Impl {
             return;
         }
         if (job.IsProactivePrewarm) {
+            if (mHasPendingLoadsAtomic.load(std::memory_order_acquire) ||
+                mSyncWaiters.load(std::memory_order_acquire) != 0U) {
+                // Immediately yield proactive work back to the queue whenever
+                // visible on-demand loads arrive so title/menu/live draws are
+                // never starved behind background predecoding.
+                std::scoped_lock lock(mMutex);
+                if (mProactiveInFlight > 0U) {
+                    --mProactiveInFlight;
+                }
+                if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures &&
+                    !mReplacementCache.contains(job.Hash) && !mPendingLoadGenerations.contains(job.Hash) &&
+                    !mFailedLoadHashes.contains(job.Hash)) {
+                    mProactivePrewarmJobs.push_front(job);
+                }
+                mIdle.notify_all();
+                return;
+            }
             std::shared_ptr<const AzaharTextureReplacement> replacement;
             try {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
@@ -4954,7 +4994,12 @@ class AzaharTexturePackRuntime::Impl {
                 mBootPrewarmBlockingDone.load(std::memory_order_acquire);
             const bool transitionActive =
                 mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
-            const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootBlockingActive || transitionActive);
+            const bool preferSyncActive =
+                mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
+            const bool onDemandWork =
+                !load.IsProactivePrewarm || mHasPendingLoadsAtomic.load(std::memory_order_acquire);
+            const int targetPriority = ResolveSwitchTexturePackWorkerPriority(
+                bootBlockingActive || transitionActive || preferSyncActive || onDemandWork);
             if (targetPriority != currentPriority) {
                 (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
                 currentPriority = targetPriority;
@@ -5068,7 +5113,13 @@ class AzaharTexturePackRuntime::Impl {
                         mBootPrewarmBlockingDone.load(std::memory_order_acquire);
                 const bool transitionActive =
                     mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
-                const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootBlockingActive || transitionActive);
+                const bool preferSyncActive =
+                    mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
+                const bool onDemandWork =
+                    (loading && !load.IsProactivePrewarm) || rebuild != 0 ||
+                    mHasPendingLoadsAtomic.load(std::memory_order_acquire);
+                const int targetPriority = ResolveSwitchTexturePackWorkerPriority(
+                    bootBlockingActive || transitionActive || preferSyncActive || onDemandWork);
                 if (targetPriority != currentPriority) {
                     (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
                     currentPriority = targetPriority;
@@ -5118,7 +5169,13 @@ class AzaharTexturePackRuntime::Impl {
     }
 
     bool TryPopProactivePrewarmLocked(LoadJob& outJob) {
+        if (!mLoadJobs.empty() || mSyncWaiters.load(std::memory_order_acquire) != 0U) {
+            return false;
+        }
         while (!mProactivePrewarmJobs.empty()) {
+            if (!mLoadJobs.empty() || mSyncWaiters.load(std::memory_order_acquire) != 0U) {
+                return false;
+            }
             if (mProactiveResidentBytes >= mProactiveBudgetBytes) {
                 mProactivePrewarmJobs.clear();
                 mIdle.notify_all();
@@ -5183,7 +5240,9 @@ class AzaharTexturePackRuntime::Impl {
                              e.NativeFormat != 0xFFU ? e.NativeFormat : it->second.NativeFormat, 0U);
             }
         }
-        // Tier 1 (UI/HUD/menu/font/icon paths) & Tier 2 (small <= 512x512 textures).
+        // Tier 1 only: explicit UI/HUD/menu/font/icon/title/file-select paths.
+        // Do NOT flood flat packs with Tier-2 small world textures, which would
+        // occupy decode workers and starve on-demand Title/File Select loads.
         const auto scanIndex = [&](const std::unordered_map<uint64_t, IndexedTexture>& table, bool useNewHash) {
             for (const auto& [hash, tex] : table) {
                 if (alreadyHandled(hash)) continue;
@@ -5194,10 +5253,6 @@ class AzaharTexturePackRuntime::Impl {
                 const bool uiPath = IsProactiveUiTexturePath(relStr.empty() ? tex.Path.generic_string() : relStr);
                 if (uiPath) {
                     addCandidate(hash, tex, useNewHash, true, tex.NativeWidth, tex.NativeHeight, tex.NativeFormat, 1U);
-                } else if (tex.NativeWidth > 0U && tex.NativeHeight > 0U &&
-                           tex.NativeWidth <= kAzaharProactiveSmallMaxDimension &&
-                           tex.NativeHeight <= kAzaharProactiveSmallMaxDimension) {
-                    addCandidate(hash, tex, useNewHash, false, tex.NativeWidth, tex.NativeHeight, tex.NativeFormat, 2U);
                 }
             }
         };
@@ -5260,18 +5315,26 @@ class AzaharTexturePackRuntime::Impl {
         }
         std::vector<BootPrewarmEntry> combined;
         combined.reserve(std::min(baseEntries.size() + mObservedBootPrewarm.size(), kMaxBootPrewarmEntries));
-        std::unordered_set<uint64_t> seen;
-        for (const BootPrewarmEntry& e : baseEntries) {
-            if (combined.size() >= kMaxBootPrewarmEntries) break;
-            if (e.Hash != 0U && seen.insert(e.Hash).second) {
-                combined.push_back(e);
+        std::unordered_map<uint64_t, size_t> seenIndex;
+        const auto mergeEntry = [&](const BootPrewarmEntry& e) {
+            if (e.Hash == 0U) return;
+            if (const auto it = seenIndex.find(e.Hash); it != seenIndex.end()) {
+                BootPrewarmEntry& existing = combined[it->second];
+                existing.UiTexture = existing.UiTexture || e.UiTexture;
+                if (existing.Width == 0U) existing.Width = e.Width;
+                if (existing.Height == 0U) existing.Height = e.Height;
+                if (existing.NativeFormat == 0xFFU) existing.NativeFormat = e.NativeFormat;
+                return;
             }
+            if (combined.size() >= kMaxBootPrewarmEntries) return;
+            seenIndex.emplace(e.Hash, combined.size());
+            combined.push_back(e);
+        };
+        for (const BootPrewarmEntry& e : baseEntries) {
+            mergeEntry(e);
         }
         for (const BootPrewarmEntry& e : mObservedBootPrewarm) {
-            if (combined.size() >= kMaxBootPrewarmEntries) break;
-            if (e.Hash != 0U && seen.insert(e.Hash).second) {
-                combined.push_back(e);
-            }
+            mergeEntry(e);
         }
         mObservedBootPrewarm = std::move(combined);
     }

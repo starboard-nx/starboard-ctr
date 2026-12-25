@@ -4211,20 +4211,76 @@ void Sm3dlNativePicaSubmissionQueue::RestoreGpuColorRenderTargetOwnership(
     }
 }
 
-nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
+struct Sm3dlNativePicaSubmissionQueue::RawStateSnapshot {
+    struct RawGeometryEntry {
+        GeometrySnapshotKey Key{};
+        uint64_t ContentHash = 0U;
+        uint64_t ContentVersion = 0U;
+        uint64_t LastUsedSequence = 0U;
+    };
+    struct RawTextureEntry {
+        TextureSnapshotKey Key{};
+        uint64_t SourceHash = 0U;
+        uint64_t ContentHash = 0U;
+    };
+
+    bool DeferGpuBackedDisplayTransfers = false;
+    uint64_t NextSubmissionId = 0U;
+    uint64_t NextCompletionId = 0U;
+    uint64_t NextGeometryContentVersion = 0U;
+    uint64_t GeometrySnapshotSequence = 0U;
+    std::vector<uint32_t> KnownColorRenderTargets;
+    std::vector<uint32_t> InvalidatedColorRenderTargets;
+    std::vector<Sm3dlPicaDisplayTransferSubmission> RestoredDisplayTransfers;
+    std::vector<RawGeometryEntry> GeometryEntries;
+    std::vector<RawTextureEntry> TextureEntries;
+    std::vector<RawCopyProducer> RawCopyProducers;
+};
+
+std::shared_ptr<const Sm3dlNativePicaSubmissionQueue::RawStateSnapshot>
+Sm3dlNativePicaSubmissionQueue::CaptureRawStateSnapshot(
     bool includeSoftCaches) const {
     BatchAwareQueueLock guard(this, mQueueMutex);
-    std::vector<uint32_t> knownColorRenderTargets(
+    auto raw = std::make_shared<RawStateSnapshot>();
+    raw->DeferGpuBackedDisplayTransfers = mDeferGpuBackedDisplayTransfers;
+    raw->NextSubmissionId = mNextSubmissionId;
+    raw->NextCompletionId = mNextCompletionId;
+    raw->NextGeometryContentVersion = mNextGeometryContentVersion;
+    raw->GeometrySnapshotSequence = mGeometrySnapshotSequence;
+    raw->KnownColorRenderTargets.assign(
         mKnownColorRenderTargets.begin(), mKnownColorRenderTargets.end());
-    std::sort(knownColorRenderTargets.begin(),
-              knownColorRenderTargets.end());
-    std::vector<uint32_t> invalidatedColorRenderTargets(
+    raw->InvalidatedColorRenderTargets.assign(
         mInvalidatedColorRenderTargets.begin(),
         mInvalidatedColorRenderTargets.end());
+    raw->RestoredDisplayTransfers = mRestoredDisplayTransfersAwaitingTarget;
+    if (includeSoftCaches) {
+        raw->GeometryEntries.reserve(mGeometrySnapshotCache.size());
+        for (const auto& [key, entry] : mGeometrySnapshotCache) {
+            if (!entry.ContentHashValid && entry.Bytes != nullptr) {
+                entry.ContentHash = HashSnapshotBytes(entry.ResolvedSpan());
+                entry.ContentHashValid = true;
+            }
+            raw->GeometryEntries.push_back(
+                {key, entry.ContentHash, entry.ContentVersion, entry.LastUsedSequence});
+        }
+        raw->TextureEntries.reserve(mTextureSnapshotCache.size());
+        for (const auto& [key, entry] : mTextureSnapshotCache) {
+            raw->TextureEntries.push_back({key, entry.SourceHash, entry.ContentHash});
+        }
+    }
+    raw->RawCopyProducers = mRawCopyProducers;
+    return raw;
+}
+
+nlohmann::json Sm3dlNativePicaSubmissionQueue::EncodeRawStateSnapshot(
+    const RawStateSnapshot& raw) {
+    std::vector<uint32_t> knownColorRenderTargets = raw.KnownColorRenderTargets;
+    std::sort(knownColorRenderTargets.begin(), knownColorRenderTargets.end());
+    std::vector<uint32_t> invalidatedColorRenderTargets = raw.InvalidatedColorRenderTargets;
     std::sort(invalidatedColorRenderTargets.begin(),
               invalidatedColorRenderTargets.end());
     nlohmann::json restoredDisplayTransfers = nlohmann::json::array();
-    for (const auto &transfer : mRestoredDisplayTransfersAwaitingTarget) {
+    for (const auto& transfer : raw.RestoredDisplayTransfers) {
         restoredDisplayTransfers.push_back(
             {{"completion_id", transfer.CompletionId},
              {"input_physical_address", transfer.InputPhysicalAddress},
@@ -4236,27 +4292,21 @@ nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
              {"flags", transfer.Transfer.Flags}});
     }
     nlohmann::json geometrySnapshotCache = nlohmann::json::array();
-    nlohmann::json textureSnapshotCache = nlohmann::json::array();
-    if (includeSoftCaches) {
-        std::vector<std::pair<GeometrySnapshotKey,
-                              const GeometrySnapshotCacheEntry*>>
-            geometryEntries;
-        geometryEntries.reserve(mGeometrySnapshotCache.size());
-        for (const auto& [key, entry] : mGeometrySnapshotCache) {
-            geometryEntries.emplace_back(key, &entry);
+    if (!raw.GeometryEntries.empty()) {
+        std::vector<const RawStateSnapshot::RawGeometryEntry*> sorted;
+        sorted.reserve(raw.GeometryEntries.size());
+        for (const auto& e : raw.GeometryEntries) {
+            sorted.push_back(&e);
         }
-        std::sort(geometryEntries.begin(), geometryEntries.end(),
-                  [](const auto& left, const auto& right) {
-                      const auto& a = left.first;
-                      const auto& b = right.first;
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto* left, const auto* right) {
+                      const auto& a = left->Key;
+                      const auto& b = right->Key;
                       return std::tie(a.Kind, a.Slot, a.PhysicalAddress, a.Size) <
                              std::tie(b.Kind, b.Slot, b.PhysicalAddress, b.Size);
                   });
-        for (const auto& [key, entry] : geometryEntries) {
-            if (!entry->ContentHashValid && entry->Bytes != nullptr) {
-                entry->ContentHash = HashSnapshotBytes(entry->ResolvedSpan());
-                entry->ContentHashValid = true;
-            }
+        for (const auto* entry : sorted) {
+            const auto& key = entry->Key;
             geometrySnapshotCache.push_back(
                 {{"kind", static_cast<uint8_t>(key.Kind)},
                  {"slot", key.Slot},
@@ -4266,17 +4316,18 @@ nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
                  {"content_version", entry->ContentVersion},
                  {"last_used_sequence", entry->LastUsedSequence}});
         }
-        std::vector<std::pair<TextureSnapshotKey,
-                              const TextureSnapshotCacheEntry*>>
-            textureEntries;
-        textureEntries.reserve(mTextureSnapshotCache.size());
-        for (const auto& [key, entry] : mTextureSnapshotCache) {
-            textureEntries.emplace_back(key, &entry);
+    }
+    nlohmann::json textureSnapshotCache = nlohmann::json::array();
+    if (!raw.TextureEntries.empty()) {
+        std::vector<const RawStateSnapshot::RawTextureEntry*> sorted;
+        sorted.reserve(raw.TextureEntries.size());
+        for (const auto& e : raw.TextureEntries) {
+            sorted.push_back(&e);
         }
-        std::sort(textureEntries.begin(), textureEntries.end(),
-                  [](const auto& left, const auto& right) {
-                      const auto& a = left.first;
-                      const auto& b = right.first;
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto* left, const auto* right) {
+                      const auto& a = left->Key;
+                      const auto& b = right->Key;
                       return std::tie(a.PhysicalAddress, a.Width, a.Height,
                                       a.Format, a.Type, a.WrapS, a.WrapT,
                                       a.MinLinear, a.MagLinear, a.MipLinear,
@@ -4288,7 +4339,8 @@ nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
                                       b.LodBiasRaw, b.MinMipLevel,
                                       b.MaxMipLevel);
                   });
-        for (const auto& [key, entry] : textureEntries) {
+        for (const auto* entry : sorted) {
+            const auto& key = entry->Key;
             textureSnapshotCache.push_back(
                 {{"physical_address", key.PhysicalAddress},
                  {"width", key.Width},
@@ -4308,7 +4360,7 @@ nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
         }
     }
     nlohmann::json rawCopyProducers = nlohmann::json::array();
-    for (const auto& producer : mRawCopyProducers) {
+    for (const auto& producer : raw.RawCopyProducers) {
         nlohmann::json spans = nlohmann::json::array();
         for (const auto& span : producer.Owned) {
             spans.push_back({{"address", span.Address},
@@ -4321,22 +4373,25 @@ nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
     }
     return {
         {"format", "sm3dl_native_pica_submission_state_v4"},
-        {"defer_gpu_backed_display_transfers",
-         mDeferGpuBackedDisplayTransfers},
-        {"next_submission_id", mNextSubmissionId},
-        {"next_completion_id", mNextCompletionId},
-        {"next_geometry_content_version", mNextGeometryContentVersion},
-        {"geometry_snapshot_sequence", mGeometrySnapshotSequence},
+        {"defer_gpu_backed_display_transfers", raw.DeferGpuBackedDisplayTransfers},
+        {"next_submission_id", raw.NextSubmissionId},
+        {"next_completion_id", raw.NextCompletionId},
+        {"next_geometry_content_version", raw.NextGeometryContentVersion},
+        {"geometry_snapshot_sequence", raw.GeometrySnapshotSequence},
         {"geometry_snapshot_cache", std::move(geometrySnapshotCache)},
         {"texture_snapshot_cache", std::move(textureSnapshotCache)},
-        {"known_color_render_targets",
-         std::move(knownColorRenderTargets)},
+        {"known_color_render_targets", std::move(knownColorRenderTargets)},
         {"invalidated_color_render_targets",
          std::move(invalidatedColorRenderTargets)},
         {"restored_display_transfers_awaiting_target",
          std::move(restoredDisplayTransfers)},
         {"raw_copy_producers", std::move(rawCopyProducers)},
     };
+}
+
+nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
+    bool includeSoftCaches) const {
+    return EncodeRawStateSnapshot(*CaptureRawStateSnapshot(includeSoftCaches));
 }
 
 bool Sm3dlNativePicaSubmissionQueue::RestoreState(

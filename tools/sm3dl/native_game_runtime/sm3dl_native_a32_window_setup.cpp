@@ -1910,6 +1910,9 @@ void NativeA32WindowSession::Setup() {
           const std::string initUtf8 = utf16ToUtf8(req.InitialText);
           if (!initUtf8.empty()) {
             swkbdConfigSetInitialText(&kbd, initUtf8.c_str());
+          } else if (const char* defaultInit = StarboardCtr::GetTitleHooks().DefaultKeyboardInitialText;
+                     defaultInit != nullptr && defaultInit[0] != '\0') {
+            swkbdConfigSetInitialText(&kbd, defaultInit);
           }
           const std::string hintUtf8 = utf16ToUtf8(req.HintText);
           if (!hintUtf8.empty()) {
@@ -1924,19 +1927,14 @@ void NativeA32WindowSession::Setup() {
           StarboardCtr::HdRumble::SetPaused(true);
           Sm3dlNativeGame::HangWatch::PauseScope watchdogPause;
           renderStream.Drain();
-          if (audioPlayer != nullptr && audioPlayer->IsInitialized()) {
-            const bool hadQueuedAudio = audioPlayer->Buffered() > 0;
+          if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
+              audioPlayer->Buffered() > 0) {
             const auto drainStart = std::chrono::steady_clock::now();
             while (audioPlayer->Buffered() > 0 &&
                    std::chrono::steady_clock::now() - drainStart <
-                       std::chrono::milliseconds(140)) {
-              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                       std::chrono::milliseconds(15)) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
-            if (hadQueuedAudio) {
-              std::this_thread::sleep_for(std::chrono::milliseconds(15));
-            }
-          } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(45));
           }
           char outUtf8[512] = {};
           const Result rc = swkbdShow(&kbd, outUtf8, sizeof(outUtf8));

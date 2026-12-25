@@ -71,8 +71,10 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperDimScrimSeenThisPass = false;
     mUpperFullscreenFadeCoverSeenThisPass = false;
     mUpperOpaqueFullscreenFadeSeenThisPass = false;
+    mUpperSolidBlackoutSeenThisPass = false;
     mUpperFullscreenFadeActive.store(false, std::memory_order_relaxed);
     mUpperOpaqueFullscreenFadeActive.store(false, std::memory_order_relaxed);
+    mUpperSolidBlackoutActive.store(false, std::memory_order_relaxed);
     mUpperPauseMenuSeenThisPass = false;
     mUpperCenterModalSeenThisPass = false;
     mUpperBandDialogSeenThisPass = false;
@@ -442,13 +444,18 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperWideOverlaySeenThisPass = false;
         const bool upperFullscreenFadeCover = mUpperFullscreenFadeCoverSeenThisPass;
         const bool upperOpaqueFullscreenFade = mUpperOpaqueFullscreenFadeSeenThisPass;
+        const bool upperSolidBlackout = mUpperSolidBlackoutSeenThisPass;
         mUpperFullscreenFadeCoverSeenThisPass = false;
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
+        mUpperSolidBlackoutSeenThisPass = false;
         mUpperFullscreenFadeActive.store(
             mLowerHudSuppressOnFullscreenFade && upperFullscreenFadeCover,
             std::memory_order_relaxed);
         mUpperOpaqueFullscreenFadeActive.store(
             upperOpaqueFullscreenFade,
+            std::memory_order_relaxed);
+        mUpperSolidBlackoutActive.store(
+            upperSolidBlackout,
             std::memory_order_relaxed);
         const bool hudComposeReady =
             mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
@@ -1688,6 +1695,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         if (isCaptureFadeQuad || isOpaquePost3dFade) {
                             mUpperFullscreenFadeCoverSeenThisPass = true;
                             mUpperOpaqueFullscreenFadeSeenThisPass = true;
+                            if (isOpaquePost3dFade) {
+                                mUpperSolidBlackoutSeenThisPass = true;
+                            }
                         }
                     }
                     if (mWideFactor > 1.0F) {
@@ -1907,11 +1917,18 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 // semi-transparent visible cutscene tint/dim quads never trip
                 // SceneTransitionSyncTracker's blocking wait.
                 constexpr float kUpperOpaqueFadeMinAlpha = 0.85F;
+                constexpr float kUpperSolidBlackoutMinAlpha = 0.99F;
+                const float fadeOpacity = isAlphaDimPost3dFade
+                                              ? EstimateDimOverlayOpacity(registers, shader, floatUniforms,
+                                                                          defaultAttrs, indexed, pagedRegisters)
+                                              : 0.0F;
                 if (isCaptureFadeQuad || isNonBlendedOpaquePost3dFade ||
-                    (isAlphaDimPost3dFade &&
-                     EstimateDimOverlayOpacity(registers, shader, floatUniforms, defaultAttrs,
-                                               indexed, pagedRegisters) >= kUpperOpaqueFadeMinAlpha)) {
+                    (isAlphaDimPost3dFade && fadeOpacity >= kUpperOpaqueFadeMinAlpha)) {
                     mUpperOpaqueFullscreenFadeSeenThisPass = true;
+                }
+                if (isNonBlendedOpaquePost3dFade ||
+                    (isAlphaDimPost3dFade && fadeOpacity >= kUpperSolidBlackoutMinAlpha)) {
+                    mUpperSolidBlackoutSeenThisPass = true;
                 }
             }
             if (mWideFactor > 1.0F) {

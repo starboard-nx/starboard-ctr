@@ -552,7 +552,7 @@ class PicaResources {
                            const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr);
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                   std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacement,
-                                  bool is2dUi, bool alreadyTimed = false);
+                                  bool is2dUi, bool alreadyTimed = false, bool upgradePending = false);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,

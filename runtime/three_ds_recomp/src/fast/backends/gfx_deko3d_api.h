@@ -365,7 +365,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // config/deko3d_scanout_barrier: "fragments" (default) orders prior
     // fragment/ROP writes before scanout samples the render target without
     // draining the full pipeline; "full" restores DkBarrier_Full.
-    DkBarrier mScanoutBarrier = DkBarrier_Fragments;
+    DkBarrier mScanoutBarrier = DkBarrier_Full;
     bool mDepthFillDedupe = true; // config/deko3d_depth_fill_dedupe ("0": every depth fill clears)
     // config/deko3d_alpha_zero_drop: alpha-blended draws without depth write
     // or stencil test run with the alpha test "greater than zero"

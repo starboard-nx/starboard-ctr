@@ -121,6 +121,9 @@ struct PicaDepthTarget {
     DkImage DepthStencil{};
     DkImageView DepthView{};
     PicaTargetExtent Alloc;
+    // Active DRS sub-rectangle synced from the paired color target (0 = full Alloc).
+    uint32_t ActiveWidth = 0;
+    uint32_t ActiveHeight = 0;
     // Highest PendingPicaFill serial already observed by this depth surface.
     uint64_t AppliedFillSerial = 0;
     uint64_t Bytes = 0;

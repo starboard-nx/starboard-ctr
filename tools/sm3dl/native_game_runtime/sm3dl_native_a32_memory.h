@@ -311,6 +311,12 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     nlohmann::json CaptureState() const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);
+    struct RawMetadataSnapshot {
+        uint64_t WriteGeneration = 0U;
+        std::vector<NativeA32MemoryRegionInfo> Regions;
+    };
+    RawMetadataSnapshot CaptureRawMetadata() const;
+    static nlohmann::json EncodeRawMetadata(const RawMetadataSnapshot& raw);
     nlohmann::json CaptureMetadata() const;
     bool ForEachRegionBytes(
         const std::function<bool(size_t index,

@@ -683,6 +683,7 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     const DkScissor scissor = {0, 0, stored.Extent.Width, stored.Extent.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+    mDevice->NoteRenderTargetWrite();
     if (stored.HwCompressed) {
         mDevice->NoteCompressedTargetWrite();
     }
@@ -1037,6 +1038,15 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
     const DkScissor scissor = {0, 0, stored.Alloc.Width, stored.Alloc.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFF, 0);
+    mDevice->NoteRenderTargetWrite();
+    stored.ActiveWidth = stored.Alloc.Width;
+    stored.ActiveHeight = stored.Alloc.Height;
+    stored.DepthClearValid = true;
+    stored.DepthClearDepth = 1.0F;
+    stored.DepthClearStencilMask = 0xFF;
+    stored.DepthClearStencil = 0;
+    stored.DepthClearWidth = stored.Alloc.Width;
+    stored.DepthClearHeight = stored.Alloc.Height;
     if (mDepthTargets.size() <= 32U) {
         Log("targets: depth %ux%u (native %ux%u, ns %llu, depth %08x%s), %llu KiB", stored.Alloc.Width,
             stored.Alloc.Height, key.Width, key.Height, static_cast<unsigned long long>(key.Namespace),
@@ -1151,6 +1161,12 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     mDevice->ClearCompressedTargetDirty();
+    if (target.LastDepthKey.has_value()) {
+        if (PicaDepthTarget* depth = FindDepth(*target.LastDepthKey); depth != nullptr) {
+            depth->ActiveWidth = target.Extent.Width;
+            depth->ActiveHeight = target.Extent.Height;
+        }
+    }
     BumpTargetWrite(target);
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
     PicaGlDynamicScale::gState.AppliedAtDraw.fetch_add(1U, std::memory_order_relaxed);
@@ -1195,6 +1211,12 @@ bool PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
         target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
     }
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
+    if (target.LastDepthKey.has_value()) {
+        if (PicaDepthTarget* depth = FindDepth(*target.LastDepthKey); depth != nullptr) {
+            depth->ActiveWidth = target.Extent.Width;
+            depth->ActiveHeight = target.Extent.Height;
+        }
+    }
     // On ANY DRS change (shrink OR grow), full-clear the ping-pong FXAA/post
     // alternate buffer behind DkBarrier_Full so compressed CBC tags and
     // unaligned edge bands stay coherent across Color <-> FxaaAlt swaps.
@@ -1249,6 +1271,12 @@ bool PicaTargets::ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget&
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     mDevice->ClearCompressedTargetDirty();
+    if (target.LastDepthKey.has_value()) {
+        if (PicaDepthTarget* depth = FindDepth(*target.LastDepthKey); depth != nullptr) {
+            depth->ActiveWidth = target.Extent.Width;
+            depth->ActiveHeight = target.Extent.Height;
+        }
+    }
     BumpTargetWrite(target);
     return true;
 }

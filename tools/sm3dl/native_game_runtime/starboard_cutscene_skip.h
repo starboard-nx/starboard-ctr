@@ -19,6 +19,41 @@ enum class CutsceneSkipTriggerMode : uint8_t {
     HoldPlus = 1U,
 };
 
+[[nodiscard]] constexpr uint32_t PackCutsceneSkipRgba32(
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255U) noexcept {
+    return static_cast<uint32_t>(r) |
+           (static_cast<uint32_t>(g) << 8U) |
+           (static_cast<uint32_t>(b) << 16U) |
+           (static_cast<uint32_t>(a) << 24U);
+}
+
+// Optional built-in accent color presets (packed RGBA8888, alpha 255). Leaving
+// AccentRgba32 == 0U falls back cleanly to TitleHooks::MenuTheme.SelectRim.
+inline constexpr uint32_t kCutsceneSkipAccentGold =
+    PackCutsceneSkipRgba32(236U, 198U, 72U, 255U);
+inline constexpr uint32_t kCutsceneSkipAccentWarmGold =
+    PackCutsceneSkipRgba32(250U, 204U, 64U, 255U);
+inline constexpr uint32_t kCutsceneSkipAccentCrimson =
+    PackCutsceneSkipRgba32(232U, 58U, 58U, 255U);
+inline constexpr uint32_t kCutsceneSkipAccentAmber =
+    PackCutsceneSkipRgba32(242U, 162U, 48U, 255U);
+
+[[nodiscard]] constexpr uint32_t ResolveCutsceneSkipAccentRgba32(
+    uint32_t statusAccentRgba32,
+    uint32_t providerAccentRgba32,
+    uint32_t themeSelectRim) noexcept {
+    if (statusAccentRgba32 != 0U) {
+        return statusAccentRgba32;
+    }
+    if (providerAccentRgba32 != 0U) {
+        return providerAccentRgba32;
+    }
+    if (themeSelectRim != 0U) {
+        return themeSelectRim;
+    }
+    return PackCutsceneSkipRgba32(72U, 206U, 240U, 255U);
+}
+
 struct CutsceneSkipStatus {
     // True while the title is inside a skippable cutscene (or transitioning out
     // of one). When Active and ConsumePlusWhileActive are true, physical + is
@@ -29,6 +64,9 @@ struct CutsceneSkipStatus {
     CutsceneSkipTriggerMode Mode = CutsceneSkipTriggerMode::HoldPlus;
     // Continuous hold duration in seconds required in HoldPlus mode.
     float HoldDurationSec = 0.55F;
+    // Optional per-cutscene packed RGBA8888 accent color override (0 = use
+    // CutsceneSkipProvider::AccentRgba32 or TitleHooks::MenuTheme.SelectRim).
+    uint32_t AccentRgba32 = 0U;
 };
 
 struct CutsceneSkipProvider {
@@ -42,6 +80,14 @@ struct CutsceneSkipProvider {
     // When true, cleanly swallows + from guest HID while Active (and keeps +
     // latched until physically released so finishing a skip never opens Pause).
     bool ConsumePlusWhileActive = true;
+    // When true, the Hold-(+)-to-skip pill stays completely hidden during
+    // cutscenes until the player presses/holds +, then reveals immediately
+    // while holding or showing "Skipping..." and fades out cleanly on release.
+    bool HiddenUntilPressed = false;
+    // Optional per-game packed RGBA8888 accent color (PackCutsceneSkipRgba32 /
+    // PackRgba32, e.g. kCutsceneSkipAccentGold). 0 falls back cleanly to
+    // TitleHooks::MenuTheme.SelectRim.
+    uint32_t AccentRgba32 = 0U;
 
     [[nodiscard]] constexpr bool Enabled() const noexcept {
         return QueryStatus != nullptr && TriggerSkip != nullptr;
@@ -72,6 +118,8 @@ struct CutsceneSkipFrameState {
     CutsceneSkipTriggerMode Mode = CutsceneSkipTriggerMode::HoldPlus;
     float Alpha = 0.0F;
     float HoldProgress = 0.0F;
+    // Packed RGBA8888 accent color resolved for this frame (0 = use theme).
+    uint32_t AccentRgba32 = 0U;
 };
 
 [[nodiscard]] constexpr bool ShouldConsumeCutsceneSkipPlus(
@@ -178,6 +226,7 @@ class CutsceneSkipController {
     static constexpr float kMaxStepDeltaSec = 0.10F;
     static constexpr float kFadeInDelaySec = 0.035F;
     static constexpr float kFadeInDurationSec = 0.22F;
+    static constexpr float kHiddenRevealFadeInDurationSec = 0.12F;
     static constexpr float kFadeOutDurationSec = 0.18F;
     static constexpr float kSkippingFeedbackDurationSec = 0.85F;
     static constexpr float kVisibleAlphaEpsilon = 0.005F;
@@ -196,6 +245,7 @@ class CutsceneSkipController {
         mAlpha = 0.0F;
         mLastDisplayedMode = CutsceneSkipTriggerMode::HoldPlus;
         mLastDisplayedSkipping = false;
+        mLastDisplayedAccentRgba32 = 0U;
         mLastState = {};
     }
 
@@ -352,13 +402,29 @@ class CutsceneSkipController {
             }
         }
 
+        const uint32_t frameAccentRgba32 =
+            status.AccentRgba32 != 0U ? status.AccentRgba32 : provider.AccentRgba32;
+        out.AccentRgba32 = frameAccentRgba32;
+
         // Smooth debounced fade-in / fade-out so 1-frame scene cuts never pop.
-        const bool wantVisible = readyNow || (status.Active && mSkippingActive);
+        // When HiddenUntilPressed is enabled, stay invisible while idle and
+        // reveal immediately as soon as the player presses/holds + (or while
+        // showing post-trigger "Skipping..." feedback).
+        const bool userEngaged =
+            readyNow && ((input.PlusHeld && !mRequirePlusRelease) ||
+                         out.HoldProgress > 0.0F || out.TriggeredThisFrame);
+        const bool wantVisible =
+            (provider.HiddenUntilPressed ? userEngaged : readyNow) ||
+            (status.Active && mSkippingActive);
         if (wantVisible) {
             mLastDisplayedMode = status.Mode;
             mLastDisplayedSkipping = mSkippingActive;
+            mLastDisplayedAccentRgba32 = frameAccentRgba32;
             mVisibleHoldSec += dt;
-            if (mVisibleHoldSec >= kFadeInDelaySec) {
+            if (provider.HiddenUntilPressed) {
+                const float stepDt = dt > 0.0F ? dt : (1.0F / 60.0F);
+                mAlpha = std::min(1.0F, mAlpha + stepDt / kHiddenRevealFadeInDurationSec);
+            } else if (mVisibleHoldSec >= kFadeInDelaySec) {
                 const float rampDt = std::min(dt, mVisibleHoldSec - kFadeInDelaySec);
                 mAlpha = std::min(1.0F, mAlpha + rampDt / kFadeInDurationSec);
             }
@@ -372,6 +438,7 @@ class CutsceneSkipController {
         out.Skipping = wantVisible ? mSkippingActive : mLastDisplayedSkipping;
         if (!wantVisible && out.Visible) {
             out.Mode = mLastDisplayedMode;
+            out.AccentRgba32 = mLastDisplayedAccentRgba32;
         }
 
         mWasReady = readyNow;
@@ -394,6 +461,7 @@ class CutsceneSkipController {
     float mAlpha = 0.0F;
     CutsceneSkipTriggerMode mLastDisplayedMode = CutsceneSkipTriggerMode::HoldPlus;
     bool mLastDisplayedSkipping = false;
+    uint32_t mLastDisplayedAccentRgba32 = 0U;
     CutsceneSkipFrameState mLastState{};
 };
 

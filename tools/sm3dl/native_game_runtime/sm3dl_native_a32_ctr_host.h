@@ -544,6 +544,9 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     [[nodiscard]] uint64_t SaveDataMutationGeneration() const noexcept;
     void NoteSaveDataMutation() noexcept { ++mSaveMutationGeneration; }
     void WriteFsRequestSummary() const;
+    struct RawStateSnapshot;
+    std::shared_ptr<const RawStateSnapshot> CaptureRawStateSnapshot() const;
+    static nlohmann::json EncodeRawStateSnapshot(const RawStateSnapshot& raw);
     nlohmann::json CaptureState() const;
     [[nodiscard]] bool ValidateSavestateCompatibility(
         const nlohmann::json& state, std::string* error = nullptr) const;

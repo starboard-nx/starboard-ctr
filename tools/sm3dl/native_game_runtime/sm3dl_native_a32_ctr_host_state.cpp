@@ -191,11 +191,160 @@ void ValidateRestoredArchiveRoot(const NativeA32CtrHostConfig& config,
 
 } // namespace
 
-nlohmann::json NativeA32CtrHostServices::CaptureState() const {
+struct NativeA32CtrHostServices::RawStateSnapshot {
+    struct RawKernelObject {
+        uint32_t Id = 0U;
+        std::string Type;
+        std::optional<uint32_t> ThreadId;
+        std::optional<uint32_t> OwnerThreadId;
+        uint32_t RecursionCount = 0U;
+        int64_t AvailableCount = 0;
+        uint32_t ResetType = 0U;
+        std::filesystem::path FilePath;
+        uint64_t FileOffset = 0U;
+        uint64_t FileSize = 0U;
+        uint32_t FileOpenMode = 0U;
+        uint32_t FilePriority = 0U;
+        bool FileClosed = false;
+        uint64_t SaveJournalWriter = 0U;
+        std::optional<uint32_t> MappedAddress;
+        int64_t MaximumCount = 0;
+        bool TimerArmed = false;
+        uint64_t TimerNextTick = 0U;
+        uint64_t TimerIntervalTicks = 0U;
+    };
+    struct RawHandle {
+        uint32_t Value = 0U;
+        uint32_t ObjectId = 0U;
+    };
+    struct RawArbiterWaiter {
+        uint32_t ArbiterId = 0U;
+        uint32_t ThreadId = 0U;
+        uint32_t Address = 0U;
+    };
+    struct RawSyncWaiter {
+        std::vector<uint32_t> ObjectIds;
+        uint32_t ThreadId = 0U;
+        bool WaitAll = false;
+        bool SingleObject = false;
+        std::optional<uint64_t> DeadlineTick;
+    };
+    struct RawSleepWaiter {
+        uint32_t ThreadId = 0U;
+        uint64_t WakeTick = 0U;
+    };
+    struct RawAptParameter {
+        uint32_t Sender = 0U;
+        uint32_t Destination = 0U;
+        uint32_t Signal = 0U;
+        uint32_t ObjectId = 0U;
+        std::vector<uint8_t> Buffer;
+    };
+
+    bool UsesFolderFilesystem = false;
+    std::filesystem::path SaveDataDirectory;
+    std::vector<RawKernelObject> Objects;
+    std::vector<RawHandle> Handles;
+    std::vector<RawArbiterWaiter> ArbiterWaiters;
+    std::vector<RawSyncWaiter> SyncWaiters;
+    std::vector<RawSleepWaiter> SleepWaiters;
+    std::vector<ArchiveRecord> Archives;
+    uint16_t NextSlot = 0U;
+    uint16_t NextGeneration = 1U;
+    uint32_t FallbackPc = 0U;
+    sm3dl::recomp::a32::FallbackReason FallbackReason = sm3dl::recomp::a32::FallbackReason::None;
+    uint32_t FallbackRawOperation = 0U;
+    uint32_t LinearHeapCursor = 0U;
+    uint32_t AllocationIndex = 0U;
+    std::vector<CtrMemoryRange> MemoryOverrides;
+    std::vector<MemoryAlias> MemoryAliases;
+    uint64_t NextArchiveHandle = 1U;
+    uint64_t SystemTicks = 0U;
+    uint32_t AptLockId = 0U;
+    uint32_t AptNotificationEventId = 0U;
+    uint32_t AptParameterEventId = 0U;
+    uint32_t GpuRightOwnerId = 0U;
+    uint32_t GspInterruptEventId = 0U;
+    uint32_t GspSharedMemoryId = 0U;
+    uint32_t GspThreadId = 0U;
+    uint32_t GspPriority = 0U;
+    uint32_t FsPriority = 0xFFFFFFFFU;
+    uint32_t GspPriorityWithRights = 0U;
+    std::array<GspScreenState, 2> GspScreens{};
+    bool LcdForceBlack = true;
+    uint32_t AptApplicationId = 0U;
+    bool AptWakeupPending = false;
+    std::vector<uint8_t> AptCaptureBufferInfo;
+    uint32_t AptCpuTimeLimit = 0U;
+    uint32_t AptScreenCapturePostPermission = 0U;
+    std::optional<RawAptParameter> AptParam;
+    AptLibraryApplet AptApplet{};
+    std::vector<uint8_t> DspComponent;
+    uint16_t DspProgramMask = 0U;
+    uint16_t DspDataMask = 0U;
+    uint16_t DspSemaphoreMask = 0U;
+    uint16_t DspSemaphoreValue = 0U;
+    bool DspAudioRunning = false;
+    uint64_t NextDspAudioFrameTick = 0U;
+    uint32_t PendingDspAudioFrames = 0U;
+    std::array<std::array<uint32_t, 8>, 3> DspInterruptEventIds{};
+    uint32_t DspSemaphoreEventId = 0U;
+    uint32_t Y2rCompletionEventId = 0U;
+    CtrServices::Y2rState Y2r{};
+    std::array<std::vector<uint8_t>, 8> DspPipeOutput;
+    uint32_t HidSharedMemoryId = 0U;
+    std::array<uint32_t, 5> HidEventIds{};
+    NativeA32CtrHidRuntimeProfile HidRuntimeProfile{};
+    uint64_t NextHidPadTick = 0U;
+    uint64_t NextHidAccelerometerTick = 0U;
+    uint64_t NextHidGyroscopeTick = 0U;
+    uint32_t NextHidPadIndex = 0U;
+    uint32_t NextHidTouchIndex = 0U;
+    uint32_t NextHidAccelerometerIndex = 0U;
+    uint32_t NextHidGyroscopeIndex = 0U;
+    bool HidScheduleInitialized = false;
+    bool HidAccelerometerScheduleInitialized = false;
+    bool HidGyroscopeScheduleInitialized = false;
+    uint32_t HidAccelerometerEnableCount = 0U;
+    uint32_t HidGyroscopeEnableCount = 0U;
+    bool NdmSchedulerSuspended = false;
+    bool NdmSchedulerRunsInBackground = false;
+    bool IncludeIrRst = false;
+    uint32_t IrRstSharedMemoryId = 0U;
+    uint32_t IrRstEventId = 0U;
+    bool IrRstEnabled = false;
+    bool IrRstRawCStick = false;
+    uint32_t IrRstUpdatePeriodMs = 10U;
+    bool IrRstScheduleInitialized = false;
+    uint64_t NextIrRstTick = 0U;
+    uint32_t NextIrRstIndex = 0U;
+    bool IncludeIrUser = false;
+    uint32_t IrUserSharedMemoryId = 0U;
+    uint32_t IrUserReceiveEventId = 0U;
+    uint32_t IrUserSendEventId = 0U;
+    uint32_t IrUserConnStatusEventId = 0U;
+    uint32_t IrUserRecvMaxPackets = 0U;
+    uint32_t IrUserRecvMaxDataSize = 0U;
+    uint32_t IrUserRecvBegin = 0U;
+    uint32_t IrUserRecvEnd = 0U;
+    uint32_t IrUserRecvCount = 0U;
+    uint32_t IrUserPollPeriodMs = 10U;
+    bool IrUserConnected = false;
+    bool IrUserPollingEnabled = false;
+    bool IrUserScheduleInitialized = false;
+    uint64_t NextIrUserTick = 0U;
+};
+
+std::shared_ptr<const NativeA32CtrHostServices::RawStateSnapshot>
+NativeA32CtrHostServices::CaptureRawStateSnapshot() const {
+    auto raw = std::make_shared<RawStateSnapshot>();
+    raw->UsesFolderFilesystem = (mConfig.Filesystem == nullptr);
+    raw->SaveDataDirectory = mConfig.SaveDataDirectory;
+
     std::unordered_map<const KernelObject*, uint32_t> objectIds;
-    std::vector<std::shared_ptr<KernelObject>> objects;
+    std::vector<const KernelObject*> objects;
     const auto registerObject =
-        [&](const std::shared_ptr<KernelObject>& object) {
+        [&](const std::shared_ptr<KernelObject>& object) -> uint32_t {
             if (!object) {
                 return 0U;
             }
@@ -205,7 +354,7 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
             }
             const uint32_t id = static_cast<uint32_t>(objects.size()) + 1U;
             objectIds.emplace(object.get(), id);
-            objects.push_back(object);
+            objects.push_back(object.get());
             return id;
         };
     for (const auto& handle : mHandles) {
@@ -241,15 +390,178 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
     for (const auto& object : mKernelTimers) {
         registerObject(object);
     }
-    const auto objectId = [&](const std::shared_ptr<KernelObject>& object) {
+    const auto objectId = [&](const std::shared_ptr<KernelObject>& object) -> uint32_t {
         return object ? objectIds.at(object.get()) : 0U;
     };
 
-    nlohmann::json encodedObjects = nlohmann::json::array();
+    raw->Objects.reserve(objects.size());
     for (size_t index = 0; index < objects.size(); ++index) {
-        const auto& object = *objects[index];
+        const auto& obj = *objects[index];
+        raw->Objects.push_back({
+            static_cast<uint32_t>(index + 1U),
+            obj.Type,
+            obj.ThreadId,
+            obj.OwnerThreadId,
+            obj.RecursionCount,
+            obj.AvailableCount,
+            obj.ResetType,
+            obj.FilePath,
+            obj.FileOffset,
+            obj.FileSize,
+            obj.FileOpenMode,
+            obj.FilePriority,
+            obj.FileClosed,
+            obj.SaveJournalWriter,
+            obj.MappedAddress,
+            obj.MaximumCount,
+            obj.TimerArmed,
+            obj.TimerNextTick,
+            obj.TimerIntervalTicks,
+        });
+    }
+    raw->Handles.reserve(mHandles.size());
+    for (const auto& handle : mHandles) {
+        raw->Handles.push_back({handle.Value, objectId(handle.Object)});
+    }
+    raw->ArbiterWaiters.reserve(mArbiterWaiters.size());
+    for (const auto& waiter : mArbiterWaiters) {
+        raw->ArbiterWaiters.push_back({objectId(waiter.Arbiter), waiter.ThreadId, waiter.Address});
+    }
+    raw->SyncWaiters.reserve(mSynchronizationWaiters.size());
+    for (const auto& waiter : mSynchronizationWaiters) {
+        RawStateSnapshot::RawSyncWaiter copy;
+        copy.ObjectIds.reserve(waiter.Objects.size());
+        for (const auto& object : waiter.Objects) {
+            copy.ObjectIds.push_back(objectId(object));
+        }
+        copy.ThreadId = waiter.ThreadId;
+        copy.WaitAll = waiter.WaitAll;
+        copy.SingleObject = waiter.SingleObject;
+        copy.DeadlineTick = waiter.DeadlineTick;
+        raw->SyncWaiters.push_back(std::move(copy));
+    }
+    raw->SleepWaiters.reserve(mSleepWaiters.size());
+    for (const auto& waiter : mSleepWaiters) {
+        raw->SleepWaiters.push_back({waiter.ThreadId, waiter.WakeTick});
+    }
+    raw->Archives = mArchives;
+    raw->NextSlot = mNextSlot;
+    raw->NextGeneration = mNextGeneration;
+    raw->FallbackPc = mFallbackPc;
+    raw->FallbackReason = mFallbackReason;
+    raw->FallbackRawOperation = mFallbackRawOperation;
+    raw->LinearHeapCursor = mLinearHeapCursor;
+    raw->AllocationIndex = mAllocationIndex;
+    raw->MemoryOverrides = mMemoryOverrides;
+    raw->MemoryAliases = mMemoryAliases;
+    raw->NextArchiveHandle = mNextArchiveHandle;
+    raw->SystemTicks = mSystemTicks;
+    raw->AptLockId = objectId(mAptLock);
+    raw->AptNotificationEventId = objectId(mAptNotificationEvent);
+    raw->AptParameterEventId = objectId(mAptParameterEvent);
+    raw->GpuRightOwnerId = objectId(mGpuRightOwner);
+    raw->GspInterruptEventId = objectId(mGspInterruptEvent);
+    raw->GspSharedMemoryId = objectId(mGspSharedMemory);
+    raw->GspThreadId = mGspThreadId;
+    raw->GspPriority = mGspPriority;
+    raw->FsPriority = mFsPriority;
+    raw->GspPriorityWithRights = mGspPriorityWithRights;
+    raw->GspScreens = mGspScreens;
+    raw->LcdForceBlack = mLcdForceBlack;
+    raw->AptApplicationId = mAptApplicationId;
+    raw->AptWakeupPending = mAptWakeupPending;
+    raw->AptCaptureBufferInfo = mAptCaptureBufferInfo;
+    raw->AptCpuTimeLimit = mAptCpuTimeLimit;
+    raw->AptScreenCapturePostPermission = mAptScreenCapturePostPermission;
+    if (mAptParameter) {
+        raw->AptParam = RawStateSnapshot::RawAptParameter{
+            mAptParameter->Sender,
+            mAptParameter->Destination,
+            mAptParameter->Signal,
+            objectId(mAptParameter->Object),
+            mAptParameter->Buffer,
+        };
+    }
+    raw->AptApplet = mAptLibraryApplet;
+    raw->DspComponent = mDspComponent;
+    raw->DspProgramMask = mDspProgramMask;
+    raw->DspDataMask = mDspDataMask;
+    raw->DspSemaphoreMask = mDspSemaphoreMask;
+    raw->DspSemaphoreValue = mDspSemaphoreValue;
+    raw->DspAudioRunning = mDspAudioRunning;
+    raw->NextDspAudioFrameTick = mNextDspAudioFrameTick;
+    raw->PendingDspAudioFrames = mPendingDspAudioFrames;
+    for (size_t t = 0U; t < mDspInterruptEvents.size(); ++t) {
+        for (size_t c = 0U; c < mDspInterruptEvents[t].size(); ++c) {
+            raw->DspInterruptEventIds[t][c] = objectId(mDspInterruptEvents[t][c]);
+        }
+    }
+    raw->DspSemaphoreEventId = objectId(mDspSemaphoreEvent);
+    raw->Y2rCompletionEventId = objectId(mY2rCompletionEvent);
+    raw->Y2r = mY2r;
+    raw->DspPipeOutput = mDspPipeOutput;
+    raw->HidSharedMemoryId = objectId(mHidSharedMemory);
+    for (size_t i = 0U; i < mHidEvents.size(); ++i) {
+        raw->HidEventIds[i] = objectId(mHidEvents[i]);
+    }
+    raw->HidRuntimeProfile = mHidRuntimeProfile;
+    raw->NextHidPadTick = mNextHidPadTick;
+    raw->NextHidAccelerometerTick = mNextHidAccelerometerTick;
+    raw->NextHidGyroscopeTick = mNextHidGyroscopeTick;
+    raw->NextHidPadIndex = mNextHidPadIndex;
+    raw->NextHidTouchIndex = mNextHidTouchIndex;
+    raw->NextHidAccelerometerIndex = mNextHidAccelerometerIndex;
+    raw->NextHidGyroscopeIndex = mNextHidGyroscopeIndex;
+    raw->HidScheduleInitialized = mHidScheduleInitialized;
+    raw->HidAccelerometerScheduleInitialized = mHidAccelerometerScheduleInitialized;
+    raw->HidGyroscopeScheduleInitialized = mHidGyroscopeScheduleInitialized;
+    raw->HidAccelerometerEnableCount = mHidAccelerometerEnableCount;
+    raw->HidGyroscopeEnableCount = mHidGyroscopeEnableCount;
+    raw->NdmSchedulerSuspended = mNdmSchedulerSuspended;
+    raw->NdmSchedulerRunsInBackground = mNdmSchedulerRunsInBackground;
+    raw->IncludeIrRst =
+        static_cast<bool>(mIrRstSharedMemory) || static_cast<bool>(mIrRstEvent) ||
+        mIrRstEnabled || mHidRuntimeProfile.IrRstSamplesWritten != 0U;
+    if (raw->IncludeIrRst) {
+        raw->IrRstSharedMemoryId = objectId(mIrRstSharedMemory);
+        raw->IrRstEventId = objectId(mIrRstEvent);
+        raw->IrRstEnabled = mIrRstEnabled;
+        raw->IrRstRawCStick = mIrRstRawCStick;
+        raw->IrRstUpdatePeriodMs = mIrRstUpdatePeriodMs;
+        raw->IrRstScheduleInitialized = mIrRstScheduleInitialized;
+        raw->NextIrRstTick = mNextIrRstTick;
+        raw->NextIrRstIndex = mNextIrRstIndex;
+    }
+    raw->IncludeIrUser =
+        static_cast<bool>(mIrUserSharedMemory) || static_cast<bool>(mIrUserReceiveEvent) ||
+        static_cast<bool>(mIrUserSendEvent) || static_cast<bool>(mIrUserConnStatusEvent) ||
+        mIrUserConnected || mIrUserPollingEnabled ||
+        mHidRuntimeProfile.IrUserSamplesWritten != 0U;
+    if (raw->IncludeIrUser) {
+        raw->IrUserSharedMemoryId = objectId(mIrUserSharedMemory);
+        raw->IrUserReceiveEventId = objectId(mIrUserReceiveEvent);
+        raw->IrUserSendEventId = objectId(mIrUserSendEvent);
+        raw->IrUserConnStatusEventId = objectId(mIrUserConnStatusEvent);
+        raw->IrUserRecvMaxPackets = mIrUserRecvMaxPackets;
+        raw->IrUserRecvMaxDataSize = mIrUserRecvMaxDataSize;
+        raw->IrUserRecvBegin = mIrUserRecvBegin;
+        raw->IrUserRecvEnd = mIrUserRecvEnd;
+        raw->IrUserRecvCount = mIrUserRecvCount;
+        raw->IrUserPollPeriodMs = mIrUserPollPeriodMs;
+        raw->IrUserConnected = mIrUserConnected;
+        raw->IrUserPollingEnabled = mIrUserPollingEnabled;
+        raw->IrUserScheduleInitialized = mIrUserScheduleInitialized;
+        raw->NextIrUserTick = mNextIrUserTick;
+    }
+    return raw;
+}
+
+nlohmann::json NativeA32CtrHostServices::EncodeRawStateSnapshot(
+    const RawStateSnapshot& raw) {
+    nlohmann::json encodedObjects = nlohmann::json::array();
+    for (const auto& object : raw.Objects) {
         auto& encodedObject = encodedObjects.emplace_back(nlohmann::json{
-            {"id", index + 1U},
+            {"id", object.Id},
             {"type", object.Type},
             {"thread_id", object.ThreadId.has_value()
                               ? nlohmann::json(*object.ThreadId)
@@ -269,17 +581,16 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
                                    ? nlohmann::json(*object.MappedAddress)
                                    : nlohmann::json(nullptr)},
         });
-        if (mConfig.Filesystem == nullptr &&
+        if (raw.UsesFolderFilesystem &&
             (object.Type == "client_session:file:savedata" || object.Type == kFsDirectoryType)) {
-            if (const auto portable = PortableCtrSavePath(mConfig.SaveDataDirectory, object.FilePath)) {
+            if (const auto portable = PortableCtrSavePath(raw.SaveDataDirectory, object.FilePath)) {
                 encodedObject["file_path"] = portable->second;
                 encodedObject["file_path_base"] = portable->first;
             }
-            // Writer handle in the save journal (commit per handle).
-            if (object.SaveJournalWriter != 0U) encodedObject["save_journal_writer"] = object.SaveJournalWriter;
+            if (object.SaveJournalWriter != 0U) {
+                encodedObject["save_journal_writer"] = object.SaveJournalWriter;
+            }
         }
-        // Only objects created by the guest of another title have these fields; the
-        // SM3DL state keeps the same keys.
         if (object.FilePriority != 0U) {
             encodedObject["file_priority"] = object.FilePriority;
         }
@@ -293,23 +604,22 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
         }
     }
     nlohmann::json handles = nlohmann::json::array();
-    for (const auto& handle : mHandles) {
-        handles.push_back(
-            {{"value", handle.Value}, {"object", objectId(handle.Object)}});
+    for (const auto& handle : raw.Handles) {
+        handles.push_back({{"value", handle.Value}, {"object", handle.ObjectId}});
     }
     nlohmann::json arbiterWaiters = nlohmann::json::array();
-    for (const auto& waiter : mArbiterWaiters) {
+    for (const auto& waiter : raw.ArbiterWaiters) {
         arbiterWaiters.push_back({
-            {"arbiter", objectId(waiter.Arbiter)},
+            {"arbiter", waiter.ArbiterId},
             {"thread_id", waiter.ThreadId},
             {"address", waiter.Address},
         });
     }
     nlohmann::json synchronizationWaiters = nlohmann::json::array();
-    for (const auto& waiter : mSynchronizationWaiters) {
+    for (const auto& waiter : raw.SyncWaiters) {
         nlohmann::json waiterObjects = nlohmann::json::array();
-        for (const auto& object : waiter.Objects) {
-            waiterObjects.push_back(objectId(object));
+        for (const uint32_t objId : waiter.ObjectIds) {
+            waiterObjects.push_back(objId);
         }
         auto& encodedWaiter = synchronizationWaiters.emplace_back(nlohmann::json{
             {"objects", std::move(waiterObjects)},
@@ -324,28 +634,28 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
         }
     }
     nlohmann::json sleepWaiters = nlohmann::json::array();
-    for (const auto& waiter : mSleepWaiters) {
+    for (const auto& waiter : raw.SleepWaiters) {
         sleepWaiters.push_back({
             {"thread_id", waiter.ThreadId},
             {"wake_tick", waiter.WakeTick},
         });
     }
     nlohmann::json archives = nlohmann::json::array();
-    for (const auto& archive : mArchives) {
+    for (const auto& archive : raw.Archives) {
         auto& encodedArchive = archives.emplace_back(nlohmann::json{
             {"handle", archive.Handle},
             {"id", archive.Id},
             {"root", archive.Root.string()},
         });
-        if (mConfig.Filesystem == nullptr) {
-            if (const auto portable = PortableCtrSavePath(mConfig.SaveDataDirectory, archive.Root)) {
+        if (raw.UsesFolderFilesystem) {
+            if (const auto portable = PortableCtrSavePath(raw.SaveDataDirectory, archive.Root)) {
                 encodedArchive["root"] = portable->second;
                 encodedArchive["root_base"] = portable->first;
             }
         }
     }
     nlohmann::json screens = nlohmann::json::array();
-    for (const auto& screen : mGspScreens) {
+    for (const auto& screen : raw.GspScreens) {
         nlohmann::json slots = nlohmann::json::array();
         for (const auto& slot : screen.Slots) {
             slots.push_back({
@@ -360,20 +670,20 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
                            {"shown_buffer", screen.ShownBuffer}});
     }
     nlohmann::json dspInterruptEvents = nlohmann::json::array();
-    for (const auto& type : mDspInterruptEvents) {
+    for (const auto& type : raw.DspInterruptEventIds) {
         nlohmann::json channels = nlohmann::json::array();
-        for (const auto& object : type) {
-            channels.push_back(objectId(object));
+        for (const uint32_t objId : type) {
+            channels.push_back(objId);
         }
         dspInterruptEvents.push_back(std::move(channels));
     }
     nlohmann::json dspPipeOutput = nlohmann::json::array();
-    for (const auto& pipe : mDspPipeOutput) {
+    for (const auto& pipe : raw.DspPipeOutput) {
         dspPipeOutput.push_back(nlohmann::json::binary(pipe));
     }
     nlohmann::json hidEvents = nlohmann::json::array();
-    for (const auto& object : mHidEvents) {
-        hidEvents.push_back(objectId(object));
+    for (const uint32_t objId : raw.HidEventIds) {
+        hidEvents.push_back(objId);
     }
 
     nlohmann::json encoded{
@@ -384,17 +694,17 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
         {"synchronization_waiters", std::move(synchronizationWaiters)},
         {"sleep_waiters", std::move(sleepWaiters)},
         {"archives", std::move(archives)},
-        {"next_slot", mNextSlot},
-        {"next_generation", mNextGeneration},
-        {"fallback_pc", mFallbackPc},
-        {"fallback_reason", static_cast<uint32_t>(mFallbackReason)},
-        {"fallback_raw_operation", mFallbackRawOperation},
-        {"linear_heap_cursor", mLinearHeapCursor},
-        {"allocation_index", mAllocationIndex},
+        {"next_slot", raw.NextSlot},
+        {"next_generation", raw.NextGeneration},
+        {"fallback_pc", raw.FallbackPc},
+        {"fallback_reason", static_cast<uint32_t>(raw.FallbackReason)},
+        {"fallback_raw_operation", raw.FallbackRawOperation},
+        {"linear_heap_cursor", raw.LinearHeapCursor},
+        {"allocation_index", raw.AllocationIndex},
         {"memory_overrides",
          [&] {
              nlohmann::json ranges = nlohmann::json::array();
-             for (const auto& range : mMemoryOverrides) {
+             for (const auto& range : raw.MemoryOverrides) {
                  ranges.push_back({range.BaseAddress, range.Size, range.Permissions, range.State});
              }
              return ranges;
@@ -402,147 +712,147 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
         {"memory_aliases",
          [&] {
              nlohmann::json aliases = nlohmann::json::array();
-             for (const auto& alias : mMemoryAliases) {
+             for (const auto& alias : raw.MemoryAliases) {
                  aliases.push_back({alias.Target, alias.Source, alias.Size});
              }
              return aliases;
          }()},
-        {"next_archive_handle", mNextArchiveHandle},
-        {"system_ticks", mSystemTicks},
-        {"apt_lock", objectId(mAptLock)},
-        {"apt_notification_event", objectId(mAptNotificationEvent)},
-        {"apt_parameter_event", objectId(mAptParameterEvent)},
-        {"gpu_right_owner", objectId(mGpuRightOwner)},
-        {"gsp_interrupt_event", objectId(mGspInterruptEvent)},
-        {"gsp_shared_memory", objectId(mGspSharedMemory)},
-        {"gsp_thread_id", mGspThreadId},
-        {"gsp_priority", mGspPriority},
-        {"fs_priority", mFsPriority},
-        {"gsp_priority_with_rights", mGspPriorityWithRights},
+        {"next_archive_handle", raw.NextArchiveHandle},
+        {"system_ticks", raw.SystemTicks},
+        {"apt_lock", raw.AptLockId},
+        {"apt_notification_event", raw.AptNotificationEventId},
+        {"apt_parameter_event", raw.AptParameterEventId},
+        {"gpu_right_owner", raw.GpuRightOwnerId},
+        {"gsp_interrupt_event", raw.GspInterruptEventId},
+        {"gsp_shared_memory", raw.GspSharedMemoryId},
+        {"gsp_thread_id", raw.GspThreadId},
+        {"gsp_priority", raw.GspPriority},
+        {"fs_priority", raw.FsPriority},
+        {"gsp_priority_with_rights", raw.GspPriorityWithRights},
         {"gsp_screens", std::move(screens)},
-        {"lcd_force_black", mLcdForceBlack},
-        {"apt_application_id", mAptApplicationId},
-        {"apt_wakeup_pending", mAptWakeupPending},
-        {"apt_capture_buffer_info", mAptCaptureBufferInfo},
-        {"apt_cpu_time_limit", mAptCpuTimeLimit},
-        {"apt_screen_capture_post_permission", mAptScreenCapturePostPermission},
+        {"lcd_force_black", raw.LcdForceBlack},
+        {"apt_application_id", raw.AptApplicationId},
+        {"apt_wakeup_pending", raw.AptWakeupPending},
+        {"apt_capture_buffer_info", raw.AptCaptureBufferInfo},
+        {"apt_cpu_time_limit", raw.AptCpuTimeLimit},
+        {"apt_screen_capture_post_permission", raw.AptScreenCapturePostPermission},
         {"apt_parameter",
-         mAptParameter
-             ? nlohmann::json{{"sender", mAptParameter->Sender},
-                              {"destination", mAptParameter->Destination},
-                              {"signal", mAptParameter->Signal},
-                              {"object", objectId(mAptParameter->Object)},
-                              {"buffer", nlohmann::json::binary(mAptParameter->Buffer)}}
+         raw.AptParam
+             ? nlohmann::json{{"sender", raw.AptParam->Sender},
+                              {"destination", raw.AptParam->Destination},
+                              {"signal", raw.AptParam->Signal},
+                              {"object", raw.AptParam->ObjectId},
+                              {"buffer", nlohmann::json::binary(raw.AptParam->Buffer)}}
              : nlohmann::json(nullptr)},
         {"apt_library_applet", [&] {
-             nlohmann::json applet{{"applet_id", mAptLibraryApplet.AppletId},
-                                   {"parent", mAptLibraryApplet.Parent},
-                                   {"registered", mAptLibraryApplet.Registered},
-                                   {"loaded", mAptLibraryApplet.Loaded}};
-             // Only while a keyboard waits for its callback (older states stay as they were).
-             if (mAptLibraryApplet.AwaitingCallback) {
+             nlohmann::json applet{{"applet_id", raw.AptApplet.AppletId},
+                                   {"parent", raw.AptApplet.Parent},
+                                   {"registered", raw.AptApplet.Registered},
+                                   {"loaded", raw.AptApplet.Loaded}};
+             if (raw.AptApplet.AwaitingCallback) {
                  applet["awaiting_callback"] = true;
-                 applet["text_address"] = mAptLibraryApplet.TextAddress;
+                 applet["text_address"] = raw.AptApplet.TextAddress;
              }
              return applet;
          }()},
-        {"dsp_component", nlohmann::json::binary(mDspComponent)},
-        {"dsp_program_mask", mDspProgramMask},
-        {"dsp_data_mask", mDspDataMask},
-        {"dsp_semaphore_mask", mDspSemaphoreMask},
-        {"dsp_semaphore_value", mDspSemaphoreValue},
-        {"dsp_audio_running", mDspAudioRunning},
-        {"next_dsp_audio_frame_tick", mNextDspAudioFrameTick},
-        {"pending_dsp_audio_frames", mPendingDspAudioFrames},
+        {"dsp_component", nlohmann::json::binary(raw.DspComponent)},
+        {"dsp_program_mask", raw.DspProgramMask},
+        {"dsp_data_mask", raw.DspDataMask},
+        {"dsp_semaphore_mask", raw.DspSemaphoreMask},
+        {"dsp_semaphore_value", raw.DspSemaphoreValue},
+        {"dsp_audio_running", raw.DspAudioRunning},
+        {"next_dsp_audio_frame_tick", raw.NextDspAudioFrameTick},
+        {"pending_dsp_audio_frames", raw.PendingDspAudioFrames},
         {"dsp_interrupt_events", std::move(dspInterruptEvents)},
-        {"dsp_semaphore_event", objectId(mDspSemaphoreEvent)},
-        {"y2r_completion_event", objectId(mY2rCompletionEvent)},
-        {"y2r", {{"input", mY2r.Input}, {"output", mY2r.Output},
-                 {"rotation", mY2r.Rotation}, {"tiled", mY2r.Tiled},
-                 {"width", mY2r.Width}, {"height", mY2r.Height},
-                 {"alpha", mY2r.Alpha}, {"spatial_dither", mY2r.SpatialDither},
-                 {"temporal_dither", mY2r.TemporalDither}, {"interrupt", mY2r.Interrupt},
-                 {"coefficients", mY2r.Coefficients}, {"weights", mY2r.DitherWeights},
-                 {"buffers", mY2r.Buffers}}},
+        {"dsp_semaphore_event", raw.DspSemaphoreEventId},
+        {"y2r_completion_event", raw.Y2rCompletionEventId},
+        {"y2r", {{"input", raw.Y2r.Input}, {"output", raw.Y2r.Output},
+                 {"rotation", raw.Y2r.Rotation}, {"tiled", raw.Y2r.Tiled},
+                 {"width", raw.Y2r.Width}, {"height", raw.Y2r.Height},
+                 {"alpha", raw.Y2r.Alpha}, {"spatial_dither", raw.Y2r.SpatialDither},
+                 {"temporal_dither", raw.Y2r.TemporalDither}, {"interrupt", raw.Y2r.Interrupt},
+                 {"coefficients", raw.Y2r.Coefficients}, {"weights", raw.Y2r.DitherWeights},
+                 {"buffers", raw.Y2r.Buffers}}},
         {"dsp_pipe_output", std::move(dspPipeOutput)},
-        {"hid_shared_memory", objectId(mHidSharedMemory)},
+        {"hid_shared_memory", raw.HidSharedMemoryId},
         {"hid_events", std::move(hidEvents)},
         {"hid_runtime_profile",
-         {{"shared_memory_mapped", mHidRuntimeProfile.SharedMemoryMapped},
-          {"samples_written", mHidRuntimeProfile.SamplesWritten},
+         {{"shared_memory_mapped", raw.HidRuntimeProfile.SharedMemoryMapped},
+          {"samples_written", raw.HidRuntimeProfile.SamplesWritten},
           {"accelerometer_samples_written",
-           mHidRuntimeProfile.AccelerometerSamplesWritten},
+           raw.HidRuntimeProfile.AccelerometerSamplesWritten},
           {"gyroscope_samples_written",
-           mHidRuntimeProfile.GyroscopeSamplesWritten},
-          {"event_batches_signaled", mHidRuntimeProfile.EventBatchesSignaled},
-          {"last_sample_tick", mHidRuntimeProfile.LastSampleTick},
-          {"last_buttons", mHidRuntimeProfile.LastButtons},
-          {"last_additions", mHidRuntimeProfile.LastAdditions},
-          {"last_removals", mHidRuntimeProfile.LastRemovals},
-          {"last_circle_pad_x", mHidRuntimeProfile.LastCirclePadX},
-          {"last_circle_pad_y", mHidRuntimeProfile.LastCirclePadY},
-          {"last_accelerometer", mHidRuntimeProfile.LastAccelerometer},
-          {"last_gyroscope", mHidRuntimeProfile.LastGyroscope},
-          {"next_pad_index", mHidRuntimeProfile.NextPadIndex},
+           raw.HidRuntimeProfile.GyroscopeSamplesWritten},
+          {"event_batches_signaled", raw.HidRuntimeProfile.EventBatchesSignaled},
+          {"last_sample_tick", raw.HidRuntimeProfile.LastSampleTick},
+          {"last_buttons", raw.HidRuntimeProfile.LastButtons},
+          {"last_additions", raw.HidRuntimeProfile.LastAdditions},
+          {"last_removals", raw.HidRuntimeProfile.LastRemovals},
+          {"last_circle_pad_x", raw.HidRuntimeProfile.LastCirclePadX},
+          {"last_circle_pad_y", raw.HidRuntimeProfile.LastCirclePadY},
+          {"last_accelerometer", raw.HidRuntimeProfile.LastAccelerometer},
+          {"last_gyroscope", raw.HidRuntimeProfile.LastGyroscope},
+          {"next_pad_index", raw.HidRuntimeProfile.NextPadIndex},
           {"next_accelerometer_index",
-           mHidRuntimeProfile.NextAccelerometerIndex},
-          {"next_gyroscope_index", mHidRuntimeProfile.NextGyroscopeIndex}}},
-        {"next_hid_pad_tick", mNextHidPadTick},
-        {"next_hid_accelerometer_tick", mNextHidAccelerometerTick},
-        {"next_hid_gyroscope_tick", mNextHidGyroscopeTick},
-        {"next_hid_pad_index", mNextHidPadIndex},
-        {"next_hid_touch_index", mNextHidTouchIndex},
-        {"next_hid_accelerometer_index", mNextHidAccelerometerIndex},
-        {"next_hid_gyroscope_index", mNextHidGyroscopeIndex},
-        {"hid_schedule_initialized", mHidScheduleInitialized},
+           raw.HidRuntimeProfile.NextAccelerometerIndex},
+          {"next_gyroscope_index", raw.HidRuntimeProfile.NextGyroscopeIndex}}},
+        {"next_hid_pad_tick", raw.NextHidPadTick},
+        {"next_hid_accelerometer_tick", raw.NextHidAccelerometerTick},
+        {"next_hid_gyroscope_tick", raw.NextHidGyroscopeTick},
+        {"next_hid_pad_index", raw.NextHidPadIndex},
+        {"next_hid_touch_index", raw.NextHidTouchIndex},
+        {"next_hid_accelerometer_index", raw.NextHidAccelerometerIndex},
+        {"next_hid_gyroscope_index", raw.NextHidGyroscopeIndex},
+        {"hid_schedule_initialized", raw.HidScheduleInitialized},
         {"hid_accelerometer_schedule_initialized",
-         mHidAccelerometerScheduleInitialized},
+         raw.HidAccelerometerScheduleInitialized},
         {"hid_gyroscope_schedule_initialized",
-         mHidGyroscopeScheduleInitialized},
-        {"hid_accelerometer_enable_count", mHidAccelerometerEnableCount},
-        {"hid_gyroscope_enable_count", mHidGyroscopeEnableCount},
-        {"ndm_scheduler_suspended", mNdmSchedulerSuspended},
-        {"ndm_scheduler_runs_in_background", mNdmSchedulerRunsInBackground},
+         raw.HidGyroscopeScheduleInitialized},
+        {"hid_accelerometer_enable_count", raw.HidAccelerometerEnableCount},
+        {"hid_gyroscope_enable_count", raw.HidGyroscopeEnableCount},
+        {"ndm_scheduler_suspended", raw.NdmSchedulerSuspended},
+        {"ndm_scheduler_runs_in_background", raw.NdmSchedulerRunsInBackground},
     };
-    if (mIrRstSharedMemory || mIrRstEvent || mIrRstEnabled ||
-        mHidRuntimeProfile.IrRstSamplesWritten != 0U) {
+    if (raw.IncludeIrRst) {
         encoded["ir_rst"] = {
-            {"shared_memory", objectId(mIrRstSharedMemory)},
-            {"event", objectId(mIrRstEvent)},
-            {"enabled", mIrRstEnabled},
-            {"raw_c_stick", mIrRstRawCStick},
-            {"update_period_ms", mIrRstUpdatePeriodMs},
-            {"schedule_initialized", mIrRstScheduleInitialized},
-            {"next_tick", mNextIrRstTick},
-            {"next_index", mNextIrRstIndex},
-            {"samples_written", mHidRuntimeProfile.IrRstSamplesWritten},
-            {"last_buttons", mHidRuntimeProfile.LastIrRstButtons},
-            {"last_c_stick_x", mHidRuntimeProfile.LastCStickX},
-            {"last_c_stick_y", mHidRuntimeProfile.LastCStickY},
+            {"shared_memory", raw.IrRstSharedMemoryId},
+            {"event", raw.IrRstEventId},
+            {"enabled", raw.IrRstEnabled},
+            {"raw_c_stick", raw.IrRstRawCStick},
+            {"update_period_ms", raw.IrRstUpdatePeriodMs},
+            {"schedule_initialized", raw.IrRstScheduleInitialized},
+            {"next_tick", raw.NextIrRstTick},
+            {"next_index", raw.NextIrRstIndex},
+            {"samples_written", raw.HidRuntimeProfile.IrRstSamplesWritten},
+            {"last_buttons", raw.HidRuntimeProfile.LastIrRstButtons},
+            {"last_c_stick_x", raw.HidRuntimeProfile.LastCStickX},
+            {"last_c_stick_y", raw.HidRuntimeProfile.LastCStickY},
         };
     }
-    if (mIrUserSharedMemory || mIrUserReceiveEvent || mIrUserSendEvent ||
-        mIrUserConnStatusEvent || mIrUserConnected || mIrUserPollingEnabled ||
-        mHidRuntimeProfile.IrUserSamplesWritten != 0U) {
+    if (raw.IncludeIrUser) {
         encoded["ir_user"] = {
-            {"shared_memory", objectId(mIrUserSharedMemory)},
-            {"receive_event", objectId(mIrUserReceiveEvent)},
-            {"send_event", objectId(mIrUserSendEvent)},
-            {"conn_status_event", objectId(mIrUserConnStatusEvent)},
-            {"recv_max_packets", mIrUserRecvMaxPackets},
-            {"recv_max_data_size", mIrUserRecvMaxDataSize},
-            {"recv_begin", mIrUserRecvBegin},
-            {"recv_end", mIrUserRecvEnd},
-            {"recv_count", mIrUserRecvCount},
-            {"poll_period_ms", mIrUserPollPeriodMs},
-            {"connected", mIrUserConnected},
-            {"polling_enabled", mIrUserPollingEnabled},
-            {"schedule_initialized", mIrUserScheduleInitialized},
-            {"next_tick", mNextIrUserTick},
-            {"samples_written", mHidRuntimeProfile.IrUserSamplesWritten},
+            {"shared_memory", raw.IrUserSharedMemoryId},
+            {"receive_event", raw.IrUserReceiveEventId},
+            {"send_event", raw.IrUserSendEventId},
+            {"conn_status_event", raw.IrUserConnStatusEventId},
+            {"recv_max_packets", raw.IrUserRecvMaxPackets},
+            {"recv_max_data_size", raw.IrUserRecvMaxDataSize},
+            {"recv_begin", raw.IrUserRecvBegin},
+            {"recv_end", raw.IrUserRecvEnd},
+            {"recv_count", raw.IrUserRecvCount},
+            {"poll_period_ms", raw.IrUserPollPeriodMs},
+            {"connected", raw.IrUserConnected},
+            {"polling_enabled", raw.IrUserPollingEnabled},
+            {"schedule_initialized", raw.IrUserScheduleInitialized},
+            {"next_tick", raw.NextIrUserTick},
+            {"samples_written", raw.HidRuntimeProfile.IrUserSamplesWritten},
         };
     }
     return encoded;
+}
+
+nlohmann::json NativeA32CtrHostServices::CaptureState() const {
+    return EncodeRawStateSnapshot(*CaptureRawStateSnapshot());
 }
 
 bool NativeA32CtrHostServices::ValidateSavestateCompatibility(

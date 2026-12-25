@@ -3719,29 +3719,59 @@ int main() {
                     "1m live auto-save must persist and appear in Rewind snapshot list");
         }
 
-        // Single-pass multi-core segmented sparse non-temporal capture must match
-        // serial sparse capture bit-for-bit across sparse, dense, and odd-tail sizes.
+        // Single-pass work-stealing multi-core segmented sparse non-temporal
+        // capture must match serial sparse capture bit-for-bit across sparse,
+        // dense, chunk-aligned, and odd-tail sizes with 0/1/2/3 helpers.
         {
-            const size_t totalBytes = size_t{2U} * 1024U * 1024U + 137U;
-            std::vector<uint8_t> raw(totalBytes, 0U);
-            for (size_t p = 0U; p * 4096U < totalBytes; ++p) {
-                if ((p % 3U) == 0U || (p % 17U) == 5U) {
-                    const size_t off = p * 4096U;
-                    const size_t len = std::min<size_t>(4096U, totalBytes - off);
-                    for (size_t i = 0U; i < len; i += 64U) {
-                        raw[off + i] = static_cast<uint8_t>((p * 37U + i) & 0xFFU);
+            for (const size_t totalBytes : {
+                     size_t{4096U},
+                     size_t{256U * 1024U},
+                     size_t{256U * 1024U + 137U},
+                     size_t{2U * 1024U * 1024U + 137U},
+                 }) {
+                std::vector<uint8_t> raw(totalBytes, 0U);
+                for (size_t p = 0U; p * 4096U < totalBytes; ++p) {
+                    if ((p % 3U) == 0U || (p % 17U) == 5U) {
+                        const size_t off = p * 4096U;
+                        const size_t len = std::min<size_t>(4096U, totalBytes - off);
+                        for (size_t i = 0U; i < len; i += 64U) {
+                            raw[off + i] = static_cast<uint8_t>((p * 37U + i) & 0xFFU);
+                        }
+                        raw[off + len - 1U] = static_cast<uint8_t>((p ^ 0x5AU) | 1U);
                     }
-                    raw[off + len - 1U] = static_cast<uint8_t>((p ^ 0x5AU) | 1U);
+                }
+                std::vector<uint8_t> serialBits, serialPacked;
+                const size_t nSerial =
+                    CaptureSavestateNonZeroPagesForTest(raw, false, 0U, serialBits, serialPacked);
+                for (const unsigned helpers : {0U, 1U, 2U, 3U}) {
+                    std::vector<uint8_t> segBits, segPacked;
+                    const size_t nSeg =
+                        CaptureSavestateNonZeroPagesSegmentedForTest(raw, helpers, segBits, segPacked);
+                    Require(nSeg == nSerial && segBits == serialBits && segPacked == serialPacked,
+                            "work-stealing parallel non-temporal segmented capture must match serial bit-for-bit");
                 }
             }
-            std::vector<uint8_t> serialBits, serialPacked;
-            std::vector<uint8_t> segBits, segPacked;
-            const size_t nSerial =
-                CaptureSavestateNonZeroPagesForTest(raw, false, 0U, serialBits, serialPacked);
-            const size_t nSeg =
-                CaptureSavestateNonZeroPagesSegmentedForTest(raw, 2U, segBits, segPacked);
-            Require(nSeg == nSerial && segBits == serialBits && segPacked == serialPacked,
-                    "single-pass parallel non-temporal segmented capture matches serial bit-for-bit");
+        }
+
+        // Background raw-state JSON encoding produces byte-identical JSON to
+        // synchronous CaptureState() across all four subsystems.
+        {
+            const auto rawProc = benchProcess.CaptureRawStateSnapshotWithoutMemory();
+            Require(NativeA32Process::EncodeRawStateSnapshotWithoutMemory(*rawProc) ==
+                        benchProcess.CaptureStateWithoutMemory(),
+                    "raw Process snapshot JSON must match CaptureStateWithoutMemory");
+            const auto rawHost = benchHost.CaptureRawStateSnapshot();
+            Require(NativeA32CtrHostServices::EncodeRawStateSnapshot(*rawHost) ==
+                        benchHost.CaptureState(),
+                    "raw Host snapshot JSON must match CaptureState");
+            const auto rawFrontend = benchFrontend.CaptureRawStateSnapshot();
+            Require(Sm3dlNativePicaFrontend::EncodeRawStateSnapshot(*rawFrontend) ==
+                        benchFrontend.CaptureState(),
+                    "raw PICA frontend snapshot JSON must match CaptureState");
+            const auto rawSub = benchSubmission.CaptureRawStateSnapshot(true);
+            Require(Sm3dlNativePicaSubmissionQueue::EncodeRawStateSnapshot(*rawSub) ==
+                        benchSubmission.CaptureState(true),
+                    "raw PICA submission snapshot JSON must match CaptureState");
         }
 
         // Multi-slot HotSavestateCache keeps multiple auto-save Rewind snapshots

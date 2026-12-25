@@ -937,25 +937,45 @@ bool ValidateRegionMetaList(
 
 } // namespace
 
-nlohmann::json NativeA32Memory::CaptureMetadata() const {
+NativeA32Memory::RawMetadataSnapshot NativeA32Memory::CaptureRawMetadata() const {
     if (!MaterializeDeferredWrites()) {
         throw std::runtime_error("cannot capture deferred guest memory");
     }
-    nlohmann::json regions = nlohmann::json::array();
+    RawMetadataSnapshot raw;
+    raw.WriteGeneration = WriteGeneration();
+    raw.Regions.reserve(mRegions.size());
     for (const auto& region : mRegions) {
+        raw.Regions.push_back({
+            region.Name,
+            region.BaseAddress,
+            region.Bytes.size(),
+            region.Writable,
+            region.Executable,
+        });
+    }
+    return raw;
+}
+
+nlohmann::json NativeA32Memory::EncodeRawMetadata(const RawMetadataSnapshot& raw) {
+    nlohmann::json regions = nlohmann::json::array();
+    for (const auto& region : raw.Regions) {
         regions.push_back({
             {"name", region.Name},
             {"base_address", region.BaseAddress},
-            {"size", region.Bytes.size()},
+            {"size", region.Size},
             {"writable", region.Writable},
             {"executable", region.Executable},
         });
     }
     return {
         {"format", "sm3dl_native_a32_memory_meta_v1"},
-        {"write_generation", WriteGeneration()},
+        {"write_generation", raw.WriteGeneration},
         {"regions", std::move(regions)},
     };
+}
+
+nlohmann::json NativeA32Memory::CaptureMetadata() const {
+    return EncodeRawMetadata(CaptureRawMetadata());
 }
 
 bool NativeA32Memory::ForEachRegionBytes(

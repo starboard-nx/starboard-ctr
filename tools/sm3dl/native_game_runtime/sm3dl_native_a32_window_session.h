@@ -732,6 +732,11 @@ private:
   double drsRenderBusyAverageMs = 0.0;
   uint64_t lastFastLoadReleaseCount = 0U;
   uint32_t fastLoadDrsGraceFrames = 0U;
+  std::atomic<uint64_t> autoSaveCaptureGeneration{0U};
+  uint64_t lastAutoSaveCaptureGeneration = 0U;
+  uint32_t autoSaveDrsGraceFrames = 0U;
+  bool lastDrsPausedState = false;
+  uint32_t pauseResumeDrsGraceFrames = 0U;
   // Presentation cadence (render thread): counters and the locked 30.
   Sm3dlNativeGame::NativeCadenceGovernor cadenceGovernor;
   bool cadenceGovernorConfigured = false;

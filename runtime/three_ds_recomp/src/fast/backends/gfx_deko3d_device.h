@@ -157,12 +157,25 @@ class Device {
 
     // Hands the commands recorded so far to the GPU.
     void Submit();
-    // Tracks 3D ROP writes/clears to any HwCompression render target since the
-    // last DkBarrier_Full so Device::Submit() emits a pre-submit DkBarrier_Full
-    // before dkCmdBufFinishList / dkQueueFlush (closing the GM20B Subch-6 MemOpB
-    // race against live C32_2CRA ROP writes). Zero overhead when compression is off.
-    void NoteCompressedTargetWrite() noexcept { mCompressedTargetDirty = true; }
-    void ClearCompressedTargetDirty() noexcept { mCompressedTargetDirty = false; }
+    // Tracks ANY 3D ROP draw or render-target clear since the last
+    // DkBarrier_Full so Device::Submit() unconditionally emits a pre-submit
+    // DkBarrier_Full before dkCmdBufFinishList / dkQueueFlush (closing the
+    // GM20B libdeko3d Queue::postSubmitFlush() un-WFI'd Subch-6 MemOpB race on
+    // BOTH uncompressed and compressed targets).
+    void NoteRenderTargetWrite() noexcept { mRenderTargetDirty = true; }
+    void ClearRenderTargetDirty() noexcept {
+        mRenderTargetDirty = false;
+        mCompressedTargetDirty = false;
+    }
+    [[nodiscard]] bool RenderTargetDirty() const noexcept { return mRenderTargetDirty; }
+    void NoteCompressedTargetWrite() noexcept {
+        mRenderTargetDirty = true;
+        mCompressedTargetDirty = true;
+    }
+    void ClearCompressedTargetDirty() noexcept {
+        mRenderTargetDirty = false;
+        mCompressedTargetDirty = false;
+    }
     [[nodiscard]] bool CompressedTargetDirty() const noexcept { return mCompressedTargetDirty; }
     [[nodiscard]] bool WindowCompression() const noexcept {
         return mMailbox ? mMailboxCompressed : (mWindowCompression && !mPresentThreaded);
@@ -367,6 +380,7 @@ class Device {
     bool mPresentThreaded = false;
     bool mWindowCompression = false; // config/deko3d_window_compression "1": on
     bool mMailboxCompressed = false; // mailbox images allocated with DkImageFlags_HwCompression
+    bool mRenderTargetDirty = false;     // any 3D draw or RT clear since last DkBarrier_Full
     bool mCompressedTargetDirty = false; // compressed RT written since last DkBarrier_Full
     bool mEarlyTail = true; // config/deko3d_early_tail "0": off
     bool mLastTailFinishedBeforeSwap = false;

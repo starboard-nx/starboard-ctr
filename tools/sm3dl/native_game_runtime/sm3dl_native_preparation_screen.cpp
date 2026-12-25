@@ -132,7 +132,13 @@ void NativePreparationScreen::Draw(const Fast::Renderer3ds::PicaPreparationStatu
         std::snprintf(detail, sizeof(detail), "Programs %zu / %zu", status.PreparedParts, status.Parts);
         const float inner = status.Parts == 0U ? 1.0F
             : static_cast<float>(status.PreparedParts) / static_cast<float>(status.Parts);
-        phaseFraction = 0.90F + 0.05F * std::clamp(inner, 0.0F, 1.0F);
+        phaseFraction = 0.90F + 0.04F * std::clamp(inner, 0.0F, 1.0F);
+    } else if (mPhase == Phase::Programs && !status.TexturesReady) {
+        std::snprintf(detail, sizeof(detail), "Textures %zu / %zu",
+                      status.PreparedTextureParts, status.TextureParts);
+        const float inner = status.TextureParts == 0U ? 1.0F
+            : static_cast<float>(status.PreparedTextureParts) / static_cast<float>(status.TextureParts);
+        phaseFraction = 0.94F + 0.01F * std::clamp(inner, 0.0F, 1.0F);
     } else if (mPhase == Phase::Programs) {
         std::snprintf(detail, sizeof(detail), "Upscaler");
         phaseFraction = 0.95F;

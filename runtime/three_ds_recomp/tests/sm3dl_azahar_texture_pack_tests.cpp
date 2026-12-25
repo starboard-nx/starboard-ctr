@@ -3280,13 +3280,17 @@ TEST_F(AzaharTexturePackTests, ProactiveUiAndSmallTexturePredecodeRespectsBudget
     }
 
     const std::vector<uint8_t> uiNative(32U * 32U * 4U, 0x22U);
+    const std::vector<uint8_t> uiNative2(32U * 32U * 4U, 0x33U);
     const std::vector<uint8_t> worldSmallNative(32U * 32U * 4U, 0x44U);
     const uint64_t uiHash = AzaharCityHash64(uiNative);
+    const uint64_t uiHash2 = AzaharCityHash64(uiNative2);
     const uint64_t worldSmallHash = AzaharCityHash64(worldSmallNative);
     const std::vector<uint8_t> uiHd(64U * 64U * 4U, 210U);
+    const std::vector<uint8_t> uiHd2(64U * 64U * 4U, 180U);
     const std::vector<uint8_t> worldHd(64U * 64U * 4U, 95U);
 
     WriteAzaharTexturePng(uiDir / MakeAzaharTextureFilename(32U, 32U, uiHash, 0U, 0U), 64U, 64U, uiHd);
+    WriteAzaharTexturePng(uiDir / MakeAzaharTextureFilename(32U, 32U, uiHash2, 0U, 0U), 64U, 64U, uiHd2);
     WriteAzaharTexturePng(worldDir / MakeAzaharTextureFilename(32U, 32U, worldSmallHash, 0U, 0U),
                           64U, 64U, worldHd);
 
@@ -3300,10 +3304,12 @@ TEST_F(AzaharTexturePackTests, ProactiveUiAndSmallTexturePredecodeRespectsBudget
     runtime.WaitForPendingLoads();
     runtime.WaitForProactivePrewarm();
 
-    EXPECT_GE(runtime.ProactivePrewarmLoadedCount(), 2U);
+    // Only Tier-1 explicit UI/HUD paths are proactively predecoded (flat/world
+    // <=512x512 textures are NOT flooded into the proactive queue).
+    EXPECT_EQ(runtime.ProactivePrewarmLoadedCount(), 2U);
     EXPECT_LE(runtime.ProactivePrewarmResidentBytes(), 256ULL * 1024ULL);
 
-    // Zero-wait live resolve immediately hits RAM (0 ms stall, zero native-before-HD pop-in).
+    // Zero-wait live resolve for UI immediately hits RAM (0 ms stall, zero pop-in).
     const auto uiRes = runtime.ResolveOrQueue({
         .Width = 32U,
         .Height = 32U,
@@ -3316,7 +3322,9 @@ TEST_F(AzaharTexturePackTests, ProactiveUiAndSmallTexturePredecodeRespectsBudget
     ASSERT_EQ(uiRes.State, AzaharTextureResolveState::Ready);
     ASSERT_NE(uiRes.Replacement, nullptr);
     EXPECT_EQ(uiRes.Replacement->Width, 64U);
+    EXPECT_TRUE(uiRes.Replacement->UiTexture);
 
+    // Small world texture was NOT flooded proactively; it decodes on demand.
     const auto worldRes = runtime.ResolveOrQueue({
         .Width = 32U,
         .Height = 32U,
@@ -3326,11 +3334,11 @@ TEST_F(AzaharTexturePackTests, ProactiveUiAndSmallTexturePredecodeRespectsBudget
         .UiTexture = false,
         .SyncWaitMs = 0U,
     });
-    ASSERT_EQ(worldRes.State, AzaharTextureResolveState::Ready);
-    ASSERT_NE(worldRes.Replacement, nullptr);
+    EXPECT_EQ(worldRes.State, AzaharTextureResolveState::Pending);
+    runtime.WaitForPendingLoads();
 
     // Strict RAM budget cap: with budget = 16 KiB (exact size of one 64x64 RGBA8),
-    // only 1 proactive texture stays resident.
+    // only 1 proactive UI texture stays resident.
     AzaharTexturePackRuntime capped;
     capped.SetProactivePrewarmBudgetBytesForTest(64U * 64U * 4U);
     capped.Configure({
@@ -3342,4 +3350,135 @@ TEST_F(AzaharTexturePackTests, ProactiveUiAndSmallTexturePredecodeRespectsBudget
     capped.WaitForProactivePrewarm();
     EXPECT_EQ(capped.ProactivePrewarmLoadedCount(), 1U);
     EXPECT_LE(capped.ProactivePrewarmResidentBytes(), 64U * 64U * 4U);
+}
+
+TEST_F(AzaharTexturePackTests, BootPrewarmSeedUiFlagMergeUnionAndUpgradeKeepsCachedHd) {
+    using namespace Sm3dl::Renderer;
+
+    const auto loadDir = Root / "flat_title_pack";
+    std::filesystem::create_directories(loadDir);
+    {
+        std::ofstream packJson(loadDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Flat Title Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    const std::vector<uint8_t> logoNative(32U * 32U * 4U, 0x51U);
+    const std::vector<uint8_t> upgradeNative(32U * 32U * 4U, 0x62U);
+    const std::vector<uint8_t> worldNative(32U * 32U * 4U, 0x73U);
+    const uint64_t logoHash = AzaharCityHash64(logoNative);
+    const uint64_t upgradeHash = AzaharCityHash64(upgradeNative);
+    const uint64_t worldHash = AzaharCityHash64(worldNative);
+    const std::vector<uint8_t> hdPixels(64U * 64U * 4U, 220U);
+
+    // Flat pack directory (no UI/ subfolder): every file sits directly in loadDir.
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(32U, 32U, logoHash, 0U, 0U), 64U, 64U, hdPixels);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(32U, 32U, upgradeHash, 0U, 0U), 64U, 64U, hdPixels);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(32U, 32U, worldHash, 0U, 0U), 64U, 64U, hdPixels);
+
+    // 1. SetBootPrewarmSeeds copies UiTexture and ORs duplicate seed hashes
+    //    so built-in Title/File Select seeds decode directly with UiTexture=true.
+    const auto manifestPath = Root / "boot_prewarm_union.txt";
+    {
+        // Pre-populate manifest with upgradeHash marked UiTexture=false (old manifest),
+        // then observe it as UiTexture=true and verify MergeBootPrewarmUnionLocked ORs UiTexture.
+        std::ofstream mf(manifestPath);
+        mf << std::hex << std::uppercase << std::setw(16) << std::setfill('0') << upgradeHash
+           << " 1 32 32 0 0\n";
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.SetBootPrewarmSeeds({{
+        AzaharBootPrewarmSeed{logoHash, true, 32U, 32U, 0U, false, true},
+        AzaharBootPrewarmSeed{logoHash, true, 32U, 32U, 0U, true, true},
+        AzaharBootPrewarmSeed{worldHash, true, 32U, 32U, 0U, false, false},
+    }});
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+        .PrewarmCachePath = manifestPath,
+    });
+    rt.WaitForPendingLoads();
+    rt.WaitForProactivePrewarm();
+
+    // Non-blocking world seed must NOT be counted in BootPrewarmProgress blocking total
+    // (only logoHash was blocking=true, upgradeHash was non-UI manifest), yet still
+    // prewarmed asynchronously so it resolves immediately at SyncWaitMs=0.
+    uint32_t prewarmDone = 0U;
+    uint32_t prewarmTotal = 0U;
+    EXPECT_FALSE(rt.BootPrewarmProgress(prewarmDone, prewarmTotal));
+    EXPECT_EQ(prewarmTotal, 1U);
+    EXPECT_EQ(prewarmDone, 1U);
+    const auto worldSeedRes = rt.ResolveOrQueue({
+        .Width = 32U,
+        .Height = 32U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = worldNative,
+        .UiTexture = false,
+        .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(worldSeedRes.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(worldSeedRes.Replacement, nullptr);
+
+    // Flat pack must NOT flood proactive queue with world textures.
+    EXPECT_EQ(rt.ProactivePrewarmLoadedCount(), 0U);
+
+    // Built-in seed with UiTexture=true (OR'd across duplicates) is already
+    // decoded at UiTexture=true with zero upgrade and zero wait.
+    const auto logoRes = rt.ResolveOrQueue({
+        .Width = 32U,
+        .Height = 32U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = logoNative,
+        .UiTexture = true,
+        .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(logoRes.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(logoRes.Replacement, nullptr);
+    EXPECT_TRUE(logoRes.Replacement->UiTexture);
+    EXPECT_FALSE(logoRes.UpgradePending);
+
+    // 2. upgradeHash was prewarmed from the old manifest with UiTexture=false.
+    //    Requesting it with UiTexture=true and SyncWaitMs=0 queues an upgrade
+    //    into mPendingLoadGenerations, yet MUST still return Ready + cached HD
+    //    replacement (NEVER Pending/nullptr -> zero native blurry flash!).
+    const auto upgradeRes = rt.ResolveOrQueue({
+        .Width = 32U,
+        .Height = 32U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = upgradeNative,
+        .UiTexture = true,
+        .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(upgradeRes.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(upgradeRes.Replacement, nullptr);
+    rt.WaitForPendingLoads();
+    const auto upgradedPoll = rt.PollQueued(upgradeHash, 0U);
+    ASSERT_EQ(upgradedPoll.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(upgradedPoll.Replacement, nullptr);
+    EXPECT_TRUE(upgradedPoll.Replacement->UiTexture);
+    EXPECT_FALSE(upgradedPoll.UpgradePending);
+
+    // 3. Shutdown flushes manifest; MergeBootPrewarmUnionLocked must have OR'd
+    //    UiTexture=true for upgradeHash instead of keeping the old UiTexture=0.
+    rt.Shutdown();
+    {
+        std::ifstream mfIn(manifestPath);
+        std::string line;
+        bool sawUpgradedUi = false;
+        std::ostringstream wantHex;
+        wantHex << std::hex << std::uppercase << std::setw(16) << std::setfill('0') << upgradeHash;
+        while (std::getline(mfIn, line)) {
+            if (line.find(wantHex.str()) != std::string::npos) {
+                sawUpgradedUi = line.ends_with(" 1") || line.ends_with(" 1\r");
+            }
+        }
+        EXPECT_TRUE(sawUpgradedUi);
+    }
 }

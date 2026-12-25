@@ -28,25 +28,25 @@ SwitchThreadPlacement Place(SwitchThreadLayout layout, SwitchThreadRole role,
 void TestParse() {
     auto config = ParseSwitchThreadLayoutConfig("");
     Require(config.Valid && config.Layout == SwitchThreadLayout::Fixed &&
-                config.PacerSpinMicroseconds == 350,
-            "empty file must be fixed with 350 us pacer spin");
+                config.PacerSpinMicroseconds == 1000,
+            "empty file must be fixed with 1000 us pacer spin");
     config = ParseSwitchThreadLayoutConfig("float\n");
     Require(config.Valid && config.Layout == SwitchThreadLayout::Float &&
-                config.PacerSpinMicroseconds == 350,
+                config.PacerSpinMicroseconds == 1000,
             "float");
     config = ParseSwitchThreadLayoutConfig("plan0\n");
     Require(config.Valid && config.Layout == SwitchThreadLayout::PlanCore0 &&
-                config.PacerSpinMicroseconds == 350 &&
+                config.PacerSpinMicroseconds == 1000 &&
                 std::strcmp(SwitchThreadLayoutName(config.Layout), "plan0") == 0,
-            "plan0 layout must parse with 350 us pacer spin");
+            "plan0 layout must parse with 1000 us pacer spin");
     config = ParseSwitchThreadLayoutConfig("plan0 pacer_spin_us=120");
     Require(config.Valid && config.Layout == SwitchThreadLayout::PlanCore0 &&
                 config.PacerSpinMicroseconds == 120,
             "plan0 layout must accept explicit pacer_spin_us");
     config = ParseSwitchThreadLayoutConfig("legacy");
     Require(config.Valid && config.Layout == SwitchThreadLayout::Legacy &&
-                config.PacerSpinMicroseconds == 500,
-            "legacy must restore the 500 us pacer spin");
+                config.PacerSpinMicroseconds == 1000,
+            "legacy must use 1000 us pacer spin to absorb Horizon wake jitter");
     config = ParseSwitchThreadLayoutConfig("float pacer_spin_us=200\r\n");
     Require(config.Valid && config.Layout == SwitchThreadLayout::Float &&
                 config.PacerSpinMicroseconds == 200,
@@ -62,10 +62,10 @@ void TestParse() {
     Require(!config.Valid && config.Layout == SwitchThreadLayout::Fixed,
             "unknown mode falls back to fixed, marked invalid");
     config = ParseSwitchThreadLayoutConfig("fixed pacer_spin_us=abc");
-    Require(!config.Valid && config.PacerSpinMicroseconds == 350,
+    Require(!config.Valid && config.PacerSpinMicroseconds == 1000,
             "bad spin value is ignored");
     config = ParseSwitchThreadLayoutConfig("fixed pacer_spin_us=99999");
-    Require(!config.Valid && config.PacerSpinMicroseconds == 350,
+    Require(!config.Valid && config.PacerSpinMicroseconds == 1000,
             "spin above 4 ms is refused");
 }
 

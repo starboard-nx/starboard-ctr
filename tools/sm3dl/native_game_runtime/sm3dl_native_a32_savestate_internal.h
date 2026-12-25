@@ -491,9 +491,9 @@ struct CapturedV4RegionSnapshot {
     std::vector<uint8_t> Bitset;
     UninitializedByteSlab NonZeroPageBytes;
     // Optional disjoint packed byte ranges inside NonZeroPageBytes produced by
-    // single-pass multi-core sparse capture (zero post-pass memmove on Core 0).
+    // single-pass multi-core work-stealing sparse capture (zero Core-0 memmove).
     // PackedSegmentCount == 0 means the single contiguous range [0, NonZeroPageBytes.size()).
-    std::array<PackedByteSegment, 4> PackedSegments{};
+    std::vector<PackedByteSegment> PackedSegments;
     size_t PackedSegmentCount = 0U;
 
     [[nodiscard]] size_t PackedTotalBytes() const noexcept {
@@ -508,8 +508,11 @@ struct CapturedV4RegionSnapshot {
     }
 };
 
+struct RawSavestateCapture;
+
 struct CapturedV4SavestateSnapshot {
     nlohmann::json DeferredDocument;
+    std::shared_ptr<const RawSavestateCapture> DeferredRawCapture;
     std::shared_ptr<const CtrSaveDataSnapshot> DeferredSaveDataSnapshot;
     std::shared_ptr<const NativeA32DspHle::RawStateSnapshot> DeferredDspState;
     std::vector<uint8_t> MetaBytes;

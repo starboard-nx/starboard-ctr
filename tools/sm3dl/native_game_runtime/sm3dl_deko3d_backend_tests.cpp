@@ -1444,21 +1444,27 @@ void TestTransferAndScanout() {
   Require(!Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(false) clears installed pack flag");
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost defaults to off");
   Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live 3D frames never block on texture-pack waits");
-  Require(Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs == 2U &&
-              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs == 2'000'000ULL &&
+  Require(Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs == 45U &&
+              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs == 60'000'000ULL &&
+              Fast::Deko3d::kPreferSyncUiPackBytesPerFrame == (32ULL << 20) &&
+              Fast::Deko3d::kPreferSyncUiPackUploadBudgetNs == 32'000'000ULL &&
+              Fast::Deko3d::kLive2dUiPackWaitBudgetMs == 2U &&
+              Fast::Deko3d::kLive2dUiPackFrameWaitBudgetNs == 2'000'000ULL &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(0ULL) == Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs -
                                                           1'000'000ULL) == 1U &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, false, 0ULL) == 0U &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, false, 0ULL) == 2U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, false, 0ULL) == 45U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 59'000'000ULL) == 1U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 60'000'000ULL) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, true, 0ULL) == 2U &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 2'000'000ULL) == 0U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, true, 2'000'000ULL) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, false, false, 0ULL) ==
                   Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 199'000'000ULL) == 1U &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 200'000'000ULL) == 0U,
-          "live UI/Title pack waits are capped at <=2 ms while opaque blackouts allow 200 ms");
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 5'000'000ULL) == 1U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 6'000'000ULL) == 0U,
+          "Title/File Select (preferSyncPack) restores v0.2.0 45ms/60ms sync wait & 32MiB/32ms upload budgets while mid-gameplay 2D UI stays <=2ms and fade/loading transitions cap at <=6ms");
   Require(!Fast::Deko3d::ResolveDeko3dFbCompression(false, "") &&
               !Fast::Deko3d::ResolveDeko3dFbCompression(true, "") &&
               !Fast::Deko3d::ResolveDeko3dFbCompression(true, "0\n") &&
@@ -1477,19 +1483,21 @@ void TestTransferAndScanout() {
   Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (8ULL << 20), "normal replacement bytes/frame is 8 MiB");
   Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'500'000ULL,
           "normal replacement time budget is 2.5 ms");
-  Require(Fast::Deko3d::kTransitionSyncPackWaitBudgetMs >= 150U &&
-              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs >= 150'000'000ULL &&
+  Require(Fast::Deko3d::kTransitionSyncPackWaitBudgetMs == 6U &&
+              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs == 6'000'000ULL &&
+              Fast::Deko3d::kTransitionSyncPackUploadBudgetNs == 4'000'000ULL &&
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs == 6'000'000ULL &&
               Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(0ULL) ==
                   Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
               Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
                   Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs - 4'000'000ULL) == 4U &&
               Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
                   Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs) == 0U,
-          "transition sync pack wait budget waits cleanly and decays monotonically to zero");
+          "transition sync pack wait/upload/shader budgets stay strictly under 16.7 ms (<=6ms wait + <=4ms upload)");
   Require(Fast::Deko3d::RemainingTransitionShaderWaitNs(0ULL) ==
               Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs &&
-          Fast::Deko3d::RemainingTransitionShaderWaitNs(10'000'000ULL) ==
-              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs - 10'000'000ULL &&
+          Fast::Deko3d::RemainingTransitionShaderWaitNs(2'000'000ULL) ==
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs - 2'000'000ULL &&
           Fast::Deko3d::RemainingTransitionShaderWaitNs(
               Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs) == 0U,
           "transition shader wait budget decays monotonically to zero");
@@ -1499,13 +1507,22 @@ void TestTransferAndScanout() {
     Require(!tracker.Observe({}) && !tracker.BlockingWaitActive(), "idle frame stays inactive");
     Require(tracker.Observe({.UpperFadeActive = true}) && tracker.BlockingWaitActive() &&
                 tracker.RemainingHoldFrames() == Fast::Deko3d::SceneTransitionSyncTracker::kHoldFrames,
-            "upper fade triggers full transition sync hold and allows blocking wait while hidden");
+            "upper fade frame 1 triggers transition sync hold and allows bounded blocking wait");
+    Require(tracker.Observe({.UpperFadeActive = true}) && tracker.BlockingWaitActive(),
+            "upper fade frame 2 uses final bounded blocking frame");
+    for (uint32_t f = 0U; f < 4U; ++f) {
+      Require(tracker.Observe({.UpperFadeActive = true}) && !tracker.BlockingWaitActive(),
+              "multi-frame fade caps blocking wait so audio & VSync never stall across consecutive fade frames");
+    }
     for (uint32_t f = 1U; f < Fast::Deko3d::SceneTransitionSyncTracker::kHoldFrames; ++f) {
       Require(tracker.Observe({}) && !tracker.BlockingWaitActive(),
               "post-transition visible hold drains asynchronously without blocking waits");
     }
     Require(!tracker.Observe({}) && !tracker.BlockingWaitActive(),
             "hold expires cleanly after kHoldFrames quiet frames");
+    Require(tracker.Observe({.UpperFadeActive = true}) && tracker.BlockingWaitActive(),
+            "new fade entry after clearing re-arms bounded blocking wait");
+    tracker.Reset();
     Require(tracker.Observe({.FsReadBytesDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstBytesThreshold}) &&
                 !tracker.BlockingWaitActive(),
             "RomFS read burst triggers non-blocking transition drain without stalling live frames");
@@ -2057,15 +2074,16 @@ void TestUiPlan() {
 void TestEarlySubmit() {
   using namespace Fast::Deko3d;
   Require(kEarlySubmitDefaultDraws == 64U, "default early submit part size is 64 draws");
-  Require(ParseEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws,
-          "no file: on by default with default part size");
-  Require(ParseEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws,
-          "no file: ignores text and uses default part size");
+  Require(ParseEarlySubmitDraws(false, "") == 0U && ResolveDeko3dEarlySubmitDraws(false, "") == 0U,
+          "no file: early submit disabled by default (0 draws) for GM20B MemOpB safety");
+  Require(ParseEarlySubmitDraws(false, "1") == 0U && ResolveDeko3dEarlySubmitDraws(false, "64") == 0U,
+          "no file: ignores text and stays disabled by default");
   Require(ParseEarlySubmitDraws(true, "") == kEarlySubmitDefaultDraws, "empty file: default part size");
   Require(ParseEarlySubmitDraws(true, "1") == kEarlySubmitDefaultDraws, "1 (the menu's on): default part size");
   Require(ParseEarlySubmitDraws(true, "0") == 0U, "0: off");
   Require(ParseEarlySubmitDraws(true, "0\r") == 0U, "0 with a line end: off");
-  Require(ParseEarlySubmitDraws(true, " 48 ") == 48U, "a number: draws per part");
+  Require(ParseEarlySubmitDraws(true, " 48 ") == 48U && ResolveDeko3dEarlySubmitDraws(true, "48") == 48U,
+          "a number: draws per part");
   Require(ParseEarlySubmitDraws(true, "2") == kEarlySubmitMinDraws, "small numbers are raised to the minimum");
   Require(ParseEarlySubmitDraws(true, "99999999999999999999") == kEarlySubmitMaxDraws, "large numbers are capped");
   Require(ParseEarlySubmitDraws(true, "on") == kEarlySubmitDefaultDraws, "other text: on");
@@ -3556,13 +3574,13 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   using namespace Fast::Deko3d;
   Require(ComputePicaDrsLodBiasQuarters(4.5F, 4.5F) == 0 &&
               ComputePicaDrsLodBiasQuarters(4.4F, 4.5F) == 0 &&
-              ComputePicaDrsLodBiasQuarters(3.75F, 4.5F) == -1 &&
-              ComputePicaDrsLodBiasQuarters(3.25F, 4.5F) == -2 &&
-              ComputePicaDrsLodBiasQuarters(2.75F, 4.5F) == -3 &&
-              ComputePicaDrsLodBiasQuarters(2.50F, 4.5F) == -3 &&
+              ComputePicaDrsLodBiasQuarters(3.75F, 4.5F) == 0 &&
+              ComputePicaDrsLodBiasQuarters(3.25F, 4.5F) == 0 &&
+              ComputePicaDrsLodBiasQuarters(2.75F, 4.5F) == 0 &&
+              ComputePicaDrsLodBiasQuarters(2.50F, 4.5F) == 0 &&
               ComputePicaDrsLodBiasQuarters(0.0F, 4.5F) == 0 &&
               ComputePicaDrsLodBiasQuarters(2.50F, 0.0F) == 0,
-          "DRS mip LOD bias quantizes smoothly to [-3..0] quarter-mip steps");
+          "negative DRS mip LOD bias is disabled globally (returns 0 across all scales)");
 
   Fast::Renderer3ds::PicaTextureView view{};
   view.Width = 128U;
@@ -3835,11 +3853,14 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
   using Fast::Deko3d::Deko3dImageSurfaceRole;
   using Fast::Deko3d::ParseDeko3dFbCompressionMode;
   using Fast::Deko3d::PlanPicaColorClearRect;
+  using Fast::Deko3d::PlanPicaDepthClearRect;
   using Fast::Deko3d::ResolveDeko3dFbCompression;
   using Fast::Deko3d::ResolveDeko3dSurfaceHwCompression;
   using Fast::Deko3d::ShouldClearFxaaAltOnDrsChange;
   using Fast::Deko3d::ShouldEmit2dBlitPreBarrier;
   using Fast::Deko3d::ShouldEmitPreSubmitCompressedBarrier;
+  using Fast::Deko3d::ShouldEmitPreSubmitRenderBarrier;
+  using Fast::Deko3d::ShouldSkipBlackoutPostEffects;
   using Fast::Deko3d::ShouldUseFullRopToTexBarrier;
 
   // 1. Default OFF; "1" maps strictly to DockedOnly; "force"/"all"/"2" -> ForceAll.
@@ -3914,17 +3935,28 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
               !ShouldClearFxaaAltOnDrsChange(3.75F, 4.50F, false),
           "DRS FxaaAlt full-alloc clear triggers on both shrink and grow");
 
-  // 7. ROP -> TEX full barrier upgrade, 2D-blit pre-barrier, and pre-submit guard.
-  Require(!ShouldUseFullRopToTexBarrier(false, false) &&
+  // 7. Unconditional ROP -> TEX full barrier, unconditional 2D-blit pre-barrier,
+  //    and unconditional pre-submit render-target WFI guard (both uncompressed and
+  //    compressed targets) closing libdeko3d Queue::postSubmitFlush() MemOpB races.
+  Require(ShouldUseFullRopToTexBarrier(false, false) &&
               ShouldUseFullRopToTexBarrier(false, true) &&
               ShouldUseFullRopToTexBarrier(true, false) &&
               ShouldUseFullRopToTexBarrier(true, true) &&
-              !ShouldEmit2dBlitPreBarrier(false, false) &&
+              ShouldEmit2dBlitPreBarrier(false, false) &&
               ShouldEmit2dBlitPreBarrier(false, true) &&
               ShouldEmit2dBlitPreBarrier(true, false) &&
+              !ShouldEmitPreSubmitRenderBarrier(false) &&
+              ShouldEmitPreSubmitRenderBarrier(true) &&
               !ShouldEmitPreSubmitCompressedBarrier(false) &&
               ShouldEmitPreSubmitCompressedBarrier(true),
-          "compressed targets always upgrade ROP->TEX, 2D-blit, and pre-submit barriers to DkBarrier_Full");
+          "GM20B ROP->TEX and 2D-blit barriers unconditionally use DkBarrier_Full, and pre-submit emits WFI on any dirty RT");
+
+  // 8. Active DRS depth-clear scissor rect and blackout post-FX skip.
+  Require(PlanPicaDepthClearRect(1080U, 1920U, 600U, 1067U) == Fast::Deko3d::PicaRect{0, 0, 600, 1067} &&
+              PlanPicaDepthClearRect(1080U, 1920U, 0U, 0U) == Fast::Deko3d::PicaRect{0, 0, 1080, 1920} &&
+              PlanPicaDepthClearRect(1080U, 1920U, 1200U, 2000U) == Fast::Deko3d::PicaRect{0, 0, 1080, 1920} &&
+              !ShouldSkipBlackoutPostEffects(false) && ShouldSkipBlackoutPostEffects(true),
+          "depth clear scissors strictly to active DRS extent and solid blackouts skip bloom/AO post-FX");
 }
 
 int main() {

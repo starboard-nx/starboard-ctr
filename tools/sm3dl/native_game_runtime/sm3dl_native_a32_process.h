@@ -224,6 +224,9 @@ class NativeA32Process {
     nlohmann::json CaptureState() const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);
+    struct RawStateSnapshot;
+    std::shared_ptr<const RawStateSnapshot> CaptureRawStateSnapshotWithoutMemory() const;
+    static nlohmann::json EncodeRawStateSnapshotWithoutMemory(const RawStateSnapshot& raw);
     nlohmann::json CaptureStateWithoutMemory() const;
     static bool ValidateMetadataWithoutMemory(
         const nlohmann::json& state,

@@ -362,8 +362,98 @@ bool EncodeSaveDataSnapshot(const CtrSaveDataSnapshot& snapshot,
                             nlohmann::json* out,
                             std::string* error);
 
+bool BuildSavestateDocumentFromEncodedSubsystems(
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    nlohmann::json encodedProcess,
+    nlohmann::json encodedHost,
+    nlohmann::json encodedPicaFrontend,
+    nlohmann::json encodedPicaSubmission,
+    nlohmann::json encodedDspHle,
+    bool includeMemoryBytes,
+    bool deferSaveDataEncode,
+    nlohmann::json& outDocument,
+    std::string* error);
+
+struct RawSavestateCaptureImpl {
+    NativeA32SavestateCompatibility Compatibility;
+    NativeA32SavestateRuntimeState Runtime;
+    std::shared_ptr<const NativeA32Process::RawStateSnapshot> Process;
+    std::shared_ptr<const NativeA32CtrHostServices::RawStateSnapshot> Host;
+    std::shared_ptr<const Sm3dlNativePicaFrontend::RawStateSnapshot> PicaFrontend;
+    std::shared_ptr<const Sm3dlNativePicaSubmissionQueue::RawStateSnapshot> SubmissionQueue;
+    std::shared_ptr<const NativeA32DspHle::RawStateSnapshot> DspState;
+    std::shared_ptr<const CtrSaveDataSnapshot> SaveDataSnapshot;
+};
+
+} // namespace
+
+namespace SavestateInternal {
+struct RawSavestateCapture {
+    RawSavestateCaptureImpl Data;
+};
+} // namespace SavestateInternal
+
+namespace {
+
 bool FinalizeDeferredV4SnapshotDocument(CapturedV4SavestateSnapshot& snapshot,
                                         std::string* error) {
+    if (snapshot.DeferredRawCapture != nullptr) {
+        const auto& raw = snapshot.DeferredRawCapture->Data;
+        nlohmann::json encodedProcess =
+            NativeA32Process::EncodeRawStateSnapshotWithoutMemory(*raw.Process);
+        nlohmann::json encodedHost =
+            NativeA32CtrHostServices::EncodeRawStateSnapshot(*raw.Host);
+        nlohmann::json encodedPicaFrontend =
+            Sm3dlNativePicaFrontend::EncodeRawStateSnapshot(*raw.PicaFrontend);
+        nlohmann::json encodedPicaSubmission =
+            Sm3dlNativePicaSubmissionQueue::EncodeRawStateSnapshot(*raw.SubmissionQueue);
+        nlohmann::json encodedDspHle =
+            NativeA32DspHle::EncodeRawStateSnapshot(*raw.DspState, /*binaryCurrentBuffer=*/true);
+        nlohmann::json document;
+        if (!BuildSavestateDocumentFromEncodedSubsystems(
+                raw.Compatibility, raw.Runtime,
+                std::move(encodedProcess), std::move(encodedHost),
+                std::move(encodedPicaFrontend), std::move(encodedPicaSubmission),
+                std::move(encodedDspHle),
+                /*includeMemoryBytes=*/false,
+                /*deferSaveDataEncode=*/true,
+                document, error)) {
+            snapshot.DeferredRawCapture.reset();
+            snapshot.DeferredDspState.reset();
+            snapshot.DeferredSaveDataSnapshot.reset();
+            return false;
+        }
+        auto& encodedRegions = document.at("process").at("memory").at("regions");
+        if (encodedRegions.size() != snapshot.Regions.size()) {
+            SetError(error, "savestate region metadata count mismatch during background finalize");
+            snapshot.DeferredRawCapture.reset();
+            return false;
+        }
+        for (size_t i = 0U; i < snapshot.Regions.size(); ++i) {
+            if (snapshot.Regions[i].ReadOnlyOmitted) {
+                encodedRegions[i]["stored_bytes"] = uint64_t{0U};
+                encodedRegions[i]["region_hash64"] = snapshot.Regions[i].RegionHash64;
+                encodedRegions[i]["read_only_omitted"] = true;
+            }
+        }
+        document.at("process").at("memory").at("write_generation") = 1U;
+        if (raw.SaveDataSnapshot != nullptr && raw.SaveDataSnapshot->Present) {
+            nlohmann::json encodedSaveData;
+            if (!EncodeSaveDataSnapshot(*raw.SaveDataSnapshot, &encodedSaveData, error)) {
+                snapshot.DeferredRawCapture.reset();
+                snapshot.DeferredDspState.reset();
+                snapshot.DeferredSaveDataSnapshot.reset();
+                return false;
+            }
+            document["savedata_snapshot"] = std::move(encodedSaveData);
+        }
+        snapshot.DeferredDocument = std::move(document);
+        snapshot.DeferredRawCapture.reset();
+        snapshot.DeferredDspState.reset();
+        snapshot.DeferredSaveDataSnapshot.reset();
+        return true;
+    }
     if (snapshot.DeferredDocument.is_null()) {
         snapshot.DeferredDspState.reset();
         snapshot.DeferredSaveDataSnapshot.reset();
@@ -488,46 +578,46 @@ inline void StreamCopyPageNonTemporal(uint8_t* dst, const uint8_t* src,
 
 class PersistentParallelCopyPool {
   public:
-    using WorkerFn = void (*)(void* ctx, size_t workerIndex, size_t totalWorkers);
-
     ~PersistentParallelCopyPool() { Shutdown(); }
 
     template <typename Fn>
-    void Run(unsigned maxHelpers, Fn&& fn) {
+    void RunWorkStealing(unsigned maxHelpers, Fn&& fn) {
         if (maxHelpers == 0U) {
-            fn(0U, 1U);
+            fn();
             return;
         }
         std::unique_lock<std::mutex> callLock(mCallMutex);
         EnsureHelpersStarted(maxHelpers);
         const size_t activeHelpers = std::min<size_t>(maxHelpers, mHelpers.size());
-        const size_t totalWorkers = activeHelpers + 1U;
         if (activeHelpers == 0U) {
-            fn(0U, 1U);
+            fn();
             return;
         }
-        auto trampoline = [](void* raw, size_t idx, size_t total) {
-            (*static_cast<std::remove_reference_t<Fn>*>(raw))(idx, total);
+        auto trampoline = [](void* raw) {
+            (*static_cast<std::remove_reference_t<Fn>*>(raw))();
         };
         {
             std::scoped_lock lock(mDispatchMutex);
             mActiveFn = trampoline;
             mActiveCtx = &fn;
             mActiveHelpers = activeHelpers;
-            mTotalWorkers = totalWorkers;
-            mCompletedHelpers.store(0U, std::memory_order_relaxed);
+            mJobOpen = true;
             ++mGeneration;
         }
         mWorkCv.notify_all();
-        fn(0U, totalWorkers);
-        if (mCompletedHelpers.load(std::memory_order_acquire) < activeHelpers) {
-            std::unique_lock<std::mutex> lock(mDispatchMutex);
-            mDoneCv.wait(lock, [this, activeHelpers]() {
-                return mCompletedHelpers.load(std::memory_order_acquire) >= activeHelpers;
-            });
-        }
+        // Caller (Core 0) dynamically steals chunks from the shared atomic
+        // queue alongside any helper threads that wake up on free cores.
+        fn();
+        // Close the dispatch window and wait ONLY for helpers that actually
+        // entered `fn` (mInFlightHelpers > 0). If a helper on a busy core
+        // (e.g. Core 2 inside Deko3D RenderStream) never woke up, Core 0
+        // finishes the remaining chunks itself and returns with ZERO stall!
         {
-            std::scoped_lock lock(mDispatchMutex);
+            std::unique_lock<std::mutex> lock(mDispatchMutex);
+            mJobOpen = false;
+            if (mInFlightHelpers > 0U) {
+                mDoneCv.wait(lock, [this]() { return mInFlightHelpers == 0U; });
+            }
             mActiveFn = nullptr;
             mActiveCtx = nullptr;
         }
@@ -540,6 +630,7 @@ class PersistentParallelCopyPool {
             {
                 std::scoped_lock lock(mDispatchMutex);
                 mStop = true;
+                mJobOpen = false;
                 ++mGeneration;
             }
             mWorkCv.notify_all();
@@ -553,6 +644,8 @@ class PersistentParallelCopyPool {
     }
 
   private:
+    using WorkerFn = void (*)(void*);
+
     void EnsureHelpersStarted(unsigned want) {
         const size_t target = std::min<size_t>(want, size_t{3U});
         if (mHelpers.size() >= target) {
@@ -580,34 +673,36 @@ class PersistentParallelCopyPool {
 #if defined(__SWITCH__)
         const Handle self = threadGetCurHandle();
         const s32 idealCore = (helperIdx == 1U) ? 1 : 2;
-        const u64 coreMask = (helperIdx == 1U) ? (1ULL << 1U) : (1ULL << 2U);
-        (void)svcSetThreadCoreMask(self, idealCore, coreMask);
+        // Allow Horizon to float helpers across Cores 1 & 2 (mask 0x6) so a
+        // busy RenderStream on Core 2 or PICA frontend on Core 1 never stalls
+        // work-stealing capture.
+        (void)svcSetThreadCoreMask(self, idealCore, 0x6U);
         (void)svcSetThreadPriority(self, 0x2C);
 #endif
         for (;;) {
             WorkerFn fn = nullptr;
             void* ctx = nullptr;
-            size_t totalWorkers = 1U;
-            size_t activeHelpers = 0U;
             {
                 std::unique_lock<std::mutex> lock(mDispatchMutex);
                 mWorkCv.wait(lock, [this, seenGen]() {
-                    return mStop || mGeneration != seenGen;
+                    return mStop || (mJobOpen && mGeneration != seenGen);
                 });
                 if (mStop) {
                     return;
                 }
                 seenGen = mGeneration;
+                if (!mJobOpen || mActiveFn == nullptr || helperIdx > mActiveHelpers) {
+                    continue;
+                }
                 fn = mActiveFn;
                 ctx = mActiveCtx;
-                totalWorkers = mTotalWorkers;
-                activeHelpers = mActiveHelpers;
+                ++mInFlightHelpers;
             }
-            if (fn != nullptr && helperIdx <= activeHelpers) {
-                fn(ctx, helperIdx, totalWorkers);
-                if (mCompletedHelpers.fetch_add(1U, std::memory_order_acq_rel) + 1U >=
-                    activeHelpers) {
-                    std::scoped_lock lock(mDispatchMutex);
+            fn(ctx);
+            {
+                std::scoped_lock lock(mDispatchMutex);
+                --mInFlightHelpers;
+                if (mInFlightHelpers == 0U && !mJobOpen) {
                     mDoneCv.notify_one();
                 }
             }
@@ -622,10 +717,10 @@ class PersistentParallelCopyPool {
     WorkerFn mActiveFn = nullptr;
     void* mActiveCtx = nullptr;
     size_t mActiveHelpers = 0U;
-    size_t mTotalWorkers = 1U;
+    size_t mInFlightHelpers = 0U;
     uint64_t mGeneration = 0U;
+    bool mJobOpen = false;
     bool mStop = false;
-    std::atomic<size_t> mCompletedHelpers{0U};
 };
 
 PersistentParallelCopyPool& GlobalParallelCopyPool() noexcept {
@@ -1109,26 +1204,18 @@ bool ReplaceStateFile(const std::filesystem::path& temporary,
 #endif
 }
 
-bool BuildSavestateDocument(
+bool BuildSavestateDocumentFromEncodedSubsystems(
     const NativeA32SavestateCompatibility& compatibility,
     const NativeA32SavestateRuntimeState& runtime,
-    const NativeA32Process& process,
-    const NativeA32CtrHostServices& host,
-    const Sm3dlNativePicaFrontend& picaFrontend,
-    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
-    const NativeA32DspHle& dspHle,
+    nlohmann::json encodedProcess,
+    nlohmann::json encodedHost,
+    nlohmann::json encodedPicaFrontend,
+    nlohmann::json encodedPicaSubmission,
+    nlohmann::json encodedDspHle,
     bool includeMemoryBytes,
+    bool deferSaveDataEncode,
     nlohmann::json& outDocument,
-    std::string* error,
-    bool includeSubmissionSoftCaches = true,
-    bool deferDspAndSaveDataEncode = false) {
-        // A thread waiting for a file read that a host worker is making has
-        // no wake source inside a state: the caller completes those reads
-        // first (NativeA32CtrHostServices::DrainParkedFileReads).
-        if (host.ParkedFileReadCount() != 0U) {
-            SetError(error, "savestate capture requires no file read in flight");
-            return false;
-        }
+    std::string* error) {
         if (runtime.PicaVisualReplayState.size() >
                 kMaximumPicaVisualReplayStateBytes ||
             runtime.PicaVisualReplayStateAvailable !=
@@ -1508,7 +1595,7 @@ bool BuildSavestateDocument(
                 ? runtime.SharedSaveDataSnapshot.get()
                 : &runtime.SaveDataSnapshot;
         nlohmann::json encodedSaveDataSnapshot;
-        if (!deferDspAndSaveDataEncode &&
+        if (!deferSaveDataEncode &&
             activeSaveDataSnapshot->Present &&
             !EncodeSaveDataSnapshot(*activeSaveDataSnapshot,
                                     &encodedSaveDataSnapshot, error)) {
@@ -1610,15 +1697,11 @@ bool BuildSavestateDocument(
                  std::move(encodedPicaDisplayImages)},
                 {"last_presented_transfer",
                  std::move(encodedLastPresentedTransfer)}}}}},
-            {"process", includeMemoryBytes ? process.CaptureState()
-                                           : process.CaptureStateWithoutMemory()},
-            {"ctr_host", host.CaptureState()},
-            {"pica_frontend", picaFrontend.CaptureState()},
-            {"pica_submission",
-             submissionQueue.CaptureState(includeSubmissionSoftCaches)},
-            {"dsp_hle", deferDspAndSaveDataEncode
-                            ? nlohmann::json(nullptr)
-                            : dspHle.CaptureState(/*binaryCurrentBuffer=*/true)},
+            {"process", std::move(encodedProcess)},
+            {"ctr_host", std::move(encodedHost)},
+            {"pica_frontend", std::move(encodedPicaFrontend)},
+            {"pica_submission", std::move(encodedPicaSubmission)},
+            {"dsp_hle", std::move(encodedDspHle)},
         };
         if (runtime.HostSettingsAvailable) {
             auto settings = nlohmann::json::parse(
@@ -1633,7 +1716,7 @@ bool BuildSavestateDocument(
             document["title_cheats_state"] =
                 nlohmann::json::binary(runtime.TitleCheatsState);
         }
-        if (!deferDspAndSaveDataEncode && activeSaveDataSnapshot->Present) {
+        if (!deferSaveDataEncode && activeSaveDataSnapshot->Present) {
             document["savedata_snapshot"] = std::move(encodedSaveDataSnapshot);
         }
         if (runtime.PicaGuestFramebuffersAvailable) {
@@ -1679,6 +1762,43 @@ bool BuildSavestateDocument(
         }
         outDocument = std::move(document);
         return true;
+}
+
+bool BuildSavestateDocument(
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    const NativeA32Process& process,
+    const NativeA32CtrHostServices& host,
+    const Sm3dlNativePicaFrontend& picaFrontend,
+    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    const NativeA32DspHle& dspHle,
+    bool includeMemoryBytes,
+    nlohmann::json& outDocument,
+    std::string* error,
+    bool includeSubmissionSoftCaches = true,
+    bool deferDspAndSaveDataEncode = false) {
+        if (host.ParkedFileReadCount() != 0U) {
+            SetError(error, "savestate capture requires no file read in flight");
+            return false;
+        }
+        nlohmann::json encodedProcess = includeMemoryBytes
+                                            ? process.CaptureState()
+                                            : process.CaptureStateWithoutMemory();
+        nlohmann::json encodedHost = host.CaptureState();
+        nlohmann::json encodedPicaFrontend = picaFrontend.CaptureState();
+        nlohmann::json encodedPicaSubmission =
+            submissionQueue.CaptureState(includeSubmissionSoftCaches);
+        nlohmann::json encodedDspHle =
+            deferDspAndSaveDataEncode
+                ? nlohmann::json(nullptr)
+                : dspHle.CaptureState(/*binaryCurrentBuffer=*/true);
+        return BuildSavestateDocumentFromEncodedSubsystems(
+            compatibility, runtime,
+            std::move(encodedProcess), std::move(encodedHost),
+            std::move(encodedPicaFrontend), std::move(encodedPicaSubmission),
+            std::move(encodedDspHle),
+            includeMemoryBytes, deferDspAndSaveDataEncode,
+            outDocument, error);
 }
 
 } // namespace
@@ -2240,71 +2360,71 @@ size_t CaptureNonZeroPagesParallel(std::span<const uint8_t> bytes,
     return chunkOffsets[chunkCount];
 }
 
-// Single-pass parallel sparse capture with ARM64 non-temporal stores (`stnp`):
-// splits `bytes` into byte-aligned (multiple-of-8-pages) disjoint partitions
-// across the calling thread + persistent helper pool so each page is read ONCE
-// and only non-zero pages are streamed into `out` without L1/L2 write-allocate
-// RFO or a post-pass Core-0 memmove compaction.
+// Single-pass lock-free work-stealing sparse capture with ARM64 non-temporal
+// stores (`stnp`): divides `bytes` into 256 KiB (64-page, 8-bitset-byte) chunks
+// claimed dynamically via `std::atomic<size_t> nextChunk`. If a helper core is
+// busy (e.g. Core 2 in Deko3D RenderStream), Core 0 + free helpers seamlessly
+// steal the remaining chunks and return with zero Core-0 wait stall!
+constexpr size_t kWorkStealCaptureChunkPages = 64U; // 64 * 4 KiB = 256 KiB (exact 8 bitset bytes)
+
 size_t CaptureNonZeroPagesParallelSegmented(
     std::span<const uint8_t> bytes,
     std::vector<uint8_t>& bitset,
     uint8_t* out,
-    std::array<PackedByteSegment, 4>& outSegments,
+    std::vector<PackedByteSegment>& outSegments,
     size_t& outSegmentCount,
     unsigned helpers) {
     const size_t pageSize = kStateV4PageSize;
     const size_t pageCount = bytes.empty() ? 0U : ((bytes.size() - 1U) / pageSize) + 1U;
     bitset.assign((pageCount + 7U) / 8U, 0U);
-    outSegments = {};
     outSegmentCount = 0U;
     if (pageCount == 0U) {
         return 0U;
     }
-    const size_t desiredWorkers = std::min<size_t>(
-        {static_cast<size_t>(helpers) + 1U, outSegments.size(),
-         std::max<size_t>(size_t{1U}, pageCount / 32U)});
-    const unsigned activeHelpers =
-        desiredWorkers > 1U ? static_cast<unsigned>(desiredWorkers - 1U) : 0U;
-    std::array<size_t, 4> cuts{};
-    auto runPartition = [&](size_t workerIndex, size_t totalWorkers) {
-        const size_t effectiveWorkers = std::min(totalWorkers, outSegments.size());
-        if (workerIndex >= effectiveWorkers) {
-            return;
-        }
-        const size_t firstPage = (workerIndex == 0U) ? 0U : cuts[workerIndex - 1U];
-        const size_t endPage =
-            (workerIndex + 1U == effectiveWorkers) ? pageCount : cuts[workerIndex];
-        if (firstPage >= endPage) {
-            outSegments[workerIndex] = {0U, 0U};
-            return;
-        }
-        const size_t dstBase = firstPage * pageSize;
-        size_t cursor = dstBase;
-        for (size_t page = firstPage; page < endPage; ++page) {
-            const size_t pageStart = page * pageSize;
-            const size_t pageLen = std::min(pageSize, bytes.size() - pageStart);
-            if (!IsAllZeroPage(bytes.subspan(pageStart, pageLen))) {
-                bitset[page >> 3U] |= static_cast<uint8_t>(1U << (page & 7U));
-                StreamCopyPageNonTemporal(out + cursor, bytes.data() + pageStart, pageLen);
-                cursor += pageLen;
+    const size_t chunkCount =
+        ((pageCount - 1U) / kWorkStealCaptureChunkPages) + 1U;
+    if (outSegments.size() < chunkCount) {
+        outSegments.resize(chunkCount);
+    }
+    const unsigned activeHelpers = chunkCount > 1U ? helpers : 0U;
+    std::atomic<size_t> nextChunk{0U};
+    auto stealChunks = [&]() {
+        bool wroteAny = false;
+        for (;;) {
+            const size_t chunk = nextChunk.fetch_add(1U, std::memory_order_relaxed);
+            if (chunk >= chunkCount) {
+                break;
             }
+            const size_t firstPage = chunk * kWorkStealCaptureChunkPages;
+            const size_t endPage =
+                std::min(pageCount, firstPage + kWorkStealCaptureChunkPages);
+            const size_t dstBase = firstPage * pageSize;
+            size_t cursor = dstBase;
+            for (size_t page = firstPage; page < endPage; ++page) {
+                const size_t pageStart = page * pageSize;
+                const size_t pageLen = std::min(pageSize, bytes.size() - pageStart);
+                if (!IsAllZeroPage(bytes.subspan(pageStart, pageLen))) {
+                    bitset[page >> 3U] |= static_cast<uint8_t>(1U << (page & 7U));
+                    StreamCopyPageNonTemporal(out + cursor, bytes.data() + pageStart, pageLen);
+                    cursor += pageLen;
+                    wroteAny = true;
+                }
+            }
+            outSegments[chunk] = {dstBase, cursor - dstBase};
         }
 #if defined(__aarch64__)
-        asm volatile("dmb ishst" ::: "memory");
+        if (wroteAny) {
+            asm volatile("dmb ishst" ::: "memory");
+        }
+#else
+        (void)wroteAny;
 #endif
-        outSegments[workerIndex] = {dstBase, cursor - dstBase};
     };
-    const size_t clampedWorkers = static_cast<size_t>(activeHelpers) + 1U;
-    for (size_t w = 0U; w + 1U < clampedWorkers; ++w) {
-        const size_t rawCut = (pageCount * (w + 1U)) / clampedWorkers;
-        const size_t alignedCut = std::min(pageCount, (rawCut + 7U) & ~size_t{7U});
-        cuts[w] = (w > 0U && alignedCut < cuts[w - 1U]) ? cuts[w - 1U] : alignedCut;
-    }
-    GlobalParallelCopyPool().Run(activeHelpers, runPartition);
-    outSegmentCount = clampedWorkers;
+    GlobalParallelCopyPool().RunWorkStealing(activeHelpers, stealChunks);
+    outSegmentCount = chunkCount;
     size_t totalWritten = 0U;
-    for (size_t w = 0U; w < outSegmentCount; ++w) {
-        totalWritten += outSegments[w].Length;
+    for (size_t c = 0U; c < chunkCount; ++c) {
+        totalWritten += outSegments[c].Length;
     }
     return totalWritten;
 }
@@ -2336,6 +2456,7 @@ bool CaptureV4SavestateSnapshot(
         outSnapshot = {};
     } else {
         outSnapshot.DeferredDocument = nlohmann::json();
+        outSnapshot.DeferredRawCapture.reset();
         outSnapshot.DeferredSaveDataSnapshot.reset();
         outSnapshot.DeferredDspState.reset();
         outSnapshot.MetaBytes.clear();
@@ -2412,22 +2533,46 @@ bool CaptureV4SavestateSnapshot(
 #else
     constexpr bool kIncludeSubmissionSoftCaches = true;
 #endif
-    const bool deferDspAndSaveData = deferMetaEncode && deferHeavyWorkForAuto;
-    if (!BuildSavestateDocument(compatibility, runtime, process, host,
-                                picaFrontend, submissionQueue, dspHle,
-                                /*includeMemoryBytes=*/false, document, error,
-                                kIncludeSubmissionSoftCaches,
-                                deferDspAndSaveData)) {
-        return false;
-    }
-    if (deferDspAndSaveData) {
-        outSnapshot.DeferredDspState = dspHle.CaptureRawStateSnapshot();
+    const bool deferAllJsonToBackground = deferMetaEncode && deferHeavyWorkForAuto;
+    if (deferAllJsonToBackground) {
+        // Zero nlohmann::json DOM allocations on Core 0! Capture flat C++ POD/vector
+        // snapshots here and construct the JSON document + msgpack on the background
+        // AutoSavestateManager::WorkerLoop() thread.
+        if (host.ParkedFileReadCount() != 0U) {
+            SetError(error, "savestate capture requires no file read in flight");
+            return false;
+        }
+        if (runtime.PicaVisualReplayState.size() >
+                kMaximumPicaVisualReplayStateBytes ||
+            runtime.PicaVisualReplayStateAvailable !=
+                !runtime.PicaVisualReplayState.empty()) {
+            SetError(error,
+                     "savestate native PICA visual replay state is invalid");
+            return false;
+        }
+        auto rawCapture = std::make_shared<SavestateInternal::RawSavestateCapture>();
+        rawCapture->Data.Compatibility = compatibility;
+        rawCapture->Data.Runtime = runtime;
+        rawCapture->Data.Process = process.CaptureRawStateSnapshotWithoutMemory();
+        rawCapture->Data.Host = host.CaptureRawStateSnapshot();
+        rawCapture->Data.PicaFrontend = picaFrontend.CaptureRawStateSnapshot();
+        rawCapture->Data.SubmissionQueue =
+            submissionQueue.CaptureRawStateSnapshot(kIncludeSubmissionSoftCaches);
+        rawCapture->Data.DspState = dspHle.CaptureRawStateSnapshot();
         if (runtime.SharedSaveDataSnapshot != nullptr) {
-            outSnapshot.DeferredSaveDataSnapshot =
-                runtime.SharedSaveDataSnapshot;
+            rawCapture->Data.SaveDataSnapshot = runtime.SharedSaveDataSnapshot;
         } else if (runtime.SaveDataSnapshot.Present) {
-            outSnapshot.DeferredSaveDataSnapshot =
+            rawCapture->Data.SaveDataSnapshot =
                 std::make_shared<CtrSaveDataSnapshot>(runtime.SaveDataSnapshot);
+        }
+        outSnapshot.DeferredRawCapture = std::move(rawCapture);
+    } else {
+        if (!BuildSavestateDocument(compatibility, runtime, process, host,
+                                    picaFrontend, submissionQueue, dspHle,
+                                    /*includeMemoryBytes=*/false, document, error,
+                                    kIncludeSubmissionSoftCaches,
+                                    /*deferDspAndSaveDataEncode=*/false)) {
+            return false;
         }
     }
     for (const auto& overlay : runtime.GuestMemoryOverlays) {
@@ -2456,7 +2601,10 @@ bool CaptureV4SavestateSnapshot(
         outSnapshot.Regions.resize(regionsInfo.size());
     }
 
-    auto& encodedRegions = document.at("process").at("memory").at("regions");
+    nlohmann::json* encodedRegionsPtr =
+        deferAllJsonToBackground
+            ? nullptr
+            : &document.at("process").at("memory").at("regions");
     std::array<uint8_t, kStateV4PageSize> pageScratch;
     bool visitorFailed = false;
     size_t capturedRegionCount = 0U;
@@ -2515,9 +2663,11 @@ bool CaptureV4SavestateSnapshot(
                     (!info.Executable && info.Name == "rodata")
                         ? uint64_t{0U}
                         : CachedImmutableCodeHash(info, bytes);
-                encodedRegions[index]["stored_bytes"] = uint64_t{0U};
-                encodedRegions[index]["region_hash64"] = dst.RegionHash64;
-                encodedRegions[index]["read_only_omitted"] = true;
+                if (encodedRegionsPtr != nullptr) {
+                    (*encodedRegionsPtr)[index]["stored_bytes"] = uint64_t{0U};
+                    (*encodedRegionsPtr)[index]["region_hash64"] = dst.RegionHash64;
+                    (*encodedRegionsPtr)[index]["read_only_omitted"] = true;
+                }
                 outSnapshot.AnyReadOnlyOmitted = true;
                 return true;
             }
@@ -2702,6 +2852,12 @@ bool CaptureV4SavestateSnapshot(
         return false;
     }
 
+    if (deferAllJsonToBackground) {
+        outSnapshot.DeferredDocument = nlohmann::json();
+        outSnapshot.MetaRawSize = 0U;
+        outSnapshot.MetaHash64 = 0U;
+        return true;
+    }
     document.at("process").at("memory").at("write_generation") = 1U;
     if (deferMetaEncode) {
         outSnapshot.DeferredDocument = std::move(document);
@@ -3616,7 +3772,7 @@ size_t CaptureSavestateNonZeroPagesSegmentedForTest(std::span<const uint8_t> byt
         packed.clear();
         return 0U;
     }
-    std::array<PackedByteSegment, 4> segments{};
+    std::vector<PackedByteSegment> segments;
     size_t segCount = 0U;
     const size_t total = CaptureNonZeroPagesParallelSegmented(
         bytes, bitset, slab.data(), segments, segCount, helpers);

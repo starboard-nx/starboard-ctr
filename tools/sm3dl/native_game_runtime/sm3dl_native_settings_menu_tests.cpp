@@ -4012,6 +4012,75 @@ int main() {
                     "cutscene skip suppress: holding + while closing Settings never triggers skip");
         }
 
+        // 3b. Hidden-until-pressed HoldPlus mode & configurable per-game accent color.
+        {
+            using StarboardCtr::kCutsceneSkipAccentAmber;
+            using StarboardCtr::kCutsceneSkipAccentCrimson;
+            using StarboardCtr::kCutsceneSkipAccentGold;
+            using StarboardCtr::PackCutsceneSkipRgba32;
+            using StarboardCtr::ResolveCutsceneSkipAccentRgba32;
+
+            const uint32_t themeRim = PackCutsceneSkipRgba32(100U, 140U, 220U, 255U);
+            const uint32_t statusOverride = PackCutsceneSkipRgba32(255U, 96U, 96U, 255U);
+            Require(ResolveCutsceneSkipAccentRgba32(statusOverride, kCutsceneSkipAccentGold, themeRim) ==
+                        statusOverride,
+                    "cutscene skip accent: status override takes highest priority");
+            Require(ResolveCutsceneSkipAccentRgba32(0U, kCutsceneSkipAccentGold, themeRim) ==
+                        kCutsceneSkipAccentGold,
+                    "cutscene skip accent: provider per-game accent overrides theme rim");
+            Require(ResolveCutsceneSkipAccentRgba32(0U, 0U, themeRim) == themeRim,
+                    "cutscene skip accent: zero accent falls back cleanly to MenuTheme.SelectRim");
+            Require(ResolveCutsceneSkipAccentRgba32(0U, 0U, 0U) != 0U &&
+                        kCutsceneSkipAccentCrimson != kCutsceneSkipAccentGold &&
+                        kCutsceneSkipAccentAmber != kCutsceneSkipAccentGold,
+                    "cutscene skip accent: distinct color presets and non-zero fallback");
+
+            MockCutscene mock{};
+            mock.Status = {true, true, CutsceneSkipTriggerMode::HoldPlus, 0.50F};
+            auto hiddenProvider = makeProvider(mock, true);
+            hiddenProvider.HiddenUntilPressed = true;
+            hiddenProvider.AccentRgba32 = kCutsceneSkipAccentGold;
+            CutsceneSkipController ctrl;
+
+            double t = 40.0;
+            constexpr double kDt = 1.0 / 60.0;
+            // Stay completely hidden while cutscene is active and + is NOT pressed.
+            for (int i = 0; i < 30; ++i) {
+                t += kDt;
+                const auto st = ctrl.Step(hiddenProvider, {t, false, false, false});
+                Require(st.Active && st.Waiting && !st.Visible && st.Alpha == 0.0F &&
+                            st.ConsumePlus && st.AccentRgba32 == kCutsceneSkipAccentGold,
+                        "cutscene skip hidden-until-pressed: stays invisible while idle");
+            }
+            // Fresh + press immediately starts revealing the pill on frame 1 with gold accent.
+            t += kDt;
+            auto st = ctrl.Step(hiddenProvider, {t, false, true, false});
+            Require(st.Visible && st.Alpha > 0.0F && st.HoldProgress > 0.0F &&
+                        st.AccentRgba32 == kCutsceneSkipAccentGold,
+                    "cutscene skip hidden-until-pressed: reveals immediately on + press");
+            // Early release fades back out while preserving accent color across fade-out.
+            for (int i = 0; i < 20; ++i) {
+                t += kDt;
+                st = ctrl.Step(hiddenProvider, {t, false, false, false});
+                if (st.Visible) {
+                    Require(st.AccentRgba32 == kCutsceneSkipAccentGold,
+                            "cutscene skip hidden-until-pressed: preserves accent color while fading out");
+                }
+            }
+            Require(!st.Visible && st.Alpha == 0.0F && mock.TriggerCalls == 0,
+                    "cutscene skip hidden-until-pressed: fades cleanly back to hidden on release");
+            // Full hold reaches 100%, triggers once, and stays visible for "Skipping..." feedback.
+            for (int i = 0; i < 35; ++i) {
+                t += kDt;
+                st = ctrl.Step(hiddenProvider, {t, false, true, false});
+                if (st.TriggeredThisFrame) {
+                    break;
+                }
+            }
+            Require(mock.TriggerCalls == 1 && st.Skipping && st.Visible,
+                    "cutscene skip hidden-until-pressed: triggers at 100% and stays visible for Skipping feedback");
+        }
+
         // 4. Pill geometry at 720p & 1080p: safe margins and bottom-right FPS clearance.
         {
             const auto checkGeom = [&](float w, float h) {

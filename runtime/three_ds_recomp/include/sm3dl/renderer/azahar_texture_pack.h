@@ -323,6 +323,10 @@ struct AzaharTextureResolveResult {
     std::shared_ptr<const AzaharTextureReplacement> Replacement;
     bool NativeHashAvailable = false;
     bool UseNewHash = true;
+    // True when State == Ready returns an already-decoded HD replacement while
+    // a higher-quality upgrade (e.g. UiTexture=false -> true) is still decoding
+    // in the background, so callers keep showing HD and hot-swap on completion.
+    bool UpgradePending = false;
 };
 
 struct AzaharMaterialIdentity {
@@ -420,6 +424,8 @@ struct AzaharBootPrewarmSeed {
     uint16_t Width = 0;
     uint16_t Height = 0;
     uint8_t NativeFormat = 0xFFU;
+    bool UiTexture = false;
+    bool Blocking = true;
 };
 
 // Uses the same lossless PNG encoder as native texture dumps.
@@ -451,12 +457,14 @@ bool BleedTransparentRgba8(uint8_t* rgba8, uint32_t width, uint32_t height, uint
 void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelFormat format,
                           std::vector<uint8_t>& out);
 
-[[nodiscard]] constexpr int ResolveSwitchTexturePackWorkerPriority(bool bootPrewarmActive) noexcept {
+[[nodiscard]] constexpr int ResolveSwitchTexturePackWorkerPriority(bool highPriorityDecode) noexcept {
     // Horizon OS does not time-slice below 0x3B. Render runs at 0x2C,
     // PicaFrontend at 0x2D, and PicaPlan / StepPrePrepare at 0x2E, so
-    // texture-pack workers must stay strictly below 0x2E (>= 0x32) even
-    // during boot prewarm, and at time-sliced 0x3B during live menus/gameplay.
-    return bootPrewarmActive ? 0x32 : 0x3B;
+    // texture-pack workers must stay strictly below 0x2E (>= 0x32). Boost to
+    // 0x32 during boot prewarm, scene transitions, preferSyncPack UI screens,
+    // and visible on-demand loads so workers never starve behind background CPU
+    // tasks; drop to time-sliced 0x3B when idle or running proactive prewarm.
+    return highPriorityDecode ? 0x32 : 0x3B;
 }
 
 #if defined(__SWITCH__)

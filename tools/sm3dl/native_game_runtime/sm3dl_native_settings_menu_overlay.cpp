@@ -832,9 +832,13 @@ void DrawCutsceneSkipOverlay(uint32_t width, uint32_t height,
         return std::clamp(static_cast<int>(std::lround(static_cast<float>(baseAlpha) * alpha)), 0, 255);
     };
 
-    // Derive accent hue from active title theme, lifting very dark rims so
-    // borders and circular hold progress arcs remain vivid on dark glass.
-    const uint32_t themeAccent = StarboardCtr::GetTitleHooks().MenuTheme.SelectRim;
+    // Resolve per-cutscene / per-game accent color (falling back cleanly to
+    // active title MenuTheme.SelectRim), lifting very dark rims so borders and
+    // circular hold progress arcs remain vivid on dark glass.
+    const auto& titleHooks = StarboardCtr::GetTitleHooks();
+    const uint32_t themeAccent = StarboardCtr::ResolveCutsceneSkipAccentRgba32(
+        state.AccentRgba32, titleHooks.CutsceneSkip.AccentRgba32,
+        titleHooks.MenuTheme.SelectRim);
     int accR = static_cast<int>(themeAccent & 0xFFU);
     int accG = static_cast<int>((themeAccent >> 8U) & 0xFFU);
     int accB = static_cast<int>((themeAccent >> 16U) & 0xFFU);

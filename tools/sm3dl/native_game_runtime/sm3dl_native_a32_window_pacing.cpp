@@ -345,20 +345,54 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   if (fastLoadDrsGraceFrames > 0U) {
     --fastLoadDrsGraceFrames;
   }
+  // Ignore the next few frames' GPU timing outliers after a background auto-save
+  // capture so transient Core-0 capture stalls never cause spurious DRS drops.
+  const uint64_t autoSaveGenNow =
+      autoSaveCaptureGeneration.load(std::memory_order_acquire);
+  if (autoSaveGenNow != lastAutoSaveCaptureGeneration) {
+    lastAutoSaveCaptureGeneration = autoSaveGenNow;
+    autoSaveDrsGraceFrames = 4U;
+  }
+  const bool autoSaveDrsGrace = autoSaveDrsGraceFrames > 0U;
+  if (autoSaveDrsGraceFrames > 0U) {
+    --autoSaveDrsGraceFrames;
+  }
   const auto &drsStageHooks = StarboardCtr::GetTitleHooks().Cheats;
   const char *drsStageName =
       drsStageHooks.CurrentStageName != nullptr ? drsStageHooks.CurrentStageName()
                                                 : nullptr;
+  const char *drsModeName =
+      drsStageHooks.CurrentModeMarker != nullptr ? drsStageHooks.CurrentModeMarker()
+                                                 : nullptr;
   const auto drsScene =
       singleScreenComposerStorage.has_value()
           ? singleScreenComposerStorage->Scene()
           : Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
+  const bool pausedNow =
+      settingsMenuOpenForRender.load(std::memory_order_acquire) ||
+      titleOverlayActiveForMarkers.load(std::memory_order_acquire) ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Pause ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause ||
+      (widescreenFilterStorage.has_value() &&
+       (widescreenFilterStorage->UpperCenterModalActive() ||
+        widescreenFilterStorage->UpperDimScrimActive())) ||
+      Sm3dlNativeGame::IsPausedModeMarker(drsModeName);
+  if (lastDrsPausedState && !pausedNow) {
+    // Cover in-flight GPU timestamps still tagged from the pause screen so
+    // resuming gameplay starts at the active gameplay DRS scale and prepass mode.
+    pauseResumeDrsGraceFrames = 3U;
+  }
+  lastDrsPausedState = pausedNow;
+  const bool pauseOrResumeGrace = pausedNow || pauseResumeDrsGraceFrames > 0U;
+  if (pauseResumeDrsGraceFrames > 0U) {
+    --pauseResumeDrsGraceFrames;
+  }
   const bool drsActiveNonStageScene =
-      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Map ||
-      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause;
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Map;
   const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
       fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr,
-      drsStageName, drsActiveNonStageScene);
+      drsStageName, drsActiveNonStageScene,
+      autoSaveDrsGrace || pauseOrResumeGrace);
   Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
   const bool gpuAvailable = timer.Available() || deko3dTiming;
   if (deko3dTiming) {

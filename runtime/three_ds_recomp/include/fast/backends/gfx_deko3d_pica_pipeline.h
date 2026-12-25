@@ -514,6 +514,16 @@ struct PicaRect {
     return {0, 0, static_cast<int32_t>(extentWidth), static_cast<int32_t>(extentHeight)};
 }
 
+// Depth-buffer clear scissor rectangle: clear only the active DRS sub-rectangle
+// (matching paired target.Extent) instead of the full 1080p Z24S8 allocation
+// when dynamic resolution is active (falls back to alloc when active is unset).
+[[nodiscard]] constexpr PicaRect PlanPicaDepthClearRect(uint32_t allocWidth, uint32_t allocHeight,
+                                                        uint32_t activeWidth, uint32_t activeHeight) noexcept {
+    const uint32_t w = (activeWidth > 0U && activeWidth < allocWidth) ? activeWidth : allocWidth;
+    const uint32_t h = (activeHeight > 0U && activeHeight < allocHeight) ? activeHeight : allocHeight;
+    return {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+}
+
 // Viewport of a draw on a target that is not widened: both edges of the
 // guest rectangle (truncated to integers first) scaled, as the GL backend.
 [[nodiscard]] inline PicaRect PlanPicaViewport(float x, float y, float width, float height, float scale) noexcept {

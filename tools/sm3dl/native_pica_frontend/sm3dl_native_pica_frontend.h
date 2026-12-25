@@ -1644,6 +1644,9 @@ class Sm3dlNativePicaFrontend {
     std::vector<Sm3dlPicaInterruptId> TakePendingInterrupts();
     size_t DrainPendingInterrupts(uint8_t* inlineOut, size_t inlineCapacity,
                                   std::vector<uint8_t>* overflowOut = nullptr);
+    struct RawStateSnapshot;
+    std::shared_ptr<const RawStateSnapshot> CaptureRawStateSnapshot() const;
+    static nlohmann::json EncodeRawStateSnapshot(const RawStateSnapshot& raw);
     nlohmann::json CaptureState() const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);

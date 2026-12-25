@@ -489,6 +489,52 @@ void TestSampleSuppressionGuards() {
   CHECK(ShouldSuppressDynamicResolutionSample(true, true, nullptr, true));
   // Loading screens (activeNonStageScene=false, stageName=null) remain suppressed.
   CHECK(ShouldSuppressDynamicResolutionSample(false, true, nullptr, false));
+  // Pause / auto-save grace suppresses sampling even during active stage or map.
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, "World5Castle", false, true));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, nullptr, true, true));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, false, nullptr, false, true));
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "World5Castle", false, false));
+
+  // Case-insensitive pause mode marker helper.
+  using Sm3dlNativeGame::IsPausedModeMarker;
+  CHECK(!IsPausedModeMarker(nullptr));
+  CHECK(!IsPausedModeMarker(""));
+  CHECK(!IsPausedModeMarker("gameplay"));
+  CHECK(IsPausedModeMarker("pause"));
+  CHECK(IsPausedModeMarker("MapPauseMenu"));
+  CHECK(IsPausedModeMarker("GAME_PAUSED"));
+
+  // Pause-resume DRS freeze: ObservePair(..., freezeUp=true) prevents upward
+  // scale climbs during low-draw pause screens so resuming keeps gameplay scale.
+  DynamicResolutionConfig cfg{};
+  cfg.MaxScale = 4.5F;
+  cfg.MinScale = 2.5F;
+  cfg.StepScale = 0.25F;
+  cfg.DownAfter = 2U;
+  cfg.UpAfter = 4U;
+  cfg.SettleSteps = 1U;
+  DynamicResolutionController drs;
+  drs.Configure(cfg, 1000.0 / 60.0);
+  // Drop DRS down under heavy gameplay load.
+  for (int i = 0; i < 12; ++i) {
+    (void)drs.ObservePair(18.0, false, false, false);
+  }
+  const float gameplayScale = drs.Scale();
+  CHECK(gameplayScale < 4.5F);
+  // Pause with very light 3 ms frames and freezeUp=true: must NEVER climb up.
+  for (int i = 0; i < 60; ++i) {
+    CHECK(!drs.ObservePair(3.0, false, false, true));
+  }
+  CHECK(Near(drs.Scale(), gameplayScale));
+  // Once unpaused (freezeUp=false), light frames recover upward normally.
+  bool climbed = false;
+  for (int i = 0; i < 40; ++i) {
+    if (drs.ObservePair(3.0, false, false, false)) {
+      climbed = true;
+      break;
+    }
+  }
+  CHECK(climbed && drs.Scale() > gameplayScale);
 }
 
 } // namespace

@@ -11,13 +11,17 @@ namespace Fast::Renderer3ds {
 struct PicaPreparationStatus {
     size_t Parts = 0;
     size_t PreparedParts = 0;
+    size_t TextureParts = 0;
+    size_t PreparedTextureParts = 0;
     // Every startup part exists (or none were requested).
     bool ProgramsReady = true;
+    // Blocking startup HD texture prewarm finished (or none were requested).
+    bool TexturesReady = true;
     // The upscaler the settings use exists for the parameters it last ran with
     // (or there is nothing to create ahead of its first dispatch).
     bool UpscalerReady = true;
 
-    [[nodiscard]] bool Ready() const noexcept { return ProgramsReady && UpscalerReady; }
+    [[nodiscard]] bool Ready() const noexcept { return ProgramsReady && TexturesReady && UpscalerReady; }
 };
 
 // Explicit loading boundary. Calls complete before gameplay; no draw packet or
