@@ -100,6 +100,9 @@ struct PicaTarget {
     uint64_t FxaaAltBytes = 0U;
     uint32_t FxaaAltWidth = 0U;
     uint32_t FxaaAltHeight = 0U;
+    // True iff Color (and FxaaAltColor, when allocated) uses DkImageFlags_HwCompression
+    // in its own dedicated DkMemBlock (never shared mImageSlabs).
+    bool HwCompressed = false;
 };
 
 // Re-arms a colour target's 3D-only post pass (FXAA / remaster grade). A
@@ -163,6 +166,9 @@ struct PicaDisplay {
     PicaDisplayCopy LastCopy;
     bool Saw3dDraws = false;
     bool FxaaApplied = false;
+    // Always false for shared-slab mDisplays; mirrors source->HwCompressed on
+    // the transient direct-scanout view so RenderPicaBloom upgrades its barrier.
+    bool HwCompressed = false;
 };
 
 struct PicaTargetStats {
@@ -264,12 +270,11 @@ class PicaTargets {
     [[nodiscard]] float NamespaceScale(uint64_t targetNamespace) const noexcept;
     bool SetNamespaceScale(uint64_t targetNamespace, float scale);
     void ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays = false);
-    // The operation mode the targets are made for: without the file
-    // config/deko3d_fb_compression, colour compression of the top-screen targets
-    // is on when docked and off in the hand (the owner's docked console runs:
-    // about 10% less GPU time per picture with it; handheld no gain). The file
-    // decides when it exists; the comparison cycle's fbc turns it as before.
+    // The operation mode the targets are made for: HwCompression defaults OFF
+    // (config/deko3d_fb_compression = 1 opts in for docked dedicated top-screen
+    // targets only, never handheld or shared mImageSlabs unless explicitly forced).
     void SetDocked(bool docked);
+    [[nodiscard]] bool CompressionActive() const noexcept { return mCompressionActive; }
 
     PicaDisplay* GetDisplay(uint64_t targetNamespace, uint32_t outputAddress, uint32_t width, uint32_t height,
                             uint32_t allocWidth, uint32_t allocHeight);
@@ -387,9 +392,9 @@ class PicaTargets {
 
     Device* mDevice = nullptr;
     PicaResources* mResources = nullptr;
-    uint32_t mRenderFlags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
-    bool mCompressionConfigured = false; // config/deko3d_fb_compression (the comparison cycle turns it)
-    int mCompressionFile = -1;           // the file: 0 or 1; -1 without it (the mode decides)
+    Deko3dFbCompressionMode mCompressionMode = Deko3dFbCompressionMode::Off;
+    bool mDocked = false;
+    bool mCompressionActive = false;
     bool mBlitBarrier = false;
     bool mTargetCap = true; // config/deko3d_target_cap containing 0: off
     std::vector<PicaColorTargetKey> mTargetEvictions;

@@ -233,6 +233,17 @@ Sm3dlPicaVisualTransitionStats
 AnalyzeSm3dlPicaVisualTransition(const Sm3dlPicaVisualFrame& previous,
                                  const Sm3dlPicaVisualFrame& current);
 
+// Measures the world-space motion cost and translation distance between a draw
+// pair (previousDrawIndex -> currentDrawIndex) using MeasurePairMove.
+// Returns false when no valid place measurement exists. For tests and diagnostics.
+bool MeasureSm3dlPicaVisualPairMoveForTest(
+    const Sm3dlPicaVisualFrame& previous,
+    const Sm3dlPicaVisualFrame& current,
+    size_t previousDrawIndex,
+    size_t currentDrawIndex,
+    float* outCost,
+    float* outTranslationDistance = nullptr);
+
 bool SampleSm3dlPicaVisualFrame(const Sm3dlPicaVisualFrame& previous,
                                 const Sm3dlPicaVisualFrame& current,
                                 float alpha,

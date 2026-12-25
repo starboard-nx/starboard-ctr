@@ -3830,6 +3830,103 @@ void TestShaderStateMapCache() {
           "payload FNV checksum rejects corrupted shader_state_map cache");
 }
 
+void TestDeko3dHwCompressionSyncAndSlabPolicy() {
+  using Fast::Deko3d::Deko3dFbCompressionMode;
+  using Fast::Deko3d::Deko3dImageSurfaceRole;
+  using Fast::Deko3d::ParseDeko3dFbCompressionMode;
+  using Fast::Deko3d::PlanPicaColorClearRect;
+  using Fast::Deko3d::ResolveDeko3dFbCompression;
+  using Fast::Deko3d::ResolveDeko3dSurfaceHwCompression;
+  using Fast::Deko3d::ShouldClearFxaaAltOnDrsChange;
+  using Fast::Deko3d::ShouldEmit2dBlitPreBarrier;
+  using Fast::Deko3d::ShouldEmitPreSubmitCompressedBarrier;
+  using Fast::Deko3d::ShouldUseFullRopToTexBarrier;
+
+  // 1. Default OFF; "1" maps strictly to DockedOnly; "force"/"all"/"2" -> ForceAll.
+  Require(ParseDeko3dFbCompressionMode(false, "") == Deko3dFbCompressionMode::Off &&
+              ParseDeko3dFbCompressionMode(true, "") == Deko3dFbCompressionMode::Off &&
+              ParseDeko3dFbCompressionMode(true, "0\n") == Deko3dFbCompressionMode::Off &&
+              ParseDeko3dFbCompressionMode(true, " 1\r\n") == Deko3dFbCompressionMode::DockedOnly &&
+              ParseDeko3dFbCompressionMode(true, "force\n") == Deko3dFbCompressionMode::ForceAll &&
+              ParseDeko3dFbCompressionMode(true, "2") == Deko3dFbCompressionMode::ForceAll &&
+              !ResolveDeko3dFbCompression(false, "") &&
+              !ResolveDeko3dFbCompression(true, "0") &&
+              ResolveDeko3dFbCompression(true, "1") &&
+              ResolveDeko3dFbCompression(true, "force"),
+          "FB HwCompression mode defaults OFF, gates '1' to DockedOnly, and recognizes explicit force");
+
+  // 2. Shared-slab surfaces and non-top dedicated targets are NEVER compressed
+  //    (eliminating nvAddressSpaceModify 0xDB vs 0xFE aliasing in mImageSlabs).
+  for (const auto mode : {Deko3dFbCompressionMode::Off,
+                          Deko3dFbCompressionMode::DockedOnly,
+                          Deko3dFbCompressionMode::ForceAll}) {
+    for (const bool docked : {false, true}) {
+      for (const bool ab : {false, true}) {
+        Require(!ResolveDeko3dSurfaceHwCompression(mode, docked, ab, Deko3dImageSurfaceRole::SharedSlabDisplay) &&
+                    !ResolveDeko3dSurfaceHwCompression(mode, docked, ab, Deko3dImageSurfaceRole::SharedSlabDirectRttSnapshot) &&
+                    !ResolveDeko3dSurfaceHwCompression(mode, docked, ab, Deko3dImageSurfaceRole::SharedSlabCopySurface) &&
+                    !ResolveDeko3dSurfaceHwCompression(mode, docked, ab, Deko3dImageSurfaceRole::NonTopDedicatedTarget),
+                "shared-slab and non-top surfaces must never enable HwCompression");
+      }
+    }
+  }
+
+  // 3. Dedicated top-screen targets + FxaaAlt: default OFF in both handheld and
+  //    docked; '1' (DockedOnly) activates ONLY when docked (never handheld);
+  //    A/B cycle toggle only flips in docked mode (never enables handheld).
+  for (const auto role : {Deko3dImageSurfaceRole::TopScreenDedicatedTarget,
+                          Deko3dImageSurfaceRole::TopScreenDedicatedFxaaAlt}) {
+    Require(!ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, false, role) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, true, false, role) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, true, role) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, true, true, role) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, true, role) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false, role) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, true, true, role) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, role) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, true, false, role),
+            "dedicated top-screen Color/FxaaAlt HwCompression is default OFF and strictly docked-gated unless forced");
+  }
+
+  // 4. Mailbox images follow docked gating too (never handheld unless ForceAll).
+  Require(!ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, true, false,
+                                             Deko3dImageSurfaceRole::MailboxImage) &&
+              !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false,
+                                                 Deko3dImageSurfaceRole::MailboxImage) &&
+              ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false,
+                                                Deko3dImageSurfaceRole::MailboxImage) &&
+              ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, false, false,
+                                                Deko3dImageSurfaceRole::MailboxImage),
+          "mailbox HwCompression defaults OFF and stays docked-only unless forced");
+
+  // 5. Full-alloc clear rect when HwCompression is active, extent rect otherwise.
+  const auto compClear = PlanPicaColorClearRect(true, 900U, 1500U, 1080U, 1800U);
+  const auto rawClear = PlanPicaColorClearRect(false, 900U, 1500U, 1080U, 1800U);
+  Require(compClear == Fast::Deko3d::PicaRect{0, 0, 1080, 1800} &&
+              rawClear == Fast::Deko3d::PicaRect{0, 0, 900, 1500},
+          "compressed color clears cover full target allocation; uncompressed clears cover extent");
+
+  // 6. DRS FxaaAlt clear fires on BOTH shrink AND grow (any scale change).
+  Require(ShouldClearFxaaAltOnDrsChange(3.75F, 4.50F, true) &&
+              ShouldClearFxaaAltOnDrsChange(4.50F, 3.75F, true) &&
+              !ShouldClearFxaaAltOnDrsChange(4.50F, 4.50F, true) &&
+              !ShouldClearFxaaAltOnDrsChange(3.75F, 4.50F, false),
+          "DRS FxaaAlt full-alloc clear triggers on both shrink and grow");
+
+  // 7. ROP -> TEX full barrier upgrade, 2D-blit pre-barrier, and pre-submit guard.
+  Require(!ShouldUseFullRopToTexBarrier(false, false) &&
+              ShouldUseFullRopToTexBarrier(false, true) &&
+              ShouldUseFullRopToTexBarrier(true, false) &&
+              ShouldUseFullRopToTexBarrier(true, true) &&
+              !ShouldEmit2dBlitPreBarrier(false, false) &&
+              ShouldEmit2dBlitPreBarrier(false, true) &&
+              ShouldEmit2dBlitPreBarrier(true, false) &&
+              !ShouldEmitPreSubmitCompressedBarrier(false) &&
+              ShouldEmitPreSubmitCompressedBarrier(true),
+          "compressed targets always upgrade ROP->TEX, 2D-blit, and pre-submit barriers to DkBarrier_Full");
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
   TestDrsMipLodBiasAndFxaaPolicy();
@@ -3846,6 +3943,7 @@ int main() {
   TestSlabDirtyTracker();
   TestEarlySubmit();
   TestDeko3dLatencyDefaults();
+  TestDeko3dHwCompressionSyncAndSlabPolicy();
   TestIs2dUiOrArtworkDrawPlan();
   TestCompiledDkshRamCache();
   TestCompactMipPlanAndLargeStagingPool();

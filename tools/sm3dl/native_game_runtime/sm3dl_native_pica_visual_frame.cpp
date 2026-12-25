@@ -3754,6 +3754,427 @@ bool DrawExecutesIndexedReads(const Sm3dlPicaVulkanDrawPlan& draw) {
     return !known || (reads.Indexed[0] | reads.Indexed[1]) != 0ULL;
 }
 
+// One vertex attribute of a draw, located and bounds-checked once: shared by
+// NW4C skinned vertex-anchor extraction, CmbPaletteSlots, and skeleton slot scans.
+struct VisualAttributeReader {
+    const uint8_t* Bytes = nullptr;
+    size_t Records = 0;
+    size_t Stride = 0;
+    size_t Offset = 0;
+    size_t ComponentSize = 0;
+    Sm3dlPicaVertexFormat Format = Sm3dlPicaVertexFormat::Float;
+    bool PerInstance = false;
+
+    // False where the per-read checks (missing binding, zero stride, an
+    // attribute outside its record) would refuse every read.
+    bool Bind(const Sm3dlPicaVulkanDrawPlan& plan, const Sm3dlPicaVulkanVertexAttribute& attribute) noexcept {
+        const auto* binding = FindVertexBinding(plan, attribute.Binding);
+        if (!binding || !binding->ByteStride) return false;
+        const size_t size = VertexFormatByteSize(attribute.Format);
+        if (!size || attribute.ByteOffset > binding->ByteStride ||
+            size * attribute.ComponentCount > binding->ByteStride - attribute.ByteOffset) return false;
+        const auto bytes = binding->ResolvedBytes();
+        Bytes = bytes.data();
+        Stride = binding->ByteStride;
+        Records = bytes.size() / Stride;
+        Offset = attribute.ByteOffset;
+        ComponentSize = size;
+        Format = attribute.Format;
+        PerInstance = binding->InputRate == Sm3dlPicaVertexInputRate::PerInstance;
+        return true;
+    }
+
+    // False when the record is outside the binding's bytes.
+    bool Read(size_t vertex, size_t component, float& value) const noexcept {
+        const size_t record = PerInstance ? 0 : vertex;
+        if (record >= Records) return false;
+        const uint8_t* at = Bytes + record * Stride + Offset + component * ComponentSize;
+        switch (Format) {
+        case Sm3dlPicaVertexFormat::UnsignedByte: value = float(*at); return true;
+        case Sm3dlPicaVertexFormat::SignedByte: value = float(static_cast<int8_t>(*at)); return true;
+        case Sm3dlPicaVertexFormat::SignedShort: {
+            int16_t raw; std::memcpy(&raw, at, 2); value = float(raw); return true;
+        }
+        case Sm3dlPicaVertexFormat::Float: std::memcpy(&value, at, 4); return true;
+        }
+        return false;
+    }
+};
+
+// Transforms a model-space anchor point through a DrawPlace [L | t] so that
+// skinning matrices M_skin = M_world * M_invBind evaluate at the mesh's actual
+// vertices rather than the model origin, cancelling the phantom lever-arm
+// translation -R_world * R_invBind * t_bind when a distal bone rotates.
+bool ApplyDrawPlaceAnchor(DrawPlace& place, const std::array<float, 3>& anchor) noexcept {
+    std::array<float, 3> shifted{};
+    for (size_t r = 0U; r < 3U; ++r) {
+        const float value =
+            place.Translation[r] +
+            place.Linear[r * 3U + 0U] * anchor[0] +
+            place.Linear[r * 3U + 1U] * anchor[1] +
+            place.Linear[r * 3U + 2U] * anchor[2];
+        if (!PlainFloat(value)) return false;
+        shifted[r] = value;
+    }
+    place.Translation = shifted;
+    return true;
+}
+
+// Cached model-space vertex anchor for an NW4C indexed bone-palette draw
+// (minIndexedRow == 25) evaluated at `matrixStartRow` (25 + 3 * slot).
+// Prefers the centroid of vertices driven by `targetSlot` (via Skeleton hooks
+// when available, or primary bone index component 0 from MovaAttrMask to avoid
+// zero-padded unused influence slots), falling back to the draw's position
+// centroid. Returns nullopt when the draw has no readable position bytes.
+std::optional<std::array<float, 3>> Nw4cSkinnedVertexAnchor(
+    const Sm3dlPicaVulkanDrawPlan& plan,
+    size_t matrixStartRow,
+    const DrawUniformReads& reads) noexcept {
+    if (matrixStartRow < 25U || ((matrixStartRow - 25U) % 3U) != 0U ||
+        plan.VertexCount == 0U || plan.VertexAttributes.empty() ||
+        plan.VertexBindings.empty()) {
+        return std::nullopt;
+    }
+    const size_t targetSlot = (matrixStartRow - 25U) / 3U;
+    const auto& prog = plan.VertexShader.TemporalProgram;
+    const uint8_t posLoc =
+        (prog && prog->Hooks.Transform.Available())
+            ? prog->Hooks.Transform.PositionInputRegister
+            : uint8_t{0U};
+    const auto findAttr = [&](uint8_t loc) noexcept -> const Sm3dlPicaVulkanVertexAttribute* {
+        for (const auto& attr : plan.VertexAttributes) {
+            if (attr.Location == loc) return &attr;
+        }
+        return nullptr;
+    };
+    const auto* posAttr = findAttr(posLoc);
+    if (posAttr == nullptr || posAttr->ComponentCount < 3U) {
+        return std::nullopt;
+    }
+    const auto* posBinding = FindVertexBinding(plan, posAttr->Binding);
+    if (posBinding == nullptr || posBinding->ByteStride == 0U) {
+        return std::nullopt;
+    }
+
+    float posScale = 1.0F;
+    if (prog && prog->Hooks.Surface.SkinnedPositionScale.Available()) {
+        const auto& sc = prog->Hooks.Surface.SkinnedPositionScale;
+        const float s = plan.VertexShader.Uniforms.Floats[sc.Uniform][sc.Component];
+        if (PlainFloat(s) && s != 0.0F) {
+            posScale = s;
+        }
+    }
+
+    const Sm3dlPicaVulkanVertexAttribute* idxAttr = nullptr;
+    const Sm3dlPicaVulkanVertexAttribute* weightAttr = nullptr;
+    bool useSkeletonHooks = false;
+    uint8_t activeInfluenceMask = 1U;
+    float boneIndexScale = 1.0F;
+    if (prog && prog->Hooks.Skeleton.Available() &&
+        prog->Hooks.Surface.BoneIndexScale.Available() &&
+        prog->Hooks.Skeleton.EnableBooleanUniform < 16U &&
+        (plan.VertexShader.Uniforms.BooleanMask &
+         (uint32_t{1U} << prog->Hooks.Skeleton.EnableBooleanUniform)) != 0U) {
+        const auto& skel = prog->Hooks.Skeleton;
+        const auto& surf = prog->Hooks.Surface;
+        const float idxScale =
+            plan.VertexShader.Uniforms.Floats[surf.BoneIndexScale.Uniform]
+                                             [surf.BoneIndexScale.Component];
+        if (PlainFloat(idxScale) && idxScale > 0.0F) {
+            idxAttr = findAttr(skel.BoneIndexInputRegister);
+            if (idxAttr != nullptr && idxAttr->ComponentCount >= 1U) {
+                useSkeletonHooks = true;
+                boneIndexScale = idxScale;
+                const bool multi =
+                    skel.MultipleInfluenceBooleanUniform < 16U &&
+                    (plan.VertexShader.Uniforms.BooleanMask &
+                     (uint32_t{1U} << skel.MultipleInfluenceBooleanUniform)) != 0U;
+                if (multi) {
+                    const uint8_t maxInf = std::min<uint8_t>(4U, skel.MaximumInfluences);
+                    if (maxInf >= 2U) activeInfluenceMask |= 2U;
+                    for (uint8_t i = 2U; i < maxInf; ++i) {
+                        if (surf.InfluenceCount.Available() &&
+                            surf.AdditionalInfluenceThresholds[i - 2U].Available()) {
+                            const float c =
+                                plan.VertexShader.Uniforms.Floats[surf.InfluenceCount.Uniform]
+                                                                 [surf.InfluenceCount.Component];
+                            const auto& thr = surf.AdditionalInfluenceThresholds[i - 2U];
+                            const float t =
+                                plan.VertexShader.Uniforms.Floats[thr.Uniform][thr.Component];
+                            if (PlainFloat(c) && PlainFloat(t) && t <= c) {
+                                activeInfluenceMask |= static_cast<uint8_t>(1U << i);
+                            }
+                        } else {
+                            activeInfluenceMask |= static_cast<uint8_t>(1U << i);
+                        }
+                    }
+                    weightAttr = findAttr(skel.BoneWeightInputRegister);
+                }
+            }
+        }
+    }
+    if (!useSkeletonHooks) {
+        const uint16_t movaMask = static_cast<uint16_t>(
+            reads.MovaAttrMask & ~(uint16_t{1U} << std::min<uint8_t>(posLoc, 15U)));
+        for (const auto& attr : plan.VertexAttributes) {
+            if (attr.Location >= 16U || ((movaMask & (uint16_t{1U} << attr.Location)) == 0U)) {
+                continue;
+            }
+            if (idxAttr == nullptr ||
+                attr.Format == Sm3dlPicaVertexFormat::UnsignedByte ||
+                attr.Format == Sm3dlPicaVertexFormat::SignedByte) {
+                idxAttr = &attr;
+                if (attr.Format == Sm3dlPicaVertexFormat::UnsignedByte ||
+                    attr.Format == Sm3dlPicaVertexFormat::SignedByte) {
+                    break;
+                }
+            }
+        }
+    }
+
+    const auto* idxBinding =
+        idxAttr != nullptr ? FindVertexBinding(plan, idxAttr->Binding) : nullptr;
+    const auto* weightBinding =
+        weightAttr != nullptr ? FindVertexBinding(plan, weightAttr->Binding) : nullptr;
+
+    const auto computeRawAnchor = [&]() noexcept -> std::optional<std::array<float, 3>> {
+        VisualAttributeReader posReader;
+        if (!posReader.Bind(plan, *posAttr) || posReader.Records == 0U) {
+            return std::nullopt;
+        }
+        VisualAttributeReader idxReader;
+        const bool hasIdx =
+            idxAttr != nullptr && idxReader.Bind(plan, *idxAttr) && idxReader.Records > 0U;
+        VisualAttributeReader weightReader;
+        const bool hasWeight =
+            useSkeletonHooks && weightAttr != nullptr &&
+            weightReader.Bind(plan, *weightAttr) && weightReader.Records > 0U;
+
+        const size_t indexSize = plan.IndicesAre16Bit ? 2U : 1U;
+        const uint8_t* indexBytes = nullptr;
+        if (plan.Indexed) {
+            const auto indices = plan.ResolvedIndexBytes();
+            if (indices.size() < size_t(plan.VertexCount) * indexSize) {
+                return std::nullopt;
+            }
+            indexBytes = indices.data();
+        }
+        const auto resolveVertex = [&](size_t i, size_t& outVertex) noexcept -> bool {
+            if (!plan.Indexed) {
+                outVertex = i;
+                return true;
+            }
+            int64_t v = indexBytes[i * indexSize];
+            if (indexSize == 2U) {
+                v |= int64_t(indexBytes[i * indexSize + 1U]) << 8;
+            }
+            v += plan.BaseVertex;
+            if (v < 0) return false;
+            outVertex = static_cast<size_t>(v);
+            return true;
+        };
+
+        float nonHookTargetRaw = 0.0F;
+        if (hasIdx && !useSkeletonHooks && targetSlot > 0U) {
+            bool sawNonMultipleOf3 = false;
+            bool sawPositive = false;
+            const size_t probeLimit = std::min<size_t>(plan.VertexCount, 64U);
+            for (size_t i = 0U; i < probeLimit; ++i) {
+                size_t v = 0U;
+                float b0 = 0.0F;
+                if (!resolveVertex(i, v) || !idxReader.Read(v, 0U, b0) || !PlainFloat(b0)) {
+                    continue;
+                }
+                if (b0 > 0.5F) {
+                    sawPositive = true;
+                    const int bi = static_cast<int>(std::lround(b0));
+                    if ((bi % 3) != 0) {
+                        sawNonMultipleOf3 = true;
+                        break;
+                    }
+                }
+            }
+            nonHookTargetRaw = (sawPositive && !sawNonMultipleOf3)
+                                   ? static_cast<float>(targetSlot * 3U)
+                                   : static_cast<float>(targetSlot);
+        }
+
+        double slotSum[3] = {0.0, 0.0, 0.0};
+        double slotWeight = 0.0;
+        double allSum[3] = {0.0, 0.0, 0.0};
+        size_t allCount = 0U;
+        const float targetRowOffset = static_cast<float>(targetSlot * 3U);
+
+        for (size_t i = 0U; i < plan.VertexCount; ++i) {
+            size_t v = 0U;
+            if (!resolveVertex(i, v)) continue;
+            float px = 0.0F, py = 0.0F, pz = 0.0F;
+            if (!posReader.Read(v, 0U, px) || !posReader.Read(v, 1U, py) ||
+                !posReader.Read(v, 2U, pz) ||
+                !PlainFloat(px) || !PlainFloat(py) || !PlainFloat(pz)) {
+                continue;
+            }
+            allSum[0] += px;
+            allSum[1] += py;
+            allSum[2] += pz;
+            ++allCount;
+
+            if (hasIdx) {
+                if (useSkeletonHooks) {
+                    double wSlot = 0.0;
+                    for (uint8_t bits = activeInfluenceMask; bits != 0U; bits &= bits - 1U) {
+                        const size_t c = static_cast<size_t>(std::countr_zero(bits));
+                        if (c >= idxAttr->ComponentCount) break;
+                        float rawIdx = 0.0F;
+                        if (!idxReader.Read(v, c, rawIdx) || !PlainFloat(rawIdx)) continue;
+                        const float rowOff = rawIdx * boneIndexScale;
+                        if (std::fabs(rowOff - targetRowOffset) > 0.25F) continue;
+                        float w = 1.0F;
+                        if (hasWeight && c < weightAttr->ComponentCount) {
+                            if (!weightReader.Read(v, c, w) || !PlainFloat(w) || !(w > 0.0F)) {
+                                continue;
+                            }
+                        }
+                        wSlot += static_cast<double>(w);
+                    }
+                    if (wSlot > 0.0) {
+                        slotSum[0] += static_cast<double>(px) * wSlot;
+                        slotSum[1] += static_cast<double>(py) * wSlot;
+                        slotSum[2] += static_cast<double>(pz) * wSlot;
+                        slotWeight += wSlot;
+                    }
+                } else {
+                    float b0 = 0.0F;
+                    if (idxReader.Read(v, 0U, b0) && PlainFloat(b0) &&
+                        std::fabs(b0 - nonHookTargetRaw) <= 0.25F) {
+                        slotSum[0] += px;
+                        slotSum[1] += py;
+                        slotSum[2] += pz;
+                        slotWeight += 1.0;
+                    }
+                }
+            }
+        }
+
+        std::array<float, 3> raw{};
+        if (slotWeight > 0.0) {
+            raw = {static_cast<float>(slotSum[0] / slotWeight),
+                   static_cast<float>(slotSum[1] / slotWeight),
+                   static_cast<float>(slotSum[2] / slotWeight)};
+        } else if (allCount > 0U) {
+            const double inv = 1.0 / static_cast<double>(allCount);
+            raw = {static_cast<float>(allSum[0] * inv),
+                   static_cast<float>(allSum[1] * inv),
+                   static_cast<float>(allSum[2] * inv)};
+        } else {
+            return std::nullopt;
+        }
+        if (!PlainFloat(raw[0]) || !PlainFloat(raw[1]) || !PlainFloat(raw[2])) {
+            return std::nullopt;
+        }
+        return raw;
+    };
+
+    const bool canMemo =
+        posBinding->SharedBytes != nullptr &&
+        (idxBinding == nullptr || idxBinding->SharedBytes != nullptr) &&
+        (weightBinding == nullptr || weightBinding->SharedBytes != nullptr) &&
+        (!plan.Indexed || plan.SharedIndexBytes != nullptr);
+
+    std::optional<std::array<float, 3>> raw;
+    if (!canMemo) {
+        raw = computeRawAnchor();
+    } else {
+        struct AnchorMemoEntry {
+            std::shared_ptr<const std::vector<uint8_t>> PosBytes;
+            std::shared_ptr<const std::vector<uint8_t>> IdxBytes;
+            std::shared_ptr<const std::vector<uint8_t>> WeightBytes;
+            std::shared_ptr<const std::vector<uint8_t>> IndexBytes;
+            std::array<uint64_t, 12> Key{};
+            std::array<float, 3> RawAnchor{};
+            bool HasAnchor = false;
+            bool Valid = false;
+        };
+        const auto packAttr = [](const Sm3dlPicaVulkanVertexBinding* b,
+                                 const Sm3dlPicaVulkanVertexAttribute* a) noexcept -> uint64_t {
+            if (b == nullptr || a == nullptr) return 0ULL;
+            return (uint64_t{b->ByteStride} << 32U) |
+                   (uint64_t{a->ByteOffset} << 16U) |
+                   (uint64_t{a->ComponentCount} << 8U) |
+                   (uint64_t{static_cast<uint8_t>(a->Format)} << 1U) |
+                   uint64_t{b->InputRate == Sm3dlPicaVertexInputRate::PerInstance ? 1U : 0U};
+        };
+        const uint32_t idxScaleBits = useSkeletonHooks ? std::bit_cast<uint32_t>(boneIndexScale) : 0U;
+        const std::array<uint64_t, 12> key{
+            (uint64_t{posBinding->SharedByteOffset} << 32U) | uint64_t{posBinding->SharedByteSize},
+            idxBinding != nullptr
+                ? ((uint64_t{idxBinding->SharedByteOffset} << 32U) | uint64_t{idxBinding->SharedByteSize})
+                : 0ULL,
+            weightBinding != nullptr
+                ? ((uint64_t{weightBinding->SharedByteOffset} << 32U) | uint64_t{weightBinding->SharedByteSize})
+                : 0ULL,
+            packAttr(posBinding, posAttr),
+            packAttr(idxBinding, idxAttr),
+            packAttr(weightBinding, weightAttr),
+            (uint64_t{plan.VertexCount} << 32U) | uint64_t{static_cast<uint32_t>(plan.BaseVertex)},
+            (uint64_t{plan.Indexed ? 1U : 0U} << 63U) |
+                (uint64_t{plan.IndicesAre16Bit ? 1U : 0U} << 62U) |
+                (uint64_t{useSkeletonHooks ? 1U : 0U} << 61U) |
+                (uint64_t{activeInfluenceMask} << 52U) |
+                (uint64_t{idxScaleBits} << 16U) |
+                uint64_t{targetSlot & 0xFFFFU},
+            posBinding->SharedBackingVersion,
+            idxBinding != nullptr ? idxBinding->SharedBackingVersion : 0ULL,
+            weightBinding != nullptr ? weightBinding->SharedBackingVersion : 0ULL,
+            (uint64_t{posBinding->ContentVersionAvailable ? posBinding->ContentVersion : 0U} << 32U) |
+                uint64_t{plan.IndexContentVersionAvailable ? plan.IndexContentVersion : 0U},
+        };
+        const auto* posPtr = posBinding->SharedBytes.get();
+        const auto* idxPtr = idxBinding != nullptr ? idxBinding->SharedBytes.get() : nullptr;
+        const auto* wPtr = weightBinding != nullptr ? weightBinding->SharedBytes.get() : nullptr;
+        const auto* ibPtr = plan.Indexed ? plan.SharedIndexBytes.get() : nullptr;
+        uint64_t hash = 14695981039346656037ULL;
+        const auto mix = [&](uint64_t v) noexcept {
+            hash ^= v;
+            hash *= 1099511628211ULL;
+        };
+        mix(reinterpret_cast<uintptr_t>(posPtr));
+        mix(reinterpret_cast<uintptr_t>(idxPtr));
+        mix(reinterpret_cast<uintptr_t>(wPtr));
+        mix(reinterpret_cast<uintptr_t>(ibPtr));
+        for (uint64_t k : key) mix(k);
+
+        constexpr size_t kCacheSize = 64U;
+        thread_local std::array<AnchorMemoEntry, kCacheSize> cache{};
+        auto& entry = cache[(hash ^ (hash >> 32U)) & (kCacheSize - 1U)];
+        if (entry.Valid && entry.PosBytes.get() == posPtr &&
+            entry.IdxBytes.get() == idxPtr && entry.WeightBytes.get() == wPtr &&
+            entry.IndexBytes.get() == ibPtr && entry.Key == key) {
+            if (!entry.HasAnchor) return std::nullopt;
+            raw = entry.RawAnchor;
+        } else {
+            raw = computeRawAnchor();
+            entry.PosBytes = posBinding->SharedBytes;
+            entry.IdxBytes = idxBinding != nullptr ? idxBinding->SharedBytes : nullptr;
+            entry.WeightBytes = weightBinding != nullptr ? weightBinding->SharedBytes : nullptr;
+            entry.IndexBytes = plan.Indexed ? plan.SharedIndexBytes : nullptr;
+            entry.Key = key;
+            entry.HasAnchor = raw.has_value();
+            entry.RawAnchor = raw.value_or(std::array<float, 3>{});
+            entry.Valid = true;
+        }
+    }
+    if (!raw.has_value()) return std::nullopt;
+    if (posScale != 1.0F) {
+        std::array<float, 3> scaled{(*raw)[0] * posScale, (*raw)[1] * posScale, (*raw)[2] * posScale};
+        if (!PlainFloat(scaled[0]) || !PlainFloat(scaled[1]) || !PlainFloat(scaled[2])) {
+            return std::nullopt;
+        }
+        return scaled;
+    }
+    return raw;
+}
+
 size_t gLastJumpRow = 0;   // diagnostics (SM3DL_INTERP_JUMP_LOG)
 float gLastJumpCost = 0.0F;
 // How far a paired draw's place moved between the two steps: the cost
@@ -3857,49 +4278,75 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
         const uint64_t bit = uint64_t{1} << (row & 63U);
         return ((afterReads.Direct[row >> 6U] & bit) != 0ULL) || row >= minIndexedRow;
     };
-    const auto measureStart = [&](size_t start) noexcept -> bool {
-        if (!reads(start) || !reads(start + 1U) || !reads(start + 2U)) return false;
-        if (!transform(a, start) || !transform(b, start)) return false;
-        float cost = std::numeric_limits<float>::max();
-        float bestTransDist = 0.0F;
-        float bestScaleCost = 0.0F;
-        std::array<float, 3> delta{};
+    struct SlotMeasure {
+        bool Valid = false;
+        size_t Start = 0U;
+        float Cost = std::numeric_limits<float>::max();
+        float TransDist = 0.0F;
+        float ScaleCost = 0.0F;
+        float RotCost = 0.0F;
+        float LinearNorm = 0.0F;
+        std::array<float, 3> Delta{};
+    };
+    const auto measureSlot = [&](size_t start,
+                                 const std::array<float, 3>* anchorA,
+                                 const std::array<float, 3>* anchorB) noexcept -> SlotMeasure {
+        SlotMeasure out;
+        out.Start = start;
+        if (!reads(start) || !reads(start + 1U) || !reads(start + 2U)) return out;
+        if (!transform(a, start) || !transform(b, start)) return out;
         for (size_t reading = 0; reading < 2U; ++reading) {
             DrawPlace from;
             DrawPlace to;
-            const bool ok = reading == 0U
-                                ? (MatrixPlaceWorld(&a[start], from) && MatrixPlaceWorld(&b[start], to))
-                                : (MatrixPlace(&a[start], *previousView, from) &&
-                                   MatrixPlace(&b[start], *currentView, to));
+            bool ok = reading == 0U
+                          ? (MatrixPlaceWorld(&a[start], from) && MatrixPlaceWorld(&b[start], to))
+                          : (MatrixPlace(&a[start], *previousView, from) &&
+                             MatrixPlace(&b[start], *currentView, to));
+            if (ok && anchorA != nullptr && anchorB != nullptr) {
+                ok = ApplyDrawPlaceAnchor(from, *anchorA) && ApplyDrawPlaceAnchor(to, *anchorB);
+            }
             if (ok) {
                 float transDist = 0.0F;
                 float scaleCost = 0.0F;
-                const float value = PlaceCostParts(from, to, &transDist, &scaleCost);
-                if (value < cost) {
-                    cost = value;
-                    bestTransDist = transDist;
-                    bestScaleCost = scaleCost;
-                    for (size_t k = 0; k < 3U; ++k) delta[k] = to.Translation[k] - from.Translation[k];
+                float rotCost = 0.0F;
+                const float value = PlaceCostParts(from, to, &transDist, &scaleCost, &rotCost);
+                if (value < out.Cost) {
+                    out.Valid = true;
+                    out.Cost = value;
+                    out.TransDist = transDist;
+                    out.ScaleCost = scaleCost;
+                    out.RotCost = rotCost;
+                    out.LinearNorm = 0.5F * (from.LinearNorm + to.LinearNorm);
+                    for (size_t k = 0; k < 3U; ++k) out.Delta[k] = to.Translation[k] - from.Translation[k];
                 }
             }
         }
-        if (cost != std::numeric_limits<float>::max() && (!move.Known || cost > move.Cost)) {
+        return out;
+    };
+    const auto adoptSlot = [&](const SlotMeasure& slot) noexcept -> bool {
+        if (!slot.Valid) return false;
+        if (!move.Known || slot.Cost > move.Cost) {
             move.Known = true;
-            move.Cost = cost;
-            move.TranslationDistance = bestTransDist;
-            move.ScaleCost = bestScaleCost;
-            move.Delta = delta;
-            gLastJumpRow = start;
-            gLastJumpCost = cost;
+            move.Cost = slot.Cost;
+            move.TranslationDistance = slot.TransDist;
+            move.ScaleCost = slot.ScaleCost;
+            move.Delta = slot.Delta;
+            gLastJumpRow = slot.Start;
+            gLastJumpCost = slot.Cost;
         }
-        return cost != std::numeric_limits<float>::max();
+        return true;
+    };
+    const auto measureStart = [&](size_t start) noexcept -> bool {
+        return adoptSlot(measureSlot(start, nullptr, nullptr));
     };
     // For NW4C indexed bone-palette shaders (minIndexedRow == 25), bone 0
-    // (c25..c27) is the model's own root transform while trailing slots
+    // (c25..c27) is M_skin = M_world * M_invBind while trailing slots
     // (c28..c85) frequently retain stale matrices from previously drawn
-    // skinned actors. Measure bone 0 directly and stop the contiguous-run scan
-    // before c25 so stale trailing slots or X-axis turns (unchanged c25) never
-    // trigger false jump/camera-only demotions to 30 FPS.
+    // skinned actors. When bone 0 is a distal bone with a large inverse-bind
+    // offset (e.g. Utsubo JawUnder1 |ibm_t| = 839u), raw M_skin[:,3] swings by
+    // 170-274u/step on a 12-degree rotation. Transform the cached model-space
+    // vertex anchor through M_skin[25] to cancel -R_world * R_invBind * t_bind
+    // while keeping real world motion and teleports intact.
     const bool hasNw4cPaletteRoot =
         gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
         minIndexedRow == 25U &&
@@ -3927,7 +4374,48 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
         row = end;
     }
     if (hasNw4cPaletteRoot) {
-        measureStart(25U);
+        const DrawUniformReads beforeReads = UniformReadsByDraw(before);
+        const auto anchorA = Nw4cSkinnedVertexAnchor(before, 25U, beforeReads);
+        const auto anchorB = Nw4cSkinnedVertexAnchor(after, 25U, afterReads);
+        if (anchorA.has_value() && anchorB.has_value()) {
+            adoptSlot(measureSlot(25U, &*anchorA, &*anchorB));
+        } else {
+            SlotMeasure chosen = measureSlot(25U, nullptr, nullptr);
+            // Synthetic draws without vertex bytes: if bone 0 shows a large
+            // translation paired with noticeable rotation (possible distal-bone
+            // inverse-bind lever arm), check contiguous changed active palette
+            // slots for a strictly less-rotating bone of compatible scale.
+            constexpr float kMinDistalRotCost = 0.08F * kPlaceRotationWeight;
+            if (chosen.Valid && chosen.TransDist > 50.0F &&
+                chosen.RotCost >= kMinDistalRotCost && chosen.ScaleCost <= 25.0F) {
+                SlotMeasure bestAlt;
+                for (size_t start = 28U; start + 3U <= kRows; start += 3U) {
+                    if (!reads(start) || !reads(start + 1U) || !reads(start + 2U) ||
+                        !transform(a, start) || !transform(b, start)) {
+                        break;
+                    }
+                    if (!changed(start) && !changed(start + 1U) && !changed(start + 2U)) {
+                        continue;
+                    }
+                    const SlotMeasure alt = measureSlot(start, nullptr, nullptr);
+                    if (!alt.Valid || alt.ScaleCost > 25.0F) continue;
+                    if (alt.LinearNorm < 0.25F * chosen.LinearNorm ||
+                        alt.LinearNorm > 4.0F * chosen.LinearNorm) {
+                        continue;
+                    }
+                    if (alt.RotCost < 0.5F * chosen.RotCost && alt.Cost < chosen.Cost) {
+                        if (!bestAlt.Valid || alt.RotCost < bestAlt.RotCost - 1.0e-3F ||
+                            (std::fabs(alt.RotCost - bestAlt.RotCost) <= 1.0e-3F && alt.Cost < bestAlt.Cost)) {
+                            bestAlt = alt;
+                        }
+                    }
+                }
+                if (bestAlt.Valid) {
+                    chosen = bestAlt;
+                }
+            }
+            adoptSlot(chosen);
+        }
     }
     return move;
 }
@@ -4455,17 +4943,37 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
         return rowRead(start) && rowRead(start + 1U) && rowRead(start + 2U);
     };
     const auto translationSpread = [&](size_t start) noexcept -> float {
+        const bool useSkinnedAnchor =
+            minIndexedRow == 25U && start >= 25U && ((start - 25U) % 3U) == 0U;
+        std::array<std::array<float, 3>, kPlacePairingMaxGroup> anchors{};
+        bool allAnchored = useSkinnedAnchor;
+        if (useSkinnedAnchor) {
+            for (size_t n = 0U; n < diffIndices.size(); ++n) {
+                const auto anchor = Nw4cSkinnedVertexAnchor(diffDraws[diffIndices[n].second], start, leadReads);
+                if (!anchor.has_value()) {
+                    allAnchored = false;
+                    break;
+                }
+                anchors[n] = *anchor;
+            }
+        }
         float minX = std::numeric_limits<float>::infinity();
         float maxX = -std::numeric_limits<float>::infinity();
         float minY = minX;
         float maxY = maxX;
         float minZ = minX;
         float maxZ = maxX;
-        for (const auto& keyed : diffIndices) {
-            const auto& m = diffDraws[keyed.second].VertexShader.Uniforms.Floats;
-            const float tx = m[start][3];
-            const float ty = m[start + 1U][3];
-            const float tz = m[start + 2U][3];
+        for (size_t n = 0U; n < diffIndices.size(); ++n) {
+            const auto& m = diffDraws[diffIndices[n].second].VertexShader.Uniforms.Floats;
+            float tx = m[start][3];
+            float ty = m[start + 1U][3];
+            float tz = m[start + 2U][3];
+            if (allAnchored) {
+                const auto& anc = anchors[n];
+                tx += m[start][0] * anc[0] + m[start][1] * anc[1] + m[start][2] * anc[2];
+                ty += m[start + 1U][0] * anc[0] + m[start + 1U][1] * anc[1] + m[start + 1U][2] * anc[2];
+                tz += m[start + 2U][0] * anc[0] + m[start + 2U][1] * anc[1] + m[start + 2U][2] * anc[2];
+            }
             if (!PlainFloat(tx) || !PlainFloat(ty) || !PlainFloat(tz)) return -1.0F;
             if (tx < minX) minX = tx;
             if (tx > maxX) maxX = tx;
@@ -4555,15 +5063,48 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     static thread_local PlacePairingScratch scratch;
     scratch.Previous[0].resize(previousCount);
     scratch.Current[0].resize(currentCount);
+    // For NW4C indexed bone-palette draws (minIndexedRow == 25), transform the
+    // cached model-space vertex anchor through M_skin[firstRow] so a distal
+    // bone's inverse-bind offset does not create phantom translation spikes
+    // that defeat 2-instance pairing. Rigid/non-indexed draws stay untouched.
+    const bool applySkinnedAnchor =
+        minIndexedRow == 25U && firstRow >= 25U && ((firstRow - 25U) % 3U) == 0U;
+    std::array<std::array<float, 3>, kPlacePairingMaxGroup> prevAnchors{};
+    std::array<std::array<float, 3>, kPlacePairingMaxGroup> curAnchors{};
+    bool allGroupAnchored = applySkinnedAnchor;
+    if (applySkinnedAnchor) {
+        for (size_t n = 0; n < previousCount; ++n) {
+            const auto anc = Nw4cSkinnedVertexAnchor(
+                previousDraws[previousIndices[n].second], firstRow, leadReads);
+            if (!anc.has_value()) {
+                allGroupAnchored = false;
+                break;
+            }
+            prevAnchors[n] = *anc;
+        }
+        if (allGroupAnchored) {
+            for (size_t n = 0; n < currentCount; ++n) {
+                const auto anc = Nw4cSkinnedVertexAnchor(
+                    currentDraws[currentIndices[n].second], firstRow, leadReads);
+                if (!anc.has_value()) {
+                    allGroupAnchored = false;
+                    break;
+                }
+                curAnchors[n] = *anc;
+            }
+        }
+    }
     for (size_t n = 0; n < previousCount; ++n) {
         if (!MatrixPlaceWorld(&previousDraws[previousIndices[n].second].VertexShader.Uniforms.Floats[firstRow],
-                              scratch.Previous[0][n])) {
+                              scratch.Previous[0][n]) ||
+            (allGroupAnchored && !ApplyDrawPlaceAnchor(scratch.Previous[0][n], prevAnchors[n]))) {
             return false;
         }
     }
     for (size_t n = 0; n < currentCount; ++n) {
         if (!MatrixPlaceWorld(&currentDraws[currentIndices[n].second].VertexShader.Uniforms.Floats[firstRow],
-                              scratch.Current[0][n])) {
+                              scratch.Current[0][n]) ||
+            (allGroupAnchored && !ApplyDrawPlaceAnchor(scratch.Current[0][n], curAnchors[n]))) {
             return false;
         }
     }
@@ -4589,13 +5130,15 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     scratch.Current[1].resize(currentCount);
     for (size_t n = 0; n < previousCount; ++n) {
         if (!MatrixPlace(&previousDraws[previousIndices[n].second].VertexShader.Uniforms.Floats[firstRow],
-                         previousView, scratch.Previous[1][n])) {
+                         previousView, scratch.Previous[1][n]) ||
+            (allGroupAnchored && !ApplyDrawPlaceAnchor(scratch.Previous[1][n], prevAnchors[n]))) {
             return false;
         }
     }
     for (size_t n = 0; n < currentCount; ++n) {
         if (!MatrixPlace(&currentDraws[currentIndices[n].second].VertexShader.Uniforms.Floats[firstRow],
-                         currentView, scratch.Current[1][n])) {
+                         currentView, scratch.Current[1][n]) ||
+            (allGroupAnchored && !ApplyDrawPlaceAnchor(scratch.Current[1][n], curAnchors[n]))) {
             return false;
         }
     }
@@ -6833,53 +7376,6 @@ void InterpolateVisualLightBinding(
         light.Radius = InterpolateFinite(before.Radius, after.Radius, alpha);
     }
 }
-
-// One vertex attribute of a draw, located and bounds-checked once: the bone
-// index reads of CmbPaletteSlots run for every referenced vertex.
-struct VisualAttributeReader {
-    const uint8_t* Bytes = nullptr;
-    size_t Records = 0;
-    size_t Stride = 0;
-    size_t Offset = 0;
-    size_t ComponentSize = 0;
-    Sm3dlPicaVertexFormat Format = Sm3dlPicaVertexFormat::Float;
-    bool PerInstance = false;
-
-    // False where the per-read checks (missing binding, zero stride, an
-    // attribute outside its record) would refuse every read.
-    bool Bind(const Sm3dlPicaVulkanDrawPlan& plan, const Sm3dlPicaVulkanVertexAttribute& attribute) {
-        const auto* binding = FindVertexBinding(plan, attribute.Binding);
-        if (!binding || !binding->ByteStride) return false;
-        const size_t size = VertexFormatByteSize(attribute.Format);
-        if (!size || attribute.ByteOffset > binding->ByteStride ||
-            size*attribute.ComponentCount > binding->ByteStride-attribute.ByteOffset) return false;
-        const auto bytes = binding->ResolvedBytes();
-        Bytes = bytes.data();
-        Stride = binding->ByteStride;
-        Records = bytes.size() / Stride;
-        Offset = attribute.ByteOffset;
-        ComponentSize = size;
-        Format = attribute.Format;
-        PerInstance = binding->InputRate == Sm3dlPicaVertexInputRate::PerInstance;
-        return true;
-    }
-
-    // False when the record is outside the binding's bytes.
-    bool Read(size_t vertex, size_t component, float& value) const {
-        const size_t record = PerInstance ? 0 : vertex;
-        if (record >= Records) return false;
-        const uint8_t* at = Bytes + record * Stride + Offset + component * ComponentSize;
-        switch (Format) {
-        case Sm3dlPicaVertexFormat::UnsignedByte: value = float(*at); return true;
-        case Sm3dlPicaVertexFormat::SignedByte: value = float(static_cast<int8_t>(*at)); return true;
-        case Sm3dlPicaVertexFormat::SignedShort: {
-            int16_t raw; std::memcpy(&raw, at, 2); value = float(raw); return true;
-        }
-        case Sm3dlPicaVertexFormat::Float: std::memcpy(&value, at, 4); return true;
-        }
-        return false;
-    }
-};
 
 // The bone-index walk of CmbPaletteSlots: the palette slots the draw's
 // vertices address, or nothing for an address it cannot prove.
@@ -16007,6 +16503,34 @@ AnalyzeSm3dlPicaVisualTransition(const Sm3dlPicaVisualFrame& previous,
                                  const Sm3dlPicaVisualFrame& current) {
     const auto matching = BuildVisualDrawMatching(previous, current);
     return AnalyzeVisualTransitionWithMatching(previous, current, matching);
+}
+
+bool MeasureSm3dlPicaVisualPairMoveForTest(
+    const Sm3dlPicaVisualFrame& previous,
+    const Sm3dlPicaVisualFrame& current,
+    size_t previousDrawIndex,
+    size_t currentDrawIndex,
+    float* outCost,
+    float* outTranslationDistance) {
+    if (previousDrawIndex >= previous.Draws.size() ||
+        currentDrawIndex >= current.Draws.size()) {
+        return false;
+    }
+    VisualPreparedViews views;
+    if (!views.ResolvePlace(previous, current)) {
+        return false;
+    }
+    const PlaceMove move = MeasurePairMove(
+        previous.Draws[previousDrawIndex],
+        current.Draws[currentDrawIndex],
+        views.PreviousPlace,
+        views.CurrentPlace);
+    if (!move.Known) {
+        return false;
+    }
+    if (outCost != nullptr) *outCost = move.Cost;
+    if (outTranslationDistance != nullptr) *outTranslationDistance = move.TranslationDistance;
+    return true;
 }
 
 bool SampleSm3dlPicaVisualFrame(const Sm3dlPicaVisualFrame& previous,

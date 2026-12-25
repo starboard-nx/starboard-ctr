@@ -67,21 +67,18 @@ bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, fl
     mDevice = &device;
     mResources = &resources;
     // Keep Maxwell ROP delta colour compression OFF by default across both
-    // handheld and docked modes: unaligned DRS sub-rect viewports, FXAA
-    // ping-pong targets, and early submits can corrupt Maxwell CBC compression
-    // tags into solid-white/CMY GOB tile blowouts on real Tegra X1 hardware.
-    // config/deko3d_fb_compression containing "1" opts in explicitly for A/B.
-    mRenderFlags = kDefaultRenderFlags;
+    // handheld and docked modes until docked A/B verification passes with all
+    // 4 GM20B sync & slab hazards closed.
+    // config/deko3d_fb_compression = "1" opts in for docked dedicated top-screen
+    // Color + FxaaAlt only (never handheld, never shared mImageSlabs); "force"
+    // overrides handheld gating for diagnostics.
+    mCompressionMode = Deko3dFbCompressionMode::Off;
     if (ConfigFilePresent("deko3d_fb_compression")) {
         if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
             char buf[32]{};
             const size_t n = std::fread(buf, 1U, sizeof(buf) - 1U, comp);
             std::fclose(comp);
-            const bool enableComp = ResolveDeko3dFbCompression(true, std::string_view(buf, n));
-            mCompressionFile = enableComp ? 1 : 0;
-            if (enableComp) {
-                mRenderFlags |= DkImageFlags_HwCompression;
-            }
+            mCompressionMode = ParseDeko3dFbCompressionMode(true, std::string_view(buf, n));
         }
     }
     if (ConfigFilePresent("deko3d_blit_barrier")) {
@@ -105,11 +102,17 @@ bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, fl
             static_cast<unsigned long long>(policy.MaxEntries),
             static_cast<unsigned long long>(policy.MinIdleFrames));
     }
-    mCompressionConfigured = (mRenderFlags & DkImageFlags_HwCompression) != 0U;
+    mCompressionActive = ResolveDeko3dSurfaceHwCompression(
+        mCompressionMode, mDocked, false, Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
     mScale = std::max(scale, 1.0F);
     mWidescreenFactor = std::max(widescreenFactor, 1.0F);
-    Log("targets: resolution scale %.2f, widescreen factor %.3f, fb compression %s", static_cast<double>(mScale),
-        static_cast<double>(mWidescreenFactor), (mRenderFlags & DkImageFlags_HwCompression) != 0U ? "on" : "off");
+    const char* modeText =
+        mCompressionMode == Deko3dFbCompressionMode::ForceAll
+            ? "force"
+            : (mCompressionMode == Deko3dFbCompressionMode::DockedOnly ? "docked-only" : "off");
+    Log("targets: resolution scale %.2f, widescreen factor %.3f, fb compression %s (active %s)",
+        static_cast<double>(mScale), static_cast<double>(mWidescreenFactor), modeText,
+        mCompressionActive ? "on" : "off");
     // Dynamic resolution lowers the configured scale, never raises it (no
     // SMAA/FXAA here, whose images would have the source's extent).
     PicaGlDynamicScale::gState.MaxScale = mScale;
@@ -189,9 +192,26 @@ bool PicaTargets::SetNamespaceScale(uint64_t targetNamespace, float scale) {
 }
 
 void PicaTargets::SetDocked(bool docked) {
-    (void)docked;
-    // Framebuffer compression stays controlled strictly by ResolveDeko3dFbCompression
-    // (off by default on both handheld and docked for Maxwell CBC tile safety).
+    mDocked = docked;
+    const bool wantCompression = ResolveDeko3dSurfaceHwCompression(
+        mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+        Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
+    if (wantCompression != mCompressionActive) {
+        mCompressionActive = wantCompression;
+        InvalidateTargetL1();
+        for (auto it = mTargets.begin(); it != mTargets.end();) {
+            if (IsPicaTopScreenTargetExtent(it->first.Width, it->first.Height,
+                                            Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight)) {
+                (void)RetireTarget(it->second);
+                it = mTargets.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        RebuildColorAddressFilter();
+        Log("targets: dock state %s -> fb compression %s (top-screen targets only)",
+            mDocked ? "docked" : "handheld", mCompressionActive ? "on" : "off");
+    }
 }
 
 void PicaTargets::ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays) {
@@ -517,13 +537,14 @@ void PicaTargets::BeginFrame(uint64_t frame) {
     // retired at or before it is no longer read.
     ReclaimRetiredCopies();
     EvictIdleTargets();
-    // Comparison cycle (pica_ab_cycle.h): colour compression turned for the
-    // top-screen targets. They are made again (cleared) with the other flag
-    // at their next use; every picture clears and redraws them anyway.
-    const bool wantCompression =
-        mCompressionConfigured != PicaAbCycle::Toggled(PicaAbCycle::kFbCompression);
-    if (wantCompression != ((mRenderFlags & DkImageFlags_HwCompression) != 0U)) {
-        mRenderFlags ^= DkImageFlags_HwCompression;
+    // Comparison cycle / dock gating: HwCompression applies strictly to
+    // dedicated-DkMemBlock top-screen Color + FxaaAlt targets (never handheld
+    // unless ForceAll, and never shared mImageSlabs).
+    const bool wantCompression = ResolveDeko3dSurfaceHwCompression(
+        mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+        Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
+    if (wantCompression != mCompressionActive) {
+        mCompressionActive = wantCompression;
         InvalidateTargetL1();
         for (auto it = mTargets.begin(); it != mTargets.end();) {
             if (IsPicaTopScreenTargetExtent(it->first.Width, it->first.Height,
@@ -535,7 +556,7 @@ void PicaTargets::BeginFrame(uint64_t frame) {
             }
         }
         RebuildColorAddressFilter();
-        Log("targets: fb compression %s (top-screen targets made again)", wantCompression ? "on" : "off");
+        Log("targets: fb compression %s (top-screen targets made again)", mCompressionActive ? "on" : "off");
     }
 }
 
@@ -610,7 +631,16 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     const float nsScale = NamespaceScale(key.Namespace);
     target.Extent = PlanPicaTargetExtent(key.Width, key.Height, nsScale, mWidescreenFactor,
                                          Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
-    ImagePlacement color{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags, target.Extent.Width,
+    const bool isTopTarget =
+        IsPicaTopScreenTargetExtent(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
+                                    kTopScreenPhysicalHeight);
+    const bool useHwCompression = ResolveDeko3dSurfaceHwCompression(
+        mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+        isTopTarget ? Deko3dImageSurfaceRole::TopScreenDedicatedTarget
+                    : Deko3dImageSurfaceRole::NonTopDedicatedTarget);
+    const uint32_t colorFlags =
+        kDefaultRenderFlags | (useHwCompression ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
+    ImagePlacement color{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, colorFlags, target.Extent.Width,
                                     target.Extent.Height)};
     uint64_t bytes = 0U;
     if (!Place({&color}, bytes) ||
@@ -624,9 +654,8 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
         return nullptr;
     }
     target.Alloc = target.Extent;
-    target.DynamicEligible =
-        IsPicaTopScreenTargetExtent(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
-                                    kTopScreenPhysicalHeight);
+    target.DynamicEligible = isTopTarget;
+    target.HwCompressed = useHwCompression;
     target.Id = mNextId++;
     target.Bytes = bytes;
     target.LastUsedFrame = mFrame;
@@ -654,6 +683,9 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     const DkScissor scissor = {0, 0, stored.Extent.Width, stored.Extent.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+    if (stored.HwCompressed) {
+        mDevice->NoteCompressedTargetWrite();
+    }
     BumpTargetWrite(stored);
     if (mStats.TargetsCreated <= 32U) {
         Log("targets: colour %ux%u (native %ux%u, ns %llu, colour %08x%s), %llu KiB", stored.Extent.Width,
@@ -747,6 +779,7 @@ bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
         }
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        mDevice->ClearCompressedTargetDirty();
     }
     CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mBloom.Bytes, pendingBytes);
     Log("targets: bloom images 2x %ux%u RGBA16F (%llu KiB)", width, height,
@@ -857,7 +890,11 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
         target.FxaaAltWidth = 0U;
         target.FxaaAltHeight = 0U;
     }
-    ImagePlacement alt{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags,
+    // Match target.HwCompressed strictly so Color <-> FxaaAlt ping-pong swaps
+    // keep dedicated-block compression invariants identical.
+    const uint32_t altFlags =
+        kDefaultRenderFlags | (target.HwCompressed ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
+    ImagePlacement alt{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, altFlags,
                                   target.Alloc.Width, target.Alloc.Height)};
     uint64_t bytes = 0U;
     if (!Place({&alt}, bytes)) {
@@ -896,6 +933,7 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        mDevice->ClearCompressedTargetDirty();
     }
     target.FxaaAltBytes = bytes;
     target.FxaaAltWidth = target.Alloc.Width;
@@ -1112,6 +1150,7 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    mDevice->ClearCompressedTargetDirty();
     BumpTargetWrite(target);
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
     PicaGlDynamicScale::gState.AppliedAtDraw.fetch_add(1U, std::memory_order_relaxed);
@@ -1156,10 +1195,10 @@ bool PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
         target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
     }
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
-    // When dynamic scale shrinks, the ping-pong FXAA/post alternate buffer still
-    // holds larger-extent pixels outside the new content rectangle; clear its
-    // full allocation so the next post pass cannot leave stale edge bands.
-    if (chosen < previous && target.FxaaAltMemory != nullptr) {
+    // On ANY DRS change (shrink OR grow), full-clear the ping-pong FXAA/post
+    // alternate buffer behind DkBarrier_Full so compressed CBC tags and
+    // unaligned edge bands stay coherent across Color <-> FxaaAlt swaps.
+    if (ShouldClearFxaaAltOnDrsChange(chosen, previous, target.FxaaAltMemory != nullptr)) {
         if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
             dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
             const DkImageView* altColors[] = {&target.FxaaAltView};
@@ -1169,6 +1208,7 @@ bool PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
             dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
             dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
             dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            mDevice->ClearCompressedTargetDirty();
             return true;
         }
     }
@@ -1208,6 +1248,7 @@ bool PicaTargets::ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget&
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    mDevice->ClearCompressedTargetDirty();
     BumpTargetWrite(target);
     return true;
 }
@@ -1224,8 +1265,11 @@ PicaDisplay* PicaTargets::GetDisplay(uint64_t targetNamespace, uint32_t outputAd
         mRetired.push_back({display.Allocation, display.ImageSlot, mFrame});
         display = PicaDisplay{};
     }
+    // Keep shared-slab PicaDisplay images strictly uncompressed (never
+    // HwCompression) so mImageSlabs never mixes 0xDB (C32_2CRA) and 0xFE
+    // (Generic_16BX2) physical pages via nvAddressSpaceModify.
     const DkImageLayout layout =
-        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags, allocWidth, allocHeight);
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, allocWidth, allocHeight);
     const uint64_t bytes = dkImageLayoutGetSize(&layout);
     const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
     const uint32_t slot = mResources->AllocateImageSlot();
@@ -1407,8 +1451,9 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
                                      !PicaRawCopy::FramebufferFormatCarriesAlpha(sourceKey.ColorFormat));
 
     DkCmdBuf cmd = mDevice->Cmd();
-    if (mBlitBarrier) {
+    if (ShouldEmit2dBlitPreBarrier(sourceTarget.HwCompressed, mBlitBarrier)) {
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        mDevice->ClearCompressedTargetDirty();
     }
     const DkImageRect srcRect = {0U, 0U, 0U, sourceTarget.Extent.Width, sourceTarget.Extent.Height, 1U};
     const DkImageRect dstRect = {0U, 0U, 0U, stored.Meta.ImageWidth, stored.Meta.ImageHeight, 1U};
@@ -1426,6 +1471,7 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
         (void)mResources->TakeDescriptorWritten();
         dkCmdBufBarrier(cmd, DkBarrier_Full,
                         DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+        mDevice->ClearCompressedTargetDirty();
     }
     for (size_t i = 0U; i < plan.DestinationUpdates.size() && i < targets.DestinationUpdates.size(); ++i) {
         const PicaColorTargetKey* dstKey = targets.DestinationUpdates[i].first;
@@ -1458,6 +1504,7 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
         (void)mResources->TakeDescriptorWritten();
         dkCmdBufBarrier(cmd, DkBarrier_Full,
                         DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+        mDevice->ClearCompressedTargetDirty();
     }
     // Retire stale or layout-incompatible targets overwritten by this raw copy
     // (for example an earlier offscreen RTT whose VRAM/FCRAM address was reused).
@@ -1784,7 +1831,8 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
         dkImageViewDefaults(&scratchView, &scratchImage);
 
         DkCmdBuf cmd = mDevice->Cmd();
-        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        mDevice->ClearCompressedTargetDirty();
         const DkImageRect srcRect = {0U, 0U, 0U, meta.ImageWidth, meta.ImageHeight, 1U};
         const DkImageRect dstRect = {0U, 0U, 0U, meta.SourceWidth, meta.SourceHeight, 1U};
         dkCmdBufBlitImage(cmd, &surface.View, &srcRect, &scratchView, &dstRect,
@@ -1955,7 +2003,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
                                     const DkImageRect dstFull = {0U, 0U, 0U, resolution.ImageWidth,
                                                                  resolution.ImageHeight, 1U};
                                     dkCmdBufCopyBufferToImage(cmd, &copyBuf, &baseView, &srcFull, 0U);
-                                    dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+                                    dkCmdBufBarrier(cmd, DkBarrier_Full,
+                                                    DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+                                    mDevice->ClearCompressedTargetDirty();
                                     dkCmdBufBlitImage(cmd, &baseView, &srcFull, &stored.View, &dstFull,
                                                       DkBlitFlag_FilterNearest, 0);
                                     mRetired.push_back({baseAlloc, PicaResources::kMaxImages, mFrame});
@@ -2277,8 +2327,10 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
             snapshot.Allocation = {};
             snapshot.ImageSlot = PicaResources::kMaxImages;
         }
+        // Keep shared-slab direct RTT snapshots strictly uncompressed so
+        // mImageSlabs never aliases 0xDB (C32_2CRA) and 0xFE physical pages.
         const DkImageLayout layout =
-            MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags, width, height);
+            MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, width, height);
         const uint64_t bytes = dkImageLayoutGetSize(&layout);
         const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
         const uint32_t slot = mResources->AllocateImageSlot();
@@ -2304,12 +2356,17 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
     }
     if (snapshot.TargetId != best->Id || snapshot.WriteSerial != best->WriteSerial) {
         DkCmdBuf cmd = mDevice->Cmd();
-        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
+        // 2D-engine dkCmdBufBlitImage runs on Subch 3 (FERMI_TWOD_A): drain
+        // prior 3D ROP writes + L2/image caches with DkBarrier_Full before the
+        // blit, and invalidate Image + Descriptors + L2Cache after.
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         const DkImageRect srcRect = {0U, 0U, 0U, width, height, 1U};
         const DkImageRect dstRect = {0U, 0U, 0U, width, height, 1U};
         dkCmdBufBlitImage(cmd, &best->ColorView, &srcRect, &snapshot.View, &dstRect,
                           DkBlitFlag_FlipY | DkBlitFlag_FilterNearest, 0);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+        mDevice->ClearCompressedTargetDirty();
         mDevice->Checkpoint("directrtt", width, height);
         snapshot.TargetId = best->Id;
         snapshot.WriteSerial = best->WriteSerial;

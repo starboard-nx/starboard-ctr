@@ -2783,6 +2783,7 @@ int main() {
             });
             auto titleParticleProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
             titleParticleProg->UsesWorldProjectionRows = false;
+            titleParticleProg->UsesAddressRegister = true;
             titleParticleProg->ProgramWords = titleParticleWords;
             titleParticleProg->SwizzleWords = titleParticleSwiz;
             titleParticleProg->OutputSemantics[0] = {0U, 0U};
@@ -2990,7 +2991,16 @@ int main() {
             // while matched HUD 3D icons stay completely untouched.
             {
                 Sm3dlPicaVisualFrame prevMatched, curMatched;
-                makeBaseFrames(prevMatched, curMatched);
+                prevMatched.Sequence = 903U;
+                curMatched.Sequence = 904U;
+                prevMatched.TopTransfer.InputPhysicalAddress = kTopColor;
+                prevMatched.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                curMatched.TopTransfer.InputPhysicalAddress = kTopColor;
+                curMatched.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                for (uint32_t i = 0; i < 3U; ++i) {
+                    prevMatched.Draws.push_back(makeUnknownRowDonor(330U + i, i, viewPrev, sceneProjPrev));
+                    curMatched.Draws.push_back(makeUnknownRowDonor(340U + i, i, viewCur, sceneProjCur));
+                }
                 prevMatched.Draws.push_back(
                     makeTitleParticleDraw(410U, 0x4F045738F1B3B5F0ULL, permuteWzyx(sceneProjPrev), worldPPrev));
                 curMatched.Draws.push_back(
@@ -5580,6 +5590,231 @@ int main() {
         Check(std::fabs(u[0x56U][0] - 0.9F) < 1.0e-3F,
               "non-NW4C cameraRowsOnly must NOT touch non-camera light uniforms at c86..c92");
         SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+    }
+
+    // 5. Giant skinned-mesh vertex anchor (Utsubo / Maw-Ray distal bone 0 with
+    //    |ibm_t| = 840u, 12 deg/step jaw chomp, 20u/step swim):
+    //    Verifies that transforming the cached model-space vertex anchor through
+    //    M_skin[25] cancels the ~177u/step phantom lever-arm translation in BOTH
+    //    PairGroupByPlace (2-instance) and MeasurePairMove (1-instance & 2-instance),
+    //    keeps VertexUniformsCameraOnly == false, handles synthetic draws without
+    //    vertex bytes, and still catches a real 900u teleport as jumps = true.
+    {
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+        auto f1 = [](uint32_t op, uint32_t dst, uint32_t addr, uint32_t src1, uint32_t src2, uint32_t desc) {
+            return (op << 26U) | (dst << 21U) | (addr << 19U) | (src1 << 12U) | (src2 << 7U) | desc;
+        };
+        auto swiz = [](uint32_t mask) { return (mask & 0xFU) | (0x1BU << 4U) | (0x1BU << 13U) | (0x1BU << 22U); };
+        // MOVA a0.xy, v1 (bone index attr at loc 1); DP4 r0, c25[a0.x]..c27[a0.x], v0 (pos at loc 0).
+        auto skinnedProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        skinnedProg->UsesWorldProjectionRows = true;
+        skinnedProg->UsesAddressRegister = true;
+        skinnedProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            f1(0x12U, 0U, 0U, 1U, 0U, 0U),
+            f1(0x01U, 16U, 1U, 32U + 25U, 0U, 1U),
+            f1(0x01U, 16U, 1U, 32U + 26U, 0U, 2U),
+            f1(0x01U, 16U, 1U, 32U + 27U, 0U, 3U),
+            f1(0x01U, 0U, 0U, 32U + 0x56U, 16U, 1U),
+            0x22U << 26U,
+        });
+        skinnedProg->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swiz(0xFU), swiz(0x8U), swiz(0x4U), swiz(0x2U), swiz(0x1U),
+        });
+
+        struct SkinnedVertex {
+            float Pos[3];
+            uint8_t BoneIdx[4];
+        };
+        static_assert(sizeof(SkinnedVertex) == 16U);
+        // 3 jaw vertices at z = 840 driven by bone 0 (primary component 0 == 0),
+        // plus 9 body vertices near z = 0 driven by bone 1 with zero-padded
+        // trailing bone indices (1, 0, 0, 0). Zero-padded slots must NOT pull
+        // bone 0's anchor away from z = 840.
+        std::vector<SkinnedVertex> verts = {
+            {{-4.0F, 0.0F, 840.0F}, {0U, 1U, 0U, 0U}},
+            {{4.0F, 0.0F, 840.0F}, {0U, 1U, 0U, 0U}},
+            {{0.0F, 2.0F, 840.0F}, {0U, 0U, 0U, 0U}},
+        };
+        for (int k = 0; k < 9; ++k) {
+            verts.push_back({{float(k - 4), 0.0F, 0.0F}, {1U, 0U, 0U, 0U}});
+        }
+        auto sharedVbo = std::make_shared<std::vector<uint8_t>>(verts.size() * sizeof(SkinnedVertex));
+        std::memcpy(sharedVbo->data(), verts.data(), sharedVbo->size());
+
+        auto makeMawRay = [&](uint64_t subId, float actorX, float jawDeg, float camX, bool withVertexBytes) {
+            Sm3dlPicaVulkanDrawPlan plan;
+            plan.SubmissionId = subId;
+            plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+            plan.VertexShader.StateKey = 0x51D001ULL;
+            plan.FragmentShader.StateKey = 0x51D002ULL;
+            plan.VertexShader.TemporalProgram = skinnedProg;
+            plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            plan.State.Framebuffer.Width = 240U;
+            plan.State.Framebuffer.Height = 400U;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.DepthRange = 1.0F;
+            plan.State.VertexInput.AttributeCount = 6U;
+            plan.VertexCount = static_cast<uint32_t>(verts.size());
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.PhysicalAddress = 0x08200000U;
+            tex.State.Width = 128U;
+            tex.State.Height = 128U;
+            plan.Textures.push_back(tex);
+            if (withVertexBytes) {
+                Sm3dlPicaVulkanVertexBinding vb;
+                vb.Binding = 0U;
+                vb.ByteStride = sizeof(SkinnedVertex);
+                vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                vb.SharedBytes = sharedVbo;
+                vb.SharedByteOffset = 0U;
+                vb.SharedByteSize = static_cast<uint32_t>(sharedVbo->size());
+                plan.VertexBindings.push_back(vb);
+
+                Sm3dlPicaVulkanVertexAttribute posAttr;
+                posAttr.Location = 0U;
+                posAttr.Binding = 0U;
+                posAttr.Format = Sm3dlPicaVertexFormat::Float;
+                posAttr.ComponentCount = 3U;
+                posAttr.ByteOffset = 0U;
+                plan.VertexAttributes.push_back(posAttr);
+
+                Sm3dlPicaVulkanVertexAttribute idxAttr;
+                idxAttr.Location = 1U;
+                idxAttr.Binding = 0U;
+                idxAttr.Format = Sm3dlPicaVertexFormat::UnsignedByte;
+                idxAttr.ComponentCount = 4U;
+                idxAttr.ByteOffset = 12U;
+                plan.VertexAttributes.push_back(idxAttr);
+            }
+            auto& u = plan.VertexShader.Uniforms.Floats;
+            constexpr float kBindZ = 840.0F;
+            const float rad = jawDeg * 3.14159265358979323846F / 180.0F;
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            // Bone 0 (JawUnder1 at c25..c27): M_skin = T(actorX, 0, kBindZ) * R_x(jawDeg) * T(0, 0, -kBindZ).
+            // Raw M_skin[:,3] = (actorX, +s * kBindZ, kBindZ * (1 - c)) swings ~176u on a 12-degree chomp!
+            u[25] = {1.0F, 0.0F, 0.0F, actorX};
+            u[26] = {0.0F, c, -s, s * kBindZ};
+            u[27] = {0.0F, s, c, kBindZ * (1.0F - c)};
+            // Bone 1 (body root at c28..c30): pure translation (actorX, 0, 0).
+            u[28] = {1.0F, 0.0F, 0.0F, actorX};
+            u[29] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[30] = {0.0F, 0.0F, 1.0F, 0.0F};
+            // Camera rows c86..c92.
+            u[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+            u[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+            u[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+            u[90] = {1.0F, 0.0F, 0.0F, -camX};
+            u[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+
+        // Subtest A: 1-instance smooth-skinned draw (StrictUnique) + real 900u teleport.
+        Sm3dlPicaVisualFrame f0, f1Frame, f2Frame, f3Teleport;
+        f0.Sequence = 17500U;
+        f1Frame.Sequence = 17501U;
+        f2Frame.Sequence = 17502U;
+        f3Teleport.Sequence = 17503U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1Frame.TopTransfer.InputPhysicalAddress = kTopColor;
+        f2Frame.TopTransfer.InputPhysicalAddress = kTopColor;
+        f3Teleport.TopTransfer.InputPhysicalAddress = kTopColor;
+        f0.Draws.push_back(makeMawRay(1U, 0.0F, 0.0F, 0.0F, true));
+        f1Frame.Draws.push_back(makeMawRay(2U, 20.0F, 12.0F, 2.0F, true));
+        f2Frame.Draws.push_back(makeMawRay(3U, 40.0F, 24.0F, 4.0F, true));
+        f3Teleport.Draws.push_back(makeMawRay(4U, 940.0F, 36.0F, 6.0F, true));
+
+        float chompCost = 0.0F, chompDist = 0.0F;
+        Check(MeasureSm3dlPicaVisualPairMoveForTest(f1Frame, f2Frame, 0U, 0U, &chompCost, &chompDist) &&
+                  chompCost < 35.0F && chompDist < 35.0F,
+              "1-instance giant skinned jaw chomp (|ibm_t|=840u, 12 deg, 20u) MeasurePairMove < 35u");
+
+        Sm3dlPicaPreparedVisualTransition singleTrans;
+        Sm3dlPicaVisualFrameViewSample sampleSingle;
+        Check(singleTrans.Prepare(f0, f1Frame) &&
+                  singleTrans.Prepare(f1Frame, f2Frame) &&
+                  singleTrans.Sample(f1Frame, f2Frame, 0.5F, sampleSingle) &&
+                  sampleSingle.Draws.size() == 1U && sampleSingle.Draws[0].VertexUniforms.has_value(),
+              "1-instance giant skinned jaw chomp transition prepares and samples");
+        // Must stay smoothly interpolated (VertexUniformsCameraOnly == false): bone 1 tx blends 20 -> 40 to 30.
+        Check(Near(sampleSingle.Draws[0].VertexUniforms->Floats[28][3], 30.0F, 0.25F),
+              "1-instance giant skinned jaw chomp stays 60 FPS interpolated (VertexUniformsCameraOnly == false)");
+
+        float tpCost = 0.0F, tpDist = 0.0F;
+        Check(MeasureSm3dlPicaVisualPairMoveForTest(f2Frame, f3Teleport, 0U, 0U, &tpCost, &tpDist) &&
+                  tpCost > 800.0F && tpDist > 800.0F,
+              "1-instance giant skinned 900u teleport still measures > 800u");
+        Sm3dlPicaVisualFrameViewSample sampleTp;
+        Check(singleTrans.Prepare(f2Frame, f3Teleport) &&
+                  singleTrans.Sample(f2Frame, f3Teleport, 0.5F, sampleTp) &&
+                  sampleTp.Draws.size() == 1U && sampleTp.Draws[0].VertexUniforms.has_value(),
+              "1-instance giant skinned 900u teleport transition prepares and samples");
+        // Real 900u teleport must trigger jumps = true (VertexUniformsCameraOnly == true):
+        // camera c90[3] blends (-4 -> -6 => -5), while bone 1 tx snaps to 940 (not 490).
+        Check(Near(sampleTp.Draws[0].VertexUniforms->Floats[90][3], -5.0F, 0.05F) &&
+                  Near(sampleTp.Draws[0].VertexUniforms->Floats[28][3], 940.0F, 0.25F),
+              "1-instance giant skinned 900u teleport still triggers jumps = true (camera-only)");
+
+        // Subtest B: 2-instance smooth-skinned draw (StrictOrdinal / PairGroupByPlace).
+        // Two Maw-Rays 980u apart; on f1->f2, instance A chomps 12 deg + swims 20u while
+        // instance B stays quiet, and their draw order swaps ([A, B] -> [B, A]).
+        Sm3dlPicaVisualFrame twoF0, twoF1, twoF2;
+        twoF0.Sequence = 17510U;
+        twoF1.Sequence = 17511U;
+        twoF2.Sequence = 17512U;
+        twoF0.TopTransfer.InputPhysicalAddress = kTopColor;
+        twoF1.TopTransfer.InputPhysicalAddress = kTopColor;
+        twoF2.TopTransfer.InputPhysicalAddress = kTopColor;
+        twoF0.Draws.push_back(makeMawRay(10U, 0.0F, 0.0F, 0.0F, true));
+        twoF0.Draws.push_back(makeMawRay(11U, 980.0F, 0.0F, 0.0F, true));
+        twoF1.Draws.push_back(makeMawRay(12U, 20.0F, 12.0F, 1.0F, true));
+        twoF1.Draws.push_back(makeMawRay(13U, 980.0F, 0.0F, 1.0F, true));
+        // Swapped order on twoF2: draw 0 is B (980u, quiet), draw 1 is A (40u, 24 deg chomp).
+        twoF2.Draws.push_back(makeMawRay(14U, 980.0F, 0.0F, 2.0F, true));
+        twoF2.Draws.push_back(makeMawRay(15U, 40.0F, 24.0F, 2.0F, true));
+
+        float twoChompCost = 0.0F, twoChompDist = 0.0F;
+        Check(MeasureSm3dlPicaVisualPairMoveForTest(twoF1, twoF2, 0U, 1U, &twoChompCost, &twoChompDist) &&
+                  twoChompCost < 35.0F && twoChompDist < 35.0F,
+              "2-instance giant skinned chomping instance MeasurePairMove < 35u");
+
+        Sm3dlPicaPreparedVisualTransition twoTrans;
+        Sm3dlPicaVisualFrameViewSample sampleTwo;
+        Check(twoTrans.Prepare(twoF0, twoF1) &&
+                  twoTrans.Prepare(twoF1, twoF2) &&
+                  twoTrans.Stats().UnmatchedCurrentDraws == 0U &&
+                  twoTrans.PreviousIndexOf(0U) == 1 &&
+                  twoTrans.PreviousIndexOf(1U) == 0 &&
+                  twoTrans.Sample(twoF1, twoF2, 0.5F, sampleTwo) &&
+                  sampleTwo.Draws.size() == 2U &&
+                  sampleTwo.Draws[1].VertexUniforms.has_value(),
+              "2-instance giant skinned PairGroupByPlace pairs both swapped instances (UnmatchedCurrent == 0)");
+        Check(Near(sampleTwo.Draws[1].VertexUniforms->Floats[28][3], 30.0F, 0.25F),
+              "2-instance giant skinned chomping instance stays 60 FPS interpolated (VertexUniformsCameraOnly == false)");
+
+        // Subtest C: synthetic smooth-skinned draw WITHOUT vertex bytes falls back safely.
+        Sm3dlPicaVisualFrame synF1, synF2, synF3;
+        synF1.Sequence = 17520U;
+        synF2.Sequence = 17521U;
+        synF3.Sequence = 17522U;
+        synF1.TopTransfer.InputPhysicalAddress = kTopColor;
+        synF2.TopTransfer.InputPhysicalAddress = kTopColor;
+        synF3.TopTransfer.InputPhysicalAddress = kTopColor;
+        synF1.Draws.push_back(makeMawRay(20U, 20.0F, 12.0F, 0.0F, false));
+        synF2.Draws.push_back(makeMawRay(21U, 40.0F, 24.0F, 0.0F, false));
+        synF3.Draws.push_back(makeMawRay(22U, 940.0F, 36.0F, 0.0F, false));
+        float synCost = 0.0F, synTpCost = 0.0F;
+        Check(MeasureSm3dlPicaVisualPairMoveForTest(synF1, synF2, 0U, 0U, &synCost) && synCost < 35.0F,
+              "synthetic giant skinned draw without vertex bytes falls back cleanly (< 35u)");
+        Check(MeasureSm3dlPicaVisualPairMoveForTest(synF2, synF3, 0U, 0U, &synTpCost) && synTpCost > 800.0F,
+              "synthetic giant skinned draw without vertex bytes still detects 900u teleport");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");

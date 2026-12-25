@@ -499,6 +499,21 @@ struct PicaRect {
     bool operator==(const PicaRect&) const = default;
 };
 
+// Clear scissor for ApplyPicaColorFill / ClearPicaRenderTarget: when Maxwell
+// HwCompression is enabled on the target, clear the FULL allocation so partial
+// or unaligned DRS sub-rect clears cannot leave stale C32_2CRA compression tags
+// outside target.Extent. Uncompressed targets clear target.Extent as before.
+[[nodiscard]] constexpr PicaRect PlanPicaColorClearRect(bool hwCompressed,
+                                                        uint32_t extentWidth,
+                                                        uint32_t extentHeight,
+                                                        uint32_t allocWidth,
+                                                        uint32_t allocHeight) noexcept {
+    if (hwCompressed && allocWidth > 0U && allocHeight > 0U) {
+        return {0, 0, static_cast<int32_t>(allocWidth), static_cast<int32_t>(allocHeight)};
+    }
+    return {0, 0, static_cast<int32_t>(extentWidth), static_cast<int32_t>(extentHeight)};
+}
+
 // Viewport of a draw on a target that is not widened: both edges of the
 // guest rectangle (truncated to integers first) scaled, as the GL backend.
 [[nodiscard]] inline PicaRect PlanPicaViewport(float x, float y, float width, float height, float scale) noexcept {

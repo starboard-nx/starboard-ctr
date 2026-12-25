@@ -1154,17 +1154,116 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
     return !trimmed.empty() && trimmed.front() == '1';
 }
 
-// config/deko3d_fb_compression: off by default on Tegra X1 Maxwell. Unaligned
-// DRS sub-rect viewports (e.g. 4.50 -> 4.00 -> 3.75), Color<->FxaaAlt ping-pong,
-// and early mid-frame submits can desynchronize Maxwell CBC compression tags
-// into solid-white / inverted-CMY 128x128 GOB tile blowouts on hardware.
-// Create config/deko3d_fb_compression containing "1" to opt in for A/B testing.
-[[nodiscard]] constexpr bool ResolveDeko3dFbCompression(bool filePresent, std::string_view text) noexcept {
+// config/deko3d_fb_compression: off by default on Tegra X1 Maxwell until
+// docked A/B verification passes with all 4 GM20B sync & slab hazards closed.
+// - absent / "0" / empty: Off (default).
+// - "1": DockedOnly (dedicated top-screen Color + FxaaAlt only when docked;
+//   handheld stays uncompressed where real-hardware A/B proved it +0.16 ms slower).
+// - "force" / "all" / "2": ForceAll (explicit diagnostic override for handheld A/B).
+enum class Deko3dFbCompressionMode : uint8_t {
+    Off = 0,
+    DockedOnly = 1,
+    ForceAll = 2,
+};
+
+[[nodiscard]] constexpr Deko3dFbCompressionMode ParseDeko3dFbCompressionMode(bool filePresent,
+                                                                             std::string_view text) noexcept {
     if (!filePresent) {
-        return false;
+        return Deko3dFbCompressionMode::Off;
     }
     const std::string_view trimmed = TrimAsciiWhitespace(text);
-    return !trimmed.empty() && trimmed.front() == '1';
+    if (trimmed.empty() || trimmed.front() == '0') {
+        return Deko3dFbCompressionMode::Off;
+    }
+    if (trimmed.front() == '1') {
+        return Deko3dFbCompressionMode::DockedOnly;
+    }
+    if (trimmed.front() == '2' || trimmed == "force" || trimmed == "all" ||
+        trimmed == "FORCE" || trimmed == "ALL") {
+        return Deko3dFbCompressionMode::ForceAll;
+    }
+    return Deko3dFbCompressionMode::Off;
+}
+
+[[nodiscard]] constexpr bool ResolveDeko3dFbCompression(bool filePresent, std::string_view text) noexcept {
+    return ParseDeko3dFbCompressionMode(filePresent, text) != Deko3dFbCompressionMode::Off;
+}
+
+// Surface allocation role for GM20B HwCompression eligibility. Shared-slab
+// surfaces (mImageSlabs) must NEVER enable HwCompression so nvAddressSpaceModify
+// never aliases 0xDB (C32_2CRA) and 0xFE (Generic_16BX2) physical pages inside
+// one slab. Only dedicated-DkMemBlock top-screen Color/FxaaAlt targets (and
+// dedicated-block mailbox images when explicitly opted in) are eligible.
+enum class Deko3dImageSurfaceRole : uint8_t {
+    TopScreenDedicatedTarget = 0,
+    TopScreenDedicatedFxaaAlt = 1,
+    NonTopDedicatedTarget = 2,
+    SharedSlabDisplay = 3,
+    SharedSlabDirectRttSnapshot = 4,
+    SharedSlabCopySurface = 5,
+    MailboxImage = 6,
+};
+
+[[nodiscard]] constexpr bool ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode mode,
+                                                               bool docked,
+                                                               bool abCycleToggled,
+                                                               Deko3dImageSurfaceRole role) noexcept {
+    switch (role) {
+    case Deko3dImageSurfaceRole::TopScreenDedicatedTarget:
+    case Deko3dImageSurfaceRole::TopScreenDedicatedFxaaAlt: {
+        if (mode == Deko3dFbCompressionMode::ForceAll) {
+            return !abCycleToggled;
+        }
+        if (!docked) {
+            return false;
+        }
+        const bool base = mode == Deko3dFbCompressionMode::DockedOnly;
+        return base != abCycleToggled;
+    }
+    case Deko3dImageSurfaceRole::MailboxImage:
+        return mode == Deko3dFbCompressionMode::ForceAll ||
+               (mode == Deko3dFbCompressionMode::DockedOnly && docked);
+    case Deko3dImageSurfaceRole::NonTopDedicatedTarget:
+    case Deko3dImageSurfaceRole::SharedSlabDisplay:
+    case Deko3dImageSurfaceRole::SharedSlabDirectRttSnapshot:
+    case Deko3dImageSurfaceRole::SharedSlabCopySurface:
+        return false;
+    }
+    return false;
+}
+
+// GM20B ROP -> TEX barrier mode: when HwCompression is active on a target,
+// never emit DkBarrier_Fragments + L2Cache (which can race un-WFI'd Subch-6
+// MemOpB flushes against in-flight C32_2CRA ROP writes); always upgrade to
+// DkBarrier_Full + Image | L2Cache.
+[[nodiscard]] constexpr bool ShouldUseFullRopToTexBarrier(bool targetHwCompressed,
+                                                          bool extraFullReason) noexcept {
+    return targetHwCompressed || extraFullReason;
+}
+
+// Pre-submit WFI guard: emit DkBarrier_Full right before dkCmdBufFinishList /
+// dkQueueFlush whenever a compressed render target was written since the last
+// full barrier so libdeko3d Queue::postSubmitFlush()'s un-WFI'd Subch-6 MemOpB
+// cannot race live 3D ROP writes to C32_2CRA tiles.
+[[nodiscard]] constexpr bool ShouldEmitPreSubmitCompressedBarrier(bool compressedTargetDirty) noexcept {
+    return compressedTargetDirty;
+}
+
+// Any DRS change (shrink OR grow) must full-clear FxaaAltView behind
+// DkBarrier_Full so compressed CBC tags and unaligned edge bands stay coherent
+// across Color <-> FxaaAlt ping-pong swaps.
+[[nodiscard]] constexpr bool ShouldClearFxaaAltOnDrsChange(float chosenScale,
+                                                           float previousScale,
+                                                           bool hasFxaaAlt) noexcept {
+    return hasFxaaAlt && chosenScale != previousScale;
+}
+
+// 2D engine (FERMI_TWOD_A) blits reading a 3D ROP target require DkBarrier_Full
+// + Image | L2Cache whenever HwCompression is active on the source or when
+// config/deko3d_blit_barrier is enabled.
+[[nodiscard]] constexpr bool ShouldEmit2dBlitPreBarrier(bool sourceHwCompressed,
+                                                        bool blitBarrierConfig) noexcept {
+    return sourceHwCompressed || blitBarrierConfig;
 }
 
 // config/deko3d_early_tail: on by default so scanout + overlay are submitted to

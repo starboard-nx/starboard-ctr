@@ -350,6 +350,9 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
         mBoundTarget = &mDevice;
         mBoundDepth = nullptr;
     }
+    if (mDevice.WindowCompression()) {
+        mDevice.NoteCompressedTargetWrite();
+    }
     if (mWindowClearPending) {
         mWindowClearPending = false;
         const DkScissor scissor = {0, 0, mDevice.Width(), mDevice.Height()};

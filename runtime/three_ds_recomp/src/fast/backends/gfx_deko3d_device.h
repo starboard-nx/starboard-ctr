@@ -157,6 +157,16 @@ class Device {
 
     // Hands the commands recorded so far to the GPU.
     void Submit();
+    // Tracks 3D ROP writes/clears to any HwCompression render target since the
+    // last DkBarrier_Full so Device::Submit() emits a pre-submit DkBarrier_Full
+    // before dkCmdBufFinishList / dkQueueFlush (closing the GM20B Subch-6 MemOpB
+    // race against live C32_2CRA ROP writes). Zero overhead when compression is off.
+    void NoteCompressedTargetWrite() noexcept { mCompressedTargetDirty = true; }
+    void ClearCompressedTargetDirty() noexcept { mCompressedTargetDirty = false; }
+    [[nodiscard]] bool CompressedTargetDirty() const noexcept { return mCompressedTargetDirty; }
+    [[nodiscard]] bool WindowCompression() const noexcept {
+        return mMailbox ? mMailboxCompressed : (mWindowCompression && !mPresentThreaded);
+    }
     // Optional hook invoked on the render thread immediately before finishing
     // and submitting a command list (used to coalesce CpuCached slab flushes).
     void SetPreSubmitCallback(PreSubmitCallback callback, void* user) noexcept {
@@ -356,6 +366,8 @@ class Device {
     uint64_t mSyncTraceFrom = 0; // config/deko3d_sync_check word trace_from=N
     bool mPresentThreaded = false;
     bool mWindowCompression = false; // config/deko3d_window_compression "1": on
+    bool mMailboxCompressed = false; // mailbox images allocated with DkImageFlags_HwCompression
+    bool mCompressedTargetDirty = false; // compressed RT written since last DkBarrier_Full
     bool mEarlyTail = true; // config/deko3d_early_tail "0": off
     bool mLastTailFinishedBeforeSwap = false;
     bool mLogAlwaysDirect = false; // config/deko3d_log_sync

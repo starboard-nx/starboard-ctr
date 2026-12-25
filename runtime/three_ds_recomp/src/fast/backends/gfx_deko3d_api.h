@@ -260,7 +260,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // into mTargets.Bloom() image 0. Records three small passes; false (no
     // bloom this frame) when a shader or the images are missing.
     bool RenderPicaBloom(uint32_t sourceSlot, const Deko3d::PicaScanoutUvParams& sourceUv,
-                         Deko3d::PicaBloomPlan* planOut = nullptr);
+                         Deko3d::PicaBloomPlan* planOut = nullptr, bool sourceHwCompressed = false);
     // Half-resolution depth crease AO pass (config/post_grade + config/post_ao):
     // evaluates crease AO at 1/4 pixel count into mTargets.Ao() (uncompressed
     // RG16F), then scanout_post_fsh.glsl bilaterally upsamples it against full-res depth.

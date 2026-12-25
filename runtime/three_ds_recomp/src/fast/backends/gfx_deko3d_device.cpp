@@ -970,6 +970,7 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         Submit();
         mFrameOpen = false;
     }
+    mCompressedTargetDirty = false;
     StopPresentThread();
     WaitIdle();
     {
@@ -1196,15 +1197,17 @@ void Device::RecordPendingAsyncThumbnailIfRequested() {
     }
     const DkImageView& srcView = mMailbox ? mMailboxViews[static_cast<size_t>(mWindowSlot)]
                                           : mSwapchainViews[static_cast<size_t>(mWindowSlot)];
-    // Order prior window rendering before linear 2D downsample, then copy the
-    // tiny 240x135 image into CPU-readable staging and signal mThumbFence in
-    // the active frame's command list (zero dkQueueWaitIdle).
-    dkCmdBufBarrier(mCmd, DkBarrier_Fragments, 0U);
+    // Order prior window rendering before linear 2D downsample (2D engine on
+    // Subch 3 requires DkBarrier_Full + Image | L2Cache, not Fragments), then
+    // copy the tiny 240x135 image into CPU-readable staging and signal
+    // mThumbFence in the active frame's command list (zero dkQueueWaitIdle).
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    mCompressedTargetDirty = false;
     const DkImageRect srcRect{0U, 0U, 0U, mWidth, mHeight, 1U};
     const DkImageRect dstRect{0U, 0U, 0U, kDeko3dAsyncThumbWidth, kDeko3dAsyncThumbHeight, 1U};
     dkCmdBufBlitImage(mCmd, &srcView, &srcRect, &mThumbImageView, &dstRect,
                       DkBlitFlag_FilterLinear, 0U);
-    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     const DkCopyBuf dstBuf{dkMemBlockGetGpuAddr(mThumbStaging), 0U, 0U};
     dkCmdBufCopyImageToBuffer(mCmd, &mThumbImageView, &dstRect, &dstBuf, 0U);
     dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
@@ -1330,6 +1333,7 @@ void Device::Destroy() noexcept {
     }
     mFrameOpen = false;
     mWindowSlot = -1;
+    mCompressedTargetDirty = false;
 }
 
 void Device::AddCommandMemory(void* user, DkCmdBuf, size_t minimumSize) {
@@ -1438,6 +1442,7 @@ void Device::BeginFrame() {
     slot.TailSubmitGpuTicks = 0;
     mWindowSlot = -1;
     mRecorded = false;
+    mCompressedTargetDirty = false;
     mFrameOpen = true;
     mFrameStartSubmits = mStats.Submits;
 }
@@ -1462,6 +1467,13 @@ void Device::Submit() {
     }
     if (mPreSubmitCallback != nullptr) {
         mPreSubmitCallback(mPreSubmitUser);
+    }
+    if (ShouldEmitPreSubmitCompressedBarrier(mCompressedTargetDirty) && mCmd != nullptr) {
+        // Drain in-flight 3D ROP writes to C32_2CRA compressed render targets
+        // before dkQueueFlush emits Queue::postSubmitFlush()'s un-WFI'd
+        // Subch-6 MemOpB(L2SysmemInvalidate).
+        dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
+        mCompressedTargetDirty = false;
     }
     const DkCmdList list = dkCmdBufFinishList(mCmd);
     dkQueueSubmitCommands(mQueue, list);
@@ -1862,12 +1874,18 @@ void Device::QueuePresent(int windowSlot) {
 bool Device::CreateMailbox(const DkImageLayoutMaker& windowLayout) {
     DkImageLayoutMaker maker = windowLayout;
     maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+    mMailboxCompressed = false;
     if (ConfigFilePresent("deko3d_fb_compression")) {
         if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
-            const int first = std::fgetc(comp);
+            char buf[32]{};
+            const size_t n = std::fread(buf, 1U, sizeof(buf) - 1U, comp);
             std::fclose(comp);
-            if (first != '0') {
+            const Deko3dFbCompressionMode mode =
+                ParseDeko3dFbCompressionMode(true, std::string_view(buf, n));
+            const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+            if (ResolveDeko3dSurfaceHwCompression(mode, docked, false, Deko3dImageSurfaceRole::MailboxImage)) {
                 maker.flags |= DkImageFlags_HwCompression;
+                mMailboxCompressed = true;
             }
         }
     }
@@ -1930,6 +1948,7 @@ void Device::DestroyMailbox() noexcept {
     mPresentCmdFenceSet = {};
     mMailboxPending = -1;
     mMailboxCopying = -1;
+    mMailboxCompressed = false;
 }
 
 // Render thread: an image neither waiting nor being copied (three, so never a wait
