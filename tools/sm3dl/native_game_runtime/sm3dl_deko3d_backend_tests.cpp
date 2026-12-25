@@ -1378,9 +1378,10 @@ void TestTransferAndScanout() {
   Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live frames never block on texture-pack waits");
   Require(Fast::Deko3d::RemainingSyncPackWaitBudgetMs(0ULL) == Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs -
-                                                          2'500'000ULL) == 3U &&
-              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U,
-          "cumulative per-frame sync pack wait budget decays monotonically to zero");
+                                                          1'000'000ULL) == 1U &&
+              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U &&
+              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs <= 2'000'000ULL,
+          "cumulative per-frame sync pack wait budget decays monotonically to zero within 2 ms");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 2U, "normal pack resolves/frame is 2");
   Require(Fast::Deko3d::kNormalModernPackResolvesPerFrame == 32U &&
               Fast::Deko3d::kTransitionSyncPackResolvesPerFrame == 64U,

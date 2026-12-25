@@ -387,6 +387,15 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   // The GX worker has nothing left and its finished requests are delivered:
   // the frontend, the queue and guest memory are the game thread's alone.
   (void)hostServices.SynchronizePicaAsync(process.Memory());
+  // If the GX worker just finished a command list on an in-between frame,
+  // drain it through the normal submission path so the queue is quiescent
+  // before capturing state (prevents spurious quiescence rejections).
+  if (!submissionQueue.IsQuiescent()) {
+    std::string drainError;
+    if (!DrainSubmittedPicaWork(&drainError)) {
+      return FailSave("native PICA drain before savestate failed: " + drainError);
+    }
+  }
 #if !defined(__SWITCH__)
   // Barrier: desktop savestates read back renderer-owned PICA color targets.
   // Switch backends skip VRAM color-target readback, so draining the render
@@ -601,6 +610,13 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
   // As in SaveState: nothing of the state about to be replaced is with the
   // GX worker.
   (void)hostServices.SynchronizePicaAsync(process.Memory());
+  // Drain any pending PICA batch produced by the GX worker (e.g. when Settings
+  // or Rewind was opened on an in-between frame) so LoadNativeA32State always
+  // sees a quiescent boundary while keeping live state intact if loading fails.
+  if (!submissionQueue.IsQuiescent()) {
+    std::string drainError;
+    (void)DrainSubmittedPicaWork(&drainError);
+  }
   // Barrier: loading resets renderer-owned state.
   renderStream.Drain();
   if (renderStream.ShutdownRequested()) {
