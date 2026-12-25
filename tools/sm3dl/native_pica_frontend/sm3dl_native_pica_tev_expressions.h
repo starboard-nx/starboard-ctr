@@ -52,19 +52,33 @@ inline bool FragmentFastMathConfigured() {
     }();
     return enabled;
 }
-// The mode texts are generated in now: the configured one, or the other one
-// while the comparison cycle (pica_ab_cycle.h) has turned it.
-inline bool FragmentFastMath() {
-    return FragmentFastMathConfigured() != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kShader);
-}
-
 namespace Detail {
 inline std::atomic<int8_t>& FastMathV8Override() noexcept {
     // -1 = unset (platform/env default), 0 = legacy v2..v7 fast-math, 1 = Maxwell v8 fast-math.
     static std::atomic<int8_t> state{-1};
     return state;
 }
+inline int8_t& ThreadLocalFastMathOverride() noexcept {
+    // -1 = inherit global, 0 = force exact, 1 = force fast-math (thread-isolated).
+    static thread_local int8_t state = -1;
+    return state;
+}
+inline int8_t& ThreadLocalFastMathV8Override() noexcept {
+    // -1 = inherit global, 0 = force v7 legacy, 1 = force v8 Maxwell (thread-isolated).
+    static thread_local int8_t state = -1;
+    return state;
+}
 } // namespace Detail
+
+// The mode texts are generated in now: thread-local override if active, else
+// the configured one (or the other one while pica_ab_cycle has turned it).
+inline bool FragmentFastMath() {
+    const int8_t tl = Detail::ThreadLocalFastMathOverride();
+    if (tl >= 0) {
+        return tl != 0;
+    }
+    return FragmentFastMathConfigured() != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kShader);
+}
 
 // Selects whether fast-math specialized fragment codegen emits Maxwell v8 GLSL
 // (early_fragment_tests, FMA byte rounding, branchless lighting/LUT decode,
@@ -81,6 +95,10 @@ inline void ResetFragmentFastMathV8Override() noexcept {
 }
 
 inline bool FragmentFastMathV8Configured() noexcept {
+    const int8_t tl = Detail::ThreadLocalFastMathV8Override();
+    if (tl >= 0) {
+        return tl != 0;
+    }
     const int8_t ov = Detail::FastMathV8Override().load(std::memory_order_acquire);
     if (ov >= 0) {
         return ov != 0;
@@ -109,6 +127,27 @@ struct ScopedFragmentFastMathV8Override {
     }
     ScopedFragmentFastMathV8Override(const ScopedFragmentFastMathV8Override&) = delete;
     ScopedFragmentFastMathV8Override& operator=(const ScopedFragmentFastMathV8Override&) = delete;
+};
+
+// Thread-isolated override for offline/background shader compilation so a
+// background v8 upgrader can generate v8 GLSL concurrently while live gameplay
+// threads remain strictly on the active session's v7 dialect with zero global
+// state mutation.
+struct ScopedThreadLocalFastMathDialect {
+    int8_t PrevFast = -1;
+    int8_t PrevV8 = -1;
+    ScopedThreadLocalFastMathDialect(bool fastMath, bool fastMathV8) noexcept
+        : PrevFast(Detail::ThreadLocalFastMathOverride()),
+          PrevV8(Detail::ThreadLocalFastMathV8Override()) {
+        Detail::ThreadLocalFastMathOverride() = fastMath ? 1 : 0;
+        Detail::ThreadLocalFastMathV8Override() = fastMathV8 ? 1 : 0;
+    }
+    ~ScopedThreadLocalFastMathDialect() {
+        Detail::ThreadLocalFastMathOverride() = PrevFast;
+        Detail::ThreadLocalFastMathV8Override() = PrevV8;
+    }
+    ScopedThreadLocalFastMathDialect(const ScopedThreadLocalFastMathDialect&) = delete;
+    ScopedThreadLocalFastMathDialect& operator=(const ScopedThreadLocalFastMathDialect&) = delete;
 };
 inline std::string ConcatViews(std::string_view s0, std::string_view s1 = {},
                                std::string_view s2 = {}, std::string_view s3 = {},

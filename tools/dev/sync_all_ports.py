@@ -33,6 +33,22 @@ DEFAULT_ROOT = SCRIPT_DIR.parents[2]
 DEFAULT_STAGE_DIR = pathlib.Path("/tmp/switch_staging")
 
 
+def resolve_default_work_dir(root: pathlib.Path) -> pathlib.Path:
+    """Resolve the default Starboard work/ directory, matching starboard-dev.sh.
+
+    Prefers ``root.parent / 'sm3dl-switch' / 'work'`` (``$ROOT/../sm3dl-switch/work``
+    in ``starboard-dev.sh``) when present, falls back to ``root / 'sm3dl-switch' / 'work'``
+    if that exists instead, and otherwise defaults to ``root.parent / 'sm3dl-switch' / 'work'``.
+    """
+    parent_work = root.parent / "sm3dl-switch" / "work"
+    if parent_work.is_dir():
+        return parent_work
+    sibling_work = root / "sm3dl-switch" / "work"
+    if sibling_work.is_dir():
+        return sibling_work
+    return parent_work
+
+
 def discover_ports(root: pathlib.Path) -> list[str]:
     """Return sorted port slugs for sibling <slug>-switch git repos under root."""
     if not root.is_dir():
@@ -382,7 +398,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     root = args.root or pathlib.Path(os.environ.get("STARBOARD_ROOT") or DEFAULT_ROOT)
-    work_dir = args.work_dir or pathlib.Path(os.environ.get("STARBOARD_WORK") or (root / "sm3dl-switch" / "work"))
+    env_work = os.environ.get("STARBOARD_WORK")
+    work_dir = args.work_dir or (pathlib.Path(env_work) if env_work else resolve_default_work_dir(root))
     ctr_repo = root / "starboard-ctr"
 
     try:

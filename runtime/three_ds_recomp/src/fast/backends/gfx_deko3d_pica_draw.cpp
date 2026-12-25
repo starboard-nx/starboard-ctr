@@ -738,7 +738,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     if (!mDeviceReady) {
         return true;
     }
-    if (draw.VertexShaderSource.empty() || draw.FragmentShaderSource.empty() || draw.VertexCount == 0U ||
+    const bool hasVertexShader = !draw.VertexShaderSource.empty() || draw.PrewarmedVertexDkshKey != 0U;
+    const bool hasFragmentShader = !draw.FragmentShaderSource.empty() || draw.PrewarmedFragmentDkshKey != 0U;
+    if (!hasVertexShader || !hasFragmentShader || draw.VertexCount == 0U ||
         draw.VertexBindings.empty() || draw.VertexAttributes.empty()) {
         return reject("PICA draw is incomplete");
     }
@@ -848,10 +850,10 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     const uint64_t shadersLoadedBefore = syncCheck ? mShaders.Stats().Loaded : 0U;
     PicaProgram program;
     const bool stagesSteady = mPendingVertexStages.empty() && mPendingFragmentStages.empty();
-    const bool hasIds = stagesSteady && !draw.VertexShaderSource.empty() &&
+    const bool hasIds = stagesSteady && hasVertexShader &&
                         draw.VertexShaderSourceIdentity.Available() &&
                         (noColorShader ||
-                         (!draw.FragmentShaderSource.empty() && draw.FragmentShaderSourceIdentity.Available()));
+                         (hasFragmentShader && draw.FragmentShaderSourceIdentity.Available()));
     const auto matchesProgramEntry = [&](const LastProgramCache& entry) noexcept {
         return entry.Valid && entry.DepthOnly == noColorShader &&
                entry.VertexId == draw.VertexShaderSourceIdentity &&

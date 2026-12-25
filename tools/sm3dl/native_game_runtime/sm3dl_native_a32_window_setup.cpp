@@ -26,6 +26,9 @@
 #include "sm3dl_switch_threads.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
+#if defined(__SWITCH__)
+#include "sm3dl_switch_shader_precompile.h"
+#endif
 #include <cmath>
 #if defined(__SWITCH__)
 #include <EGL/egl.h>
@@ -1736,6 +1739,9 @@ void NativeA32WindowSession::Setup() {
   Sm3dlNativeGame::SettingsMenuRuntime::Init(manifest->RomFsImagePath,
                                              manifest->RomFsImageOffset,
                                              manifest->RomFsImageSize);
+#if defined(__SWITCH__)
+  Sm3dlNativeGame::StartArmedBackgroundShaderPackUpgradeIfAny();
+#endif
   {
     const float initialHudScale = Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
     if (singleScreenComposerStorage.has_value()) {
@@ -1997,6 +2003,21 @@ void NativeA32WindowSession::Setup() {
     shaderSourceCache.SkipTemporalProgram =
         shaderSourceCache.MinimalPlan &&
         !Sm3dlNativeGame::ShouldUseNativeVisualInterpolation(frameRateContract, true);
+#if defined(__SWITCH__)
+    if (shaderSourceCache.MinimalPlan && Fast::Deko3dRendererSelected()) {
+      shaderSourceCache.WarmDkshLookup =
+          [](Fast::Deko3d::ShaderStage stage, uint64_t stateKey,
+             uint16_t dialectFlags,
+             Sm3dlNativeGame::Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult&
+                 outResult,
+             void*) noexcept -> bool {
+        return Fast::Deko3d::LookupWarmShaderState(
+            stage, stateKey, dialectFlags, outResult.DkshKey,
+            outResult.UsedUniformBytes, outResult.StageFlags);
+      };
+      shaderSourceCache.WarmDkshLookupUserData = nullptr;
+    }
+#endif
   }
   auto &picaSemanticTrace = picaSemanticTraceStorage.emplace(
       launch.PicaSemanticTracePath);

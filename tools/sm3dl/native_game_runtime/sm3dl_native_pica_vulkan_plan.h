@@ -4,6 +4,7 @@
 #include "sm3dl_native_pica_program_descriptor.h"
 #include "sm3dl_native_pica_shader_gen.h"
 #include "sm3dl_native_pica_submission.h"
+#include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/sm3dl/pica_fragment_lighting.h"
 
 #include <array>
@@ -713,11 +714,18 @@ struct Sm3dlPicaVulkanDrawPlan {
             VertexShader.Source.clear();
             VertexShader.Source.shrink_to_fit();
         }
+        VertexShader.PrewarmedDkshKey = 0U;
+        VertexShader.PrewarmedUsedUniformBytes = 0U;
+        VertexShader.DialectFlags = 0U;
         if (VertexShader.TemporalProgram != nullptr) VertexShader.TemporalProgram.reset();
         if (!FragmentShader.Source.empty()) {
             FragmentShader.Source.clear();
             FragmentShader.Source.shrink_to_fit();
         }
+        FragmentShader.PrewarmedDkshKey = 0U;
+        FragmentShader.PrewarmedUsedUniformBytes = 0U;
+        FragmentShader.DialectFlags = 0U;
+        FragmentShader.PrewarmedStageFlags = 0U;
         FragmentShader.Uniforms.FogLut.ResetToZero();
         FragmentShader.Uniforms.ProcTexProgram.Lut.ResetToZero();
     }
@@ -834,10 +842,29 @@ struct Sm3dlPicaVulkanDrawOverrides {
     bool FrameStableVertexUniforms = false;
 };
 
+[[nodiscard]] inline Sm3dl::Renderer::PicaShaderSourceIdentity
+MakePrewarmedPicaShaderSourceIdentity(Fast::Deko3d::ShaderStage stage,
+                                      uint64_t stateKey,
+                                      uint16_t dialectFlags,
+                                      uint64_t dkshKey) noexcept {
+    Sm3dl::Renderer::PicaShaderSourceIdentity id;
+    id.Id = dkshKey != 0U ? dkshKey : 1U;
+    const uint64_t secondary =
+        stateKey ^ (static_cast<uint64_t>(dialectFlags) << 48U) ^
+        (static_cast<uint64_t>(stage) << 63U) ^ 0x5052455741524D31ULL;
+    id.SecondaryHash = secondary != 0U ? secondary : 1U;
+    id.Size = 1U;
+    return id;
+}
+
 struct Sm3dlPicaVulkanCachedShaderSource {
     std::shared_ptr<const std::string> Source;
     Sm3dl::Renderer::PicaShaderSourceIdentity Identity;
     std::shared_ptr<const std::string> FallbackSource;
+    uint64_t PrewarmedDkshKey = 0U;
+    uint32_t PrewarmedUsedUniformBytes = 0U;
+    uint16_t DialectFlags = 0U;
+    uint8_t PrewarmedStageFlags = 0U;
 };
 
 struct Sm3dlPicaVulkanVertexStructuralStateKey {
@@ -915,6 +942,9 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
     Sm3dl::Renderer::PicaShaderSourceIdentity Identity;
     std::shared_ptr<const std::string> FallbackSource;
     std::shared_ptr<const Sm3dlPicaTemporalVertexProgram> TemporalProgram;
+    uint64_t PrewarmedDkshKey = 0U;
+    uint32_t PrewarmedUsedUniformBytes = 0U;
+    uint16_t DialectFlags = 0U;
 };
 
 struct Sm3dlPicaVulkanCachedUberFragment {
@@ -1036,6 +1066,10 @@ struct Sm3dlPicaVulkanCachedFragmentStructuralState {
     std::shared_ptr<const std::string> Source;
     Sm3dl::Renderer::PicaShaderSourceIdentity Identity;
     Sm3dl::Renderer::PicaShaderHookLayout Hooks;
+    uint64_t PrewarmedDkshKey = 0U;
+    uint32_t PrewarmedUsedUniformBytes = 0U;
+    uint16_t DialectFlags = 0U;
+    uint8_t PrewarmedStageFlags = 0U;
     bool HasUber = false;
     Sm3dlPicaVulkanCachedUberFragment Uber;
 };
@@ -1223,10 +1257,27 @@ struct Sm3dlPicaVulkanShaderSourceCache {
     // the console's malloc has one lock for every thread.
     std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>>
         FixedBindingBytes;
+    // Optional lock-free warm DKSH lookup from persisted shader_state_map:
+    // when MinimalPlan is enabled and the backend already has the precompiled
+    // DKSH binary ready in its pack/cache, skips CPU GLSL string generation.
+    struct WarmDkshLookupResult {
+        uint64_t DkshKey = 0U;
+        uint32_t UsedUniformBytes = 0U;
+        uint8_t StageFlags = 0U;
+    };
+    using WarmDkshLookupFn = bool (*)(Fast::Deko3d::ShaderStage stage,
+                                      uint64_t stateKey,
+                                      uint16_t dialectFlags,
+                                      WarmDkshLookupResult& outResult,
+                                      void* userData) noexcept;
+    WarmDkshLookupFn WarmDkshLookup = nullptr;
+    void* WarmDkshLookupUserData = nullptr;
     uint64_t VertexHits = 0;
     uint64_t VertexMisses = 0;
     uint64_t FragmentHits = 0;
     uint64_t FragmentMisses = 0;
+    uint64_t WarmDkshVertexHits = 0;
+    uint64_t WarmDkshFragmentHits = 0;
 };
 
 struct Sm3dlPicaVertexSemanticLocations {

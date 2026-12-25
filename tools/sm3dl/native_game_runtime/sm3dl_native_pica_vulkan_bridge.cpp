@@ -824,6 +824,10 @@ bool WithSm3dlPicaVulkanDrawView(
     draw.VertexShaderKey = plan.VertexShader.StateKey;
     draw.VertexShaderSource = plan.ResolvedVertexShaderSource();
     draw.VertexShaderSourceIdentity = plan.VertexShader.SourceIdentity;
+    draw.PrewarmedVertexDkshKey = plan.VertexShader.PrewarmedDkshKey;
+    draw.PrewarmedVertexUsedUniformBytes =
+        plan.VertexShader.PrewarmedUsedUniformBytes;
+    draw.VertexShaderDialectFlags = plan.VertexShader.DialectFlags;
     draw.FallbackVertexShaderSource = plan.ResolvedFallbackVertexShaderSource();
     if (!minimalView) {
         // Immutable title-owned family: the backend selects the effective program
@@ -858,6 +862,12 @@ bool WithSm3dlPicaVulkanDrawView(
         draw.FragmentShaderSource = plan.ResolvedFragmentShaderSource();
         draw.FragmentShaderSourceIdentity =
             plan.FragmentShader.SourceIdentity;
+        draw.PrewarmedFragmentDkshKey = plan.FragmentShader.PrewarmedDkshKey;
+        draw.PrewarmedFragmentUsedUniformBytes =
+            plan.FragmentShader.PrewarmedUsedUniformBytes;
+        draw.FragmentShaderDialectFlags = plan.FragmentShader.DialectFlags;
+        draw.PrewarmedFragmentStageFlags =
+            plan.FragmentShader.PrewarmedStageFlags;
         if (!minimalView) {
             draw.FragmentShaderHooks = plan.FragmentShader.Hooks;
         }
@@ -883,6 +893,10 @@ bool WithSm3dlPicaVulkanDrawView(
         draw.FragmentShaderKey = 0U;
         draw.FragmentShaderSource = {};
         draw.FragmentShaderSourceIdentity = {};
+        draw.PrewarmedFragmentDkshKey = 0U;
+        draw.PrewarmedFragmentUsedUniformBytes = 0U;
+        draw.FragmentShaderDialectFlags = 0U;
+        draw.PrewarmedFragmentStageFlags = 0U;
         if (!minimalView) {
             draw.FragmentShaderHooks = {};
         }
@@ -1067,11 +1081,19 @@ bool WithSm3dlPicaVulkanDrawView(
             draw.FragmentShaderKey = 0xD3E9740000000002ULL;
             draw.FragmentShaderSource = kGreenSource;
             draw.FragmentShaderSourceIdentity = greenIdentity;
+            draw.PrewarmedFragmentDkshKey = 0U;
+            draw.PrewarmedFragmentUsedUniformBytes = 0U;
+            draw.FragmentShaderDialectFlags = 0U;
+            draw.PrewarmedFragmentStageFlags = 0U;
 #endif
         } else if (!realFragment) {
             draw.FragmentShaderKey = 0xD3E9740000000001ULL;
             draw.FragmentShaderSource = Fast::Renderer3ds::kPicaDepthOnlyFragmentSource;
             draw.FragmentShaderSourceIdentity = depthOnlyIdentity;
+            draw.PrewarmedFragmentDkshKey = 0U;
+            draw.PrewarmedFragmentUsedUniformBytes = 0U;
+            draw.FragmentShaderDialectFlags = 0U;
+            draw.PrewarmedFragmentStageFlags = 0U;
         }
         draw.ColorWriteMask = 0U;
         draw.Blend.Enabled = false;

@@ -682,6 +682,9 @@ void PopulateSm3dlPicaFragmentUniformState(
             PopulateSm3dlPicaFragmentLightingUniformState(lighting, uniforms.Lighting);
         }
     }
+    const uint32_t reg080 = page4[0x080U & 31U];
+    uniforms.FragmentControl = {page7[0x0E0U & 31U], reg104,
+                               reg080, page4[0x083U & 31U]};
     if (skipProgramUniforms) {
         uniforms.ProgramRevision = kSm3dlPicaProgramUnusedRevision;
         return;
@@ -700,9 +703,6 @@ void PopulateSm3dlPicaFragmentUniformState(
             Fast::Sm3dl::PopulatePicaLightingProgram(*decodedLighting, uniforms.LightingProgram);
         }
     }
-    const uint32_t reg080 = page4[0x080U & 31U];
-    uniforms.FragmentControl = {page7[0x0E0U & 31U], reg104,
-                               reg080, page4[0x083U & 31U]};
     if ((reg080 & 1024U) == 0U || packet.ProcTexLuts.IsAllZero()) {
         uniforms.ProcTexProgram.Registers[0] = {
             reg080, page5[0xA8U & 31U], page5[0xA9U & 31U], page5[0xAAU & 31U]};
@@ -732,7 +732,8 @@ bool GenerateSm3dlPicaFragmentShader(
     const Sm3dlPicaDrawPacket& packet,
     const Sm3dlPicaDecodedDrawState& state,
     Sm3dlPicaGeneratedFragmentShader& shader, std::string* error,
-    Sm3dlPicaShaderBuildPurpose purpose, Sm3dlPicaTevMode mode) {
+    Sm3dlPicaShaderBuildPurpose purpose, Sm3dlPicaTevMode mode,
+    Sm3dlPicaFastMathDialect dialect) {
     shader.StateKey = 0U;
     shader.Source.clear();
     shader.SourceIdentity = {};
@@ -866,8 +867,27 @@ bool GenerateSm3dlPicaFragmentShader(
         Sm3dl::Renderer::PicaShaderSemantic::PrimaryColorInput |
         Sm3dl::Renderer::PicaShaderSemantic::ViewVector |
         Sm3dl::Renderer::PicaShaderSemantic::CombinerOutput;
-    const bool fastMath = TevExpressions::FragmentFastMath();
-    const bool fastMathV8 = TevExpressions::FragmentFastMathV8();
+    bool fastMath = false;
+    bool fastMathV8 = false;
+    switch (dialect) {
+    case Sm3dlPicaFastMathDialect::ForceFastV7:
+        fastMath = true;
+        fastMathV8 = false;
+        break;
+    case Sm3dlPicaFastMathDialect::ForceFastV8:
+        fastMath = true;
+        fastMathV8 = true;
+        break;
+    case Sm3dlPicaFastMathDialect::ForceExact:
+        fastMath = false;
+        fastMathV8 = false;
+        break;
+    case Sm3dlPicaFastMathDialect::GlobalDefault:
+    default:
+        fastMath = TevExpressions::FragmentFastMath();
+        fastMathV8 = TevExpressions::FragmentFastMathV8();
+        break;
+    }
     const uint32_t alphaTest = packet.Registers[0x104U];
     const bool alphaTestEnabled = (alphaTest & 1U) != 0U;
     const uint8_t alphaFunction = static_cast<uint8_t>((alphaTest >> 4U) & 7U);
@@ -1585,7 +1605,8 @@ bool GenerateSm3dlPicaFragmentShader(
 bool GenerateSm3dlPicaParametricBaseFragmentShader(
     bool fragmentLighting, bool integerTexture0,
     Sm3dlPicaGeneratedFragmentShader& shader, std::string* error,
-    bool procTex, bool lightingUsesLuts) {
+    bool procTex, bool lightingUsesLuts,
+    Sm3dlPicaFastMathDialect dialect) {
     auto packet = std::make_unique<Sm3dlPicaDrawPacket>();
     Sm3dlPicaDecodedDrawState state{};
     packet->Registers[0x8FU] = fragmentLighting ? 1U : 0U;
@@ -1598,7 +1619,8 @@ bool GenerateSm3dlPicaParametricBaseFragmentShader(
     state.Textures[0].Type = integerTexture0 ? 2U : 0U;
     return GenerateSm3dlPicaFragmentShader(*packet, state, shader, error,
                                            Sm3dlPicaShaderBuildPurpose::OfflineSource,
-                                           Sm3dlPicaTevMode::Parametric);
+                                           Sm3dlPicaTevMode::Parametric,
+                                           dialect);
 }
 
 bool BuildSm3dlPicaParametricFragmentShaderCached(

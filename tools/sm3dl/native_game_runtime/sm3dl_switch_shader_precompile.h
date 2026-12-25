@@ -1,13 +1,20 @@
 #pragma once
 
 #include "fast/backends/gfx_deko3d_shader_pack.h"
+#include "sm3dl_native_pica_fragment_shader_gen.h"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace Sm3dlNativeGame {
@@ -114,6 +121,13 @@ struct CompiledShaderBlob {
     std::vector<uint8_t> Dksh;
 };
 
+struct StaticPrecompileExtractOptions {
+    Sm3dlPicaFastMathDialect FastMathDialect = Sm3dlPicaFastMathDialect::GlobalDefault;
+    bool SingleThreaded = false;
+    const std::atomic<bool>* CancelRequested = nullptr;
+    std::function<void()> YieldCallback{};
+};
+
 // Scans the user's legally dumped romfs.bin (or extracted romfs folder) and
 // code.bin to collect the static set of PICA vertex and fragment GLSL 4.3
 // stages (deduplicated by Fast::Deko3d::ShaderTextKey). Runs identically on
@@ -123,6 +137,13 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
                                std::vector<StaticPrecompileShaderJob>& outJobs,
                                StaticPrecompileExtractionStats* outStats = nullptr,
                                std::string* error = nullptr);
+
+bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath,
+                                          const std::filesystem::path& codeBinPath,
+                                          std::vector<StaticPrecompileShaderJob>& outJobs,
+                                          const StaticPrecompileExtractOptions& options,
+                                          StaticPrecompileExtractionStats* outStats = nullptr,
+                                          std::string* error = nullptr);
 
 // Writes a DKP1 shader pack atomically (temporary file + rename, handling
 // Horizon's EEXIST). Entries are sorted by unique Key and validated with
@@ -200,5 +221,152 @@ void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& p
 bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDir,
                                        const std::filesystem::path& romfsPath,
                                        const std::filesystem::path& codeBinPath);
+
+// True when a compatible pre-v8 fast-math shader pack (recipe 2..7) booted
+// instantaneously in legacy v7 dialect and should silently upgrade to Maxwell v8
+// in the background during steady gameplay.
+[[nodiscard]] constexpr bool ShouldStartBackgroundV8Upgrade(
+    bool compilerOnConsole,
+    bool shaderPrecompileEnabled,
+    bool backgroundUpgradeEnabled,
+    bool fastMath,
+    bool hasValidExistingPack,
+    uint32_t existingStampRecipeVersion,
+    FastMathV8Override overrideMode = FastMathV8Override::Auto) noexcept {
+    if (!compilerOnConsole || !shaderPrecompileEnabled || !backgroundUpgradeEnabled ||
+        !fastMath || !hasValidExistingPack) {
+        return false;
+    }
+    if (overrideMode == FastMathV8Override::ForceLegacyV7) {
+        return false;
+    }
+    return existingStampRecipeVersion >= kSwitchShaderPrecompileMinCompatibleRecipeVersion &&
+           existingStampRecipeVersion < kSwitchShaderPrecompileRecipeVersion;
+}
+
+struct BackgroundShaderUpgradePacingConfig {
+    double BootGraceSeconds = 3.0;
+    double MaxSteadyFrameMs = 15.0;
+    uint32_t BusyBackoffMs = 75U;
+    uint32_t InterCompilePauseMs = 15U;
+    uint32_t SteadyFramesRequired = 6U;
+};
+
+struct BackgroundShaderUpgradeConfig {
+    std::filesystem::path CacheDir;
+    std::filesystem::path RomfsPath;
+    std::filesystem::path CodeBinPath;
+    std::string UamIdentity;
+    uint64_t RomfsSize = 0U;
+    uint64_t CodeSize = 0U;
+    uint32_t ExistingRecipeVersion = 0U;
+    BackgroundShaderUpgradePacingConfig Pacing{};
+    // Optional stage compiler hook (used by host unit tests; when null, uses
+    // Fast::Deko3d::TryCompileGlslStageToDkshBackground on Switch).
+    std::function<bool(Fast::Deko3d::ShaderStage stage,
+                       std::string_view glsl,
+                       std::vector<uint8_t>& outDksh,
+                       bool& outBusy)>
+        CompileStage;
+    // Optional one-shot notification hook fired with "Updating shaders" when
+    // background upgrade work begins.
+    std::function<void(std::string_view toastText)> OnToast;
+    bool RespectLiveUamBusy = true;
+};
+
+struct BackgroundShaderUpgradeStats {
+    bool Started = false;
+    bool Completed = false;
+    bool SwappedToV8 = false;
+    bool Cancelled = false;
+    bool Failed = false;
+    size_t TotalJobs = 0U;
+    size_t ReusedFromExistingPack = 0U;
+    size_t ResumedFromPart = 0U;
+    size_t CompiledThisRun = 0U;
+    size_t FailedCompiles = 0U;
+    uint64_t PacingYields = 0U;
+    uint64_t BusyContentionYields = 0U;
+};
+
+// Joinable, lowest-priority background worker that upgrades an existing
+// recipe 2..7 deko3d-fast.pack to Maxwell v8 completely offline into
+// deko3d-fast.v8.part + precompile-fast.v8.part.stamp with zero shared
+// rendering mutexes, active 60 FPS frame-pacing yield gating, thread-isolated
+// v8 dialect codegen, resumable partial progress, and verified atomic swap.
+class BackgroundShaderPackUpgrader final {
+  public:
+    BackgroundShaderPackUpgrader() = default;
+    ~BackgroundShaderPackUpgrader();
+
+    BackgroundShaderPackUpgrader(const BackgroundShaderPackUpgrader&) = delete;
+    BackgroundShaderPackUpgrader& operator=(const BackgroundShaderPackUpgrader&) = delete;
+
+    bool Start(BackgroundShaderUpgradeConfig config);
+    void Shutdown() noexcept;
+
+    // Lock-free main-loop feed updated once per frame (zero mutexes).
+    void NotifyFrameTiming(double dtMs,
+                           bool inTransitionOrLoad,
+                           bool hdPackOrAutoSaveBusy) noexcept;
+
+    [[nodiscard]] bool IsRunning() const noexcept;
+    [[nodiscard]] bool IsDone() const noexcept;
+    [[nodiscard]] BackgroundShaderUpgradeStats SnapshotStats() const noexcept;
+    [[nodiscard]] bool ConsumePendingStartToast() noexcept;
+
+  private:
+    static void SwitchWorkerEntry(void* arg);
+    void WorkerMain();
+    bool SleepInterruptible(uint32_t ms);
+    bool IsPacingBusyNow() const noexcept;
+    bool WaitUntilPacingAllowsWork();
+
+    BackgroundShaderUpgradeConfig mConfig{};
+    BackgroundShaderUpgradePacingConfig mPacing{};
+    std::chrono::steady_clock::time_point mStartTime{};
+    std::mutex mWakeMutex;
+    std::condition_variable mWakeCv;
+    std::atomic<bool> mCancel{false};
+    std::atomic<bool> mRunning{false};
+    std::atomic<bool> mDone{false};
+    std::atomic<bool> mPendingStartToast{false};
+
+    // Lock-free frame pacing state.
+    std::atomic<bool> mHasFrameTiming{false};
+    std::atomic<uint64_t> mLastDtMicros{0U};
+    std::atomic<bool> mInTransitionOrLoad{false};
+    std::atomic<bool> mHdPackOrAutoSaveBusy{false};
+    std::atomic<uint32_t> mConsecutiveSteadyFrames{0U};
+
+    // Lock-free telemetry counters.
+    std::atomic<bool> mStarted{false};
+    std::atomic<bool> mCompleted{false};
+    std::atomic<bool> mSwappedToV8{false};
+    std::atomic<bool> mCancelled{false};
+    std::atomic<bool> mFailed{false};
+    std::atomic<size_t> mTotalJobs{0U};
+    std::atomic<size_t> mReusedFromExistingPack{0U};
+    std::atomic<size_t> mResumedFromPart{0U};
+    std::atomic<size_t> mCompiledThisRun{0U};
+    std::atomic<size_t> mFailedCompiles{0U};
+    std::atomic<uint64_t> mPacingYields{0U};
+    std::atomic<uint64_t> mBusyContentionYields{0U};
+
+#if defined(__SWITCH__)
+    void* mSwitchThread = nullptr; // libnx Thread* (4 MiB stack for UAM/Mesa)
+    bool mSwitchThreadStarted = false;
+#else
+    std::thread mHostThread;
+#endif
+};
+
+// Session lifecycle hooks used by the Switch runtime window loop.
+void StartArmedBackgroundShaderPackUpgradeIfAny();
+void NotifyBackgroundShaderUpgradeFrameTiming(double dtMs,
+                                              bool inTransitionOrLoad,
+                                              bool hdPackOrAutoSaveBusy) noexcept;
+[[nodiscard]] bool ConsumePendingBackgroundShaderUpgradeToast() noexcept;
+void ShutdownBackgroundShaderPackUpgrade() noexcept;
 
 } // namespace Sm3dlNativeGame

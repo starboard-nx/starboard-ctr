@@ -82,15 +82,24 @@ struct Sm3dlPicaGeneratedVertexShader {
     Sm3dlPicaGeneratedVertexShader()
         : Uniforms(),
           StateKey(0),
+          PrewarmedDkshKey(0),
+          PrewarmedUsedUniformBytes(0),
+          DialectFlags(0),
           SourceIdentity(),
           Source(),
           TemporalProgram() {}
     explicit Sm3dlPicaGeneratedVertexShader(Sm3dlPicaUninitializedTag tag) noexcept
         : Uniforms(tag),
+          PrewarmedDkshKey(0),
+          PrewarmedUsedUniformBytes(0),
+          DialectFlags(0),
           SourceIdentity(
               Sm3dl::Renderer::PicaShaderSourceIdentity::UninitializedTag{}) {}
     Sm3dlPicaVertexUniformState Uniforms;
     uint64_t StateKey;
+    uint64_t PrewarmedDkshKey;
+    uint32_t PrewarmedUsedUniformBytes;
+    uint16_t DialectFlags;
     Sm3dl::Renderer::PicaShaderSourceIdentity SourceIdentity;
     std::string Source;
     std::shared_ptr<const Sm3dlPicaTemporalVertexProgram>

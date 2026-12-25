@@ -1,8 +1,11 @@
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl_native_pica_vulkan_plan.h"
+#include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/renderer3ds/pica_camera_temporal_policy.h"
 #include "sm3dl_native_pica_affine_layout.h"
+#include "sm3dl_native_pica_tev_expressions.h"
 #include <limits>
+#include <unordered_set>
 
 #include <algorithm>
 #include <array>
@@ -36,10 +39,7 @@ float ReadFloat(std::span<const uint8_t> bytes, size_t offset) {
 }
 
 uint64_t HashBytes(std::span<const uint8_t> bytes) {
-    uint64_t hash = 1469598103934665603ULL;
-    for (const uint8_t value : bytes) {
-        hash = (hash ^ value) * 1099511628211ULL;
-    }
+    const uint64_t hash = Sm3dlNativeGame::HashSm3dlPicaSnapshot(bytes);
     return hash == 0U ? 1U : hash;
 }
 
@@ -1525,6 +1525,182 @@ int main() {
                     fullPlan.SharedVertexShaderSource != nullptr &&
                     *skipTempPlan.SharedVertexShaderSource == *fullPlan.SharedVertexShaderSource,
                 "SkipTemporalProgram diverged from full vertex shader output");
+
+        // Warm PicaShaderStateKey -> {DkshKey, UsedBytes} lookup cache:
+        // (a) Warm hit skips CPU GLSL string generation (0 shgen ns, empty GLSL source,
+        //     prewarmed DKSH + uniform trim + stage flags populated, uber skipped).
+        // (b) Strict v7 vs v8 dialect isolation (same stateKey never collides across dialects).
+        // (c) Missing DKSH in pack safely falls back to full GLSL generation.
+        {
+            struct WarmLookupFixture {
+                Fast::Deko3d::ShaderStateMapCache StateMap;
+                std::unordered_set<uint64_t> ReadyDkshKeys;
+                uint64_t LookupCalls = 0U;
+            } fixture;
+
+            const auto lookupCallback =
+                [](Fast::Deko3d::ShaderStage stage, uint64_t stateKey,
+                   uint16_t dialectFlags,
+                   Sm3dlNativeGame::Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult&
+                       outResult,
+                   void* userData) noexcept -> bool {
+                auto* f = static_cast<WarmLookupFixture*>(userData);
+                ++f->LookupCalls;
+                uint64_t dkshKey = 0U;
+                uint32_t usedBytes = 0U;
+                uint8_t stageFlags = 0U;
+                if (!f->StateMap.Find(stage, stateKey, dialectFlags, dkshKey,
+                                      usedBytes, stageFlags)) {
+                    return false;
+                }
+                if (f->ReadyDkshKeys.count(dkshKey) == 0U) {
+                    return false;
+                }
+                outResult = {dkshKey, usedBytes, stageFlags};
+                return true;
+            };
+
+            constexpr uint64_t kWarmVertDksh = 0xA100000000000001ULL;
+            constexpr uint64_t kWarmFragV7Dksh = 0xB700000000000007ULL;
+            constexpr uint64_t kWarmFragV8Dksh = 0xB800000000000008ULL;
+            constexpr uint32_t kWarmVertUsed = 1664U;
+            constexpr uint32_t kWarmFragV7Used = 384U;
+            constexpr uint32_t kWarmFragV8Used = 320U;
+            const uint16_t vtxDialect = fullPlan.VertexShader.DialectFlags;
+            const uint16_t fragV7Dialect = Fast::Deko3d::kShaderDialectFastMath;
+            const uint16_t fragV8Dialect =
+                Fast::Deko3d::kShaderDialectFastMath |
+                Fast::Deko3d::kShaderDialectFastMathV8;
+            const uint8_t expectedFragFlags =
+                Fast::Deko3d::kShaderStageFlagPlainNoSideEffect;
+
+            fixture.StateMap.Insert(
+                Fast::Deko3d::ShaderStage::Vertex, fullPlan.VertexShader.StateKey,
+                vtxDialect, kWarmVertDksh, kWarmVertUsed, 0U);
+            fixture.StateMap.Insert(
+                Fast::Deko3d::ShaderStage::Fragment, fullPlan.FragmentShader.StateKey,
+                fragV7Dialect, kWarmFragV7Dksh, kWarmFragV7Used, expectedFragFlags);
+            fixture.StateMap.Insert(
+                Fast::Deko3d::ShaderStage::Fragment, fullPlan.FragmentShader.StateKey,
+                fragV8Dialect, kWarmFragV8Dksh, kWarmFragV8Used,
+                Fast::Deko3d::kShaderStageFlagNoDiscard |
+                    Fast::Deko3d::kShaderStageFlagNoImageStore);
+            fixture.ReadyDkshKeys.insert(kWarmVertDksh);
+            fixture.ReadyDkshKeys.insert(kWarmFragV7Dksh);
+            fixture.ReadyDkshKeys.insert(kWarmFragV8Dksh);
+
+            // (a) Warm v7 lookup hits both stages with 0 GLSL generation calls.
+            {
+                Sm3dlNativeGame::TevExpressions::ScopedThreadLocalFastMathDialect v7Scope(
+                    true, false);
+                Sm3dlNativeGame::Sm3dlPicaVulkanShaderSourceCache warmCache;
+                warmCache.MinimalPlan = true;
+                warmCache.SkipTemporalProgram = true;
+                warmCache.UberFragments = true;
+                warmCache.WarmDkshLookup = lookupCallback;
+                warmCache.WarmDkshLookupUserData = &fixture;
+
+                const uint64_t shgenBefore =
+                    Sm3dlNativeGame::GetSm3dlPicaShaderGenNanoseconds();
+                auto warmSub = submission;
+                Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan warmPlan(
+                    Sm3dlNativeGame::Sm3dlPicaUninitializedTag{});
+                Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(
+                            warmSub, warmPlan, &error, &warmCache),
+                        error);
+                const uint64_t shgenAfter =
+                    Sm3dlNativeGame::GetSm3dlPicaShaderGenNanoseconds();
+
+                Require(shgenAfter == shgenBefore,
+                        "warm shader_state_map hit must spend 0 ns in CPU GLSL generation");
+                Require(warmCache.WarmDkshVertexHits == 1U &&
+                            warmCache.WarmDkshFragmentHits == 1U &&
+                            warmCache.VertexMisses == 0U &&
+                            warmCache.FragmentMisses == 0U,
+                        "warm hit counters must reflect 1 vertex + 1 fragment hit and 0 misses");
+                Require(warmPlan.VertexShader.PrewarmedDkshKey == kWarmVertDksh &&
+                            warmPlan.VertexShader.PrewarmedUsedUniformBytes == kWarmVertUsed &&
+                            warmPlan.VertexShader.DialectFlags == vtxDialect &&
+                            warmPlan.ResolvedVertexShaderSource().empty() &&
+                            warmPlan.VertexShader.SourceIdentity.Available(),
+                        "warm vertex stage must carry prewarmed DKSH key with empty GLSL source");
+                Require(warmPlan.FragmentShader.PrewarmedDkshKey == kWarmFragV7Dksh &&
+                            warmPlan.FragmentShader.PrewarmedUsedUniformBytes == kWarmFragV7Used &&
+                            warmPlan.FragmentShader.DialectFlags == fragV7Dialect &&
+                            warmPlan.FragmentShader.PrewarmedStageFlags == expectedFragFlags &&
+                            warmPlan.ResolvedFragmentShaderSource().empty() &&
+                            warmPlan.FragmentShader.SourceIdentity.Available() &&
+                            warmPlan.SharedUberFragmentShaderSource == nullptr,
+                        "warm fragment stage must carry prewarmed v7 DKSH key, empty GLSL, and skip uber");
+
+                // Second draw hits structural cache with zero extra WarmDkshLookup calls.
+                const uint64_t lookupsAfterFirst = fixture.LookupCalls;
+                auto warmSub2 = submission;
+                Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan warmPlan2(
+                    Sm3dlNativeGame::Sm3dlPicaUninitializedTag{});
+                Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(
+                            warmSub2, warmPlan2, &error, &warmCache),
+                        error);
+                Require(fixture.LookupCalls == lookupsAfterFirst &&
+                            warmPlan2.VertexShader.PrewarmedDkshKey == kWarmVertDksh &&
+                            warmPlan2.FragmentShader.PrewarmedDkshKey == kWarmFragV7Dksh &&
+                            warmPlan2.FragmentShader.PrewarmedStageFlags == expectedFragFlags,
+                        "structural cache hit must preserve prewarmed DKSH fields without re-querying");
+            }
+
+            // (b) Switching dialect to v8 on the same stateKey resolves v8 DKSH (never collides with v7).
+            {
+                Sm3dlNativeGame::TevExpressions::ScopedThreadLocalFastMathDialect v8Scope(
+                    true, true);
+                Sm3dlNativeGame::Sm3dlPicaVulkanShaderSourceCache warmV8Cache;
+                warmV8Cache.MinimalPlan = true;
+                warmV8Cache.SkipTemporalProgram = true;
+                warmV8Cache.WarmDkshLookup = lookupCallback;
+                warmV8Cache.WarmDkshLookupUserData = &fixture;
+
+                const uint64_t shgenBefore =
+                    Sm3dlNativeGame::GetSm3dlPicaShaderGenNanoseconds();
+                auto v8Sub = submission;
+                Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan v8Plan(
+                    Sm3dlNativeGame::Sm3dlPicaUninitializedTag{});
+                Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(
+                            v8Sub, v8Plan, &error, &warmV8Cache),
+                        error);
+                Require(Sm3dlNativeGame::GetSm3dlPicaShaderGenNanoseconds() == shgenBefore &&
+                            v8Plan.FragmentShader.PrewarmedDkshKey == kWarmFragV8Dksh &&
+                            v8Plan.FragmentShader.PrewarmedUsedUniformBytes == kWarmFragV8Used &&
+                            v8Plan.FragmentShader.DialectFlags == fragV8Dialect &&
+                            v8Plan.FragmentShader.PrewarmedDkshKey != kWarmFragV7Dksh,
+                        "v8 warm lookup must resolve v8 DKSH cleanly without colliding with v7");
+            }
+
+            // (c) Missing DKSH in pack (evicted/invalidated) seamlessly falls back to full GLSL generation.
+            {
+                fixture.ReadyDkshKeys.erase(kWarmFragV8Dksh);
+                Sm3dlNativeGame::TevExpressions::ScopedThreadLocalFastMathDialect v8Scope(
+                    true, true);
+                Sm3dlNativeGame::Sm3dlPicaVulkanShaderSourceCache fallbackCache;
+                fallbackCache.MinimalPlan = true;
+                fallbackCache.SkipTemporalProgram = true;
+                fallbackCache.WarmDkshLookup = lookupCallback;
+                fallbackCache.WarmDkshLookupUserData = &fixture;
+
+                auto fbSub = submission;
+                Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan fbPlan(
+                    Sm3dlNativeGame::Sm3dlPicaUninitializedTag{});
+                Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(
+                            fbSub, fbPlan, &error, &fallbackCache),
+                        error);
+                Require(fbPlan.VertexShader.PrewarmedDkshKey == kWarmVertDksh &&
+                            fbPlan.FragmentShader.PrewarmedDkshKey == 0U &&
+                            !fbPlan.ResolvedFragmentShaderSource().empty() &&
+                            fbPlan.FragmentShader.DialectFlags == fragV8Dialect &&
+                            fallbackCache.WarmDkshVertexHits == 1U &&
+                            fallbackCache.WarmDkshFragmentHits == 0U &&
+                            fallbackCache.FragmentMisses == 1U,
+                        "missing fragment DKSH must seamlessly fall back to full GLSL generation");
+            }
+        }
     }
 
     auto consumingSubmission = submission;

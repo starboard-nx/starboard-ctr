@@ -23,6 +23,8 @@
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl_native_pica_visual_frame_reference.inc"
 #include "sm3dl_native_pica_affine_layout.h"
+#include "sm3dl_native_pica_tev_expressions.h"
+#include "fast/backends/gfx_deko3d_shader_pack.h"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +38,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 #include <future>
 #include <thread>
@@ -1178,6 +1181,185 @@ void TestNonNw4cCameraCutDetection() {
     SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
 }
 
+void TestWarmShaderStateMapPlanLookup() {
+    Sm3dlPicaDrawSubmission base{};
+    base.Id = 42U;
+    base.State.Topology = Sm3dlPicaPrimitiveTopology::TriangleList;
+    base.State.Framebuffer.Width = 240U;
+    base.State.Framebuffer.Height = 400U;
+    base.State.Viewport.HalfWidth = 120.0F;
+    base.State.Viewport.HalfHeight = 200.0F;
+    base.State.Viewport.ZBuffering = true;
+    base.State.Viewport.DepthRange = -1.0F;
+    base.State.Viewport.NearPlane = 0.0F;
+    base.State.OutputMerger.ColorWriteMask = 0x0FU;
+    base.State.VertexInput.VertexCount = 3U;
+    base.State.VertexInput.AttributeCount = 1U;
+    base.State.VertexInput.Attributes[0].Format = Sm3dlPicaVertexFormat::Float;
+    base.State.VertexInput.Attributes[0].ComponentCount = 3U;
+    base.State.VertexInput.Loaders[0].ComponentCount = 1U;
+    base.State.VertexInput.Loaders[0].ByteStride = 12U;
+    base.State.VertexInput.Loaders[0].Components[0] = 0U;
+    base.State.ShaderInterface.InputRegisterByAttribute[0] = 0U;
+    base.State.ShaderInterface.VertexMainOffset = 0U;
+    base.State.ShaderInterface.OutputMask = 1U;
+    base.Packet.VertexShader.ProgramWordCount = 2U;
+    base.Packet.VertexShader.Program[0] = 0x88000000U; // END
+    base.Packet.VertexShader.Program[1] = 0x88000000U;
+    base.Packet.VertexShader.SwizzleWordCount = 1U;
+    base.Packet.VertexShader.Swizzles[0] = 0U;
+    base.Packet.Registers[0x004FU] = 1U;
+    base.Packet.Registers[0x0050U] = 0x03020100U;
+    base.Packet.Registers[0x02BAU] = 0U;
+    base.Packet.Registers[0x02BDU] = 1U;
+    base.Packet.Registers[0x00C0U] = 0x00000000U;
+    for (uint16_t passBase : {uint16_t{0x00C8U}, uint16_t{0x00D0U}, uint16_t{0x00D8U},
+                              uint16_t{0x00F0U}, uint16_t{0x00F8U}}) {
+        base.Packet.Registers[passBase] = 0x000F000FU;
+    }
+    Sm3dlPicaResourceSnapshot vtxRes{};
+    vtxRes.Kind = Sm3dlPicaResourceKind::VertexLoader;
+    vtxRes.Slot = 0U;
+    vtxRes.Bytes.resize(36U, 0U);
+    base.Resources.push_back(std::move(vtxRes));
+
+    // Seed baseline state keys with a cold build.
+    Sm3dlPicaVulkanShaderSourceCache coldCache;
+    coldCache.MinimalPlan = true;
+    coldCache.SkipTemporalProgram = true;
+    Sm3dlPicaVulkanDrawPlan coldPlan;
+    std::string err;
+    Require(BuildSm3dlPicaVulkanDrawPlan(base, coldPlan, &err, &coldCache),
+            "warm shader state map test baseline plan failed: " + err);
+    Require(coldPlan.VertexShader.StateKey != 0U && coldPlan.FragmentShader.StateKey != 0U,
+            "baseline plan must compute non-zero vertex and fragment state keys");
+
+    struct WarmFixture {
+        Fast::Deko3d::ShaderStateMapCache StateMap;
+        std::unordered_set<uint64_t> ReadyDkshKeys;
+        uint64_t Calls = 0U;
+    } fixture;
+
+    const auto lookupFn = [](Fast::Deko3d::ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags,
+                             Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult& outResult,
+                             void* userData) noexcept -> bool {
+        auto* f = static_cast<WarmFixture*>(userData);
+        ++f->Calls;
+        uint64_t dkshKey = 0U;
+        uint32_t usedBytes = 0U;
+        uint8_t stageFlags = 0U;
+        if (!f->StateMap.Find(stage, stateKey, dialectFlags, dkshKey, usedBytes, stageFlags)) {
+            return false;
+        }
+        if (f->ReadyDkshKeys.count(dkshKey) == 0U) {
+            return false;
+        }
+        outResult = {dkshKey, usedBytes, stageFlags};
+        return true;
+    };
+
+    constexpr uint64_t kVertDksh = 0x1010101010101010ULL;
+    constexpr uint64_t kFragV7Dksh = 0x7070707070707070ULL;
+    constexpr uint64_t kFragV8Dksh = 0x8080808080808080ULL;
+    constexpr uint32_t kVertUsed = 1664U;
+    constexpr uint32_t kFragV7Used = 384U;
+    constexpr uint32_t kFragV8Used = 320U;
+    const uint16_t vtxDialect = coldPlan.VertexShader.DialectFlags;
+    const uint16_t v7Dialect = Fast::Deko3d::kShaderDialectFastMath;
+    const uint16_t v8Dialect =
+        Fast::Deko3d::kShaderDialectFastMath | Fast::Deko3d::kShaderDialectFastMathV8;
+    const uint8_t plainFlags = Fast::Deko3d::kShaderStageFlagPlainNoSideEffect;
+
+    fixture.StateMap.Insert(Fast::Deko3d::ShaderStage::Vertex, coldPlan.VertexShader.StateKey, vtxDialect,
+                            kVertDksh, kVertUsed, 0U);
+    fixture.StateMap.Insert(Fast::Deko3d::ShaderStage::Fragment, coldPlan.FragmentShader.StateKey, v7Dialect,
+                            kFragV7Dksh, kFragV7Used, plainFlags);
+    fixture.StateMap.Insert(Fast::Deko3d::ShaderStage::Fragment, coldPlan.FragmentShader.StateKey, v8Dialect,
+                            kFragV8Dksh, kFragV8Used,
+                            Fast::Deko3d::kShaderStageFlagNoDiscard | Fast::Deko3d::kShaderStageFlagNoImageStore);
+    fixture.ReadyDkshKeys.insert(kVertDksh);
+    fixture.ReadyDkshKeys.insert(kFragV7Dksh);
+    fixture.ReadyDkshKeys.insert(kFragV8Dksh);
+
+    // (a) Warm lookup hits both stages with 0 GLSL generation calls.
+    {
+        TevExpressions::ScopedThreadLocalFastMathDialect v7Scope(true, false);
+        Sm3dlPicaVulkanShaderSourceCache warmCache;
+        warmCache.MinimalPlan = true;
+        warmCache.SkipTemporalProgram = true;
+        warmCache.UberFragments = true;
+        warmCache.WarmDkshLookup = lookupFn;
+        warmCache.WarmDkshLookupUserData = &fixture;
+
+        const uint64_t shgenBefore = GetSm3dlPicaShaderGenNanoseconds();
+        auto sub = base;
+        Sm3dlPicaVulkanDrawPlan warmPlan(Sm3dlPicaUninitializedTag{});
+        Require(BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(sub, warmPlan, &err, &warmCache),
+                "warm v7 draw plan failed: " + err);
+        Require(GetSm3dlPicaShaderGenNanoseconds() == shgenBefore,
+                "warm lookup hit must spend 0 ns in CPU GLSL generation");
+        Require(warmCache.WarmDkshVertexHits == 1U && warmCache.WarmDkshFragmentHits == 1U &&
+                    warmCache.VertexMisses == 0U && warmCache.FragmentMisses == 0U,
+                "warm lookup hit counters mismatch");
+        Require(warmPlan.VertexShader.PrewarmedDkshKey == kVertDksh &&
+                    warmPlan.VertexShader.PrewarmedUsedUniformBytes == kVertUsed &&
+                    warmPlan.ResolvedVertexShaderSource().empty() &&
+                    warmPlan.VertexShader.SourceIdentity.Available(),
+                "warm vertex stage did not skip GLSL generation cleanly");
+        Require(warmPlan.FragmentShader.PrewarmedDkshKey == kFragV7Dksh &&
+                    warmPlan.FragmentShader.PrewarmedUsedUniformBytes == kFragV7Used &&
+                    warmPlan.FragmentShader.PrewarmedStageFlags == plainFlags &&
+                    warmPlan.ResolvedFragmentShaderSource().empty() &&
+                    warmPlan.FragmentShader.SourceIdentity.Available() &&
+                    warmPlan.SharedUberFragmentShaderSource == nullptr,
+                "warm fragment stage did not skip GLSL + uber generation cleanly");
+    }
+
+    // (b) Strict v7 vs v8 dialect isolation for identical PicaShaderStateKey.
+    {
+        TevExpressions::ScopedThreadLocalFastMathDialect v8Scope(true, true);
+        Sm3dlPicaVulkanShaderSourceCache warmV8Cache;
+        warmV8Cache.MinimalPlan = true;
+        warmV8Cache.SkipTemporalProgram = true;
+        warmV8Cache.WarmDkshLookup = lookupFn;
+        warmV8Cache.WarmDkshLookupUserData = &fixture;
+
+        const uint64_t shgenBefore = GetSm3dlPicaShaderGenNanoseconds();
+        auto sub = base;
+        Sm3dlPicaVulkanDrawPlan v8Plan(Sm3dlPicaUninitializedTag{});
+        Require(BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(sub, v8Plan, &err, &warmV8Cache),
+                "warm v8 draw plan failed: " + err);
+        Require(GetSm3dlPicaShaderGenNanoseconds() == shgenBefore &&
+                    v8Plan.FragmentShader.PrewarmedDkshKey == kFragV8Dksh &&
+                    v8Plan.FragmentShader.PrewarmedUsedUniformBytes == kFragV8Used &&
+                    v8Plan.FragmentShader.DialectFlags == v8Dialect &&
+                    v8Plan.FragmentShader.PrewarmedDkshKey != kFragV7Dksh,
+                "v8 warm lookup must never collide with v7");
+    }
+
+    // (c) Missing DKSH in pack safely falls back to full GLSL generation.
+    {
+        fixture.ReadyDkshKeys.erase(kFragV8Dksh);
+        TevExpressions::ScopedThreadLocalFastMathDialect v8Scope(true, true);
+        Sm3dlPicaVulkanShaderSourceCache fbCache;
+        fbCache.MinimalPlan = true;
+        fbCache.SkipTemporalProgram = true;
+        fbCache.WarmDkshLookup = lookupFn;
+        fbCache.WarmDkshLookupUserData = &fixture;
+
+        auto sub = base;
+        Sm3dlPicaVulkanDrawPlan fbPlan(Sm3dlPicaUninitializedTag{});
+        Require(BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(sub, fbPlan, &err, &fbCache),
+                "missing DKSH fallback plan failed: " + err);
+        Require(fbPlan.VertexShader.PrewarmedDkshKey == kVertDksh &&
+                    fbPlan.FragmentShader.PrewarmedDkshKey == 0U &&
+                    !fbPlan.ResolvedFragmentShaderSource().empty() &&
+                    fbCache.WarmDkshVertexHits == 1U && fbCache.WarmDkshFragmentHits == 0U &&
+                    fbCache.FragmentMisses == 1U,
+                "missing DKSH must seamlessly fall back to full GLSL generation");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1243,6 +1425,7 @@ int main(int argc, char** argv) {
     TestSyntheticLightingRevisionMemo();
     TestNonNw4cFlatOrthoUvGuard();
     TestNonNw4cCameraCutDetection();
+    TestWarmShaderStateMapPlanLookup();
     std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: ok");
     return 0;
 }

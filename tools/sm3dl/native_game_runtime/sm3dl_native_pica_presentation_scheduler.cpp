@@ -500,10 +500,17 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
                  om.Blend.SourceColor == Sm3dlPicaBlendFactor::One &&
                  om.Blend.DestinationColor == Sm3dlPicaBlendFactor::Zero);
       if (fullViewport && fullScissor && opaqueColor) {
-        const std::string_view fragText = plan.ResolvedFragmentShaderSource();
-        if (!fragText.empty() &&
-            fragText.find("discard") == std::string_view::npos) {
-          rec.IsFullColorOverwrite = true;
+        if (plan.FragmentShader.PrewarmedDkshKey != 0U) {
+          if ((plan.FragmentShader.PrewarmedStageFlags &
+               Fast::Deko3d::kShaderStageFlagNoDiscard) != 0U) {
+            rec.IsFullColorOverwrite = true;
+          }
+        } else {
+          const std::string_view fragText = plan.ResolvedFragmentShaderSource();
+          if (!fragText.empty() &&
+              fragText.find("discard") == std::string_view::npos) {
+            rec.IsFullColorOverwrite = true;
+          }
         }
       }
     }
@@ -1033,9 +1040,18 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         l1 = {key, true, found->second};
         return found->second;
       }
-      const std::string_view text = plan.ResolvedFragmentShaderSource();
-      const bool result = !text.empty() && text.find("discard") == std::string_view::npos &&
-                          text.find("gl_FragDepth") == std::string_view::npos;
+      bool result = false;
+      if (plan.FragmentShader.PrewarmedDkshKey != 0U) {
+        constexpr uint8_t kPlainDepthMask =
+            Fast::Deko3d::kShaderStageFlagNoDiscard |
+            Fast::Deko3d::kShaderStageFlagNoFragDepth;
+        result = (plan.FragmentShader.PrewarmedStageFlags & kPlainDepthMask) ==
+                 kPlainDepthMask;
+      } else {
+        const std::string_view text = plan.ResolvedFragmentShaderSource();
+        result = !text.empty() && text.find("discard") == std::string_view::npos &&
+                 text.find("gl_FragDepth") == std::string_view::npos;
+      }
       mDepthPrepassPlainFragment.emplace(key, result);
       l1 = {key, true, result};
       return result;

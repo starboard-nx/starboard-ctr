@@ -861,6 +861,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         shaderCache->TevMode == Sm3dlPicaTevMode::Parametric;
     const bool canonicalizeNormquat =
         StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
+    const uint16_t vertDialectFlags = static_cast<uint16_t>(
+        (canonicalizeNormquat ? Fast::Deko3d::kShaderDialectCanonicalizeNormquat : 0U) |
+        (parametricVertex ? Fast::Deko3d::kShaderDialectParametric : 0U));
     Sm3dlPicaVulkanCachedVertexStructuralState* vertexEntry = nullptr;
     if (geometryShaderEnabled) {
         vertexShaderKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(
@@ -873,6 +876,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         if (shaderCache != nullptr &&
             cachedVertex != shaderCache->VertexSources.end()) {
             plan.VertexShader.StateKey = vertexShaderKey;
+            plan.VertexShader.PrewarmedDkshKey = 0U;
+            plan.VertexShader.PrewarmedUsedUniformBytes = 0U;
+            plan.VertexShader.DialectFlags = vertDialectFlags;
             AssignSharedPtr(plan.SharedVertexShaderSource,
                             cachedVertex->second.Source);
             AssignSharedPtr(plan.SharedFallbackVertexShaderSource,
@@ -895,6 +901,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             GenerateSm3dlPicaGeometryPassthroughVertexShader(
                 gsConfig, submission.State.Framebuffer.Flipped,
                 plan.VertexShader, canonicalizeNormquat);
+            plan.VertexShader.PrewarmedDkshKey = 0U;
+            plan.VertexShader.PrewarmedUsedUniformBytes = 0U;
+            plan.VertexShader.DialectFlags = vertDialectFlags;
             plan.VertexFloatUniformNonZeroPageMask = 0U;
             std::shared_ptr<const std::string> fallbackSource;
             if (canonicalizeNormquat) {
@@ -916,7 +925,11 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     Sm3dlPicaVulkanCachedShaderSource{
                         plan.SharedVertexShaderSource,
                         plan.VertexShader.SourceIdentity,
-                        fallbackSource});
+                        fallbackSource,
+                        0U,
+                        0U,
+                        vertDialectFlags,
+                        0U});
                 shaderCache->VertexTemporalPrograms.emplace(
                     plan.VertexShader.StateKey,
                     plan.VertexShader.TemporalProgram);
@@ -1067,8 +1080,17 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     const bool prevFloatPageMaskValid =
         ConsumeResources && plan.DeferredMetaValid.Value;
     if (vertexEntry != nullptr && vertexEntry->HasSource &&
-        vertexEntry->ParametricVertex == parametricVertex) {
+        vertexEntry->ParametricVertex == parametricVertex &&
+        vertexEntry->DialectFlags == vertDialectFlags) {
         plan.VertexShader.StateKey = vertexShaderKey;
+        plan.VertexShader.PrewarmedDkshKey = vertexEntry->PrewarmedDkshKey;
+        plan.VertexShader.PrewarmedUsedUniformBytes =
+            vertexEntry->PrewarmedUsedUniformBytes;
+        plan.VertexShader.DialectFlags = vertDialectFlags;
+        if (vertexEntry->PrewarmedDkshKey != 0U &&
+            !plan.VertexShader.Source.empty()) {
+            plan.VertexShader.Source.clear();
+        }
         AssignSharedPtr(plan.SharedVertexShaderSource, vertexEntry->Source);
         AssignSharedPtr(plan.SharedFallbackVertexShaderSource,
                         vertexEntry->FallbackSource);
@@ -1093,8 +1115,18 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 ? shaderCache->VertexSources.find(vertexShaderKey)
                 : decltype(shaderCache->VertexSources.find(vertexShaderKey)){};
         if (shaderCache != nullptr &&
-            cachedVertex != shaderCache->VertexSources.end()) {
+            cachedVertex != shaderCache->VertexSources.end() &&
+            cachedVertex->second.DialectFlags == vertDialectFlags) {
             plan.VertexShader.StateKey = vertexShaderKey;
+            plan.VertexShader.PrewarmedDkshKey =
+                cachedVertex->second.PrewarmedDkshKey;
+            plan.VertexShader.PrewarmedUsedUniformBytes =
+                cachedVertex->second.PrewarmedUsedUniformBytes;
+            plan.VertexShader.DialectFlags = vertDialectFlags;
+            if (cachedVertex->second.PrewarmedDkshKey != 0U &&
+                !plan.VertexShader.Source.empty()) {
+                plan.VertexShader.Source.clear();
+            }
             AssignSharedPtr(plan.SharedVertexShaderSource,
                             cachedVertex->second.Source);
             AssignSharedPtr(plan.SharedFallbackVertexShaderSource,
@@ -1116,6 +1148,10 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 vertexEntry->FallbackSource = plan.SharedFallbackVertexShaderSource;
                 vertexEntry->Identity = plan.VertexShader.SourceIdentity;
                 vertexEntry->TemporalProgram = plan.VertexShader.TemporalProgram;
+                vertexEntry->PrewarmedDkshKey = plan.VertexShader.PrewarmedDkshKey;
+                vertexEntry->PrewarmedUsedUniformBytes =
+                    plan.VertexShader.PrewarmedUsedUniformBytes;
+                vertexEntry->DialectFlags = vertDialectFlags;
             }
             if constexpr (ConsumeResources) {
                 PopulateSm3dlPicaVertexUniformState(
@@ -1130,61 +1166,141 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
             ++shaderCache->VertexHits;
         } else {
-            const auto genStarted = std::chrono::steady_clock::now();
-            const bool buildTemporalProgram =
-                !(shaderCache != nullptr && shaderCache->SkipTemporalProgram);
-            const bool vtxOk = GenerateSm3dlPicaVertexShader(
-                submission.Packet, submission.State, plan.VertexShader,
-                error, parametricVertex, !minimalPlan, buildTemporalProgram,
-                canonicalizeNormquat);
-            RecordShaderGenElapsed(genStarted);
-            if (!vtxOk) {
-                return false;
-            }
-            if constexpr (ConsumeResources) {
-                plan.VertexFloatUniformNonZeroPageMask =
-                    submission.Packet.VertexShader.FloatUniforms
-                        .NonZeroPageMask();
-            }
-            std::shared_ptr<const std::string> fallbackSource;
-            if (canonicalizeNormquat) {
-                std::string fallbackGlsl =
-                    BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
-                        plan.VertexShader.Source);
-                if (!fallbackGlsl.empty()) {
-                    fallbackSource = std::make_shared<const std::string>(
-                        std::move(fallbackGlsl));
+            Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult warmVtx{};
+            const bool warmVtxHit =
+                shaderCache != nullptr && minimalPlan &&
+                shaderCache->SkipTemporalProgram &&
+                shaderCache->WarmDkshLookup != nullptr &&
+                shaderCache->WarmDkshLookup(
+                    Fast::Deko3d::ShaderStage::Vertex, vertexShaderKey,
+                    vertDialectFlags, warmVtx,
+                    shaderCache->WarmDkshLookupUserData) &&
+                warmVtx.DkshKey != 0U;
+            if (warmVtxHit) {
+                plan.VertexShader.StateKey = vertexShaderKey;
+                plan.VertexShader.PrewarmedDkshKey = warmVtx.DkshKey;
+                plan.VertexShader.PrewarmedUsedUniformBytes =
+                    warmVtx.UsedUniformBytes;
+                plan.VertexShader.DialectFlags = vertDialectFlags;
+                plan.VertexShader.SourceIdentity =
+                    MakePrewarmedPicaShaderSourceIdentity(
+                        Fast::Deko3d::ShaderStage::Vertex, vertexShaderKey,
+                        vertDialectFlags, warmVtx.DkshKey);
+                if (!plan.VertexShader.Source.empty()) {
+                    plan.VertexShader.Source.clear();
                 }
-            }
-            if (shaderCache != nullptr) {
-                plan.SharedVertexShaderSource =
-                    std::make_shared<const std::string>(
-                        std::move(plan.VertexShader.Source));
-                plan.SharedFallbackVertexShaderSource = fallbackSource;
-                shaderCache->VertexSources.emplace(
-                    plan.VertexShader.StateKey,
-                    Sm3dlPicaVulkanCachedShaderSource{
-                        plan.SharedVertexShaderSource,
-                        plan.VertexShader.SourceIdentity,
-                        fallbackSource});
-                shaderCache->VertexTemporalPrograms.emplace(
-                    plan.VertexShader.StateKey,
-                    plan.VertexShader.TemporalProgram);
-                if (vertexEntry != nullptr) {
-                    vertexEntry->HasSource = true;
-                    vertexEntry->ParametricVertex = parametricVertex;
-                    vertexEntry->Source = plan.SharedVertexShaderSource;
-                    vertexEntry->FallbackSource = fallbackSource;
-                    vertexEntry->Identity = plan.VertexShader.SourceIdentity;
-                    vertexEntry->TemporalProgram =
-                        plan.VertexShader.TemporalProgram;
-                }
-                ++shaderCache->VertexMisses;
-            } else {
                 if (plan.SharedVertexShaderSource != nullptr) {
                     plan.SharedVertexShaderSource.reset();
                 }
-                plan.SharedFallbackVertexShaderSource = std::move(fallbackSource);
+                if (plan.SharedFallbackVertexShaderSource != nullptr) {
+                    plan.SharedFallbackVertexShaderSource.reset();
+                }
+                if (plan.VertexShader.TemporalProgram != nullptr) {
+                    plan.VertexShader.TemporalProgram.reset();
+                }
+                if constexpr (ConsumeResources) {
+                    PopulateSm3dlPicaVertexUniformState(
+                        submission.Packet, plan.VertexShader.Uniforms,
+                        submission.State.Framebuffer.Flipped ? 1 : 0,
+                        &plan.VertexFloatUniformNonZeroPageMask,
+                        prevFloatPageMaskValid);
+                } else {
+                    PopulateSm3dlPicaVertexUniformState(
+                        submission.Packet, plan.VertexShader.Uniforms,
+                        submission.State.Framebuffer.Flipped ? 1 : 0);
+                }
+                shaderCache->VertexSources.insert_or_assign(
+                    vertexShaderKey,
+                    Sm3dlPicaVulkanCachedShaderSource{
+                        nullptr,
+                        plan.VertexShader.SourceIdentity,
+                        nullptr,
+                        warmVtx.DkshKey,
+                        warmVtx.UsedUniformBytes,
+                        vertDialectFlags,
+                        0U});
+                if (vertexEntry != nullptr) {
+                    vertexEntry->HasSource = true;
+                    vertexEntry->ParametricVertex = parametricVertex;
+                    vertexEntry->Source.reset();
+                    vertexEntry->FallbackSource.reset();
+                    vertexEntry->Identity = plan.VertexShader.SourceIdentity;
+                    vertexEntry->TemporalProgram.reset();
+                    vertexEntry->PrewarmedDkshKey = warmVtx.DkshKey;
+                    vertexEntry->PrewarmedUsedUniformBytes =
+                        warmVtx.UsedUniformBytes;
+                    vertexEntry->DialectFlags = vertDialectFlags;
+                }
+                ++shaderCache->WarmDkshVertexHits;
+                ++shaderCache->VertexHits;
+            } else {
+                const auto genStarted = std::chrono::steady_clock::now();
+                const bool buildTemporalProgram =
+                    !(shaderCache != nullptr && shaderCache->SkipTemporalProgram);
+                const bool vtxOk = GenerateSm3dlPicaVertexShader(
+                    submission.Packet, submission.State, plan.VertexShader,
+                    error, parametricVertex, !minimalPlan, buildTemporalProgram,
+                    canonicalizeNormquat);
+                RecordShaderGenElapsed(genStarted);
+                if (!vtxOk) {
+                    return false;
+                }
+                plan.VertexShader.PrewarmedDkshKey = 0U;
+                plan.VertexShader.PrewarmedUsedUniformBytes = 0U;
+                plan.VertexShader.DialectFlags = vertDialectFlags;
+                if constexpr (ConsumeResources) {
+                    plan.VertexFloatUniformNonZeroPageMask =
+                        submission.Packet.VertexShader.FloatUniforms
+                            .NonZeroPageMask();
+                }
+                std::shared_ptr<const std::string> fallbackSource;
+                if (canonicalizeNormquat) {
+                    std::string fallbackGlsl =
+                        BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
+                            plan.VertexShader.Source);
+                    if (!fallbackGlsl.empty()) {
+                        fallbackSource = std::make_shared<const std::string>(
+                            std::move(fallbackGlsl));
+                    }
+                }
+                if (shaderCache != nullptr) {
+                    plan.SharedVertexShaderSource =
+                        std::make_shared<const std::string>(
+                            std::move(plan.VertexShader.Source));
+                    plan.SharedFallbackVertexShaderSource = fallbackSource;
+                    shaderCache->VertexSources.insert_or_assign(
+                        plan.VertexShader.StateKey,
+                        Sm3dlPicaVulkanCachedShaderSource{
+                            plan.SharedVertexShaderSource,
+                            plan.VertexShader.SourceIdentity,
+                            fallbackSource,
+                            0U,
+                            0U,
+                            vertDialectFlags,
+                            0U});
+                    shaderCache->VertexTemporalPrograms.insert_or_assign(
+                        plan.VertexShader.StateKey,
+                        plan.VertexShader.TemporalProgram);
+                    if (vertexEntry != nullptr) {
+                        vertexEntry->HasSource = true;
+                        vertexEntry->ParametricVertex = parametricVertex;
+                        vertexEntry->Source = plan.SharedVertexShaderSource;
+                        vertexEntry->FallbackSource = fallbackSource;
+                        vertexEntry->Identity = plan.VertexShader.SourceIdentity;
+                        vertexEntry->TemporalProgram =
+                            plan.VertexShader.TemporalProgram;
+                        vertexEntry->PrewarmedDkshKey = 0U;
+                        vertexEntry->PrewarmedUsedUniformBytes = 0U;
+                        vertexEntry->DialectFlags = vertDialectFlags;
+                    }
+                    ++shaderCache->VertexMisses;
+                } else {
+                    if (plan.SharedVertexShaderSource != nullptr) {
+                        plan.SharedVertexShaderSource.reset();
+                    }
+                    plan.SharedFallbackVertexShaderSource =
+                        std::move(fallbackSource);
+                }
             }
         }
     }
@@ -1428,6 +1544,16 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 canonicalFragmentProgramId = cached.CanonicalProgramId;
                 plan.FragmentFeatures = cached.Features;
                 plan.FragmentShader.StateKey = cached.ShaderStateKey;
+                plan.FragmentShader.PrewarmedDkshKey = cached.PrewarmedDkshKey;
+                plan.FragmentShader.PrewarmedUsedUniformBytes =
+                    cached.PrewarmedUsedUniformBytes;
+                plan.FragmentShader.DialectFlags = cached.DialectFlags;
+                plan.FragmentShader.PrewarmedStageFlags =
+                    cached.PrewarmedStageFlags;
+                if (cached.PrewarmedDkshKey != 0U &&
+                    !plan.FragmentShader.Source.empty()) {
+                    plan.FragmentShader.Source.clear();
+                }
                 AssignSharedPtr(plan.SharedFragmentShaderSource, cached.Source);
                 plan.FragmentShader.SourceIdentity = cached.Identity;
                 if (!minimalPlan) {
@@ -1483,24 +1609,47 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         }
         plan.FragmentFeatures = AnalyzeSm3dlPicaFragmentFeatures(
             submission.Packet, submission.State);
+        const Sm3dlPicaTevMode activeTevMode =
+            shaderCache != nullptr ? shaderCache->TevMode
+                                   : Sm3dlPicaTevMode::Specialized;
+        const bool fragFastMath = TevExpressions::FragmentFastMath();
+        const bool fragFastMathV8 = TevExpressions::FragmentFastMathV8();
+        const uint16_t fragDialectFlags = static_cast<uint16_t>(
+            (fragFastMath ? Fast::Deko3d::kShaderDialectFastMath : 0U) |
+            ((fragFastMath && fragFastMathV8)
+                 ? Fast::Deko3d::kShaderDialectFastMathV8
+                 : 0U) |
+            (activeTevMode == Sm3dlPicaTevMode::Parametric
+                 ? Fast::Deko3d::kShaderDialectParametric
+                 : 0U));
         const uint64_t fragmentShaderKey =
             ComputeSm3dlPicaFragmentShaderStateKey(
-                submission.Packet, submission.State,
-                shaderCache ? shaderCache->TevMode
-                            : Sm3dlPicaTevMode::Specialized);
+                submission.Packet, submission.State, activeTevMode);
         // The text depends on the fragment arithmetic mode as well, which the
         // comparison cycle can turn while the game runs: one cache entry per mode.
         const uint64_t fragmentCacheKey =
             fragmentShaderKey ^
-            (TevExpressions::FragmentFastMath() ? 0x9E3779B97F4A7C15ULL : 0ULL) ^
-            (TevExpressions::FragmentFastMathV8() ? 0xD1B54A32D192ED03ULL : 0ULL);
+            (fragFastMath ? 0x9E3779B97F4A7C15ULL : 0ULL) ^
+            (fragFastMathV8 ? 0xD1B54A32D192ED03ULL : 0ULL);
         const auto cachedFragment =
             shaderCache != nullptr
                 ? shaderCache->FragmentSources.find(fragmentCacheKey)
                 : decltype(shaderCache->FragmentSources.find(fragmentCacheKey)){};
         if (shaderCache != nullptr &&
-            cachedFragment != shaderCache->FragmentSources.end()) {
+            cachedFragment != shaderCache->FragmentSources.end() &&
+            cachedFragment->second.DialectFlags == fragDialectFlags) {
             plan.FragmentShader.StateKey = fragmentShaderKey;
+            plan.FragmentShader.PrewarmedDkshKey =
+                cachedFragment->second.PrewarmedDkshKey;
+            plan.FragmentShader.PrewarmedUsedUniformBytes =
+                cachedFragment->second.PrewarmedUsedUniformBytes;
+            plan.FragmentShader.DialectFlags = fragDialectFlags;
+            plan.FragmentShader.PrewarmedStageFlags =
+                cachedFragment->second.PrewarmedStageFlags;
+            if (cachedFragment->second.PrewarmedDkshKey != 0U &&
+                !plan.FragmentShader.Source.empty()) {
+                plan.FragmentShader.Source.clear();
+            }
             AssignSharedPtr(plan.SharedFragmentShaderSource,
                             cachedFragment->second.Source);
             plan.FragmentShader.SourceIdentity = cachedFragment->second.Identity;
@@ -1511,41 +1660,103 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             } else {
                 plan.FragmentShader.Hooks = {};
             }
+            const bool skipProgramUniforms =
+                minimalPlan && activeTevMode == Sm3dlPicaTevMode::Specialized &&
+                plan.FragmentShader.PrewarmedDkshKey != 0U;
             PopulateSm3dlPicaFragmentUniformState(
-                submission.Packet, plan.FragmentShader.Uniforms);
+                submission.Packet, plan.FragmentShader.Uniforms, nullptr,
+                nullptr, 0U, minimalPlan, skipProgramUniforms);
             ++shaderCache->FragmentHits;
         } else {
-            const auto genStarted = std::chrono::steady_clock::now();
-            const bool fragOk = GenerateSm3dlPicaFragmentShader(
-                submission.Packet, submission.State, plan.FragmentShader,
-                error, Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
-                shaderCache ? shaderCache->TevMode
-                            : Sm3dlPicaTevMode::Specialized);
-            RecordShaderGenElapsed(genStarted);
-            if (!fragOk) {
-                return false;
-            }
-            if (shaderCache != nullptr) {
-                plan.SharedFragmentShaderSource =
-                    std::make_shared<const std::string>(
-                        std::move(plan.FragmentShader.Source));
-                shaderCache->FragmentSources.emplace(
+            Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult warmFrag{};
+            const bool warmFragHit =
+                shaderCache != nullptr && minimalPlan &&
+                submission.State.OutputMerger.FragmentOperationMode != 3U &&
+                shaderCache->WarmDkshLookup != nullptr &&
+                shaderCache->WarmDkshLookup(
+                    Fast::Deko3d::ShaderStage::Fragment, fragmentShaderKey,
+                    fragDialectFlags, warmFrag,
+                    shaderCache->WarmDkshLookupUserData) &&
+                warmFrag.DkshKey != 0U;
+            if (warmFragHit) {
+                plan.FragmentShader.StateKey = fragmentShaderKey;
+                plan.FragmentShader.PrewarmedDkshKey = warmFrag.DkshKey;
+                plan.FragmentShader.PrewarmedUsedUniformBytes =
+                    warmFrag.UsedUniformBytes;
+                plan.FragmentShader.DialectFlags = fragDialectFlags;
+                plan.FragmentShader.PrewarmedStageFlags = warmFrag.StageFlags;
+                plan.FragmentShader.SourceIdentity =
+                    MakePrewarmedPicaShaderSourceIdentity(
+                        Fast::Deko3d::ShaderStage::Fragment, fragmentShaderKey,
+                        fragDialectFlags, warmFrag.DkshKey);
+                if (!plan.FragmentShader.Source.empty()) {
+                    plan.FragmentShader.Source.clear();
+                }
+                if (plan.SharedFragmentShaderSource != nullptr) {
+                    plan.SharedFragmentShaderSource.reset();
+                }
+                if (plan.HasUninitializedLightBinding()) {
+                    plan.FragmentShader.Hooks = {};
+                }
+                const bool skipProgramUniforms =
+                    (activeTevMode == Sm3dlPicaTevMode::Specialized);
+                PopulateSm3dlPicaFragmentUniformState(
+                    submission.Packet, plan.FragmentShader.Uniforms, nullptr,
+                    nullptr, 0U, true, skipProgramUniforms);
+                shaderCache->FragmentSources.insert_or_assign(
                     fragmentCacheKey,
                     Sm3dlPicaVulkanCachedShaderSource{
-                        plan.SharedFragmentShaderSource,
-                        plan.FragmentShader.SourceIdentity});
-                shaderCache->FragmentHooks.emplace(
-                    fragmentCacheKey,
-                    plan.FragmentShader.Hooks);
-                ++shaderCache->FragmentMisses;
-            } else if (plan.SharedFragmentShaderSource != nullptr) {
-                plan.SharedFragmentShaderSource.reset();
+                        nullptr,
+                        plan.FragmentShader.SourceIdentity,
+                        nullptr,
+                        warmFrag.DkshKey,
+                        warmFrag.UsedUniformBytes,
+                        fragDialectFlags,
+                        warmFrag.StageFlags});
+                ++shaderCache->WarmDkshFragmentHits;
+                ++shaderCache->FragmentHits;
+            } else {
+                const auto genStarted = std::chrono::steady_clock::now();
+                const bool fragOk = GenerateSm3dlPicaFragmentShader(
+                    submission.Packet, submission.State, plan.FragmentShader,
+                    error, Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                    activeTevMode);
+                RecordShaderGenElapsed(genStarted);
+                if (!fragOk) {
+                    return false;
+                }
+                plan.FragmentShader.PrewarmedDkshKey = 0U;
+                plan.FragmentShader.PrewarmedUsedUniformBytes = 0U;
+                plan.FragmentShader.DialectFlags = fragDialectFlags;
+                plan.FragmentShader.PrewarmedStageFlags = 0U;
+                if (shaderCache != nullptr) {
+                    plan.SharedFragmentShaderSource =
+                        std::make_shared<const std::string>(
+                            std::move(plan.FragmentShader.Source));
+                    shaderCache->FragmentSources.insert_or_assign(
+                        fragmentCacheKey,
+                        Sm3dlPicaVulkanCachedShaderSource{
+                            plan.SharedFragmentShaderSource,
+                            plan.FragmentShader.SourceIdentity,
+                            nullptr,
+                            0U,
+                            0U,
+                            fragDialectFlags,
+                            0U});
+                    shaderCache->FragmentHooks.insert_or_assign(
+                        fragmentCacheKey,
+                        plan.FragmentShader.Hooks);
+                    ++shaderCache->FragmentMisses;
+                } else if (plan.SharedFragmentShaderSource != nullptr) {
+                    plan.SharedFragmentShaderSource.reset();
+                }
             }
         }
         Sm3dlPicaVulkanCachedUberFragment cachedUber;
         bool hasUber = false;
         bool uberAttached = false;
-        if (shaderCache != nullptr && shaderCache->UberFragments) {
+        if (shaderCache != nullptr && shaderCache->UberFragments &&
+            plan.FragmentShader.PrewarmedDkshKey == 0U) {
             auto uber = shaderCache->UberFragmentsBySpecializedKey.find(
                 fragmentCacheKey);
             if (uber == shaderCache->UberFragmentsBySpecializedKey.end()) {
@@ -1605,12 +1816,24 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             entry.FragmentCacheKey = fragmentCacheKey;
             entry.ProgramRevision = NextGlobalFragmentProgramRevision();
             entry.Features = plan.FragmentFeatures;
-            entry.TevProgram = plan.FragmentShader.Uniforms.TevProgram;
-            entry.LightingProgram = plan.FragmentShader.Uniforms.LightingProgram;
+            if (plan.FragmentShader.Uniforms.ProgramRevision !=
+                kSm3dlPicaProgramUnusedRevision) {
+                entry.TevProgram = plan.FragmentShader.Uniforms.TevProgram;
+                entry.LightingProgram =
+                    plan.FragmentShader.Uniforms.LightingProgram;
+            } else {
+                entry.TevProgram = {};
+                entry.LightingProgram = {};
+            }
             entry.HasSource = true;
             entry.Source = plan.SharedFragmentShaderSource;
             entry.Identity = plan.FragmentShader.SourceIdentity;
             entry.Hooks = plan.FragmentShader.Hooks;
+            entry.PrewarmedDkshKey = plan.FragmentShader.PrewarmedDkshKey;
+            entry.PrewarmedUsedUniformBytes =
+                plan.FragmentShader.PrewarmedUsedUniformBytes;
+            entry.DialectFlags = plan.FragmentShader.DialectFlags;
+            entry.PrewarmedStageFlags = plan.FragmentShader.PrewarmedStageFlags;
             entry.HasUber = hasUber;
             entry.Uber = std::move(cachedUber);
             plan.FragmentShader.Uniforms.ProgramRevision =

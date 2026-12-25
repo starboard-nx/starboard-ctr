@@ -122,6 +122,7 @@ struct ScopedSwitchExitTeardown {
         StarboardCtr::MiiBridge::Shutdown();
         StarboardCtr::MiiModelRenderer::Shutdown();
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().Shutdown();
+        Sm3dlNativeGame::ShutdownBackgroundShaderPackUpgrade();
         Fast::Deko3dShutdownPrefetchShaderPack();
         Sm3dlNativeGame::ClearPreloadedCodeBin();
         Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();

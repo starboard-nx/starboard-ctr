@@ -14,6 +14,7 @@
 //   blobs   DKSH files at their offsets (from the start of the file)
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -40,11 +41,64 @@ bool ShaderCompilerOnConsole() noexcept;
 [[nodiscard]] const char* ShaderCompilerIdentity() noexcept;
 
 // Compiles one GLSL 4.3 shader stage to a DKSH binary via the linked Switch
-// UAM compiler. NOT reentrant: callers must serialize invocations and run on a
+// UAM compiler. Serialized internally via a process-wide UAM mutex (never
+// acquired by the Deko3D render or game threads); callers must still run on a
 // thread with at least a 4 MiB stack. Returns false if UAM is unavailable or
 // compilation fails.
 [[nodiscard]] bool CompileGlslStageToDksh(ShaderStage stage, std::string_view glsl,
                                           std::vector<uint8_t>& outDksh);
+
+namespace detail {
+inline std::atomic<bool>& ActiveFragmentFastMathV8Flag() noexcept {
+    static std::atomic<bool> flag{true};
+    return flag;
+}
+} // namespace detail
+
+inline void SetActiveFragmentFastMathV8(bool enabled) noexcept {
+    detail::ActiveFragmentFastMathV8Flag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool ActiveFragmentFastMathV8() noexcept {
+    return detail::ActiveFragmentFastMathV8Flag().load(std::memory_order_acquire);
+}
+
+#if defined(__SWITCH__)
+// Non-blocking background UAM compilation helper: yields immediately with
+// outBusy=true if a live gameplay shader compile is queued or in progress so
+// background v8 upgrades never contend with live shader compiles or rendering.
+[[nodiscard]] bool TryCompileGlslStageToDkshBackground(ShaderStage stage, std::string_view glsl,
+                                                       std::vector<uint8_t>& outDksh,
+                                                       bool& outBusy);
+
+// Lock-free check: true while Deko3D's ShaderStore::CompileWorker has a live
+// gameplay shader compile active or queued.
+[[nodiscard]] bool IsLiveShaderCompileBusy() noexcept;
+
+// Lock-free warm lookup against the immutable boot snapshot of
+// shadercache/shader_state_map.v1.cache + deko3d[-fast].pack + compiled cache.
+// Returns true ONLY when the mapped DkshKey is already ready on disk/pack.
+[[nodiscard]] bool LookupWarmShaderState(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags,
+                                         uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut,
+                                         uint8_t& stageFlagsOut) noexcept;
+#else
+[[nodiscard]] inline bool TryCompileGlslStageToDkshBackground(ShaderStage, std::string_view,
+                                                              std::vector<uint8_t>& outDksh,
+                                                              bool& outBusy) {
+    outDksh.clear();
+    outBusy = false;
+    return false;
+}
+
+[[nodiscard]] inline bool IsLiveShaderCompileBusy() noexcept {
+    return false;
+}
+
+[[nodiscard]] inline bool LookupWarmShaderState(ShaderStage, uint64_t, uint16_t,
+                                                uint64_t&, uint32_t&, uint8_t&) noexcept {
+    return false;
+}
+#endif
 
 // FNV-1a 64 over the stage byte and the text (the pack tool computes the same).
 inline uint64_t ShaderTextKey(ShaderStage stage, std::string_view text) {
@@ -381,6 +435,234 @@ class StageMetaCache {
 
   private:
     std::unordered_map<StageMetaCacheKey, StageMetaCacheValue, StageMetaCacheKeyHash> mEntries;
+};
+
+// Persistent mapping from (PicaShaderStateKey, DialectFlags, Stage) ->
+// {DkshKey, UsedUniformBytes, StageFlags} stored in
+// shadercache/shader_state_map.v1.cache. On warm launches where DkshKey is
+// already ready in deko3d[-fast].pack or shadercache/compiled, the PICA plan
+// builder skips CPU GLSL string generation completely (shgen_ms -> 0.0 ms).
+// Keyed by UAM compiler identity hash + fastMath/v8 dialect flags + pack count
+// so v7, v8, exact, parametric, and canonicalized-normquat entries never alias.
+constexpr uint32_t kShaderStateMapMagic = 0x314D5350U; // "PSM1"
+constexpr uint32_t kShaderStateMapVersion = 1U;
+
+inline constexpr uint16_t kShaderDialectFastMath = 1U << 0U;
+inline constexpr uint16_t kShaderDialectFastMathV8 = 1U << 1U;
+inline constexpr uint16_t kShaderDialectParametric = 1U << 2U;
+inline constexpr uint16_t kShaderDialectCanonicalizeNormquat = 1U << 3U;
+
+inline constexpr uint8_t kShaderStageFlagNoDiscard = 1U << 0U;
+inline constexpr uint8_t kShaderStageFlagNoFragDepth = 1U << 1U;
+inline constexpr uint8_t kShaderStageFlagNoImageStore = 1U << 2U;
+inline constexpr uint8_t kShaderStageFlagPlainNoSideEffect =
+    kShaderStageFlagNoDiscard | kShaderStageFlagNoFragDepth | kShaderStageFlagNoImageStore;
+
+[[nodiscard]] inline uint8_t ComputeCanonicalShaderStageFlags(ShaderStage stage,
+                                                              std::string_view canonical) noexcept {
+    if (stage != ShaderStage::Fragment || canonical.empty()) {
+        return 0U;
+    }
+    uint8_t flags = 0U;
+    if (canonical.find("discard") == std::string_view::npos) {
+        flags |= kShaderStageFlagNoDiscard;
+    }
+    if (canonical.find("gl_FragDepth") == std::string_view::npos) {
+        flags |= kShaderStageFlagNoFragDepth;
+    }
+    if (canonical.find("imageStore") == std::string_view::npos &&
+        canonical.find("imageAtomic") == std::string_view::npos) {
+        flags |= kShaderStageFlagNoImageStore;
+    }
+    return flags;
+}
+
+[[nodiscard]] constexpr uint32_t EncodeShaderStateHeaderDialectFlags(bool fastMath, bool fastMathV8) noexcept {
+    return (fastMath ? 1U : 0U) | ((fastMath && fastMathV8) ? 2U : 0U);
+}
+
+[[nodiscard]] inline uint64_t HashShaderStateUamIdentity(std::string_view uamIdentity) noexcept {
+    if (uamIdentity.empty()) {
+        return 0U;
+    }
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char c : uamIdentity) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h == 0U ? 1U : h;
+}
+
+struct ShaderStateMapKey {
+    uint64_t StateKey = 0U;
+    uint16_t DialectFlags = 0U;
+    uint16_t Stage = 0U;
+
+    bool operator==(const ShaderStateMapKey&) const = default;
+};
+
+struct ShaderStateMapKeyHash {
+    size_t operator()(const ShaderStateMapKey& k) const noexcept {
+        uint64_t v = k.StateKey ^ (static_cast<uint64_t>(k.DialectFlags) << 48U) ^
+                     (static_cast<uint64_t>(k.Stage) << 63U);
+        v *= 0x9E3779B97F4A7C15ULL;
+        return static_cast<size_t>(v ^ (v >> 32U));
+    }
+};
+
+struct ShaderStateMapValue {
+    uint64_t DkshKey = 0U;
+    uint32_t UsedUniformBytes = 0U;
+    uint8_t StageFlags = 0U;
+    uint8_t Reserved[3]{};
+};
+
+struct ShaderStateMapDiskEntry {
+    uint64_t StateKey = 0U;
+    uint64_t DkshKey = 0U;
+    uint32_t UsedUniformBytes = 0U;
+    uint16_t DialectFlags = 0U;
+    uint8_t Stage = 0U;
+    uint8_t StageFlags = 0U;
+};
+static_assert(sizeof(ShaderStateMapDiskEntry) == 24U);
+
+struct ShaderStateMapHeader {
+    uint32_t Magic = kShaderStateMapMagic;
+    uint32_t Version = kShaderStateMapVersion;
+    uint32_t DialectHeaderFlags = 0U;
+    uint32_t PackCount = 0U;
+    uint64_t UamIdentityHash = 0U;
+    uint32_t EntryCount = 0U;
+    uint32_t Reserved = 0U;
+    uint64_t PayloadFnv1a64 = 0U;
+};
+static_assert(sizeof(ShaderStateMapHeader) == 40U);
+
+class ShaderStateMapCache {
+  public:
+    static constexpr size_t kMaxEntries = 32768U;
+
+    void Clear() noexcept { mEntries.clear(); }
+    [[nodiscard]] size_t Count() const noexcept { return mEntries.size(); }
+
+    template <typename Fn>
+    void ForEachStageKey(Fn&& fn) const {
+        for (const auto& [k, v] : mEntries) {
+            fn(static_cast<ShaderStage>(k.Stage), v.DkshKey);
+        }
+    }
+
+    [[nodiscard]] bool Find(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags, uint64_t& dkshKeyOut,
+                            uint32_t& usedUniformBytesOut, uint8_t& stageFlagsOut) const noexcept {
+        if (stateKey == 0U) {
+            return false;
+        }
+        const ShaderStateMapKey key{stateKey, dialectFlags, static_cast<uint16_t>(stage)};
+        const auto it = mEntries.find(key);
+        if (it == mEntries.end()) {
+            return false;
+        }
+        dkshKeyOut = it->second.DkshKey;
+        usedUniformBytesOut = it->second.UsedUniformBytes;
+        stageFlagsOut = it->second.StageFlags;
+        return true;
+    }
+
+    bool Insert(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags, uint64_t dkshKey,
+                size_t usedUniformBytes, uint8_t stageFlags) {
+        if (stateKey == 0U || dkshKey == 0U || usedUniformBytes > UINT32_MAX) {
+            return false;
+        }
+        const ShaderStateMapKey key{stateKey, dialectFlags, static_cast<uint16_t>(stage)};
+        const uint32_t usedU32 = static_cast<uint32_t>(usedUniformBytes);
+        if (const auto it = mEntries.find(key); it != mEntries.end()) {
+            if (it->second.DkshKey == dkshKey && it->second.UsedUniformBytes == usedU32 &&
+                it->second.StageFlags == stageFlags) {
+                return false;
+            }
+            it->second = {dkshKey, usedU32, stageFlags, {0U, 0U, 0U}};
+            return true;
+        }
+        if (mEntries.size() >= kMaxEntries) {
+            return false;
+        }
+        mEntries.emplace(key, ShaderStateMapValue{dkshKey, usedU32, stageFlags, {0U, 0U, 0U}});
+        return true;
+    }
+
+    [[nodiscard]] std::vector<uint8_t> Serialize(std::string_view uamIdentity, bool fastMath, bool fastMathV8,
+                                                 uint32_t packCount) const {
+        std::vector<ShaderStateMapDiskEntry> rows;
+        rows.reserve(mEntries.size());
+        for (const auto& [k, v] : mEntries) {
+            rows.push_back({k.StateKey, v.DkshKey, v.UsedUniformBytes, k.DialectFlags,
+                            static_cast<uint8_t>(k.Stage), v.StageFlags});
+        }
+        std::sort(rows.begin(), rows.end(), [](const ShaderStateMapDiskEntry& a, const ShaderStateMapDiskEntry& b) {
+            if (a.Stage != b.Stage) return a.Stage < b.Stage;
+            if (a.DialectFlags != b.DialectFlags) return a.DialectFlags < b.DialectFlags;
+            return a.StateKey < b.StateKey;
+        });
+        const size_t payloadBytes = rows.size() * sizeof(ShaderStateMapDiskEntry);
+        std::vector<uint8_t> out(sizeof(ShaderStateMapHeader) + payloadBytes);
+        if (payloadBytes != 0U) {
+            std::memcpy(out.data() + sizeof(ShaderStateMapHeader), rows.data(), payloadBytes);
+        }
+        ShaderStateMapHeader hdr{};
+        hdr.Magic = kShaderStateMapMagic;
+        hdr.Version = kShaderStateMapVersion;
+        hdr.DialectHeaderFlags = EncodeShaderStateHeaderDialectFlags(fastMath, fastMathV8);
+        hdr.PackCount = packCount;
+        hdr.UamIdentityHash = HashShaderStateUamIdentity(uamIdentity);
+        hdr.EntryCount = static_cast<uint32_t>(rows.size());
+        hdr.Reserved = 0U;
+        hdr.PayloadFnv1a64 =
+            StageMetaCache::HashPayload(std::span<const uint8_t>(out.data() + sizeof(ShaderStateMapHeader), payloadBytes));
+        std::memcpy(out.data(), &hdr, sizeof(hdr));
+        return out;
+    }
+
+    bool Deserialize(std::span<const uint8_t> bytes, std::string_view expectedUamIdentity, bool expectedFastMath,
+                     bool expectedFastMathV8, uint32_t expectedPackCount) {
+        mEntries.clear();
+        if (bytes.size() < sizeof(ShaderStateMapHeader)) {
+            return false;
+        }
+        ShaderStateMapHeader hdr{};
+        std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+        if (hdr.Magic != kShaderStateMapMagic || hdr.Version != kShaderStateMapVersion ||
+            hdr.DialectHeaderFlags != EncodeShaderStateHeaderDialectFlags(expectedFastMath, expectedFastMathV8) ||
+            hdr.PackCount != expectedPackCount ||
+            hdr.UamIdentityHash != HashShaderStateUamIdentity(expectedUamIdentity) ||
+            hdr.EntryCount > kMaxEntries) {
+            return false;
+        }
+        const size_t expectedSize =
+            sizeof(ShaderStateMapHeader) + static_cast<size_t>(hdr.EntryCount) * sizeof(ShaderStateMapDiskEntry);
+        if (bytes.size() != expectedSize) {
+            return false;
+        }
+        const auto payload = bytes.subspan(sizeof(ShaderStateMapHeader));
+        if (StageMetaCache::HashPayload(payload) != hdr.PayloadFnv1a64) {
+            return false;
+        }
+        mEntries.reserve(hdr.EntryCount);
+        for (uint32_t i = 0U; i < hdr.EntryCount; ++i) {
+            ShaderStateMapDiskEntry row{};
+            std::memcpy(&row, payload.data() + static_cast<size_t>(i) * sizeof(row), sizeof(row));
+            if (row.Stage > static_cast<uint8_t>(ShaderStage::Fragment) || row.StateKey == 0U || row.DkshKey == 0U) {
+                mEntries.clear();
+                return false;
+            }
+            mEntries.emplace(ShaderStateMapKey{row.StateKey, row.DialectFlags, static_cast<uint16_t>(row.Stage)},
+                             ShaderStateMapValue{row.DkshKey, row.UsedUniformBytes, row.StageFlags, {0U, 0U, 0U}});
+        }
+        return true;
+    }
+
+  private:
+    std::unordered_map<ShaderStateMapKey, ShaderStateMapValue, ShaderStateMapKeyHash> mEntries;
 };
 
 } // namespace Fast::Deko3d

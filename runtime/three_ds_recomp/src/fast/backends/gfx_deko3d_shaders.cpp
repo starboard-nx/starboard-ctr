@@ -42,6 +42,7 @@ std::string FastSwitchPath() { return SwitchPath("config/shader_fast"); }
 std::string MissingDirectory() { return SwitchPath("shadercache/failed"); }
 std::string CompiledDirectory() { return SwitchPath("shadercache/compiled"); }
 std::string StageMetaCachePath() { return SwitchPath("shadercache/stage_meta.v1.cache"); }
+std::string ShaderStateMapCachePath() { return SwitchPath("shadercache/shader_state_map.v1.cache"); }
 std::string CompileSwitchPath() { return SwitchPath("config/shader_compile"); }
 std::string CompileOrderPath() { return SwitchPath("config/shader_compile_order"); }
 
@@ -245,6 +246,22 @@ void LoadPack(const char* path, ShaderPackIndex& pack) {
     }
 }
 
+// Process-wide UAM lock: UAM is not reentrant. Only acquired by offline/background
+// UAM compile threads (boot precompile, ShaderStore::CompileWorker, and
+// BackgroundShaderPackUpgrader) -- NEVER by the Deko3D render or game threads.
+std::mutex& GlobalUamCompileMutex() noexcept {
+    static std::mutex m;
+    return m;
+}
+std::atomic<uint32_t>& LiveUamCompileDemand() noexcept {
+    static std::atomic<uint32_t> demand{0U};
+    return demand;
+}
+std::atomic<const ShaderStore*>& ActiveWarmShaderStore() noexcept {
+    static std::atomic<const ShaderStore*> store{nullptr};
+    return store;
+}
+
 } // namespace
 
 bool ShaderCompilerOnConsole() noexcept {
@@ -282,7 +299,11 @@ bool CompileGlslStageToDksh(ShaderStage stage, std::string_view glsl, std::vecto
     const std::string nulTerminated(glsl);
     void* dksh = nullptr;
     size_t size = 0;
-    const int ok = uam_compile_dksh(stage == ShaderStage::Vertex ? 0 : 4, nulTerminated.c_str(), &dksh, &size);
+    int ok = 0;
+    {
+        std::lock_guard lock(GlobalUamCompileMutex());
+        ok = uam_compile_dksh(stage == ShaderStage::Vertex ? 0 : 4, nulTerminated.c_str(), &dksh, &size);
+    }
     if (ok == 0 || dksh == nullptr || size == 0U) {
         if (dksh != nullptr) uam_free(dksh);
         return false;
@@ -296,6 +317,58 @@ bool CompileGlslStageToDksh(ShaderStage stage, std::string_view glsl, std::vecto
     outDksh.clear();
     return false;
 #endif
+}
+
+bool TryCompileGlslStageToDkshBackground(ShaderStage stage, std::string_view glsl, std::vector<uint8_t>& outDksh,
+                                         bool& outBusy) {
+    outDksh.clear();
+    outBusy = false;
+#if defined(SM3DL_HAVE_UAM)
+    if (glsl.empty()) return false;
+    if (LiveUamCompileDemand().load(std::memory_order_acquire) != 0U) {
+        outBusy = true;
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(GlobalUamCompileMutex(), std::try_to_lock);
+    if (!lock.owns_lock()) {
+        outBusy = true;
+        return false;
+    }
+    if (LiveUamCompileDemand().load(std::memory_order_acquire) != 0U) {
+        outBusy = true;
+        return false;
+    }
+    const std::string nulTerminated(glsl);
+    void* dksh = nullptr;
+    size_t size = 0;
+    const int ok = uam_compile_dksh(stage == ShaderStage::Vertex ? 0 : 4, nulTerminated.c_str(), &dksh, &size);
+    lock.unlock();
+    if (ok == 0 || dksh == nullptr || size == 0U) {
+        if (dksh != nullptr) uam_free(dksh);
+        return false;
+    }
+    outDksh.assign(static_cast<const uint8_t*>(dksh), static_cast<const uint8_t*>(dksh) + size);
+    uam_free(dksh);
+    return true;
+#else
+    (void)stage;
+    (void)glsl;
+    return false;
+#endif
+}
+
+bool IsLiveShaderCompileBusy() noexcept {
+    return LiveUamCompileDemand().load(std::memory_order_acquire) != 0U;
+}
+
+bool LookupWarmShaderState(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags, uint64_t& dkshKeyOut,
+                           uint32_t& usedUniformBytesOut, uint8_t& stageFlagsOut) noexcept {
+    const ShaderStore* store = ActiveWarmShaderStore().load(std::memory_order_acquire);
+    if (store == nullptr) {
+        return false;
+    }
+    return store->LookupWarmStateSnapshot(stage, stateKey, dialectFlags, dkshKeyOut, usedUniformBytesOut,
+                                          stageFlagsOut);
 }
 
 bool ShaderStore::Init(Device& device) {
@@ -316,6 +389,7 @@ bool ShaderStore::Init(Device& device) {
         }
     }
     mFastConfigured = fast;
+    mFastMathV8Configured = fast && ActiveFragmentFastMathV8();
     const std::string packPath = fast ? FastPackPath() : ExactPackPath();
     Log("shaders: fragment arithmetic %s, pack %s", fast ? "fast" : "exact", packPath.c_str());
     LoadPack(packPath.c_str(), mPack);
@@ -332,38 +406,50 @@ bool ShaderStore::Init(Device& device) {
     mStats.PackEntries = mPack.Count();
     Log("shaders: %zu precompiled stages in the pack", mPack.Count());
     mStageMetaCache.Clear();
+    mStateMapCache.Clear();
+    mWarmStateMapSnapshot.Clear();
+    mBootCachedKeys.clear();
     mStageMetaUnsavedCount = 0U;
     mStageMetaDirty = false;
+    mStateMapUnsavedCount = 0U;
+    mStateMapDirty = false;
     {
         const std::vector<uint8_t> metaBytes = ReadWholeFile(StageMetaCachePath());
+        const auto preloadStart = std::chrono::steady_clock::now();
+        size_t preloadedCount = 0U;
+        constexpr uint32_t kMaxPreloadCodeBytes = kCodeBytes / 2U;
+        const auto preloadStageKey = [&](ShaderStage stage, uint64_t dkshKey) {
+            if (mCodeUsed >= kMaxPreloadCodeBytes || mLoaded.count(dkshKey) != 0U) {
+                return;
+            }
+            ShaderStage packedStage = stage;
+            const auto dksh = mPack.Find(dkshKey, &packedStage);
+            if (!dksh.empty() && packedStage == stage &&
+                static_cast<uint64_t>(mCodeUsed) + dksh.size() <= kMaxPreloadCodeBytes) {
+                if (Load(dkshKey, dksh) != nullptr) {
+                    ++preloadedCount;
+                }
+            }
+        };
         if (!metaBytes.empty() &&
             mStageMetaCache.Deserialize(metaBytes, mFastConfigured, static_cast<uint32_t>(mPack.Count()))) {
             Log("shaders: loaded %zu cached stage metadata entries", mStageMetaCache.Count());
-            // Eagerly copy warm packed stages into GPU code memory at boot
-            // (capped at half the 4 MiB code heap) so first-frame and cutscene
-            // shader bursts hit mLoaded in O(1) without runtime prog_ms spikes.
-            const auto preloadStart = std::chrono::steady_clock::now();
-            size_t preloadedCount = 0U;
-            constexpr uint32_t kMaxPreloadCodeBytes = kCodeBytes / 2U;
-            mStageMetaCache.ForEachStageKey([&](ShaderStage stage, uint64_t dkshKey) {
-                if (mCodeUsed >= kMaxPreloadCodeBytes || mLoaded.count(dkshKey) != 0U) {
-                    return;
-                }
-                ShaderStage packedStage = stage;
-                const auto dksh = mPack.Find(dkshKey, &packedStage);
-                if (!dksh.empty() && packedStage == stage &&
-                    static_cast<uint64_t>(mCodeUsed) + dksh.size() <= kMaxPreloadCodeBytes) {
-                    if (Load(dkshKey, dksh) != nullptr) {
-                        ++preloadedCount;
-                    }
-                }
-            });
-            if (preloadedCount != 0U) {
-                const double ms =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preloadStart).count();
-                Log("shaders: preloaded %zu warm pack stages into code memory (%u KiB) in %.2f ms",
-                    preloadedCount, mCodeUsed >> 10, ms);
-            }
+            mStageMetaCache.ForEachStageKey(preloadStageKey);
+        }
+        const std::vector<uint8_t> stateMapBytes = ReadWholeFile(ShaderStateMapCachePath());
+        if (!stateMapBytes.empty() &&
+            mStateMapCache.Deserialize(stateMapBytes, ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
+                                       static_cast<uint32_t>(mPack.Count()))) {
+            Log("shaders: loaded %zu cached state-map entries (fast=%d v8=%d)", mStateMapCache.Count(),
+                mFastConfigured ? 1 : 0, mFastMathV8Configured ? 1 : 0);
+            mStateMapCache.ForEachStageKey(preloadStageKey);
+            mWarmStateMapSnapshot = mStateMapCache;
+        }
+        if (preloadedCount != 0U) {
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preloadStart).count();
+            Log("shaders: preloaded %zu warm pack stages into code memory (%u KiB) in %.2f ms",
+                preloadedCount, mCodeUsed >> 10, ms);
         }
     }
 #if defined(SM3DL_HAVE_UAM)
@@ -475,7 +561,9 @@ bool ShaderStore::Init(Device& device) {
     } else {
         Log("shaders: console compiler off (config/shader_compile)");
     }
+    mBootCachedKeys = mCachedKeys;
 #endif
+    ActiveWarmShaderStore().store(this, std::memory_order_release);
     return true;
 }
 
@@ -494,6 +582,7 @@ void ShaderStore::BoostWorkerForWaitLocked(bool boost) noexcept {
 }
 
 void ShaderStore::Shutdown() noexcept {
+    ActiveWarmShaderStore().store(nullptr, std::memory_order_release);
     if (mStageMetaDirty && mStageMetaCache.Count() != 0U) {
         auto serialized = mStageMetaCache.Serialize(mFastConfigured, static_cast<uint32_t>(mPack.Count()));
         mStageMetaDirty = false;
@@ -503,6 +592,18 @@ void ShaderStore::Shutdown() noexcept {
             mPendingStageMetaWrite = std::move(serialized);
         } else {
             (void)WriteAtomicBytes(StageMetaCachePath(), serialized);
+        }
+    }
+    if (mStateMapDirty && mStateMapCache.Count() != 0U) {
+        auto serialized = mStateMapCache.Serialize(ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
+                                                   static_cast<uint32_t>(mPack.Count()));
+        mStateMapDirty = false;
+        mStateMapUnsavedCount = 0U;
+        if (mWorkerStarted) {
+            std::lock_guard lock(mJobMutex);
+            mPendingStateMapWrite = std::move(serialized);
+        } else {
+            (void)WriteAtomicBytes(ShaderStateMapCachePath(), serialized);
         }
     }
 #if defined(SM3DL_HAVE_UAM)
@@ -522,6 +623,9 @@ void ShaderStore::Shutdown() noexcept {
     }
 #endif
     mStageMetaCache.Clear();
+    mStateMapCache.Clear();
+    mWarmStateMapSnapshot.Clear();
+    mBootCachedKeys.clear();
     gCompiledRamCache.Clear();
     mLoaded.clear();
     if (mCode != nullptr) {
@@ -568,6 +672,43 @@ void ShaderStore::RecordStageMeta(ShaderStage stage, uint64_t canonicalHash, uin
         {
             std::lock_guard lock(mJobMutex);
             mPendingStageMetaWrite = std::move(serialized);
+        }
+        mJobReady.notify_one();
+    }
+}
+
+bool ShaderStore::LookupWarmStateSnapshot(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags,
+                                          uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut,
+                                          uint8_t& stageFlagsOut) const noexcept {
+    if (!mWarmStateMapSnapshot.Find(stage, stateKey, dialectFlags, dkshKeyOut, usedUniformBytesOut, stageFlagsOut)) {
+        return false;
+    }
+    ShaderStage packedStage = stage;
+    if (!mPack.Find(dkshKeyOut, &packedStage).empty() && packedStage == stage) {
+        return true;
+    }
+    if (mCompileEnabled && mBootCachedKeys.count(dkshKeyOut) != 0U) {
+        return true;
+    }
+    return false;
+}
+
+void ShaderStore::RecordShaderStateMap(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags, uint64_t dkshKey,
+                                       size_t usedUniformBytes, uint8_t stageFlags) {
+    if (!mStateMapCache.Insert(stage, stateKey, dialectFlags, dkshKey, usedUniformBytes, stageFlags)) {
+        return;
+    }
+    mStateMapDirty = true;
+    ++mStateMapUnsavedCount;
+    constexpr uint32_t kFlushBatch = 64U;
+    if (mWorkerStarted && mStateMapUnsavedCount >= kFlushBatch) {
+        auto serialized = mStateMapCache.Serialize(ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
+                                                   static_cast<uint32_t>(mPack.Count()));
+        mStateMapDirty = false;
+        mStateMapUnsavedCount = 0U;
+        {
+            std::lock_guard lock(mJobMutex);
+            mPendingStateMapWrite = std::move(serialized);
         }
         mJobReady.notify_one();
     }
@@ -918,7 +1059,11 @@ bool ShaderStore::CompileNow(ShaderStage stage, uint64_t key, std::string_view t
     size_t size = 0;
     int result = 0;
     {
-        std::lock_guard lock(mUamMutex);
+        struct DemandGuard {
+            DemandGuard() noexcept { LiveUamCompileDemand().fetch_add(1U, std::memory_order_acq_rel); }
+            ~DemandGuard() { LiveUamCompileDemand().fetch_sub(1U, std::memory_order_acq_rel); }
+        } demandGuard;
+        std::lock_guard lock(GlobalUamCompileMutex());
         mCompileActive.store(true, std::memory_order_relaxed);
         result = uam_compile_dksh(stage == ShaderStage::Vertex ? 0 : 4, nulTerminated.c_str(), &dksh, &size);
         mCompileActive.store(false, std::memory_order_relaxed);
@@ -961,15 +1106,18 @@ void ShaderStore::CompileWorker() {
         PendingDiskWrite diskWrite;
         PendingPreload preload;
         std::vector<uint8_t> stageMetaWrite;
+        std::vector<uint8_t> stateMapWrite;
         bool doDiskWrite = false;
         bool doPreload = false;
         bool doStageMetaWrite = false;
+        bool doStateMapWrite = false;
         bool preloadLast = false;
         {
             std::unique_lock lock(mJobMutex);
             mJobReady.wait(lock, [this] {
                 return mStopWorker || !mJobs.empty() || !mPendingDiskWrites.empty() ||
-                       !mPendingStageMetaWrite.empty() || !mPendingPreloads.empty();
+                       !mPendingStageMetaWrite.empty() || !mPendingStateMapWrite.empty() ||
+                       !mPendingPreloads.empty();
             });
             const bool hasBlockingJob =
                 std::any_of(mJobs.begin(), mJobs.end(), [](const CompileJob& j) { return j.Blocking; });
@@ -982,6 +1130,10 @@ void ShaderStore::CompileWorker() {
                     stageMetaWrite = std::move(mPendingStageMetaWrite);
                     mPendingStageMetaWrite.clear();
                     doStageMetaWrite = true;
+                } else if (!mPendingStateMapWrite.empty()) {
+                    stateMapWrite = std::move(mPendingStateMapWrite);
+                    mPendingStateMapWrite.clear();
+                    doStateMapWrite = true;
                 } else {
                     return;
                 }
@@ -999,6 +1151,10 @@ void ShaderStore::CompileWorker() {
                 stageMetaWrite = std::move(mPendingStageMetaWrite);
                 mPendingStageMetaWrite.clear();
                 doStageMetaWrite = true;
+            } else if (!mPendingStateMapWrite.empty()) {
+                stateMapWrite = std::move(mPendingStateMapWrite);
+                mPendingStateMapWrite.clear();
+                doStateMapWrite = true;
             } else {
                 preload = std::move(mPendingPreloads.front());
                 mPendingPreloads.pop_front();
@@ -1010,6 +1166,12 @@ void ShaderStore::CompileWorker() {
             std::error_code dirErr;
             std::filesystem::create_directories(SwitchPath("shadercache"), dirErr);
             (void)WriteAtomicBytes(StageMetaCachePath(), stageMetaWrite);
+            continue;
+        }
+        if (doStateMapWrite) {
+            std::error_code dirErr;
+            std::filesystem::create_directories(SwitchPath("shadercache"), dirErr);
+            (void)WriteAtomicBytes(ShaderStateMapCachePath(), stateMapWrite);
             continue;
         }
         if (doDiskWrite) {

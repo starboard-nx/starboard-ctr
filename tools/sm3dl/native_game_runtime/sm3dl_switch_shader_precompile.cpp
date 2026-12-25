@@ -2352,10 +2352,34 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
                                std::vector<StaticPrecompileShaderJob>& outJobs,
                                StaticPrecompileExtractionStats* outStats,
                                std::string* error) {
+    return ExtractStaticSm3dlShadersWithOptions(
+        romfsPath, codeBinPath, outJobs, StaticPrecompileExtractOptions{}, outStats, error);
+}
+
+bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath,
+                                          const std::filesystem::path& codeBinPath,
+                                          std::vector<StaticPrecompileShaderJob>& outJobs,
+                                          const StaticPrecompileExtractOptions& options,
+                                          StaticPrecompileExtractionStats* outStats,
+                                          std::string* error) {
     outJobs.clear();
     StaticPrecompileExtractionStats stats;
     std::unordered_set<uint64_t> seenVertexKeys;
     UniqueRegCollector fragRegs;
+
+    const auto isCancelled = [&]() noexcept -> bool {
+        return options.CancelRequested != nullptr &&
+               options.CancelRequested->load(std::memory_order_acquire);
+    };
+    const auto maybeYield = [&](size_t index, size_t stride) {
+        if (options.YieldCallback && (index % stride) == 0U) {
+            options.YieldCallback();
+        }
+    };
+    if (isCancelled()) {
+        if (error != nullptr) *error = "cancelled";
+        return false;
+    }
 
     // 1. Scan code.bin (DVLB vertex programs + fixed eft/lyt/Mii fragment combiners).
     std::vector<uint8_t> codeBytes;
@@ -2366,6 +2390,10 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         }
         EmitVertexJobsFromBytes(codeBytes, seenVertexKeys, outJobs, stats);
         CollectCodeBinFragmentRegs(codeBytes, fragRegs, stats.FoundCodeBinEftTable);
+    }
+    if (isCancelled()) {
+        if (error != nullptr) *error = "cancelled";
+        return false;
     }
 
     // 2. Scan romfs.bin (IVFC) or extracted directory for shader/material archives.
@@ -2387,11 +2415,17 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             if (error != nullptr) *error = "invalid IVFC romfs.bin header: " + romfsPath.string();
             return false;
         }
-        const unsigned workers = ExtractWorkerCount(extents.size());
+        const unsigned workers = options.SingleThreaded ? 1U : ExtractWorkerCount(extents.size());
         if (workers <= 1U) {
             ArchiveWorkerAccum acc;
             std::vector<uint8_t> buf;
-            for (const auto& ext : extents) {
+            for (size_t idx = 0U; idx < extents.size(); ++idx) {
+                if (isCancelled()) {
+                    if (error != nullptr) *error = "cancelled";
+                    return false;
+                }
+                maybeYield(idx, 4U);
+                const auto& ext = extents[idx];
                 if (ext.Size == 0U || ext.Size > (32ULL << 20)) continue;
                 buf.resize(static_cast<size_t>(ext.Size));
                 img.seekg(static_cast<std::streamoff>(ext.FileOffset));
@@ -2419,6 +2453,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
                     std::vector<uint8_t> buf;
                     auto& acc = accums[w];
                     for (;;) {
+                        if (isCancelled()) break;
                         const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
                         if (i >= extents.size()) break;
                         const auto& ext = extents[i];
@@ -2435,6 +2470,10 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             for (auto& t : threads) {
                 t.join();
             }
+            if (isCancelled()) {
+                if (error != nullptr) *error = "cancelled";
+                return false;
+            }
             MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch, sawCmb);
         }
     } else if (std::filesystem::is_directory(romfsPath, ec)) {
@@ -2445,12 +2484,17 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             }
         }
         std::sort(szsFiles.begin(), szsFiles.end());
-        const unsigned workers = ExtractWorkerCount(szsFiles.size());
+        const unsigned workers = options.SingleThreaded ? 1U : ExtractWorkerCount(szsFiles.size());
         if (workers <= 1U) {
             ArchiveWorkerAccum acc;
             std::vector<uint8_t> buf;
-            for (const auto& path : szsFiles) {
-                if (ReadFileBytes(path, buf)) {
+            for (size_t idx = 0U; idx < szsFiles.size(); ++idx) {
+                if (isCancelled()) {
+                    if (error != nullptr) *error = "cancelled";
+                    return false;
+                }
+                maybeYield(idx, 4U);
+                if (ReadFileBytes(szsFiles[idx], buf)) {
                     ProcessArchiveBuffer(buf, acc);
                 }
             }
@@ -2467,6 +2511,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
                     std::vector<uint8_t> buf;
                     auto& acc = accums[w];
                     for (;;) {
+                        if (isCancelled()) break;
                         const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
                         if (i >= szsFiles.size()) break;
                         if (ReadFileBytes(szsFiles[i], buf)) {
@@ -2477,6 +2522,10 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             }
             for (auto& t : threads) {
                 t.join();
+            }
+            if (isCancelled()) {
+                if (error != nullptr) *error = "cancelled";
+                return false;
             }
             MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch, sawCmb);
         }
@@ -2490,6 +2539,10 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     }
     if (sawCmb) {
         CollectCmbCodeBinAndUiFragmentRegs(codeBytes, fragRegs);
+    }
+    if (isCancelled()) {
+        if (error != nullptr) *error = "cancelled";
+        return false;
     }
 
     // 3. Translate every unique register set into GLSL 4.3 and deduplicate by ShaderTextKey.
@@ -2511,6 +2564,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         std::string ExplicitSource;
     };
     std::vector<TranslatedFrag> translatedFrags(items.size());
+    const Sm3dlPicaFastMathDialect fastMathDialect = options.FastMathDialect;
     const auto translateOne = [&](size_t idx) {
         const auto& bucket = items[idx];
         auto packet = BaseFragmentPacket();
@@ -2529,7 +2583,9 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         std::string genErr;
         std::string translated;
         if (!GenerateSm3dlPicaFragmentShader(packet, state, generated, &genErr,
-                                             Sm3dlPicaShaderBuildPurpose::OfflineSource) ||
+                                             Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                                             Sm3dlPicaTevMode::Specialized,
+                                             fastMathDialect) ||
             !Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &genErr)) {
             return;
         }
@@ -2545,7 +2601,9 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             Sm3dlPicaGeneratedFragmentShader explicitGen;
             std::string explicitTranslated;
             if (GenerateSm3dlPicaFragmentShader(packet, explicitState, explicitGen, &genErr,
-                                                Sm3dlPicaShaderBuildPurpose::OfflineSource) &&
+                                                Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                                                Sm3dlPicaTevMode::Specialized,
+                                                fastMathDialect) &&
                 Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(explicitGen.Source, explicitTranslated, &genErr)) {
                 dst.ExplicitOk = true;
                 dst.ExplicitKey =
@@ -2555,9 +2613,14 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         }
     };
 
-    const unsigned genWorkers = ExtractWorkerCount(items.size());
+    const unsigned genWorkers = options.SingleThreaded ? 1U : ExtractWorkerCount(items.size());
     if (genWorkers <= 1U) {
         for (size_t i = 0U; i < items.size(); ++i) {
+            if (isCancelled()) {
+                if (error != nullptr) *error = "cancelled";
+                return false;
+            }
+            maybeYield(i, 8U);
             translateOne(i);
         }
     } else {
@@ -2567,6 +2630,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         for (unsigned w = 0U; w < genWorkers; ++w) {
             threads.emplace_back([&]() {
                 for (;;) {
+                    if (isCancelled()) break;
                     const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
                     if (i >= items.size()) break;
                     translateOne(i);
@@ -2575,6 +2639,10 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         }
         for (auto& t : threads) {
             t.join();
+        }
+        if (isCancelled()) {
+            if (error != nullptr) *error = "cancelled";
+            return false;
         }
     }
 
@@ -2613,7 +2681,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         Sm3dlPicaGeneratedFragmentShader generated;
         std::string uberErr;
         if (!GenerateSm3dlPicaParametricBaseFragmentShader(
-                lighting, integerTex0, generated, &uberErr, procTex, usesLuts)) {
+                lighting, integerTex0, generated, &uberErr, procTex, usesLuts, fastMathDialect)) {
             ++stats.GenerationFailures;
             continue;
         }
@@ -2915,6 +2983,63 @@ double EstimatePrecompileRemainingSeconds(size_t doneVert,
     return static_cast<double>(remVert) * avgVert + static_cast<double>(remFrag) * avgFrag;
 }
 
+namespace {
+
+struct SessionBackgroundUpgradeState {
+    std::mutex Mutex;
+    bool Armed = false;
+    BackgroundShaderUpgradeConfig ArmedConfig{};
+    BackgroundShaderPackUpgrader Upgrader;
+};
+
+SessionBackgroundUpgradeState& SessionBackgroundUpgrade() noexcept {
+    static SessionBackgroundUpgradeState state;
+    return state;
+}
+
+void ArmPendingBackgroundShaderPackUpgrade(BackgroundShaderUpgradeConfig config) {
+    auto& state = SessionBackgroundUpgrade();
+    std::lock_guard<std::mutex> lock(state.Mutex);
+    state.ArmedConfig = std::move(config);
+    state.Armed = true;
+}
+
+bool WriteTextFileAtomic(const std::filesystem::path& path, std::string_view text) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.close();
+        if (!out) {
+            std::error_code rmEc;
+            std::filesystem::remove(tmp, rmEc);
+            return false;
+        }
+    }
+    return AtomicRenameOverwrite(tmp, path, nullptr);
+}
+
+bool VerifyDkp1PackFile(const std::filesystem::path& packPath, size_t* outCount = nullptr) {
+    if (outCount != nullptr) *outCount = 0U;
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytes(packPath, bytes)) {
+        return false;
+    }
+    Fast::Deko3d::ShaderPackIndex index;
+    if (!index.Parse(std::move(bytes), nullptr) || index.Count() == 0U) {
+        return false;
+    }
+    if (outCount != nullptr) *outCount = index.Count();
+    return true;
+}
+
+} // namespace
+
 bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDir,
                                        const std::filesystem::path& romfsPath,
                                        const std::filesystem::path& codeBinPath) {
@@ -2950,6 +3075,8 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const std::filesystem::path partPath = cacheDir / (fastMath ? "deko3d-fast.pack.part" : "deko3d.pack.part");
     const std::filesystem::path partStampPath =
         cacheDir / (fastMath ? "precompile-fast.part.stamp" : "precompile-exact.part.stamp");
+    const std::filesystem::path v8BgPartPath = cacheDir / "deko3d-fast.v8.part";
+    const std::filesystem::path v8BgStampPath = cacheDir / "precompile-fast.v8.part.stamp";
     const std::filesystem::path compiledDir = cacheDir / "compiled";
 
     std::error_code ec;
@@ -2973,6 +3100,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         const bool useV8 = ResolveFastMathV8Mode(
             fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
         TevExpressions::SetFragmentFastMathV8Enabled(useV8);
+        Fast::Deko3d::SetActiveFragmentFastMathV8(useV8);
         return useV8;
     };
 
@@ -3007,10 +3135,30 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
                                               minCompatibleRecipe)) {
             const bool useV8 = applyExistingPackDialect();
-            // Clean any leftover partial logs from an earlier interrupted upgrade.
+            // Clean any leftover boot partial logs from an earlier interrupted upgrade.
             std::error_code rmEc;
             std::filesystem::remove(partPath, rmEc);
             std::filesystem::remove(partStampPath, rmEc);
+            if (existingStampRecipe >= kSwitchShaderPrecompileRecipeVersion) {
+                std::filesystem::remove(v8BgPartPath, rmEc);
+                std::filesystem::remove(v8BgStampPath, rmEc);
+            } else if (ShouldStartBackgroundV8Upgrade(
+                           true, true, readSwitchFlagDefaultOn("shader_bg_upgrade"), fastMath,
+                           hasValidExistingPack, existingStampRecipe, v8Override)) {
+                BackgroundShaderUpgradeConfig bgConfig{};
+                bgConfig.CacheDir = cacheDir;
+                bgConfig.RomfsPath = romfsPath;
+                bgConfig.CodeBinPath = codeBinPath;
+                bgConfig.UamIdentity = uamIdentity;
+                bgConfig.RomfsSize = romfsSize;
+                bgConfig.CodeSize = codeSize;
+                bgConfig.ExistingRecipeVersion = existingStampRecipe;
+                ArmPendingBackgroundShaderPackUpgrade(std::move(bgConfig));
+                std::fprintf(stderr,
+                             "SM3DL_SHADER_PRECOMPILE armed silent background v%u->v8 upgrade "
+                             "(instant boot on legacy v7)\n",
+                             existingStampRecipe);
+            }
             std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE up to date (%s, recipe=%u fast_math_v8=%d)\n",
                          packPath.c_str(), existingStampRecipe, useV8 ? 1 : 0);
             return true;
@@ -3022,6 +3170,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const bool compileV8 = fastMath && (v8Override != FastMathV8Override::ForceLegacyV7);
     const uint32_t targetRecipe = (fastMath && !compileV8) ? 7U : kSwitchShaderPrecompileRecipeVersion;
     TevExpressions::SetFragmentFastMathV8Enabled(compileV8);
+    Fast::Deko3d::SetActiveFragmentFastMathV8(compileV8);
     const std::string expectedStamp = BuildShaderPrecompileStamp(
         uamIdentity, fastMath, romfsSize, codeSize, targetRecipe);
 
@@ -3322,6 +3471,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     std::error_code rmEc;
     std::filesystem::remove(partPath, rmEc);
     std::filesystem::remove(partStampPath, rmEc);
+    if (targetRecipe >= kSwitchShaderPrecompileRecipeVersion) {
+        std::filesystem::remove(v8BgPartPath, rmEc);
+        std::filesystem::remove(v8BgStampPath, rmEc);
+    }
 
     const double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - totalStart).count();
     const uint64_t packBytes = std::filesystem::file_size(packPath, ec);
@@ -3337,6 +3490,486 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                  budgetCapped ? 1 : 0, remainingAfterCap, compileV8 ? 1 : 0);
     return true;
 #endif
+}
+
+BackgroundShaderPackUpgrader::~BackgroundShaderPackUpgrader() {
+    Shutdown();
+}
+
+bool BackgroundShaderPackUpgrader::Start(BackgroundShaderUpgradeConfig config) {
+    Shutdown();
+    if (config.CacheDir.empty() || config.RomfsPath.empty()) {
+        return false;
+    }
+    mConfig = std::move(config);
+    mPacing = mConfig.Pacing;
+    mStartTime = std::chrono::steady_clock::now();
+    mCancel.store(false, std::memory_order_release);
+    mRunning.store(true, std::memory_order_release);
+    mDone.store(false, std::memory_order_release);
+    mPendingStartToast.store(false, std::memory_order_release);
+    mStarted.store(true, std::memory_order_release);
+    mCompleted.store(false, std::memory_order_release);
+    mSwappedToV8.store(false, std::memory_order_release);
+    mCancelled.store(false, std::memory_order_release);
+    mFailed.store(false, std::memory_order_release);
+    mTotalJobs.store(0U, std::memory_order_release);
+    mReusedFromExistingPack.store(0U, std::memory_order_release);
+    mResumedFromPart.store(0U, std::memory_order_release);
+    mCompiledThisRun.store(0U, std::memory_order_release);
+    mFailedCompiles.store(0U, std::memory_order_release);
+    mPacingYields.store(0U, std::memory_order_release);
+    mBusyContentionYields.store(0U, std::memory_order_release);
+    mHasFrameTiming.store(false, std::memory_order_release);
+    mLastDtMicros.store(0U, std::memory_order_release);
+    mInTransitionOrLoad.store(false, std::memory_order_release);
+    mHdPackOrAutoSaveBusy.store(false, std::memory_order_release);
+    mConsecutiveSteadyFrames.store(0U, std::memory_order_release);
+
+#if defined(__SWITCH__)
+    auto* thread = new Thread{};
+    // Pin strictly off Core 0 (Game) and Core 2 (Render) onto spare/service
+    // Core 1 at lowest Horizon priority (0x3B, attempting 0x3C when allowed),
+    // with a 4 MiB stack for Mesa/UAM GLSL recursion.
+    if (R_SUCCEEDED(threadCreate(thread, &BackgroundShaderPackUpgrader::SwitchWorkerEntry, this, nullptr,
+                                 4U << 20, 0x3B, 1))) {
+        (void)svcSetThreadPriority(thread->handle, 0x3C);
+        if (R_FAILED(svcSetThreadCoreMask(thread->handle, 1, 0x2))) {
+            (void)svcSetThreadCoreMask(thread->handle, 1, 0x6);
+        }
+        if (R_SUCCEEDED(threadStart(thread))) {
+            mSwitchThread = thread;
+            mSwitchThreadStarted = true;
+            return true;
+        }
+        threadClose(thread);
+    }
+    delete thread;
+    mRunning.store(false, std::memory_order_release);
+    mDone.store(true, std::memory_order_release);
+    mFailed.store(true, std::memory_order_release);
+    return false;
+#else
+    mHostThread = std::thread([this]() { WorkerMain(); });
+    return true;
+#endif
+}
+
+void BackgroundShaderPackUpgrader::Shutdown() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(mWakeMutex);
+        mCancel.store(true, std::memory_order_release);
+    }
+    mWakeCv.notify_all();
+#if defined(__SWITCH__)
+    if (mSwitchThreadStarted && mSwitchThread != nullptr) {
+        auto* thread = static_cast<Thread*>(mSwitchThread);
+        threadWaitForExit(thread);
+        threadClose(thread);
+        delete thread;
+        mSwitchThread = nullptr;
+        mSwitchThreadStarted = false;
+    }
+#else
+    if (mHostThread.joinable()) {
+        mHostThread.join();
+    }
+#endif
+    mRunning.store(false, std::memory_order_release);
+}
+
+void BackgroundShaderPackUpgrader::NotifyFrameTiming(double dtMs,
+                                                     bool inTransitionOrLoad,
+                                                     bool hdPackOrAutoSaveBusy) noexcept {
+    const double clampedMs = (dtMs >= 0.0 && dtMs < 60000.0) ? dtMs : 60000.0;
+    const uint64_t micros = static_cast<uint64_t>(clampedMs * 1000.0);
+    mLastDtMicros.store(micros, std::memory_order_release);
+    mInTransitionOrLoad.store(inTransitionOrLoad, std::memory_order_release);
+    mHdPackOrAutoSaveBusy.store(hdPackOrAutoSaveBusy, std::memory_order_release);
+    const bool unsteady = (clampedMs > mPacing.MaxSteadyFrameMs) || inTransitionOrLoad || hdPackOrAutoSaveBusy;
+    if (unsteady) {
+        mConsecutiveSteadyFrames.store(0U, std::memory_order_release);
+    } else {
+        const uint32_t cur = mConsecutiveSteadyFrames.load(std::memory_order_relaxed);
+        if (cur < 1000000U) {
+            mConsecutiveSteadyFrames.store(cur + 1U, std::memory_order_release);
+        }
+    }
+    mHasFrameTiming.store(true, std::memory_order_release);
+}
+
+bool BackgroundShaderPackUpgrader::IsRunning() const noexcept {
+    return mRunning.load(std::memory_order_acquire);
+}
+
+bool BackgroundShaderPackUpgrader::IsDone() const noexcept {
+    return mDone.load(std::memory_order_acquire);
+}
+
+BackgroundShaderUpgradeStats BackgroundShaderPackUpgrader::SnapshotStats() const noexcept {
+    BackgroundShaderUpgradeStats s{};
+    s.Started = mStarted.load(std::memory_order_acquire);
+    s.Completed = mCompleted.load(std::memory_order_acquire);
+    s.SwappedToV8 = mSwappedToV8.load(std::memory_order_acquire);
+    s.Cancelled = mCancelled.load(std::memory_order_acquire);
+    s.Failed = mFailed.load(std::memory_order_acquire);
+    s.TotalJobs = mTotalJobs.load(std::memory_order_acquire);
+    s.ReusedFromExistingPack = mReusedFromExistingPack.load(std::memory_order_acquire);
+    s.ResumedFromPart = mResumedFromPart.load(std::memory_order_acquire);
+    s.CompiledThisRun = mCompiledThisRun.load(std::memory_order_acquire);
+    s.FailedCompiles = mFailedCompiles.load(std::memory_order_acquire);
+    s.PacingYields = mPacingYields.load(std::memory_order_acquire);
+    s.BusyContentionYields = mBusyContentionYields.load(std::memory_order_acquire);
+    return s;
+}
+
+bool BackgroundShaderPackUpgrader::ConsumePendingStartToast() noexcept {
+    return mPendingStartToast.exchange(false, std::memory_order_acq_rel);
+}
+
+void BackgroundShaderPackUpgrader::SwitchWorkerEntry(void* arg) {
+    static_cast<BackgroundShaderPackUpgrader*>(arg)->WorkerMain();
+}
+
+bool BackgroundShaderPackUpgrader::SleepInterruptible(uint32_t ms) {
+    if (mCancel.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (ms == 0U) {
+        return true;
+    }
+    std::unique_lock<std::mutex> lock(mWakeMutex);
+    mWakeCv.wait_for(lock, std::chrono::milliseconds(ms), [this]() {
+        return mCancel.load(std::memory_order_acquire);
+    });
+    return !mCancel.load(std::memory_order_acquire);
+}
+
+bool BackgroundShaderPackUpgrader::IsPacingBusyNow() const noexcept {
+    if (mConfig.RespectLiveUamBusy && Fast::Deko3d::IsLiveShaderCompileBusy()) {
+        return true;
+    }
+    if (!mHasFrameTiming.load(std::memory_order_acquire)) {
+        return mPacing.SteadyFramesRequired > 0U;
+    }
+    const double dtMs = static_cast<double>(mLastDtMicros.load(std::memory_order_acquire)) / 1000.0;
+    if (dtMs > mPacing.MaxSteadyFrameMs ||
+        mInTransitionOrLoad.load(std::memory_order_acquire) ||
+        mHdPackOrAutoSaveBusy.load(std::memory_order_acquire)) {
+        return true;
+    }
+    return mConsecutiveSteadyFrames.load(std::memory_order_acquire) < mPacing.SteadyFramesRequired;
+}
+
+bool BackgroundShaderPackUpgrader::WaitUntilPacingAllowsWork() {
+    while (!mCancel.load(std::memory_order_acquire)) {
+        const double elapsedSec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - mStartTime).count();
+        if (mPacing.BootGraceSeconds > 0.0 && elapsedSec < mPacing.BootGraceSeconds) {
+            const uint32_t remMs = static_cast<uint32_t>(
+                std::max(1.0, (mPacing.BootGraceSeconds - elapsedSec) * 1000.0));
+            const uint32_t chunk = std::min(remMs, std::max<uint32_t>(1U, mPacing.BusyBackoffMs));
+            if (!SleepInterruptible(chunk)) {
+                return false;
+            }
+            continue;
+        }
+        if (IsPacingBusyNow()) {
+            mPacingYields.fetch_add(1U, std::memory_order_relaxed);
+            if (!SleepInterruptible(std::max<uint32_t>(1U, mPacing.BusyBackoffMs))) {
+                return false;
+            }
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+void BackgroundShaderPackUpgrader::WorkerMain() {
+    struct DoneGuard {
+        BackgroundShaderPackUpgrader* Self;
+        ~DoneGuard() {
+            Self->mRunning.store(false, std::memory_order_release);
+            Self->mDone.store(true, std::memory_order_release);
+        }
+    } doneGuard{this};
+
+    const std::filesystem::path packPath = mConfig.CacheDir / "deko3d-fast.pack";
+    const std::filesystem::path stampPath = mConfig.CacheDir / "precompile-fast.stamp";
+    const std::filesystem::path v8PartPath = mConfig.CacheDir / "deko3d-fast.v8.part";
+    const std::filesystem::path v8PartStampPath = mConfig.CacheDir / "precompile-fast.v8.part.stamp";
+    const std::filesystem::path v8StagedPackPath = mConfig.CacheDir / "deko3d-fast.v8.dkp1.tmp";
+    const std::string expectedV8Stamp = BuildShaderPrecompileStamp(
+        mConfig.UamIdentity, true, mConfig.RomfsSize, mConfig.CodeSize, kSwitchShaderPrecompileRecipeVersion);
+
+    if (!WaitUntilPacingAllowsWork()) {
+        mCancelled.store(true, std::memory_order_release);
+        return;
+    }
+
+    // Crash-recovery fast path: if a prior session already finalized a valid
+    // DKP1 pack into deko3d-fast.v8.part with a matching v8 stamp and was
+    // interrupted before renaming, complete the atomic swap right away.
+    {
+        std::string existingPartStamp;
+        if (std::ifstream psf(v8PartStampPath, std::ios::binary); psf) {
+            existingPartStamp.assign((std::istreambuf_iterator<char>(psf)), std::istreambuf_iterator<char>());
+        }
+        size_t prebuiltCount = 0U;
+        if (existingPartStamp == expectedV8Stamp && VerifyDkp1PackFile(v8PartPath, &prebuiltCount)) {
+            std::string renameErr;
+            if (AtomicRenameOverwrite(v8PartPath, packPath, &renameErr) &&
+                AtomicRenameOverwrite(v8PartStampPath, stampPath, &renameErr)) {
+                mTotalJobs.store(prebuiltCount, std::memory_order_release);
+                mSwappedToV8.store(true, std::memory_order_release);
+                mCompleted.store(true, std::memory_order_release);
+                std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE finalized staged v8 pack (%zu entries)\n",
+                             prebuiltCount);
+                return;
+            }
+        }
+    }
+
+    // Fire the one-shot compact toast right as the background upgrade begins.
+    mPendingStartToast.store(true, std::memory_order_release);
+    if (mConfig.OnToast) {
+        mConfig.OnToast("Updating shaders");
+    }
+
+    // Extract v8 shader set offline with explicit ForceFastV8 dialect so live
+    // gameplay threads stay 100% isolated on legacy v7 without touching globals.
+    std::vector<StaticPrecompileShaderJob> jobs;
+    StaticPrecompileExtractionStats extractStats{};
+    std::string extractErr;
+    StaticPrecompileExtractOptions extractOpts{};
+    extractOpts.FastMathDialect = Sm3dlPicaFastMathDialect::ForceFastV8;
+    extractOpts.SingleThreaded = true;
+    extractOpts.CancelRequested = &mCancel;
+    extractOpts.YieldCallback = [this]() { (void)WaitUntilPacingAllowsWork(); };
+    if (!ExtractStaticSm3dlShadersWithOptions(mConfig.RomfsPath, mConfig.CodeBinPath, jobs, extractOpts,
+                                              &extractStats, &extractErr)) {
+        if (mCancel.load(std::memory_order_acquire)) {
+            mCancelled.store(true, std::memory_order_release);
+        } else {
+            mFailed.store(true, std::memory_order_release);
+            std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE scan skipped: %s\n", extractErr.c_str());
+        }
+        return;
+    }
+    mTotalJobs.store(jobs.size(), std::memory_order_release);
+
+    // Ensure resumable v8 partial stamp matches target v8 stamp; wipe stale part if not.
+    {
+        std::string existingPartStamp;
+        if (std::ifstream psf(v8PartStampPath, std::ios::binary); psf) {
+            existingPartStamp.assign((std::istreambuf_iterator<char>(psf)), std::istreambuf_iterator<char>());
+        }
+        if (existingPartStamp != expectedV8Stamp) {
+            std::error_code rmEc;
+            std::filesystem::remove(v8PartPath, rmEc);
+            if (!WriteTextFileAtomic(v8PartStampPath, expectedV8Stamp)) {
+                mFailed.store(true, std::memory_order_release);
+                return;
+            }
+        }
+    }
+
+    // Reuse any bit-identical stages (e.g. vertex shaders & 12 parametric ubers)
+    // from the existing read-only pack, plus any resumable progress from
+    // deko3d-fast.v8.part.
+    std::vector<CompiledShaderBlob> compiled;
+    compiled.reserve(jobs.size());
+    std::unordered_set<uint64_t> readyKeys;
+    readyKeys.reserve(jobs.size());
+    std::unordered_map<uint64_t, Fast::Deko3d::ShaderStage> jobStages;
+    jobStages.reserve(jobs.size());
+    for (const auto& j : jobs) {
+        jobStages.emplace(j.Key, j.Stage);
+    }
+
+    size_t reusedFromPack = 0U;
+    {
+        std::vector<uint8_t> prevBytes;
+        Fast::Deko3d::ShaderPackIndex prevIndex;
+        if (ReadFileBytes(packPath, prevBytes) && prevIndex.Parse(std::move(prevBytes), nullptr)) {
+            for (const auto& job : jobs) {
+                Fast::Deko3d::ShaderStage foundStage = job.Stage;
+                const auto blob = prevIndex.Find(job.Key, &foundStage);
+                if (!blob.empty() && foundStage == job.Stage) {
+                    const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(blob);
+                    if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes &&
+                        readyKeys.insert(job.Key).second) {
+                        compiled.push_back({job.Stage, job.Key,
+                                            std::vector<uint8_t>(blob.begin(), blob.end())});
+                        ++reusedFromPack;
+                    }
+                }
+            }
+        }
+    }
+    mReusedFromExistingPack.store(reusedFromPack, std::memory_order_release);
+
+    size_t resumedFromPart = 0U;
+    {
+        std::vector<CompiledShaderBlob> partial;
+        LoadPartialPrecompileLog(v8PartPath, partial);
+        for (auto& entry : partial) {
+            const auto it = jobStages.find(entry.Key);
+            if (it != jobStages.end() && it->second == entry.Stage && readyKeys.insert(entry.Key).second) {
+                compiled.push_back(std::move(entry));
+                ++resumedFromPart;
+            }
+        }
+    }
+    mResumedFromPart.store(resumedFromPart, std::memory_order_release);
+
+    std::vector<const StaticPrecompileShaderJob*> pending;
+    pending.reserve(jobs.size());
+    for (const auto& job : jobs) {
+        if (readyKeys.count(job.Key) == 0U) {
+            pending.push_back(&job);
+        }
+    }
+    OrderPendingPrecompileJobs(pending, true);
+
+    std::vector<CompiledShaderBlob> batch;
+    batch.reserve(8U);
+    for (size_t i = 0U; i < pending.size(); ++i) {
+        if (!WaitUntilPacingAllowsWork()) {
+            break;
+        }
+        const StaticPrecompileShaderJob* job = pending[i];
+        std::vector<uint8_t> dksh;
+        bool busy = false;
+        const bool ok = mConfig.CompileStage
+                            ? mConfig.CompileStage(job->Stage, job->Glsl, dksh, busy)
+                            : Fast::Deko3d::TryCompileGlslStageToDkshBackground(job->Stage, job->Glsl, dksh, busy);
+        if (busy) {
+            mBusyContentionYields.fetch_add(1U, std::memory_order_relaxed);
+            if (!SleepInterruptible(std::max<uint32_t>(1U, mPacing.BusyBackoffMs))) {
+                break;
+            }
+            --i;
+            continue;
+        }
+        if (ok) {
+            const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
+            if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
+                batch.push_back({job->Stage, job->Key, dksh});
+                compiled.push_back({job->Stage, job->Key, std::move(dksh)});
+                mCompiledThisRun.fetch_add(1U, std::memory_order_relaxed);
+            } else {
+                mFailedCompiles.fetch_add(1U, std::memory_order_relaxed);
+            }
+        } else {
+            mFailedCompiles.fetch_add(1U, std::memory_order_relaxed);
+        }
+        if (batch.size() >= 8U) {
+            (void)AppendPartialPrecompileLog(v8PartPath, batch);
+            batch.clear();
+        }
+        if (i + 1U < pending.size() && mPacing.InterCompilePauseMs > 0U) {
+            if (!SleepInterruptible(mPacing.InterCompilePauseMs)) {
+                break;
+            }
+        }
+    }
+
+    if (!batch.empty()) {
+        (void)AppendPartialPrecompileLog(v8PartPath, batch);
+        batch.clear();
+    }
+
+    if (mCancel.load(std::memory_order_acquire)) {
+        mCancelled.store(true, std::memory_order_release);
+        std::fprintf(stderr,
+                     "SM3DL_SHADER_BG_UPGRADE paused on exit (compiled=%zu resumed=%zu reused=%zu/%zu saved to %s)\n",
+                     mCompiledThisRun.load(std::memory_order_relaxed), resumedFromPart, reusedFromPack, jobs.size(),
+                     v8PartPath.c_str());
+        return;
+    }
+
+    if (compiled.empty()) {
+        mFailed.store(true, std::memory_order_release);
+        return;
+    }
+    if (!WaitUntilPacingAllowsWork()) {
+        mCancelled.store(true, std::memory_order_release);
+        return;
+    }
+
+    size_t writtenCount = 0U;
+    std::string writeErr;
+    if (!WriteDeko3dShaderPack(v8StagedPackPath, std::move(compiled), &writtenCount, &writeErr)) {
+        std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE pack write failed: %s\n", writeErr.c_str());
+        mFailed.store(true, std::memory_order_release);
+        return;
+    }
+    size_t verifiedCount = 0U;
+    if (writtenCount == 0U || !VerifyDkp1PackFile(v8StagedPackPath, &verifiedCount) || verifiedCount != writtenCount) {
+        std::error_code rmEc;
+        std::filesystem::remove(v8StagedPackPath, rmEc);
+        std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE pack verification failed\n");
+        mFailed.store(true, std::memory_order_release);
+        return;
+    }
+
+    // Atomically stage into deko3d-fast.v8.part (verified DKP1), then swap
+    // deko3d-fast.v8.part -> deko3d-fast.pack and
+    // precompile-fast.v8.part.stamp -> precompile-fast.stamp.
+    std::string renameErr;
+    if (!WriteTextFileAtomic(v8PartStampPath, expectedV8Stamp) ||
+        !AtomicRenameOverwrite(v8StagedPackPath, v8PartPath, &renameErr) ||
+        !AtomicRenameOverwrite(v8PartPath, packPath, &renameErr) ||
+        !AtomicRenameOverwrite(v8PartStampPath, stampPath, &renameErr)) {
+        std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE atomic swap failed: %s\n", renameErr.c_str());
+        mFailed.store(true, std::memory_order_release);
+        return;
+    }
+
+    mSwappedToV8.store(true, std::memory_order_release);
+    mCompleted.store(true, std::memory_order_release);
+    std::fprintf(stderr,
+                 "SM3DL_SHADER_BG_UPGRADE complete: v%u->v8 entries=%zu compiled=%zu resumed=%zu reused=%zu "
+                 "failed=%zu yields=%llu\n",
+                 mConfig.ExistingRecipeVersion, verifiedCount,
+                 mCompiledThisRun.load(std::memory_order_relaxed), resumedFromPart, reusedFromPack,
+                 mFailedCompiles.load(std::memory_order_relaxed),
+                 static_cast<unsigned long long>(mPacingYields.load(std::memory_order_relaxed)));
+}
+
+void StartArmedBackgroundShaderPackUpgradeIfAny() {
+    auto& state = SessionBackgroundUpgrade();
+    BackgroundShaderUpgradeConfig cfg{};
+    {
+        std::lock_guard<std::mutex> lock(state.Mutex);
+        if (!state.Armed) {
+            return;
+        }
+        cfg = std::move(state.ArmedConfig);
+        state.Armed = false;
+    }
+    (void)state.Upgrader.Start(std::move(cfg));
+}
+
+void NotifyBackgroundShaderUpgradeFrameTiming(double dtMs,
+                                              bool inTransitionOrLoad,
+                                              bool hdPackOrAutoSaveBusy) noexcept {
+    SessionBackgroundUpgrade().Upgrader.NotifyFrameTiming(dtMs, inTransitionOrLoad, hdPackOrAutoSaveBusy);
+}
+
+bool ConsumePendingBackgroundShaderUpgradeToast() noexcept {
+    return SessionBackgroundUpgrade().Upgrader.ConsumePendingStartToast();
+}
+
+void ShutdownBackgroundShaderPackUpgrade() noexcept {
+    auto& state = SessionBackgroundUpgrade();
+    {
+        std::lock_guard<std::mutex> lock(state.Mutex);
+        state.Armed = false;
+    }
+    state.Upgrader.Shutdown();
 }
 
 } // namespace Sm3dlNativeGame

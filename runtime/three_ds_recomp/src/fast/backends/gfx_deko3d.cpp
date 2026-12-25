@@ -638,11 +638,15 @@ void GfxRenderingAPIDeko3d::DrainCompletedPendingStages() {
 
 Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
     Deko3d::ShaderStage stage, std::string_view canonical, Renderer3ds::PicaShaderSourceIdentity identity,
-    bool block, uint64_t waitLimitNs, std::string_view fallbackCanonical) {
-    if (canonical.empty()) {
+    bool block, uint64_t waitLimitNs, std::string_view fallbackCanonical, uint64_t stateKey, uint16_t dialectFlags,
+    uint64_t prewarmedDkshKey, uint32_t prewarmedUsedBytes) {
+    if (canonical.empty() && prewarmedDkshKey == 0U) {
         return {};
     }
     if (!identity.Available()) {
+        if (canonical.empty()) {
+            return {};
+        }
         identity = Renderer3ds::IdentifyPicaShaderSource(canonical);
     }
     auto& cache = stage == Deko3d::ShaderStage::Vertex ? mVertexStages : mFragmentStages;
@@ -673,6 +677,16 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                             .count());
                 }
             } loadTimer{mCounters.ProgramLoadNanoseconds};
+            // Fastest path: prewarmed DKSH key resolved directly from persisted
+            // shader_state_map before GLSL generation even ran on the CPU.
+            if (prewarmedDkshKey != 0U) {
+                if (const DkShader* prewarmedShader = mShaders.FindReadyKey(stage, prewarmedDkshKey)) {
+                    return {prewarmedShader, static_cast<size_t>(prewarmedUsedBytes)};
+                }
+                if (canonical.empty()) {
+                    return {};
+                }
+            }
             // Fast path: warm metadata cache maps canonical PICA shader identity
             // directly to the precompiled DKSH key + uniform trim size, skipping
             // GLSL 4.3 translation, hashing, and uniform scanning on the render thread.
@@ -686,6 +700,11 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                     mShaders.HasReadyKey(stage, cachedKey)) {
                     if (const DkShader* cachedShader =
                             mShaders.FindKey(stage, cachedKey, {}, block, nullptr, waitLimitNs)) {
+                        if (stateKey != 0U) {
+                            mShaders.RecordShaderStateMap(
+                                stage, stateKey, dialectFlags, cachedKey, cachedUsedBytes,
+                                Deko3d::ComputeCanonicalShaderStageFlags(stage, canonical));
+                        }
                         return {cachedShader, cachedUsedBytes};
                     }
                 }
@@ -735,9 +754,16 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             const size_t usedBytes = stage == Deko3d::ShaderStage::Vertex
                                          ? PicaGlUniformTrim::VertexUsedBytes(translated)
                                          : PicaGlUniformTrim::FragmentUsedBytes(translated);
-            if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX && key != 0U &&
-                ((shader != nullptr && !usedFallback) || pending)) {
-                mShaders.RecordStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), key, usedBytes);
+            if (key != 0U && ((shader != nullptr && !usedFallback) || pending)) {
+                if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
+                    mShaders.RecordStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), key,
+                                             usedBytes);
+                }
+                if (stateKey != 0U) {
+                    mShaders.RecordShaderStateMap(
+                        stage, stateKey, dialectFlags, key, usedBytes,
+                        Deko3d::ComputeCanonicalShaderStageFlags(stage, canonical));
+                }
             }
             if (pending) {
                 pendingInfo = {key, usedBytes, usedFallback ? shader : nullptr,
@@ -752,12 +778,16 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaVertexStage(c
     const uint64_t allowanceNs = Deko3d::VertexWaitAllowanceNs(mVertexCompile, mVertexWaitSpentNs);
     if (mVertexCompile.Mode != Deko3d::VertexCompileMode::Wait) {
         return ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource, draw.VertexShaderSourceIdentity,
-                                allowanceNs != 0U, allowanceNs, draw.FallbackVertexShaderSource);
+                                allowanceNs != 0U, allowanceNs, draw.FallbackVertexShaderSource, draw.VertexShaderKey,
+                                draw.VertexShaderDialectFlags, draw.PrewarmedVertexDkshKey,
+                                draw.PrewarmedVertexUsedUniformBytes);
     }
     const auto start = std::chrono::steady_clock::now();
     const auto entry = ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
                                         draw.VertexShaderSourceIdentity, allowanceNs != 0U, allowanceNs,
-                                        draw.FallbackVertexShaderSource);
+                                        draw.FallbackVertexShaderSource, draw.VertexShaderKey,
+                                        draw.VertexShaderDialectFlags, draw.PrewarmedVertexDkshKey,
+                                        draw.PrewarmedVertexUsedUniformBytes);
     if (allowanceNs != 0U && !(entry.Pending && entry.Shader != nullptr)) {
         mVertexWaitSpentNs += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
@@ -767,6 +797,10 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaVertexStage(c
 
 bool GfxRenderingAPIDeko3d::IsPlainNoSideEffectFragment(const GfxNativePicaDrawView& draw) noexcept {
     if (draw.FragmentShaderSource.empty()) {
+        if (draw.PrewarmedFragmentDkshKey != 0U) {
+            return (draw.PrewarmedFragmentStageFlags & Deko3d::kShaderStageFlagPlainNoSideEffect) ==
+                   Deko3d::kShaderStageFlagPlainNoSideEffect;
+        }
         return false;
     }
     const auto& id = draw.FragmentShaderSourceIdentity;
@@ -807,27 +841,38 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         false, false, allowSyncShaderWait, mFirstSceneFrame);
     const auto resolveWithTransitionWait = [&](Deko3d::ShaderStage stage, std::string_view canonical,
                                                const Renderer3ds::PicaShaderSourceIdentity& identity,
-                                               std::string_view fallbackCanonical = {}) {
+                                               std::string_view fallbackCanonical = {},
+                                               uint64_t stateKey = 0U, uint16_t dialectFlags = 0U,
+                                               uint64_t prewarmedDkshKey = 0U, uint32_t prewarmedUsedBytes = 0U) {
         const uint64_t waitNs = Deko3d::RemainingTransitionShaderWaitNs(mTransitionShaderWaitSpentNs);
         if (waitNs == 0U) {
-            return ResolvePicaStage(stage, canonical, identity, false, Deko3d::kUnlimitedWaitNs, fallbackCanonical);
+            return ResolvePicaStage(stage, canonical, identity, false, Deko3d::kUnlimitedWaitNs, fallbackCanonical,
+                                    stateKey, dialectFlags, prewarmedDkshKey, prewarmedUsedBytes);
         }
         const auto start = std::chrono::steady_clock::now();
-        const auto entry = ResolvePicaStage(stage, canonical, identity, true, waitNs, fallbackCanonical);
+        const auto entry = ResolvePicaStage(stage, canonical, identity, true, waitNs, fallbackCanonical, stateKey,
+                                            dialectFlags, prewarmedDkshKey, prewarmedUsedBytes);
         mTransitionShaderWaitSpentNs += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
         return entry;
     };
     if (draw.DepthOnly || noColorShader) {
         if (draw.DepthOnly && !mustComplete && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
-            if (!draw.FragmentShaderSource.empty() &&
-                draw.FragmentShaderSource != Renderer3ds::kPicaDepthOnlyFragmentSource) {
+            const bool hasRealFragment =
+                (!draw.FragmentShaderSource.empty() &&
+                 draw.FragmentShaderSource != Renderer3ds::kPicaDepthOnlyFragmentSource) ||
+                draw.PrewarmedFragmentDkshKey != 0U;
+            if (hasRealFragment) {
                 const auto fragment =
                     transitionShaderSync
                         ? resolveWithTransitionWait(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                                    draw.FragmentShaderSourceIdentity)
+                                                    draw.FragmentShaderSourceIdentity, {}, draw.FragmentShaderKey,
+                                                    draw.FragmentShaderDialectFlags, draw.PrewarmedFragmentDkshKey,
+                                                    draw.PrewarmedFragmentUsedUniformBytes)
                         : ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                           draw.FragmentShaderSourceIdentity, false);
+                                           draw.FragmentShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs, {},
+                                           draw.FragmentShaderKey, draw.FragmentShaderDialectFlags,
+                                           draw.PrewarmedFragmentDkshKey, draw.PrewarmedFragmentUsedUniformBytes);
                 if (fragment.Pending) {
                     ++mCounters.PicaDrawsSkippedCompiling;
                     gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
@@ -846,10 +891,13 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
             mustComplete
                 ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
                                    draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs,
-                                   draw.FallbackVertexShaderSource)
+                                   draw.FallbackVertexShaderSource, draw.VertexShaderKey, draw.VertexShaderDialectFlags,
+                                   draw.PrewarmedVertexDkshKey, draw.PrewarmedVertexUsedUniformBytes)
                 : (transitionShaderSync
                        ? resolveWithTransitionWait(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                                                   draw.VertexShaderSourceIdentity, draw.FallbackVertexShaderSource)
+                                                   draw.VertexShaderSourceIdentity, draw.FallbackVertexShaderSource,
+                                                   draw.VertexShaderKey, draw.VertexShaderDialectFlags,
+                                                   draw.PrewarmedVertexDkshKey, draw.PrewarmedVertexUsedUniformBytes)
                        : ResolvePicaVertexStage(draw));
         if (vertex.Pending && vertex.Shader == nullptr) {
             ++mCounters.PicaDrawsSkippedCompiling;
@@ -886,14 +934,18 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     if (!mustComplete && !mShaders.CompileAlwaysBlocks()) {
         if (transitionShaderSync) {
             specialized = resolveWithTransitionWait(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                                    draw.FragmentShaderSourceIdentity);
+                                                    draw.FragmentShaderSourceIdentity, {}, draw.FragmentShaderKey,
+                                                    draw.FragmentShaderDialectFlags, draw.PrewarmedFragmentDkshKey,
+                                                    draw.PrewarmedFragmentUsedUniformBytes);
             specializedResolved = true;
             if (specialized.Pending && !mShaders.PendingUsesUber()) {
                 blockVertex = false;
             }
         } else if (!mShaders.PendingUsesUber() && blockVertex) {
             specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                           draw.FragmentShaderSourceIdentity, false);
+                                           draw.FragmentShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs, {},
+                                           draw.FragmentShaderKey, draw.FragmentShaderDialectFlags,
+                                           draw.PrewarmedFragmentDkshKey, draw.PrewarmedFragmentUsedUniformBytes);
             specializedResolved = true;
             if (specialized.Pending) {
                 blockVertex = false;
@@ -905,21 +957,28 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         mustComplete
             ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
                                draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs,
-                               draw.FallbackVertexShaderSource)
+                               draw.FallbackVertexShaderSource, draw.VertexShaderKey, draw.VertexShaderDialectFlags,
+                               draw.PrewarmedVertexDkshKey, draw.PrewarmedVertexUsedUniformBytes)
             : (blockVertex
                    ? (transitionShaderSync
                           ? resolveWithTransitionWait(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                                                      draw.VertexShaderSourceIdentity, draw.FallbackVertexShaderSource)
+                                                      draw.VertexShaderSourceIdentity, draw.FallbackVertexShaderSource,
+                                                      draw.VertexShaderKey, draw.VertexShaderDialectFlags,
+                                                      draw.PrewarmedVertexDkshKey, draw.PrewarmedVertexUsedUniformBytes)
                           : ResolvePicaVertexStage(draw))
                    : ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
                                       draw.VertexShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs,
-                                      draw.FallbackVertexShaderSource));
+                                      draw.FallbackVertexShaderSource, draw.VertexShaderKey,
+                                      draw.VertexShaderDialectFlags, draw.PrewarmedVertexDkshKey,
+                                      draw.PrewarmedVertexUsedUniformBytes));
     if (vertex.Pending && vertex.Shader == nullptr) {
         if (!specializedResolved) {
             // config/shader_compile_vertex: the vertex stage is compiling; the draw is skipped, and its
             // fragment stage is looked up now so both compile in the same round.
             (void)ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                   draw.FragmentShaderSourceIdentity, false);
+                                   draw.FragmentShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs, {},
+                                   draw.FragmentShaderKey, draw.FragmentShaderDialectFlags,
+                                   draw.PrewarmedFragmentDkshKey, draw.PrewarmedFragmentUsedUniformBytes);
         }
         ++mCounters.PicaDrawsSkippedCompiling;
         gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
@@ -938,7 +997,9 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         if (!specializedResolved) {
             specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
                                            draw.FragmentShaderSourceIdentity, mustComplete,
-                                           Deko3d::kUnlimitedWaitNs);
+                                           Deko3d::kUnlimitedWaitNs, {}, draw.FragmentShaderKey,
+                                           draw.FragmentShaderDialectFlags, draw.PrewarmedFragmentDkshKey,
+                                           draw.PrewarmedFragmentUsedUniformBytes);
         }
         if (specialized.Pending && !mShaders.PendingUsesUber()) {
             ++mCounters.PicaDrawsSkippedCompiling;

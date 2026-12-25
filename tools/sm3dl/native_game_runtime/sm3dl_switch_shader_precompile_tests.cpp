@@ -4,14 +4,19 @@
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/renderer3ds/pica_gl_shader_dialect.h"
 #include "sm3dl_native_pica_fragment_shader_gen.h"
+#include "sm3dl_native_pica_tev_expressions.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -814,6 +819,311 @@ void RunSyntheticTests() {
                 "expected 1 CMB v10 model and 2 materials extracted from .gar.lzs");
         Require(cmbStats.UniqueFragmentJobs > 20U,
                 "expected lit + polygon-offset + unlit + UI fragment jobs extracted from CMB v10");
+
+        // 9. Silent low-priority background recipe 2..7 -> v8 shader pack upgrader:
+        //    - trigger gating on recipe 2..7, no-op on recipe 8 / disabled / exact
+        //    - active frame-pacing yield gate (>15 ms, transition/load, HD pack/auto-save)
+        //    - thread-safe dual-dialect isolation (live thread stays v7 while bg emits v8)
+        //    - one-shot "Updating shaders" toast
+        //    - resumable deko3d-fast.v8.part + clean cancel/join on Shutdown()
+        //    - atomic swap to verified DKP1 recipe=8 on completion
+        {
+            using Sm3dlNativeGame::BackgroundShaderPackUpgrader;
+            using Sm3dlNativeGame::BackgroundShaderUpgradeConfig;
+            using Sm3dlNativeGame::FastMathV8Override;
+            using Sm3dlNativeGame::ShouldStartBackgroundV8Upgrade;
+
+            // (a) Trigger matrix: recipe 2..7 only, no-op on recipe 8 or disabled modes.
+            for (uint32_t r = 2U; r <= 7U; ++r) {
+                Require(ShouldStartBackgroundV8Upgrade(true, true, true, true, true, r, FastMathV8Override::Auto),
+                        "background v8 upgrade must trigger for recipe 2..7 fast-math packs");
+            }
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 8U, FastMathV8Override::Auto),
+                    "background v8 upgrade must be a no-op when already on recipe=8");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 1U, FastMathV8Override::Auto),
+                    "background v8 upgrade must not trigger below min compatible recipe");
+            Require(!ShouldStartBackgroundV8Upgrade(false, true, true, true, true, 6U, FastMathV8Override::Auto),
+                    "background v8 upgrade requires console compiler");
+            Require(!ShouldStartBackgroundV8Upgrade(true, false, true, true, true, 6U, FastMathV8Override::Auto),
+                    "background v8 upgrade respects shader_precompile=0");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, false, true, true, 6U, FastMathV8Override::Auto),
+                    "background v8 upgrade respects shader_bg_upgrade=0");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, false, true, 6U, FastMathV8Override::Auto),
+                    "background v8 upgrade must not trigger for exact (fastMath=false) packs");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, false, 6U, FastMathV8Override::Auto),
+                    "background v8 upgrade requires an existing compatible pack");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 6U, FastMathV8Override::ForceLegacyV7),
+                    "background v8 upgrade respects shader_fast_v8=0 (ForceLegacyV7)");
+
+            // (b) End-to-end resumable upgrade with live v7 dialect isolation,
+            //     active pacing yield gate, one-shot toast, cancel+join, and atomic v8 swap.
+            struct ScopedGlobalV7FastMath {
+                uint32_t PrevBits = 0U;
+                ScopedGlobalV7FastMath() {
+                    PrevBits = Fast::PicaAbCycle::gState.Bits.load(std::memory_order_relaxed);
+                    // Ensure FragmentFastMath() is true globally while v8 is OFF (legacy v7 live session).
+                    if (!Sm3dlNativeGame::TevExpressions::FragmentFastMath()) {
+                        Fast::PicaAbCycle::gState.Bits.store(
+                            PrevBits ^ Fast::PicaAbCycle::kShader, std::memory_order_relaxed);
+                    }
+                    Sm3dlNativeGame::TevExpressions::SetFragmentFastMathV8Enabled(false);
+                }
+                ~ScopedGlobalV7FastMath() {
+                    Sm3dlNativeGame::TevExpressions::ResetFragmentFastMathV8Override();
+                    Fast::PicaAbCycle::gState.Bits.store(PrevBits, std::memory_order_relaxed);
+                }
+            } globalV7Scope;
+
+            Require(Sm3dlNativeGame::TevExpressions::FragmentFastMath() &&
+                        !Sm3dlNativeGame::TevExpressions::FragmentFastMathV8(),
+                    "test precondition: live session must be in legacy v7 fast-math dialect");
+
+            const std::filesystem::path bgCacheDir = tmpDir / "bg_v8_cache";
+            std::filesystem::create_directories(bgCacheDir, ec);
+            const std::filesystem::path packPath = bgCacheDir / "deko3d-fast.pack";
+            const std::filesystem::path stampPath = bgCacheDir / "precompile-fast.stamp";
+            const std::filesystem::path partPath = bgCacheDir / "deko3d-fast.v8.part";
+            const std::filesystem::path partStampPath = bgCacheDir / "precompile-fast.v8.part.stamp";
+            const std::string uamId = "bgtestuam0123456";
+            const uint64_t fakeRomfsSize = 123456ULL;
+            const uint64_t fakeCodeSize = 654321ULL;
+            const std::string v6Stamp =
+                Sm3dlNativeGame::BuildShaderPrecompileStamp(uamId, true, fakeRomfsSize, fakeCodeSize, 6U);
+
+            // Seed a valid existing recipe=6 pack on disk (1 synthetic v6 entry).
+            {
+                std::vector<Sm3dlNativeGame::CompiledShaderBlob> seedEntries{
+                    {Fast::Deko3d::ShaderStage::Fragment, 0x1111222233334444ULL, MakeSyntheticDksh(0U, 0x66U)},
+                };
+                std::string packErr;
+                Require(Sm3dlNativeGame::WriteDeko3dShaderPack(packPath, std::move(seedEntries), nullptr, &packErr),
+                        ("failed to write seed v6 pack: " + packErr).c_str());
+                std::ofstream sf(stampPath, std::ios::binary | std::ios::trunc);
+                sf << v6Stamp << "\n";
+            }
+
+            // Build a lit fragment draw packet to exercise live v7 generation concurrently.
+            auto livePkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+            auto liveLuts = std::make_shared<Sm3dlNativeGame::Sm3dlPicaLightingLutState>();
+            liveLuts->ContentHash = 7ULL;
+            liveLuts->ContentHashAvailable = true;
+            livePkt->LightingLuts = liveLuts;
+            livePkt->Registers[0x08FU] = 1U;
+            livePkt->Registers[0x0C0U] = 0x00010012U;
+            livePkt->Registers[0x0C2U] = 0x00000001U;
+            for (uint16_t passBase : {uint16_t{0x0C8U}, uint16_t{0x0D0U}, uint16_t{0x0D8U},
+                                      uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+                livePkt->Registers[passBase] = 0x000F000FU;
+            }
+            livePkt->Registers[0x1C2U] = 1U;
+            livePkt->Registers[0x1C3U] = 0x00000000U;
+            livePkt->Registers[0x1C4U] = 0U;
+            livePkt->Registers[0x1D0U] = 0x02222222U;
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState liveSt{};
+            liveSt.Viewport.ZBuffering = true;
+            liveSt.Viewport.DepthRange = -1.0F;
+            liveSt.Viewport.NearPlane = 0.0F;
+
+            // Phase 1: Start background upgrader, verify pacing yield gate holds
+            // it completely idle while frames > 15 ms / busy, then allow steady
+            // frames, verify concurrent v7 vs v8 dialect isolation + one-shot
+            // "Updating shaders" toast, then cancel & join cleanly mid-upgrade.
+            std::atomic<size_t> bgCompiledCalls{0U};
+            std::atomic<size_t> bgV8EarlyZSeen{0U};
+            std::atomic<size_t> bgV8FmaSeen{0U};
+            std::atomic<bool> simulatedBusyOnce{false};
+            std::mutex toastMutex;
+            std::vector<std::string> toasts;
+            {
+                BackgroundShaderPackUpgrader upgrader;
+                BackgroundShaderUpgradeConfig cfg;
+                cfg.CacheDir = bgCacheDir;
+                cfg.RomfsPath = cmbDir;
+                cfg.CodeBinPath.clear();
+                cfg.UamIdentity = uamId;
+                cfg.RomfsSize = fakeRomfsSize;
+                cfg.CodeSize = fakeCodeSize;
+                cfg.ExistingRecipeVersion = 6U;
+                cfg.RespectLiveUamBusy = false;
+                cfg.Pacing.BootGraceSeconds = 0.0;
+                cfg.Pacing.MaxSteadyFrameMs = 15.0;
+                cfg.Pacing.BusyBackoffMs = 5U;
+                cfg.Pacing.InterCompilePauseMs = 1U;
+                cfg.Pacing.SteadyFramesRequired = 2U;
+                cfg.OnToast = [&](std::string_view text) {
+                    std::lock_guard lock(toastMutex);
+                    toasts.emplace_back(text);
+                };
+                cfg.CompileStage = [&](Fast::Deko3d::ShaderStage stage, std::string_view glsl,
+                                       std::vector<uint8_t>& outDksh, bool& outBusy) -> bool {
+                    if (!simulatedBusyOnce.exchange(true, std::memory_order_acq_rel)) {
+                        outBusy = true;
+                        return false;
+                    }
+                    outBusy = false;
+                    if (stage == Fast::Deko3d::ShaderStage::Fragment) {
+                        if (glsl.find("layout(early_fragment_tests) in;") != std::string_view::npos) {
+                            bgV8EarlyZSeen.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                        if (glsl.find("fma(") != std::string_view::npos) {
+                            bgV8FmaSeen.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                    }
+                    const size_t n = bgCompiledCalls.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+                    outDksh = MakeSyntheticDksh(0U, static_cast<uint8_t>(0x80U + (n & 0x3FU)));
+                    return true;
+                };
+
+                Require(upgrader.Start(std::move(cfg)), "BackgroundShaderPackUpgrader::Start failed");
+
+                // Hold pacing busy (>15 ms, transition/load, HD pack/auto-save) and verify 0 compiles proceed
+                // and the start toast does not fire prematurely while paused.
+                for (int i = 0; i < 6; ++i) {
+                    upgrader.NotifyFrameTiming(18.5, false, false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    upgrader.NotifyFrameTiming(8.0, true, false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    upgrader.NotifyFrameTiming(8.0, false, true);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                const auto pausedStats = upgrader.SnapshotStats();
+                Require(pausedStats.CompiledThisRun == 0U && pausedStats.PacingYields > 0U,
+                        "upgrader must yield and compile 0 shaders while frame pacing >15ms or busy");
+                Require(!upgrader.ConsumePendingStartToast(),
+                        "start toast must not fire while pacing gate holds upgrade idle");
+
+                // Now feed steady 60 FPS frames while simultaneously generating live v7 shaders
+                // on the main thread to prove strict thread-local dual-dialect isolation.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                size_t liveV7Checked = 0U;
+                size_t startToastsConsumed = 0U;
+                while (bgCompiledCalls.load(std::memory_order_acquire) < 4U &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    upgrader.NotifyFrameTiming(7.5, false, false);
+                    if (upgrader.ConsumePendingStartToast()) {
+                        ++startToastsConsumed;
+                    }
+                    Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader liveFs;
+                    std::string liveErr;
+                    Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*livePkt, liveSt, liveFs, &liveErr),
+                            ("live v7 fragment shader generation failed: " + liveErr).c_str());
+                    Require(liveFs.Source.find("layout(early_fragment_tests) in;") == std::string::npos,
+                            "live gameplay thread must NEVER inherit v8 early_fragment_tests from bg upgrader");
+                    Require(!Sm3dlNativeGame::TevExpressions::FragmentFastMathV8(),
+                            "global FragmentFastMathV8 must remain false during bg v8 upgrade");
+                    ++liveV7Checked;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                if (upgrader.ConsumePendingStartToast()) {
+                    ++startToastsConsumed;
+                }
+                Require(startToastsConsumed == 1U && !upgrader.ConsumePendingStartToast(),
+                        "ConsumePendingStartToast must return true exactly once when upgrade begins");
+                Require(bgCompiledCalls.load(std::memory_order_acquire) >= 4U && liveV7Checked > 0U,
+                        "bg upgrader did not make steady-frame progress before cancel test");
+
+                // Cancel and join cleanly mid-upgrade (must persist resumable .v8.part and keep v6 pack intact).
+                upgrader.Shutdown();
+                Require(!upgrader.IsRunning(), "upgrader thread must be joined after Shutdown()");
+                const auto phase1Stats = upgrader.SnapshotStats();
+                Require(phase1Stats.Cancelled && !phase1Stats.SwappedToV8 && !phase1Stats.Failed,
+                        "mid-upgrade Shutdown() must cancel cleanly without swapping incomplete pack");
+                Require(phase1Stats.BusyContentionYields >= 1U,
+                        "simulated live-UAM busy contention must be retried cleanly");
+                Require(bgV8FmaSeen.load(std::memory_order_relaxed) > 0U,
+                        "background upgrader phase 1 must compile v8 fast-math shaders (FMA byteround)");
+                Require(std::filesystem::exists(partPath) && std::filesystem::exists(partStampPath),
+                        "interrupted upgrade must leave resumable deko3d-fast.v8.part and stamp");
+                {
+                    std::lock_guard lock(toastMutex);
+                    Require(toasts.size() == 1U && toasts[0] == "Updating shaders",
+                            "one-shot toast must fire exactly once with exact text 'Updating shaders'");
+                }
+                // Existing v6 stamp must still be completely untouched on disk.
+                std::ifstream origStamp(stampPath);
+                std::string origStampLine;
+                std::getline(origStamp, origStampLine);
+                uint32_t origRecipe = 0U;
+                Require(Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(origStampLine, origRecipe) &&
+                            origRecipe == 6U,
+                        "cancelled background upgrade must leave existing recipe=6 stamp untouched");
+            }
+
+            // Phase 2: Resume in a second session -> must load .v8.part entries,
+            // finish remaining shaders, verify DKP1, and atomically swap to recipe=8!
+            {
+                BackgroundShaderPackUpgrader upgrader2;
+                BackgroundShaderUpgradeConfig cfg2;
+                cfg2.CacheDir = bgCacheDir;
+                cfg2.RomfsPath = cmbDir;
+                cfg2.CodeBinPath.clear();
+                cfg2.UamIdentity = uamId;
+                cfg2.RomfsSize = fakeRomfsSize;
+                cfg2.CodeSize = fakeCodeSize;
+                cfg2.ExistingRecipeVersion = 6U;
+                cfg2.RespectLiveUamBusy = false;
+                cfg2.Pacing.BootGraceSeconds = 0.0;
+                cfg2.Pacing.MaxSteadyFrameMs = 15.0;
+                cfg2.Pacing.BusyBackoffMs = 5U;
+                cfg2.Pacing.InterCompilePauseMs = 0U;
+                cfg2.Pacing.SteadyFramesRequired = 1U;
+                cfg2.CompileStage = [&](Fast::Deko3d::ShaderStage stage, std::string_view glsl,
+                                        std::vector<uint8_t>& outDksh, bool& outBusy) -> bool {
+                    outBusy = false;
+                    if (stage == Fast::Deko3d::ShaderStage::Fragment) {
+                        if (glsl.find("layout(early_fragment_tests) in;") != std::string_view::npos) {
+                            bgV8EarlyZSeen.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                        if (glsl.find("fma(") != std::string_view::npos) {
+                            bgV8FmaSeen.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                    }
+                    outDksh = MakeSyntheticDksh(0U, 0x99U);
+                    return true;
+                };
+
+                Require(upgrader2.Start(std::move(cfg2)), "resumed BackgroundShaderPackUpgrader::Start failed");
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                while (!upgrader2.IsDone() && std::chrono::steady_clock::now() < deadline) {
+                    upgrader2.NotifyFrameTiming(6.0, false, false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                upgrader2.Shutdown();
+                const auto phase2Stats = upgrader2.SnapshotStats();
+                Require(phase2Stats.Completed && phase2Stats.SwappedToV8 && !phase2Stats.Failed &&
+                            !phase2Stats.Cancelled,
+                        "resumed background v8 upgrade must complete and atomically swap to recipe=8");
+                Require(bgV8EarlyZSeen.load(std::memory_order_relaxed) > 0U,
+                        "background upgrader must emit v8 specialized shaders with early_fragment_tests");
+                Require(phase2Stats.ResumedFromPart >= 4U,
+                        "resumed background v8 upgrade must reuse shaders saved in deko3d-fast.v8.part");
+                Require(!std::filesystem::exists(partPath) && !std::filesystem::exists(partStampPath),
+                        "completed atomic swap must clean up .v8.part and .v8.part.stamp");
+
+                // Verify swapped precompile-fast.stamp is now recipe=8.
+                std::ifstream newStamp(stampPath);
+                std::string newStampLine;
+                std::getline(newStamp, newStampLine);
+                uint32_t newRecipe = 0U;
+                Require(Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(newStampLine, newRecipe) &&
+                            newRecipe == Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion,
+                        "swapped precompile-fast.stamp must be recipe=8");
+
+                // Verify swapped deko3d-fast.pack is a valid DKP1 pack with all jobs.
+                std::ifstream pf(packPath, std::ios::binary | std::ios::ate);
+                Require(static_cast<bool>(pf), "swapped deko3d-fast.pack must exist");
+                const std::streamoff sz = pf.tellg();
+                pf.seekg(0);
+                std::vector<uint8_t> packBytes(static_cast<size_t>(sz));
+                pf.read(reinterpret_cast<char*>(packBytes.data()), sz);
+                Fast::Deko3d::ShaderPackIndex idx;
+                std::string parseErr;
+                Require(idx.Parse(std::move(packBytes), &parseErr),
+                        ("swapped v8 DKP1 pack failed validation: " + parseErr).c_str());
+                Require(idx.Count() == phase2Stats.TotalJobs && idx.Count() > 20U,
+                        "swapped v8 DKP1 pack must contain all compiled v8 shaders");
+            }
+        }
     }
 
     std::filesystem::remove_all(tmpDir, ec);

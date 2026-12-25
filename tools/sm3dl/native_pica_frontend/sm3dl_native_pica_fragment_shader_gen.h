@@ -18,6 +18,17 @@ namespace Sm3dlNativeGame {
 
 enum class Sm3dlPicaTevMode { Specialized, Parametric };
 
+// Explicit thread-safe dialect selector for fragment shader codegen.
+// GlobalDefault follows the active process/thread TevExpressions configuration;
+// Force* variants ignore global state so background shader upgrades never
+// collide with a live gameplay session running a different dialect.
+enum class Sm3dlPicaFastMathDialect : uint8_t {
+    GlobalDefault = 0,
+    ForceFastV7 = 1,
+    ForceFastV8 = 2,
+    ForceExact = 3,
+};
+
 struct Sm3dlPicaFragmentUniformState {
     using FogLutArray = std::array<std::array<float, 2>, 128>;
     using FogLutType = Sm3dlPicaZeroDefaultArray<std::array<float, 2>, 128>;
@@ -79,17 +90,29 @@ struct Sm3dlPicaGeneratedFragmentShader {
         : Source(),
           Uniforms(),
           StateKey(0),
+          PrewarmedDkshKey(0),
+          PrewarmedUsedUniformBytes(0),
+          DialectFlags(0),
+          PrewarmedStageFlags(0),
           SourceIdentity(),
           Hooks() {}
     explicit Sm3dlPicaGeneratedFragmentShader(Sm3dlPicaUninitializedTag tag) noexcept
         : Source(),
           Uniforms(tag),
+          PrewarmedDkshKey(0),
+          PrewarmedUsedUniformBytes(0),
+          DialectFlags(0),
+          PrewarmedStageFlags(0),
           SourceIdentity(
               Sm3dl::Renderer::PicaShaderSourceIdentity::UninitializedTag{}),
           Hooks(Sm3dl::Renderer::PicaShaderHookLayout::UninitializedTag{}) {}
     std::string Source;
     Sm3dlPicaFragmentUniformState Uniforms;
     uint64_t StateKey;
+    uint64_t PrewarmedDkshKey;
+    uint32_t PrewarmedUsedUniformBytes;
+    uint16_t DialectFlags;
+    uint8_t PrewarmedStageFlags;
     Sm3dl::Renderer::PicaShaderSourceIdentity SourceIdentity;
     Sm3dl::Renderer::PicaShaderHookLayout Hooks;
 };
@@ -128,7 +151,8 @@ bool GenerateSm3dlPicaFragmentShader(
     Sm3dlPicaGeneratedFragmentShader& shader,
     std::string* error = nullptr,
     Sm3dlPicaShaderBuildPurpose purpose = Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
-    Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized);
+    Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized,
+    Sm3dlPicaFastMathDialect dialect = Sm3dlPicaFastMathDialect::GlobalDefault);
 
 // The parametric program of one structural configuration. Its text depends
 // only on native fragment lighting, an integer (shadow) texture 0 and the
@@ -137,7 +161,8 @@ bool GenerateSm3dlPicaFragmentShader(
 bool GenerateSm3dlPicaParametricBaseFragmentShader(
     bool fragmentLighting, bool integerTexture0,
     Sm3dlPicaGeneratedFragmentShader& shader, std::string* error = nullptr,
-    bool procTex = true, bool lightingUsesLuts = true);
+    bool procTex = true, bool lightingUsesLuts = true,
+    Sm3dlPicaFastMathDialect dialect = Sm3dlPicaFastMathDialect::GlobalDefault);
 
 // Cached immutable template for one of the 128 structural parametric fragment
 // variants (7 boolean flags: fragmentLighting, lightingUsesLuts,

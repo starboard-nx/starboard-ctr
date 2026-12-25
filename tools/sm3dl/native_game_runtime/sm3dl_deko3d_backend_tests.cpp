@@ -3733,6 +3733,86 @@ void TestHalfResAoAndNonLcdTransferSkip() {
   }
 }
 
+void TestShaderStateMapCache() {
+  using namespace Fast::Deko3d;
+  // 1. Canonical stage-flag extraction (no-discard / no-FragDepth / no-imageStore).
+  Require(ComputeCanonicalShaderStageFlags(ShaderStage::Vertex, "void main() { discard; }") == 0U,
+          "vertex stage flags are always 0");
+  Require(ComputeCanonicalShaderStageFlags(ShaderStage::Fragment, "void main() { outColor = vec4(1.0); }") ==
+              kShaderStageFlagPlainNoSideEffect,
+          "plain fragment has all no-side-effect flags set");
+  Require((ComputeCanonicalShaderStageFlags(ShaderStage::Fragment, "void main() { if (a) discard; }") &
+           kShaderStageFlagNoDiscard) == 0U,
+          "discard clears kShaderStageFlagNoDiscard");
+  Require((ComputeCanonicalShaderStageFlags(ShaderStage::Fragment, "void main() { gl_FragDepth = 0.5; }") &
+           kShaderStageFlagNoFragDepth) == 0U,
+          "gl_FragDepth clears kShaderStageFlagNoFragDepth");
+  Require((ComputeCanonicalShaderStageFlags(ShaderStage::Fragment, "void main() { imageStore(img, p, v); }") &
+           kShaderStageFlagNoImageStore) == 0U,
+          "imageStore clears kShaderStageFlagNoImageStore");
+
+  // 2. Insert, dedup, update, and strict v7 vs v8 dialect isolation for identical stateKey.
+  ShaderStateMapCache cache;
+  constexpr uint64_t kSharedStateKey = 0xABCDEF0123456789ULL;
+  constexpr uint16_t kV7Flags = kShaderDialectFastMath;
+  constexpr uint16_t kV8Flags = kShaderDialectFastMath | kShaderDialectFastMathV8;
+  constexpr uint16_t kExactFlags = 0U;
+
+  Require(cache.Insert(ShaderStage::Fragment, kSharedStateKey, kV7Flags, 0x7000000000000007ULL, 256U,
+                       kShaderStageFlagPlainNoSideEffect),
+          "insert v7 fragment mapping");
+  Require(!cache.Insert(ShaderStage::Fragment, kSharedStateKey, kV7Flags, 0x7000000000000007ULL, 256U,
+                        kShaderStageFlagPlainNoSideEffect),
+          "duplicate identical mapping returns false");
+  Require(cache.Insert(ShaderStage::Fragment, kSharedStateKey, kV8Flags, 0x8000000000000008ULL, 224U,
+                       kShaderStageFlagNoDiscard | kShaderStageFlagNoImageStore),
+          "insert v8 fragment mapping for same stateKey");
+  Require(cache.Insert(ShaderStage::Vertex, kSharedStateKey, kShaderDialectCanonicalizeNormquat,
+                       0x1000000000000001ULL, 512U, 0U),
+          "insert vertex mapping");
+  Require(cache.Count() == 3U, "state map holds all 3 distinct (stage, stateKey, dialect) entries");
+
+  uint64_t dksh = 0U;
+  uint32_t used = 0U;
+  uint8_t flags = 0U;
+  Require(cache.Find(ShaderStage::Fragment, kSharedStateKey, kV7Flags, dksh, used, flags) &&
+              dksh == 0x7000000000000007ULL && used == 256U && flags == kShaderStageFlagPlainNoSideEffect,
+          "v7 lookup returns exact v7 DKSH");
+  Require(cache.Find(ShaderStage::Fragment, kSharedStateKey, kV8Flags, dksh, used, flags) &&
+              dksh == 0x8000000000000008ULL && used == 224U &&
+              flags == (kShaderStageFlagNoDiscard | kShaderStageFlagNoImageStore),
+          "v8 lookup returns exact v8 DKSH without colliding with v7");
+  Require(!cache.Find(ShaderStage::Fragment, kSharedStateKey, kExactFlags, dksh, used, flags),
+          "exact dialect misses fast-math entries");
+  Require(cache.Find(ShaderStage::Vertex, kSharedStateKey, kShaderDialectCanonicalizeNormquat, dksh, used, flags) &&
+              dksh == 0x1000000000000001ULL && used == 512U && flags == 0U,
+          "vertex lookup returns exact vertex DKSH");
+
+  // 3. Serialize / Deserialize round-trip + invalidation guards (UAM, fastMath, v7 vs v8, packCount, checksum).
+  const auto bytes = cache.Serialize("uam-identity-v1", true, true, 420U);
+  ShaderStateMapCache loaded;
+  Require(loaded.Deserialize(bytes, "uam-identity-v1", true, true, 420U) && loaded.Count() == 3U,
+          "round-trip deserialize succeeds on exact match");
+  Require(loaded.Find(ShaderStage::Fragment, kSharedStateKey, kV8Flags, dksh, used, flags) &&
+              dksh == 0x8000000000000008ULL && used == 224U,
+          "deserialized entry matches v8 DKSH");
+
+  ShaderStateMapCache mismatch;
+  Require(!mismatch.Deserialize(bytes, "uam-identity-v1", true, false, 420U),
+          "header mismatch rejects v8 state map when running v7");
+  Require(!mismatch.Deserialize(bytes, "uam-identity-v1", false, false, 420U),
+          "header mismatch rejects fast-math state map when running exact");
+  Require(!mismatch.Deserialize(bytes, "uam-identity-v2", true, true, 420U),
+          "header mismatch rejects stale UAM compiler identity");
+  Require(!mismatch.Deserialize(bytes, "uam-identity-v1", true, true, 421U),
+          "header mismatch rejects changed pack entry count");
+
+  auto corrupted = bytes;
+  corrupted.back() ^= 0x5AU;
+  Require(!mismatch.Deserialize(corrupted, "uam-identity-v1", true, true, 420U),
+          "payload FNV checksum rejects corrupted shader_state_map cache");
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
   TestDrsMipLodBiasAndFxaaPolicy();
@@ -3753,6 +3833,7 @@ int main() {
   TestCompiledDkshRamCache();
   TestCompactMipPlanAndLargeStagingPool();
   TestStageMetaCache();
+  TestShaderStateMapCache();
   TestCompileOrder();
   TestRendererConfigSelection();
   TestShaderPack();

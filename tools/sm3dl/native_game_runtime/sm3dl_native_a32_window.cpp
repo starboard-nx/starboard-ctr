@@ -2,6 +2,9 @@
 #include "sm3dl_native_a32_window.h"
 #include "sm3dl_native_a32_savestate.h"
 #include "sm3dl_native_a32_window_session.h"
+#if defined(__SWITCH__)
+#include "sm3dl_switch_shader_precompile.h"
+#endif
 #include "sm3dl_native_guest_wait_policy.h"
 #include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
 #include "sm3dl_native_a32_window_summary.h"
@@ -527,6 +530,9 @@ void NativeA32WindowSession::Run() {
 }
 
 NativeA32WindowSession::~NativeA32WindowSession() {
+#if defined(__SWITCH__)
+  Sm3dlNativeGame::ShutdownBackgroundShaderPackUpgrade();
+#endif
   (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
   Sm3dlNativeGame::ReleaseAutoSavestateResources();
   StarboardCtr::HdRumble::Shutdown();
@@ -572,6 +578,9 @@ void NativeA32WindowSession::StopRendering() noexcept {
 }
 
 void NativeA32WindowSession::Finish() {
+#if defined(__SWITCH__)
+  Sm3dlNativeGame::ShutdownBackgroundShaderPackUpgrade();
+#endif
   (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
   Sm3dlNativeGame::ReleaseAutoSavestateResources();
   StarboardCtr::HdRumble::Shutdown();

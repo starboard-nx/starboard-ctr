@@ -25,6 +25,9 @@
 #include "sm3dl_native_room_shadow_shell.h"
 #include "sm3dl_switch_threads.h"
 #include "sm3dl_switch_loading_screen.h"
+#if defined(__SWITCH__)
+#include "sm3dl_switch_shader_precompile.h"
+#endif
 #include "sm3dl_switch_clocks.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_hang_watchdog.h"
@@ -518,6 +521,7 @@ bool NativeA32WindowSession::RunFrame() {
   if (!switchInFocus) {
     if (switchWasInFocus) {
       switchWasInFocus = false;
+      Sm3dlNativeGame::NotifyBackgroundShaderUpgradeFrameTiming(0.0, true, false);
       StarboardCtr::HdRumble::SetPaused(true);
       StarboardCtr::HdRumble::TickHostFrame(0.0F);
       Sm3dlNativeGame::SetHostAudioSuspended(true);
@@ -674,7 +678,24 @@ bool NativeA32WindowSession::RunFrame() {
         hitchGuestMs = guestMs;
         hitchGuestSpike = guestSpike;
       });
+#if defined(__SWITCH__)
+      const double bgUpgradePacingMs = (frameMs > 18.5) ? frameMs : busyMs;
+      const bool bgUpgradeInTransitionOrLoad =
+          lastFrameSceneTransitionActive || !preparationScreen.Done() ||
+          resumeDiscontinuity || loadCpuBoostApplied;
+      const bool bgUpgradeHdOrAutoSaveBusy =
+          ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().HasPendingLoads() ||
+          Sm3dlNativeGame::IsAutoSavestatePending();
+      Sm3dlNativeGame::NotifyBackgroundShaderUpgradeFrameTiming(
+          bgUpgradePacingMs, bgUpgradeInTransitionOrLoad, bgUpgradeHdOrAutoSaveBusy);
+#endif
     }
+#if defined(__SWITCH__)
+    if (preparationScreen.Done() &&
+        Sm3dlNativeGame::ConsumePendingBackgroundShaderUpgradeToast()) {
+      Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast("Updating shaders", 3.0F);
+    }
+#endif
     previous.Valid = true;
     previous.Start = presentationTime;
     previous.GuestSeconds = phaseTiming.GuestSeconds;

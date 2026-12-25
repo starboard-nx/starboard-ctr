@@ -43,6 +43,15 @@ struct PicaDrawView {
     std::string_view FragmentShaderSource;
     PicaShaderSourceIdentity VertexShaderSourceIdentity;
     PicaShaderSourceIdentity FragmentShaderSourceIdentity;
+    // Optional prewarmed Deko3D DKSH identity resolved from shader_state_map
+    // so warm runs skip CPU GLSL string generation (shgen_ms -> 0.0 ms).
+    uint64_t PrewarmedVertexDkshKey = 0;
+    uint64_t PrewarmedFragmentDkshKey = 0;
+    uint32_t PrewarmedVertexUsedUniformBytes = 0;
+    uint32_t PrewarmedFragmentUsedUniformBytes = 0;
+    uint16_t VertexShaderDialectFlags = 0;
+    uint16_t FragmentShaderDialectFlags = 0;
+    uint8_t PrewarmedFragmentStageFlags = 0;
     // Optional pre-canonicalization (v6) vertex shader GLSL used as a zero-wait
     // fallback while the primary canonicalized vertex shader compiles in the
     // background on an OTA upgrade.

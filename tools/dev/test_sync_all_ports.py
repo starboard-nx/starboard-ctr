@@ -205,6 +205,25 @@ class SyncAllPortsTests(unittest.TestCase):
         self.assertIn("| sm3dl | 1234abcd | a124fe12 | 0.4.3-dev.1234a | PASS | PASS | 25,459,905 B | 0123456789ab |", lines[2])
         self.assertIn("| port_a | deadbeef | aa482d37 (pin) | - | REFUSED | REFUSED | - | - |", lines[3])
 
+    def test_resolve_default_work_dir_matches_starboard_dev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root = base / "starboard-nx"
+            root.mkdir()
+            parent_work = base / "sm3dl-switch" / "work"
+            sibling_work = root / "sm3dl-switch" / "work"
+
+            # Neither exists: defaults to $ROOT/../sm3dl-switch/work.
+            self.assertEqual(sap.resolve_default_work_dir(root), parent_work)
+
+            # Only sibling exists: falls back cleanly to $ROOT/sm3dl-switch/work.
+            sibling_work.mkdir(parents=True)
+            self.assertEqual(sap.resolve_default_work_dir(root), sibling_work)
+
+            # Parent work exists (matching starboard-dev.sh): preferred over sibling.
+            parent_work.mkdir(parents=True)
+            self.assertEqual(sap.resolve_default_work_dir(root), parent_work)
+
 
 if __name__ == "__main__":
     unittest.main()

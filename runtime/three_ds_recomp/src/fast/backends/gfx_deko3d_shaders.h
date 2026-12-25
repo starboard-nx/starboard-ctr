@@ -90,6 +90,13 @@ class ShaderStore {
     [[nodiscard]] bool HasReadyKey(ShaderStage stage, uint64_t key) const noexcept;
     void RecordStageMeta(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength, uint64_t dkshKey,
                          size_t usedUniformBytes);
+    // Warm PICA state-key -> (dkshKey, usedUniformBytes, stageFlags) persistence
+    // (shadercache/shader_state_map.v1.cache) and lock-free boot-snapshot lookup.
+    [[nodiscard]] bool LookupWarmStateSnapshot(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags,
+                                               uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut,
+                                               uint8_t& stageFlagsOut) const noexcept;
+    void RecordShaderStateMap(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags, uint64_t dkshKey,
+                              size_t usedUniformBytes, uint8_t stageFlags);
     // A stage queued by a non-blocking lookup: loaded and returned once the
     // worker compiled it; nullptr while it is compiling, and *failed set
     // when it could not be compiled.
@@ -168,16 +175,22 @@ class ShaderStore {
     bool mCompileMostAwaitedFirst = true;
     std::unordered_map<uint64_t, uint32_t> mAwaited; // guarded by mJobMutex
     std::unordered_set<uint64_t> mCachedKeys; // shadercache/compiled at start, plus what this run wrote
-    std::mutex mUamMutex;                     // UAM is not reentrant
+    std::unordered_set<uint64_t> mBootCachedKeys; // immutable boot snapshot for lock-free warm state lookups
     std::mutex mJobMutex;
     std::condition_variable mJobReady;
     std::deque<CompileJob> mJobs;
     std::deque<PendingDiskWrite> mPendingDiskWrites;
     std::deque<PendingPreload> mPendingPreloads;
     std::vector<uint8_t> mPendingStageMetaWrite;
+    std::vector<uint8_t> mPendingStateMapWrite;
     StageMetaCache mStageMetaCache;
+    ShaderStateMapCache mStateMapCache;
+    ShaderStateMapCache mWarmStateMapSnapshot; // immutable after Init() for lock-free plan-thread reads
     uint32_t mStageMetaUnsavedCount = 0U;
     bool mStageMetaDirty = false;
+    uint32_t mStateMapUnsavedCount = 0U;
+    bool mStateMapDirty = false;
+    bool mFastMathV8Configured = true;
     size_t mPreloadTargetCount = 0U;
     size_t mPreloadDoneCount = 0U;
     size_t mPreloadDoneBytes = 0U;

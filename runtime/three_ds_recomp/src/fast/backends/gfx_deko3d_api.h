@@ -228,7 +228,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     Deko3d::PicaStageEntry<DkShader> ResolvePicaStage(Deko3d::ShaderStage stage, std::string_view canonical,
                                                       Renderer3ds::PicaShaderSourceIdentity identity, bool block = true,
                                                       uint64_t waitLimitNs = Deko3d::kUnlimitedWaitNs,
-                                                      std::string_view fallbackCanonical = {});
+                                                      std::string_view fallbackCanonical = {},
+                                                      uint64_t stateKey = 0U, uint16_t dialectFlags = 0U,
+                                                      uint64_t prewarmedDkshKey = 0U,
+                                                      uint32_t prewarmedUsedBytes = 0U);
     void LogPicaProgramCounters(const char* when);
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
