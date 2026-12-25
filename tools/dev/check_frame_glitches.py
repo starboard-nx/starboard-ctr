@@ -8,10 +8,15 @@ Zero external binary dependencies (pure Python + Pillow):
      - Per-tile localized 16x9 (configurable) spike detector (catches localized
        1-to-3 frame HUD drops, prop drops, and edge dropouts even during motion).
      - Isolated 1-to-2 frame near-black flash detector.
+     - Mid-motion freeze detector (catches isolated repeated/frozen frames
+       during active motion without false-positiving on static menus/text).
   2. Telemetry gate over optional logs/ (perf.txt, deko3d.txt, hitches.txt):
      - Fails on steady-state superseded_frames > 0, thin_frame > 0, unexpected
        right-eye display targets, texture evictions > 0, backend failures > 0,
        console shader compiles > 0, or trace-pack UI/Title native fallbacks.
+     - Optional pacing / interpolation gates on trans_unmatched / steps,
+       steady-state micro_17, gameplay repeats, gpu_late, and hitches.txt
+       steady frames with dt_ms > 16.7 ms.
   3. Build hygiene gate over optional --nro <path>:
      - Verifies distinct -dev.<hash> NACP version (unless --allow-release-version),
        0 FEAT_GCS notes, 0 host path leaks, and valid 256x256 baseline JPEG icon.
@@ -51,6 +56,10 @@ DEFAULT_TILE_RATIO = 0.30
 DEFAULT_TILE_THRESHOLD = 8.0
 DEFAULT_BLACK_LUMA_MAX = 4.0
 DEFAULT_NONBLACK_LUMA_MIN = 15.0
+DEFAULT_FREEZE_EPS = 0.15
+DEFAULT_MOTION_THRESH = 1.2
+DEFAULT_HITCH_DT_MS = 16.7
+DEFAULT_STEADY_START_FRAME = 150
 
 NACP_VERSION_OFFSET = 0x3060
 NACP_VERSION_SIZE = 0x10
@@ -146,16 +155,21 @@ def detect_glitches_from_luma_frames(
     black_luma_max: float = DEFAULT_BLACK_LUMA_MAX,
     nonblack_luma_min: float = DEFAULT_NONBLACK_LUMA_MIN,
     max_burst: int = 3,
+    freeze_eps: float = DEFAULT_FREEZE_EPS,
+    motion_thresh: float = DEFAULT_MOTION_THRESH,
+    max_freeze_run: int = 3,
 ) -> dict[str, Any]:
-    """Detect 1-to-3 frame full-frame, localized tile-grid, and black-flash glitches."""
+    """Detect 1-to-3 frame full-frame, tile-grid, black-flash, and mid-motion freeze glitches."""
     n = len(frames)
     if n < 3:
         return {
             "frame_count": n,
             "glitch_count": 0,
+            "motion_freeze_count": 0,
             "black_flashes": [],
             "full_frame_anomalies": [],
             "tile_anomalies": [],
+            "motion_freezes": [],
             "anomalies": [],
         }
 
@@ -314,6 +328,47 @@ def detect_glitches_from_luma_frames(
                         ev["pts"] = round(frames[start].pts, 4)
                     tile_anomalies.append(ev)
 
+    # 3. Mid-motion freeze detector: catches isolated 1..max_freeze_run repeated/frozen
+    #    frames (MAD(f-1, f) <= freeze_eps) immediately surrounded by active motion
+    #    (MAD(start-2, start-1) >= motion_thresh AND MAD(end, end+1) >= motion_thresh).
+    #    Zero false positives on static menus/text screens because surrounding motion is 0.
+    motion_freezes: list[dict[str, Any]] = []
+    if n >= 4:
+        adj_mads = [metrics(i, i + 1)[0] for i in range(n - 1)]
+        idx = 2
+        while idx <= n - 2:
+            if adj_mads[idx - 1] <= freeze_eps:
+                run_start = idx
+                run_end = idx
+                while run_end + 1 <= n - 2 and adj_mads[run_end] <= freeze_eps:
+                    run_end += 1
+                run_len = run_end - run_start + 1
+                mad_prev = adj_mads[run_start - 2]
+                mad_next = adj_mads[run_end]
+                if (
+                    run_len <= max(1, max_freeze_run)
+                    and mad_prev >= motion_thresh
+                    and mad_next >= motion_thresh
+                ):
+                    run_mads = [adj_mads[k - 1] for k in range(run_start, run_end + 1)]
+                    ev = {
+                        "kind": "motion_freeze",
+                        "start_index": frames[run_start].index,
+                        "end_index": frames[run_end].index,
+                        "length": run_len,
+                        "start_label": frames[run_start].label,
+                        "end_label": frames[run_end].label,
+                        "mad_prev": round(mad_prev, 3),
+                        "mad_freeze_max": round(max(run_mads), 4),
+                        "mad_next": round(mad_next, 3),
+                    }
+                    if frames[run_start].pts is not None:
+                        ev["pts"] = round(frames[run_start].pts, 4)
+                    motion_freezes.append(ev)
+                idx = run_end + 1
+            else:
+                idx += 1
+
     all_anomalies = sorted(
         black_flashes + full_anomalies + tile_anomalies,
         key=lambda e: (e["start_index"], e["kind"]),
@@ -321,9 +376,11 @@ def detect_glitches_from_luma_frames(
     return {
         "frame_count": n,
         "glitch_count": len(all_anomalies),
+        "motion_freeze_count": len(motion_freezes),
         "black_flashes": black_flashes,
         "full_frame_anomalies": full_anomalies,
         "tile_anomalies": tile_anomalies,
+        "motion_freezes": motion_freezes,
         "anomalies": all_anomalies,
     }
 
@@ -333,6 +390,13 @@ def check_telemetry(
     *,
     allow_console_compiles: bool = False,
     trace_log: pathlib.Path | None = None,
+    max_trans_unmatched_pct: float | None = None,
+    max_steady_hitches: int | None = None,
+    max_steady_micro_17: int | None = None,
+    max_steady_repeats: int | None = None,
+    max_steady_gpu_late: int | None = None,
+    hitch_dt_ms: float = DEFAULT_HITCH_DT_MS,
+    steady_start_frame: int = DEFAULT_STEADY_START_FRAME,
 ) -> dict[str, Any]:
     """Validate perf.txt, deko3d.txt, hitches.txt, and optional trace-pack logs."""
     if (logs_dir / "logs").is_dir() and not (logs_dir / "perf.txt").is_file() and not (logs_dir / "deko3d.txt").is_file():
@@ -351,6 +415,17 @@ def check_telemetry(
         "backend_failures": 0,
         "console_compiles": 0,
         "trace_pack_ui_fallbacks": 0,
+        "steady_trans_unmatched": 0,
+        "steady_trans_steps": 0,
+        "steady_trans_unmatched_pct": 0.0,
+        "steady_micro_17": 0,
+        "total_micro_17": 0,
+        "steady_repeats": 0,
+        "steady_gpu_late": 0,
+        "total_gpu_late": 0,
+        "steady_hitches": 0,
+        "total_hitches_over_16_7": 0,
+        "max_steady_dt_ms": 0.0,
     }
 
     perf_path = logs_dir / "perf.txt"
@@ -376,6 +451,74 @@ def check_telemetry(
         if right_eye_leaks > 0:
             failures.append(f"unexpected right-eye display targets in perf.txt ({right_eye_leaks})")
 
+        # Pacing & interpolation telemetry over steady-state perf.txt windows.
+        steady_unmatched = 0
+        steady_steps = 0
+        steady_repeats = 0
+        for row in steady_rows:
+            steady_unmatched += analyze_hw_logs.as_int(row, "trans_unmatched")
+            if "steps" in row:
+                row_steps = analyze_hw_logs.as_int(row, "steps")
+            elif "transitions" in row and analyze_hw_logs.as_int(row, "transitions") > 0:
+                row_steps = analyze_hw_logs.as_int(row, "transitions")
+            else:
+                row_steps = analyze_hw_logs.as_int(row, "step_frames")
+            steady_steps += max(0, row_steps)
+
+            if "repeats" in row:
+                raw_rep = analyze_hw_logs.as_int(row, "repeats")
+                if "other_frames" in row or "step_frames" in row or "transitions" in row:
+                    other_f = analyze_hw_logs.as_int(row, "other_frames")
+                    active_gp = (
+                        analyze_hw_logs.as_int(row, "step_frames") > 0
+                        or analyze_hw_logs.as_int(row, "transitions") > 0
+                        or analyze_hw_logs.as_int(row, "steps") > 0
+                    )
+                    steady_repeats += max(0, raw_rep - other_f) if active_gp else 0
+                else:
+                    steady_repeats += max(0, raw_rep)
+
+        unmatched_pct = round(100.0 * steady_unmatched / steady_steps, 2) if steady_steps > 0 else 0.0
+        metrics["steady_trans_unmatched"] = steady_unmatched
+        metrics["steady_trans_steps"] = steady_steps
+        metrics["steady_trans_unmatched_pct"] = unmatched_pct
+        metrics["steady_repeats"] = steady_repeats
+
+        if perf_rows:
+            last_m17 = analyze_hw_logs.as_int(perf_rows[-1], "micro_17")
+            first_m17 = analyze_hw_logs.as_int(perf_rows[0], "micro_17") if len(perf_rows) > 1 else 0
+            steady_m17 = max(0, last_m17 - first_m17)
+            metrics["total_micro_17"] = last_m17
+            metrics["steady_micro_17"] = steady_m17
+
+            last_gl = analyze_hw_logs.as_int(perf_rows[-1], "gpu_late")
+            first_gl = analyze_hw_logs.as_int(perf_rows[0], "gpu_late") if len(perf_rows) > 1 else 0
+            steady_gl = max(0, last_gl - first_gl)
+            metrics["total_gpu_late"] = last_gl
+            metrics["steady_gpu_late"] = steady_gl
+
+        if (
+            max_trans_unmatched_pct is not None
+            and steady_steps > 0
+            and unmatched_pct > max_trans_unmatched_pct
+        ):
+            failures.append(
+                f"steady trans_unmatched={steady_unmatched}/{steady_steps} "
+                f"({unmatched_pct:.2f}% > {max_trans_unmatched_pct:.2f}%)"
+            )
+        if max_steady_micro_17 is not None and metrics["steady_micro_17"] > max_steady_micro_17:
+            failures.append(
+                f"steady micro_17={metrics['steady_micro_17']} (max {max_steady_micro_17})"
+            )
+        if max_steady_repeats is not None and steady_repeats > max_steady_repeats:
+            failures.append(
+                f"steady gameplay repeats={steady_repeats} (max {max_steady_repeats})"
+            )
+        if max_steady_gpu_late is not None and metrics["steady_gpu_late"] > max_steady_gpu_late:
+            failures.append(
+                f"steady gpu_late={metrics['steady_gpu_late']} (max {max_steady_gpu_late})"
+            )
+
     hitches_path = logs_dir / "hitches.txt"
     if hitches_path.is_file():
         metrics["hitches_present"] = True
@@ -384,6 +527,23 @@ def check_telemetry(
         metrics["thin_frames"] = thin_frames
         if thin_frames > 0:
             failures.append(f"thin_frame count={thin_frames} (expected 0)")
+
+        all_events = h.get("worst_events") or []
+        over_thresh = [
+            ev for ev in all_events
+            if float(ev.get("dt_ms", 0.0)) > hitch_dt_ms and float(ev.get("dt_ms", 0.0)) < 2000.0
+        ]
+        steady_over = [ev for ev in over_thresh if int(ev.get("frame", 0)) >= steady_start_frame]
+        metrics["total_hitches_over_16_7"] = len(over_thresh)
+        metrics["steady_hitches"] = len(steady_over)
+        metrics["max_steady_dt_ms"] = round(
+            max((float(ev.get("dt_ms", 0.0)) for ev in steady_over), default=0.0), 2
+        )
+        if max_steady_hitches is not None and len(steady_over) > max_steady_hitches:
+            failures.append(
+                f"steady hitches (dt>{hitch_dt_ms}ms, frame>={steady_start_frame})="
+                f"{len(steady_over)} (max {max_steady_hitches}, max_dt={metrics['max_steady_dt_ms']}ms)"
+            )
 
     deko_path = logs_dir / "deko3d.txt"
     if deko_path.is_file():
@@ -607,6 +767,17 @@ def run_gate(
     tile_threshold: float = DEFAULT_TILE_THRESHOLD,
     black_luma_max: float = DEFAULT_BLACK_LUMA_MAX,
     nonblack_luma_min: float = DEFAULT_NONBLACK_LUMA_MIN,
+    check_motion_freezes: bool = False,
+    max_motion_freezes: int = 0,
+    freeze_eps: float = DEFAULT_FREEZE_EPS,
+    motion_thresh: float = DEFAULT_MOTION_THRESH,
+    max_trans_unmatched_pct: float | None = None,
+    max_steady_hitches: int | None = None,
+    max_steady_micro_17: int | None = None,
+    max_steady_repeats: int | None = None,
+    max_steady_gpu_late: int | None = None,
+    hitch_dt_ms: float = DEFAULT_HITCH_DT_MS,
+    steady_start_frame: int = DEFAULT_STEADY_START_FRAME,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     failures: list[str] = []
@@ -628,6 +799,8 @@ def run_gate(
             tile_threshold=tile_threshold,
             black_luma_max=black_luma_max,
             nonblack_luma_min=nonblack_luma_min,
+            freeze_eps=freeze_eps,
+            motion_thresh=motion_thresh,
         )
         report["visual"] = visual
         if visual["glitch_count"] > 0:
@@ -636,6 +809,10 @@ def run_gate(
                 f"(black={len(visual['black_flashes'])}, "
                 f"full={len(visual['full_frame_anomalies'])}, "
                 f"tile={len(visual['tile_anomalies'])})"
+            )
+        if check_motion_freezes and visual["motion_freeze_count"] > max_motion_freezes:
+            failures.append(
+                f"mid-motion freezes={visual['motion_freeze_count']} (max {max_motion_freezes})"
             )
         if logs_dir is None:
             for cand in (frames_dir / "logs", frames_dir.parent / "logs"):
@@ -648,6 +825,13 @@ def run_gate(
             logs_dir,
             allow_console_compiles=allow_console_compiles,
             trace_log=trace_log,
+            max_trans_unmatched_pct=max_trans_unmatched_pct,
+            max_steady_hitches=max_steady_hitches,
+            max_steady_micro_17=max_steady_micro_17,
+            max_steady_repeats=max_steady_repeats,
+            max_steady_gpu_late=max_steady_gpu_late,
+            hitch_dt_ms=hitch_dt_ms,
+            steady_start_frame=steady_start_frame,
         )
         report["telemetry"] = telemetry
         if not telemetry["passed"]:
@@ -676,7 +860,8 @@ def format_human_summary(report: dict[str, Any]) -> str:
         lines.append(
             f"visual: frames={vis['frame_count']} glitches={vis['glitch_count']} "
             f"(black={len(vis['black_flashes'])} full={len(vis['full_frame_anomalies'])} "
-            f"tile={len(vis['tile_anomalies'])})"
+            f"tile={len(vis['tile_anomalies'])}) "
+            f"motion_freezes={vis.get('motion_freeze_count', 0)}"
         )
         for ev in vis["anomalies"][:10]:
             if ev["kind"] == "black_flash":
@@ -696,6 +881,11 @@ def format_human_summary(report: dict[str, Any]) -> str:
                     f"n={ev['spiking_tiles']} in={ev['tile_mad_in']} out={ev['tile_mad_out']} "
                     f"skip={ev['tile_mad_skip']} ratio={ev['ratio']}"
                 )
+        for ev in (vis.get("motion_freezes") or [])[:10]:
+            lines.append(
+                f"  [FREEZ] {ev['start_label']}..{ev['end_label']} (len={ev['length']}): "
+                f"prev={ev['mad_prev']} freeze={ev['mad_freeze_max']} next={ev['mad_next']}"
+            )
     tel = report.get("telemetry")
     if tel is not None:
         m = tel["metrics"]
@@ -704,7 +894,11 @@ def format_human_summary(report: dict[str, Any]) -> str:
             f"superseded={m['steady_superseded_frames']} thin={m['thin_frames']} "
             f"right_eye={m['unexpected_right_eye_targets']} evicted={m['textures_evicted']} "
             f"failures={m['backend_failures']} compiles={m['console_compiles']} "
-            f"ui_fallbacks={m['trace_pack_ui_fallbacks']}"
+            f"ui_fallbacks={m['trace_pack_ui_fallbacks']} "
+            f"unmatched={m.get('steady_trans_unmatched_pct', 0.0):.2f}% "
+            f"steady_hitches={m.get('steady_hitches', 0)} "
+            f"micro17={m.get('steady_micro_17', 0)} repeats={m.get('steady_repeats', 0)} "
+            f"gpu_late={m.get('steady_gpu_late', 0)}"
         )
     nro = report.get("nro")
     if nro is not None:
@@ -737,6 +931,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--full-threshold", type=float, default=DEFAULT_FULL_THRESHOLD)
     ap.add_argument("--tile-ratio", type=float, default=DEFAULT_TILE_RATIO)
     ap.add_argument("--tile-threshold", type=float, default=DEFAULT_TILE_THRESHOLD)
+    ap.add_argument(
+        "--check-motion-freezes",
+        action="store_true",
+        help="Fail the visual gate when mid-motion frozen frames exceed --max-motion-freezes",
+    )
+    ap.add_argument("--max-motion-freezes", type=int, default=0, help="Allowed mid-motion freeze events when --check-motion-freezes is set")
+    ap.add_argument("--freeze-eps", type=float, default=DEFAULT_FREEZE_EPS, help="Max adjacent MAD to classify a repeated/frozen frame")
+    ap.add_argument("--motion-thresh", type=float, default=DEFAULT_MOTION_THRESH, help="Min surrounding MAD required to classify active motion")
+    ap.add_argument("--max-trans-unmatched-pct", type=float, default=None, help="Fail if steady-state trans_unmatched / steps pct exceeds this threshold")
+    ap.add_argument("--max-steady-hitches", type=int, default=None, help="Fail if steady-state hitches.txt frames with dt_ms > 16.7 exceed this count")
+    ap.add_argument("--max-steady-micro-17", type=int, default=None, help="Fail if steady-state perf.txt micro_17 delta exceeds this count")
+    ap.add_argument("--max-steady-repeats", type=int, default=None, help="Fail if steady-state perf.txt gameplay repeats exceed this count")
+    ap.add_argument("--max-steady-gpu-late", type=int, default=None, help="Fail if steady-state perf.txt gpu_late delta exceeds this count")
+    ap.add_argument("--steady-start-frame", type=int, default=DEFAULT_STEADY_START_FRAME, help="First frame index considered steady state in hitches.txt")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary")
     args = ap.parse_args(argv)
 
@@ -766,6 +974,16 @@ def main(argv: list[str] | None = None) -> int:
         full_threshold=args.full_threshold,
         tile_ratio=args.tile_ratio,
         tile_threshold=args.tile_threshold,
+        check_motion_freezes=args.check_motion_freezes,
+        max_motion_freezes=args.max_motion_freezes,
+        freeze_eps=args.freeze_eps,
+        motion_thresh=args.motion_thresh,
+        max_trans_unmatched_pct=args.max_trans_unmatched_pct,
+        max_steady_hitches=args.max_steady_hitches,
+        max_steady_micro_17=args.max_steady_micro_17,
+        max_steady_repeats=args.max_steady_repeats,
+        max_steady_gpu_late=args.max_steady_gpu_late,
+        steady_start_frame=args.steady_start_frame,
     )
     if args.json:
         print(json.dumps(report, indent=2))

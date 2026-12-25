@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "slug": "sm3dl",
+  "defaults": {
+    "profile": "docked",
+    "switch_profile": true,
+    "secs": 60,
+    "frames": 300,
+    "thresholds": {
+      "max_glitches": 0,
+      "check_motion_freezes": true,
+      "max_motion_freezes": 0,
+      "freeze_eps": 0.15,
+      "motion_thresh": 1.2,
+      "max_trans_unmatched_pct": 10.0,
+      "max_steady_hitches": 0,
+      "allow_console_compiles": false,
+      "allow_release_version": false
+    }
+  },
+  "scenarios": [
+    {
+      "name": "title_boot_docked",
+      "description": "Cold boot to title screen in 1080p docked Switch profile with step=1 capture",
+      "profile": "docked",
+      "savestate": "",
+      "savedata": "",
+      "timeline": "",
+      "frames": 240,
+      "secs": 60,
+      "capture_range": {
+        "start": 160,
+        "step": 1,
+        "end": 220
+      },
+      "config": {
+        "hitch_threshold_ms": "17.0",
+        "frame_spikes": "1",
+        "shader_fast": "1"
+      },
+      "thresholds": {
+        "max_glitches": 0,
+        "check_motion_freezes": false,
+        "max_steady_hitches": 0
+      }
+    },
+    {
+      "name": "gameplay_docked_60fps",
+      "description": "Active 3D gameplay savestate at 1080p docked verifying zero glitches and zero mid-motion freezes",
+      "profile": "docked",
+      "savestate": "gameplay_w1_1.state",
+      "frames": 300,
+      "secs": 60,
+      "capture_range": {
+        "start": 180,
+        "step": 1,
+        "end": 270
+      },
+      "config": {
+        "fps60": "1",
+        "shader_fast": "1",
+        "resolution_scale_docked": "4.5"
+      },
+      "thresholds": {
+        "max_glitches": 0,
+        "check_motion_freezes": true,
+        "max_motion_freezes": 0,
+        "max_trans_unmatched_pct": 10.0,
+        "max_steady_hitches": 0
+      }
+    },
+    {
+      "name": "gameplay_handheld_720p",
+      "description": "Active 3D gameplay savestate at 720p handheld Switch profile",
+      "profile": "handheld",
+      "savestate": "gameplay_w1_1.state",
+      "frames": 300,
+      "secs": 60,
+      "capture_range": {
+        "start": 180,
+        "step": 1,
+        "end": 270
+      },
+      "config": {
+        "fps60": "1",
+        "shader_fast": "1",
+        "resolution_scale": "3"
+      },
+      "thresholds": {
+        "max_glitches": 0,
+        "check_motion_freezes": true,
+        "max_motion_freezes": 0,
+        "max_trans_unmatched_pct": 10.0,
+        "max_steady_hitches": 0
+      }
+    }
+  ]
+}

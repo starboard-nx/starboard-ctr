@@ -8,7 +8,12 @@
 #   starboard-dev.sh build <slug> [emu|console|both]      Build Switch NRO(s)
 #   starboard-dev.sh compile-check [slug|all] [emu|console]  Fast Switch-only object compile check (no link)
 #   starboard-dev.sh test [ctr|<slug>|recomp|kit|all]     Build & run host tests (+ privacy/ASCII kit)
-#   starboard-dev.sh gate [frames-dir] [--logs D] [--nro F]  Run step=1 1-frame glitch, telemetry & NRO gate
+#   starboard-dev.sh gate [frames-dir] [--logs D] [--nro F]  Run step=1 1-frame glitch, motion-freeze, telemetry & NRO gate
+#   starboard-dev.sh gate-scenarios <slug> [--list|--dry-run|--scenario N]  Run declarative kit/gate-scenarios.json golden gates
+#   starboard-dev.sh bench-shaders [--json F] [--compare B]  Offline Maxwell uam shader cost benchmark & cliff gate
+#   starboard-dev.sh sync-all [--ports ...] [--pin P=SHA] [--dry-run]       Sync deps/starboard-ctr, test, build & stage ports
+#   starboard-dev.sh deploy-switch [--ports ...] [--dry-run] [--host IP]    Hygiene-verified Switch FTP NRO deployer
+#   starboard-dev.sh harvest-shaders <slug> [--rebuild-fast-v8] [--logs D]  Scan console shader compiles & rebuild v8 fast pack
 #   starboard-dev.sh pull-session <game> [--since TS] [...]  Read-only Switch FTP session puller & analyzer
 #   starboard-dev.sh analyze-logs <logs-dir> [--top N] [--compare <base>]  Triage Switch/Ryujinx logs
 #   starboard-dev.sh push-hw <ip[:port]> [slug|all] [--clean-logs]         FTP upload console NRO(s) & telemetry config
@@ -220,6 +225,11 @@ run_tests() {
       python3 "$ROOT/starboard-ctr/tools/dev/test_dev_layout_tools.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_analyze_hw_logs.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_check_frame_glitches.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_bench_uam_shaders.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_sync_all_ports.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_deploy_switch.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_harvest_shaders.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_run_port_gate.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_pull_switch_session.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_switch_version_cmake.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_verify_suite.py"
@@ -517,6 +527,26 @@ analyze_logs() {
 
 run_gate() {
   python3 "$SCRIPT_DIR/check_frame_glitches.py" "$@"
+}
+
+gate_scenarios() {
+  python3 "$SCRIPT_DIR/run_port_gate.py" "$@"
+}
+
+bench_shaders() {
+  python3 "$SCRIPT_DIR/bench_uam_shaders.py" "$@"
+}
+
+sync_all() {
+  python3 "$SCRIPT_DIR/sync_all_ports.py" "$@"
+}
+
+deploy_switch() {
+  python3 "$SCRIPT_DIR/deploy_switch.py" "$@"
+}
+
+harvest_shaders() {
+  python3 "$SCRIPT_DIR/harvest_shaders.py" "$@"
 }
 
 pull_session() {
@@ -912,20 +942,25 @@ PY
 case "$cmd" in
   build)         build_switch "$@" ;;
   compile-check) compile_check "$@" ;;
-  test)          run_tests "$@" ;;
-  gate)          run_gate "$@" ;;
-  pull-session)  pull_session "$@" ;;
-  analyze-logs)  analyze_logs "$@" ;;
-  push-hw)       push_hw "$@" ;;
-  pull-hw)       pull_hw "$@" ;;
-  verify)        verify_port "$@" ;;
-  check-elf)     check_elf "$@" ;;
-  bench-tu)      bench_tu "$@" ;;
-  pch)           toggle_pch "$@" ;;
-  ccache)        manage_ccache "$@" ;;
-  doctor)        doctor ;;
-  hygiene)       hygiene ;;
+  test)            run_tests "$@" ;;
+  gate)            run_gate "$@" ;;
+  gate-scenarios)  gate_scenarios "$@" ;;
+  bench-shaders)   bench_shaders "$@" ;;
+  sync-all)        sync_all "$@" ;;
+  deploy-switch)   deploy_switch "$@" ;;
+  harvest-shaders) harvest_shaders "$@" ;;
+  pull-session)    pull_session "$@" ;;
+  analyze-logs)    analyze_logs "$@" ;;
+  push-hw)         push_hw "$@" ;;
+  pull-hw)         pull_hw "$@" ;;
+  verify)          verify_port "$@" ;;
+  check-elf)       check_elf "$@" ;;
+  bench-tu)        bench_tu "$@" ;;
+  pch)             toggle_pch "$@" ;;
+  ccache)          manage_ccache "$@" ;;
+  doctor)          doctor ;;
+  hygiene)         hygiene ;;
   *)
-    sed -n '2,22p' "$0"
+    sed -n '2,28p' "$0"
     ;;
 esac

@@ -175,7 +175,62 @@ class FrameGlitchDetectorTests(unittest.TestCase):
         res = cfg.detect_glitches_from_luma_frames(frames)
         dt = time.monotonic() - t0
         self.assertEqual(res["glitch_count"], 0)
+        self.assertEqual(res["motion_freeze_count"], 0)
         self.assertLess(dt, 2.0, f"300-frame scan took {dt:.2f}s (expected < 2.0s)")
+
+    def test_catches_1_frame_freeze_during_smooth_pan(self) -> None:
+        # Smooth camera pan with frame 7 duplicating frame 6 (1-frame drop/freeze).
+        pan_positions = [0, 10, 20, 30, 40, 50, 60, 60, 70, 80, 90, 100]
+        frames = [
+            cfg.make_luma_frame(
+                i,
+                f"f{i:03d}.png",
+                _draw_hud_and_prop(_make_textured_scene(1280, 720, pan_x=px)),
+            )
+            for i, px in enumerate(pan_positions)
+        ]
+        res = cfg.detect_glitches_from_luma_frames(frames)
+        self.assertEqual(res["motion_freeze_count"], 1, res["motion_freezes"])
+        ev = res["motion_freezes"][0]
+        self.assertEqual(ev["start_index"], 7)
+        self.assertEqual(ev["end_index"], 7)
+        self.assertEqual(ev["length"], 1)
+        self.assertLessEqual(ev["mad_freeze_max"], cfg.DEFAULT_FREEZE_EPS)
+        self.assertGreaterEqual(ev["mad_prev"], cfg.DEFAULT_MOTION_THRESH)
+        self.assertGreaterEqual(ev["mad_next"], cfg.DEFAULT_MOTION_THRESH)
+
+        # Verify run_gate fails when --check-motion-freezes is enabled and passes when disabled.
+        with tempfile.TemporaryDirectory() as td:
+            fdir = pathlib.Path(td)
+            for i, px in enumerate(pan_positions):
+                _draw_hud_and_prop(_make_textured_scene(320, 180, pan_x=px)).save(fdir / f"f{i:03d}.png")
+            r_warn = cfg.run_gate(fdir, check_motion_freezes=False)
+            self.assertTrue(r_warn["passed"], r_warn)
+            self.assertEqual(r_warn["visual"]["motion_freeze_count"], 1)
+            r_strict = cfg.run_gate(fdir, check_motion_freezes=True, max_motion_freezes=0)
+            self.assertFalse(r_strict["passed"])
+            self.assertIn("mid-motion freezes=1", "\n".join(r_strict["failures"]))
+            self.assertIn("motion_freezes=1", cfg.format_human_summary(r_strict))
+
+    def test_static_menu_screen_has_zero_motion_freeze_false_positives(self) -> None:
+        base = _draw_hud_and_prop(_make_textured_scene(640, 360, pan_x=0))
+        frames = [cfg.make_luma_frame(i, f"menu_{i:03d}.png", base) for i in range(20)]
+        res = cfg.detect_glitches_from_luma_frames(frames)
+        self.assertEqual(res["glitch_count"], 0)
+        self.assertEqual(res["motion_freeze_count"], 0)
+
+        # Transition from static menu into pan, and pan back into static menu: zero freezes.
+        mixed_positions = [0, 0, 0, 0, 12, 24, 36, 48, 60, 60, 60, 60]
+        mixed_frames = [
+            cfg.make_luma_frame(
+                i,
+                f"mix_{i:03d}.png",
+                _draw_hud_and_prop(_make_textured_scene(640, 360, pan_x=px)),
+            )
+            for i, px in enumerate(mixed_positions)
+        ]
+        res_mixed = cfg.detect_glitches_from_luma_frames(mixed_frames)
+        self.assertEqual(res_mixed["motion_freeze_count"], 0, res_mixed["motion_freezes"])
 
 
 class TelemetryAndNroGateTests(unittest.TestCase):
@@ -245,6 +300,69 @@ class TelemetryAndNroGateTests(unittest.TestCase):
             self.assertIn("invalid NRO icon", joined)
             self.assertIn("host path leak", joined)
             self.assertIn("FEAT_GCS=1", joined)
+
+    def test_pacing_and_interpolation_telemetry_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs = pathlib.Path(td) / "logs"
+            logs.mkdir()
+            (logs / "perf.txt").write_text(
+                "session_start\n"
+                "host_frames=150 fps=59.5 step_frames=75 transitions=75 trans_unmatched=20 "
+                "micro_17=2 repeats=5 other_frames=0 gpu_late=1 superseded_frames=0\n"
+                "host_frames=300 fps=60.0 step_frames=75 transitions=75 trans_unmatched=3 "
+                "micro_17=2 repeats=1 other_frames=1 gpu_late=1 superseded_frames=0\n"
+                "host_frames=450 fps=60.0 step_frames=75 transitions=75 trans_unmatched=3 "
+                "micro_17=2 repeats=0 other_frames=0 gpu_late=1 superseded_frames=0\n"
+            )
+            # Warmup hitch at frame 40 must be ignored when steady_start_frame=150.
+            (logs / "hitches.txt").write_text(
+                "session_start\n"
+                "frame=40 dt_ms=22.4 guest_ms=18.0 game_ms=19.0 gpu_ms=8.0\n"
+                "frame=260 dt_ms=16.5 guest_ms=6.0 game_ms=7.0 gpu_ms=10.0\n"
+            )
+            clean = cfg.check_telemetry(
+                logs,
+                max_trans_unmatched_pct=5.0,
+                max_steady_hitches=0,
+                max_steady_micro_17=0,
+                max_steady_repeats=0,
+                max_steady_gpu_late=0,
+            )
+            self.assertTrue(clean["passed"], clean)
+            self.assertAlmostEqual(clean["metrics"]["steady_trans_unmatched_pct"], 4.0, places=2)
+            self.assertEqual(clean["metrics"]["steady_hitches"], 0)
+            self.assertEqual(clean["metrics"]["steady_micro_17"], 0)
+            self.assertEqual(clean["metrics"]["steady_repeats"], 0)
+            self.assertEqual(clean["metrics"]["steady_gpu_late"], 0)
+
+            # Regress steady trans_unmatched (24/150 = 16%), micro_17, repeats, gpu_late, and dt_ms > 16.7.
+            (logs / "perf.txt").write_text(
+                "session_start\n"
+                "host_frames=150 fps=60.0 steps=75 trans_unmatched=2 micro_17=1 repeats=0 other_frames=0 gpu_late=0\n"
+                "host_frames=300 fps=58.0 steps=75 trans_unmatched=12 micro_17=4 repeats=3 other_frames=0 gpu_late=2\n"
+                "host_frames=450 fps=57.0 steps=75 trans_unmatched=12 micro_17=6 repeats=2 other_frames=0 gpu_late=5\n"
+            )
+            (logs / "hitches.txt").write_text(
+                "session_start\n"
+                "frame=40 dt_ms=25.0 guest_ms=20.0\n"
+                "frame=220 dt_ms=17.4 gpu_ms=17.1\n"
+                "frame=340 dt_ms=19.2 gpu_ms=18.5\n"
+            )
+            bad = cfg.check_telemetry(
+                logs,
+                max_trans_unmatched_pct=10.0,
+                max_steady_hitches=1,
+                max_steady_micro_17=2,
+                max_steady_repeats=1,
+                max_steady_gpu_late=1,
+            )
+            self.assertFalse(bad["passed"])
+            joined = "\n".join(bad["failures"])
+            self.assertIn("steady trans_unmatched=24/150 (16.00% > 10.00%)", joined)
+            self.assertIn("steady micro_17=5 (max 2)", joined)
+            self.assertIn("steady gameplay repeats=5 (max 1)", joined)
+            self.assertIn("steady gpu_late=5 (max 1)", joined)
+            self.assertIn("steady hitches (dt>16.7ms, frame>=150)=2 (max 1", joined)
 
 
 if __name__ == "__main__":
