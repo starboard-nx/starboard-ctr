@@ -495,19 +495,117 @@ void RunSyntheticTests() {
     }
 
     // 7. Host extraction emits both v6 and canonicalized VS variants for normquat
-    //    vertex shaders (deduped to 1 when no normquat semantics are output), and
-    //    advances kSwitchShaderPrecompileRecipeVersion to 8U for Maxwell fast-math
-    //    fragment codegen (early_fragment_tests + branchless LUT + trivial alpha fold).
+    //    vertex shaders (deduped to 1 when no normquat semantics are output),
+    //    keeps kSwitchShaderPrecompileRecipeVersion at 8U for fresh/v8 Maxwell
+    //    fast-math packs, NEVER invalidates existing recipe 2..7 user packs
+    //    into a 300s blocking boot wait, aligns runtime v7/v8 fast-math dialect
+    //    to the on-disk pack, and caps any update recompile at <= 15s.
     {
         Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 8U,
                 "kSwitchShaderPrecompileRecipeVersion must be 8U");
-        Require(Sm3dlNativeGame::kSwitchShaderPrecompileFastCodegenMinVersion == 8U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true) == 8U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true) == 8U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(9U, true) == 9U &&
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileFastCodegenMinVersion == 2U &&
+                    Sm3dlNativeGame::kSwitchShaderPrecompileMinCompatibleRecipeVersion == 2U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true) == 2U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true) == 2U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(6U, true) == 6U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 8U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 8U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(9U, true, true) == 9U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, false) == 2U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, false) == 0U,
-                "EffectiveMinCompatibleShaderRecipeVersion enforces v8 upgrade for fast-math packs");
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, false) == 2U,
+                "EffectiveMinCompatibleShaderRecipeVersion must preserve recipe >= 2 compatibility by default");
+
+        // Regression guard: existing recipe=2 and recipe=6 SD packs MUST remain
+        // 100% compatible on boot for both fastMath=true and fastMath=false
+        // so updating .nro NEVER triggers a blocking shader recompile wait.
+        const std::string titleR2Fast =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL, 2U);
+        const std::string titleR6Fast =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("e876af5a8ae43fb2", true, 650000000ULL, 4000000ULL, 6U);
+        const std::string titleR2Exact =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("e876af5a8ae43fb2", false, 300000000ULL, 3000000ULL, 2U);
+        const std::string titleR6Exact =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("e876af5a8ae43fb2", false, 650000000ULL, 4000000ULL, 6U);
+        const std::string freshR8Fast =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL, 8U);
+        Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
+                    titleR2Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true)),
+                "existing recipe=2 fast-math stamp must stay compatible with zero boot recompile");
+        Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
+                    titleR6Fast, "e876af5a8ae43fb2", true, 650000000ULL, 4000000ULL,
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true)),
+                "existing recipe=6 fast-math stamp must stay compatible with zero boot recompile");
+        Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
+                    titleR2Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true)),
+                "titles with default MinCompatibleShaderRecipeVersion=0 must still accept recipe=2 packs");
+        Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
+                    titleR2Exact, "e876af5a8ae43fb2", false, 300000000ULL, 3000000ULL,
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, false)) &&
+                    Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
+                        titleR6Exact, "e876af5a8ae43fb2", false, 650000000ULL, 4000000ULL,
+                        Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, false)) &&
+                    Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
+                        freshR8Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
+                        Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true)),
+                "exact recipe 2/6 and fresh recipe 8 stamps must remain compatible");
+
+        // Recipe parser + runtime fast-math dialect matching.
+        uint32_t parsedVer = 0U;
+        Require(Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(titleR2Fast, parsedVer) && parsedVer == 2U &&
+                    Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(titleR6Fast, parsedVer) && parsedVer == 6U &&
+                    Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(freshR8Fast, parsedVer) && parsedVer == 8U &&
+                    !Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion("bad=1 ", parsedVer),
+                "ParseShaderPrecompileStampRecipeVersion must parse recipe numbers cleanly");
+        Require(!Sm3dlNativeGame::ResolveFastMathV8Mode(true, true, 2U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV8Mode(true, true, 6U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV8Mode(true, true, 0U) &&
+                    Sm3dlNativeGame::ResolveFastMathV8Mode(true, true, 8U) &&
+                    Sm3dlNativeGame::ResolveFastMathV8Mode(true, false, 0U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV8Mode(false, false, 0U) &&
+                    Sm3dlNativeGame::ResolveFastMathV8Mode(
+                        true, true, 6U, Sm3dlNativeGame::FastMathV8Override::ForceV8) &&
+                    !Sm3dlNativeGame::ResolveFastMathV8Mode(
+                        true, true, 8U, Sm3dlNativeGame::FastMathV8Override::ForceLegacyV7),
+                "ResolveFastMathV8Mode must match existing pre-v8 packs to legacy v7 dialect and fresh/v8 packs to v8");
+
+        // Regression guard: ANY update precompile when an existing pack is present
+        // MUST be hard-capped at <= 15s (well under the 20s user ceiling), while
+        // fresh first-time setups remain uncapped and resumable.
+        const auto updateBudget = Sm3dlNativeGame::ComputePrecompileBootBudget(/*hasValidExistingPack=*/true);
+        const auto freshBudget = Sm3dlNativeGame::ComputePrecompileBootBudget(/*hasValidExistingPack=*/false);
+        Require(updateBudget.IsUpdate &&
+                    updateBudget.MaxWallSeconds > 0.0 &&
+                    updateBudget.MaxWallSeconds <= 15.0 &&
+                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(updateBudget, 14.99) &&
+                    Sm3dlNativeGame::ShouldStopPrecompileForBudget(updateBudget, 15.0) &&
+                    Sm3dlNativeGame::ShouldStopPrecompileForBudget(updateBudget, 20.0) &&
+                    !freshBudget.IsUpdate &&
+                    freshBudget.MaxWallSeconds == 0.0 &&
+                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(freshBudget, 300.0),
+                "update precompile budget must hard-cap blocking boot wait at <= 15s");
+
+        // Update-cap priority ordering must place parametric uber fallbacks first,
+        // then vertex shaders, then specialized fragments by frequency weight.
+        Sm3dlNativeGame::StaticPrecompileShaderJob fragLow{
+            Fast::Deko3d::ShaderStage::Fragment, 10ULL, 5U, "fragLow"};
+        Sm3dlNativeGame::StaticPrecompileShaderJob fragHigh{
+            Fast::Deko3d::ShaderStage::Fragment, 20ULL, 250U, "fragHigh"};
+        Sm3dlNativeGame::StaticPrecompileShaderJob vertJob{
+            Fast::Deko3d::ShaderStage::Vertex, 30ULL, 10U, "vert"};
+        Sm3dlNativeGame::StaticPrecompileShaderJob uberJob{
+            Fast::Deko3d::ShaderStage::Fragment, 40ULL, 1000000U, "uber"};
+        std::vector<const Sm3dlNativeGame::StaticPrecompileShaderJob*> orderTest{
+            &fragLow, &vertJob, &fragHigh, &uberJob};
+        Sm3dlNativeGame::OrderPendingPrecompileJobs(orderTest, /*prioritizeForUpdateCap=*/true);
+        Require(orderTest.size() == 4U &&
+                    orderTest[0] == &uberJob &&
+                    orderTest[1] == &vertJob &&
+                    orderTest[2] == &fragHigh &&
+                    orderTest[3] == &fragLow,
+                "OrderPendingPrecompileJobs must prioritize ubers -> vertex -> weighted fragments under update cap");
+
         // Verify fast-math specialized lit fragment shader translates cleanly to GL 4.3 with early_fragment_tests.
         {
             struct ScopedFastMath {

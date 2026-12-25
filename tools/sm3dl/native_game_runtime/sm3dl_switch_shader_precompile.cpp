@@ -5,6 +5,7 @@
 #include "pica_dvlb_extract.h"
 #include "sm3dl_native_pica_fragment_shader_gen.h"
 #include "sm3dl_native_pica_shader_gen.h"
+#include "sm3dl_native_pica_tev_expressions.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
 
@@ -2778,6 +2779,66 @@ bool AppendPartialPrecompileLog(const std::filesystem::path& partPath,
     return static_cast<bool>(out);
 }
 
+bool ParseShaderPrecompileStampRecipeVersion(std::string_view stamp,
+                                             uint32_t& outVersion) noexcept {
+    outVersion = 0U;
+    constexpr std::string_view kPrefix = "recipe=";
+    if (!stamp.starts_with(kPrefix)) {
+        return false;
+    }
+    const size_t spacePos = stamp.find(' ', kPrefix.size());
+    if (spacePos == std::string_view::npos || spacePos == kPrefix.size()) {
+        return false;
+    }
+    uint32_t existingVersion = 0U;
+    for (size_t i = kPrefix.size(); i < spacePos; ++i) {
+        const char ch = stamp[i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const uint32_t digit = static_cast<uint32_t>(ch - '0');
+        if (existingVersion > (UINT32_MAX - digit) / 10U) {
+            return false;
+        }
+        existingVersion = existingVersion * 10U + digit;
+    }
+    outVersion = existingVersion;
+    return true;
+}
+
+void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& pending,
+                                bool prioritizeForUpdateCap) noexcept {
+    if (!prioritizeForUpdateCap || pending.size() <= 1U) {
+        return;
+    }
+    // Under a bounded update budget, compile parametric uber fallbacks first
+    // (12 small stages so zero draws ever drop), then vertex stages (which
+    // block on first draw), then specialized fragments by frequency weight.
+    auto bucketOf = [](const StaticPrecompileShaderJob* j) noexcept -> uint8_t {
+        if (j == nullptr) return 3U;
+        if (j->Stage == Fast::Deko3d::ShaderStage::Fragment && j->PriorityWeight >= 1000000U) {
+            return 0U;
+        }
+        if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+            return 1U;
+        }
+        return 2U;
+    };
+    std::stable_sort(pending.begin(), pending.end(),
+                     [&](const StaticPrecompileShaderJob* a, const StaticPrecompileShaderJob* b) noexcept {
+                         const uint8_t ba = bucketOf(a);
+                         const uint8_t bb = bucketOf(b);
+                         if (ba != bb) return ba < bb;
+                         if (a != nullptr && b != nullptr) {
+                             if (a->PriorityWeight != b->PriorityWeight) {
+                                 return a->PriorityWeight > b->PriorityWeight;
+                             }
+                             return a->Key < b->Key;
+                         }
+                         return a != nullptr;
+                     });
+}
+
 std::string BuildShaderPrecompileStamp(std::string_view uamIdentity,
                                        bool fastMath,
                                        uint64_t romfsSize,
@@ -2811,25 +2872,9 @@ bool ShaderPrecompileStampIsCompatible(std::string_view stamp,
                                        uint64_t codeSize,
                                        uint32_t minCompatibleRecipeVersion,
                                        uint32_t currentRecipeVersion) {
-    constexpr std::string_view kPrefix = "recipe=";
-    if (!stamp.starts_with(kPrefix)) {
-        return false;
-    }
-    const size_t spacePos = stamp.find(' ', kPrefix.size());
-    if (spacePos == std::string_view::npos || spacePos == kPrefix.size()) {
-        return false;
-    }
     uint32_t existingVersion = 0U;
-    for (size_t i = kPrefix.size(); i < spacePos; ++i) {
-        const char ch = stamp[i];
-        if (ch < '0' || ch > '9') {
-            return false;
-        }
-        const uint32_t digit = static_cast<uint32_t>(ch - '0');
-        if (existingVersion > (UINT32_MAX - digit) / 10U) {
-            return false;
-        }
-        existingVersion = existingVersion * 10U + digit;
+    if (!ParseShaderPrecompileStampRecipeVersion(stamp, existingVersion)) {
+        return false;
     }
     const uint32_t effectiveMin =
         (minCompatibleRecipeVersion == 0U || minCompatibleRecipeVersion > currentRecipeVersion)
@@ -2879,9 +2924,6 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     (void)codeBinPath;
     return true;
 #else
-    if (!Fast::Deko3d::ShaderCompilerOnConsole()) {
-        return true;
-    }
     const auto readSwitchFlagDefaultOn = [&](const char* name) -> bool {
         if (std::FILE* f = std::fopen((switchRootDir / "config" / name).c_str(), "rb")) {
             const int ch = std::fgetc(f);
@@ -2890,20 +2932,61 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         }
         return true;
     };
-    if (!readSwitchFlagDefaultOn("shader_precompile")) {
-        std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE skipped (config/shader_precompile=0)\n");
-        return true;
-    }
+    const auto readFastMathV8Override = [&]() -> FastMathV8Override {
+        if (std::FILE* f = std::fopen((switchRootDir / "config" / "shader_fast_v8").c_str(), "rb")) {
+            const int ch = std::fgetc(f);
+            std::fclose(f);
+            if (ch == '0') return FastMathV8Override::ForceLegacyV7;
+            if (ch == '1') return FastMathV8Override::ForceV8;
+        }
+        return FastMathV8Override::Auto;
+    };
 
     const bool fastMath = readSwitchFlagDefaultOn("shader_fast");
+    const FastMathV8Override v8Override = readFastMathV8Override();
     const std::filesystem::path cacheDir = switchRootDir / "shadercache";
     const std::filesystem::path packPath = cacheDir / (fastMath ? "deko3d-fast.pack" : "deko3d.pack");
     const std::filesystem::path stampPath = cacheDir / (fastMath ? "precompile-fast.stamp" : "precompile-exact.stamp");
     const std::filesystem::path partPath = cacheDir / (fastMath ? "deko3d-fast.pack.part" : "deko3d.pack.part");
+    const std::filesystem::path partStampPath =
+        cacheDir / (fastMath ? "precompile-fast.part.stamp" : "precompile-exact.part.stamp");
     const std::filesystem::path compiledDir = cacheDir / "compiled";
 
     std::error_code ec;
+    bool hasValidExistingPack = false;
+    if (std::filesystem::is_regular_file(packPath, ec) && std::filesystem::file_size(packPath, ec) >= 16U) {
+        uint32_t magic = 0U;
+        std::ifstream pf(packPath, std::ios::binary);
+        if (pf.read(reinterpret_cast<char*>(&magic), sizeof(magic)) &&
+            magic == Fast::Deko3d::kShaderPackMagic) {
+            hasValidExistingPack = true;
+        }
+    }
+    std::string existingStamp;
+    uint32_t existingStampRecipe = 0U;
+    if (std::ifstream sf(stampPath, std::ios::binary); sf) {
+        existingStamp.assign((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+        (void)ParseShaderPrecompileStampRecipeVersion(existingStamp, existingStampRecipe);
+    }
+
+    const auto applyExistingPackDialect = [&]() {
+        const bool useV8 = ResolveFastMathV8Mode(
+            fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
+        TevExpressions::SetFragmentFastMathV8Enabled(useV8);
+        return useV8;
+    };
+
+    if (!Fast::Deko3d::ShaderCompilerOnConsole()) {
+        (void)applyExistingPackDialect();
+        return true;
+    }
+    if (!readSwitchFlagDefaultOn("shader_precompile")) {
+        (void)applyExistingPackDialect();
+        std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE skipped (config/shader_precompile=0)\n");
+        return true;
+    }
     if (!std::filesystem::exists(romfsPath, ec) || !std::filesystem::exists(codeBinPath, ec)) {
+        (void)applyExistingPackDialect();
         return true;
     }
     const uint64_t romfsSize = std::filesystem::is_regular_file(romfsPath, ec)
@@ -2913,35 +2996,36 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                                   ? std::filesystem::file_size(codeBinPath, ec)
                                   : 0U;
     const std::string uamIdentity = Fast::Deko3d::ShaderCompilerIdentity();
-    const std::string expectedStamp = BuildShaderPrecompileStamp(
-        uamIdentity, fastMath, romfsSize, codeSize);
+    const bool forceFastV8Upgrade = (v8Override == FastMathV8Override::ForceV8);
     const uint32_t minCompatibleRecipe = EffectiveMinCompatibleShaderRecipeVersion(
-        StarboardCtr::GetTitleIdentity().MinCompatibleShaderRecipeVersion, fastMath);
+        StarboardCtr::GetTitleIdentity().MinCompatibleShaderRecipeVersion, fastMath, forceFastV8Upgrade);
 
     // Fast path: stamp matches (or is within the title's compatible recipe range)
     // and pack file exists with a valid DKP1 header.
     bool updatingExistingPack = false;
-    if (std::filesystem::is_regular_file(packPath, ec) && std::filesystem::file_size(packPath, ec) >= 16U) {
-        std::ifstream sf(stampPath, std::ios::binary);
-        if (sf) {
-            const std::string existingStamp((std::istreambuf_iterator<char>(sf)),
-                                            std::istreambuf_iterator<char>());
-            if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
-                                                  minCompatibleRecipe)) {
-                uint32_t magic = 0U;
-                std::ifstream pf(packPath, std::ios::binary);
-                if (pf.read(reinterpret_cast<char*>(&magic), sizeof(magic)) &&
-                    magic == Fast::Deko3d::kShaderPackMagic) {
-                    std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE up to date (%s)\n", packPath.c_str());
-                    return true;
-                }
-            }
-            updatingExistingPack = ShaderPrecompileStampMatchesCompiler(existingStamp, uamIdentity, fastMath);
+    if (hasValidExistingPack && !existingStamp.empty()) {
+        if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
+                                              minCompatibleRecipe)) {
+            const bool useV8 = applyExistingPackDialect();
+            // Clean any leftover partial logs from an earlier interrupted upgrade.
+            std::error_code rmEc;
+            std::filesystem::remove(partPath, rmEc);
+            std::filesystem::remove(partStampPath, rmEc);
+            std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE up to date (%s, recipe=%u fast_math_v8=%d)\n",
+                         packPath.c_str(), existingStampRecipe, useV8 ? 1 : 0);
+            return true;
         }
+        updatingExistingPack = ShaderPrecompileStampMatchesCompiler(existingStamp, uamIdentity, fastMath);
     }
 
+    const PrecompileBootBudget bootBudget = ComputePrecompileBootBudget(hasValidExistingPack);
+    const bool compileV8 = fastMath && (v8Override != FastMathV8Override::ForceLegacyV7);
+    const uint32_t targetRecipe = (fastMath && !compileV8) ? 7U : kSwitchShaderPrecompileRecipeVersion;
+    TevExpressions::SetFragmentFastMathV8Enabled(compileV8);
+    const std::string expectedStamp = BuildShaderPrecompileStamp(
+        uamIdentity, fastMath, romfsSize, codeSize, targetRecipe);
+
     // Remove stale partial log if compiler identity or stamp base changed.
-    const std::filesystem::path partStampPath = cacheDir / (fastMath ? "precompile-fast.part.stamp" : "precompile-exact.part.stamp");
     {
         std::ifstream psf(partStampPath, std::ios::binary);
         const std::string existingPartStamp = psf ? std::string((std::istreambuf_iterator<char>(psf)),
@@ -2961,14 +3045,18 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const auto totalStart = std::chrono::steady_clock::now();
     SwitchLoadingScreen::Instance().SetStage(
         "preparing_shaders",
-        updatingExistingPack ? "Updating shader cache: scanning game data..."
-                             : "First-time setup: scanning game data...");
+        (updatingExistingPack || bootBudget.IsUpdate)
+            ? "Updating shader cache: scanning game data..."
+            : "First-time setup: scanning game data...");
 
     std::vector<StaticPrecompileShaderJob> jobs;
     StaticPrecompileExtractionStats extractStats;
     std::string extractError;
     if (!ExtractStaticSm3dlShaders(romfsPath, codeBinPath, jobs, &extractStats, &extractError)) {
         std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE scan skipped: %s\n", extractError.c_str());
+        if (hasValidExistingPack) {
+            (void)applyExistingPackDialect();
+        }
         return true;
     }
 
@@ -2986,26 +3074,20 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     readyKeys.reserve(jobs.size());
     const char* compilerId = Fast::Deko3d::ShaderCompilerIdentity();
     if (compilerId != nullptr && compilerId[0] != '\0' &&
-        std::filesystem::is_regular_file(packPath, ec) &&
-        std::filesystem::is_regular_file(stampPath, ec)) {
-        std::ifstream sf(stampPath, std::ios::binary);
-        const std::string prevStamp = sf ? std::string((std::istreambuf_iterator<char>(sf)),
-                                                       std::istreambuf_iterator<char>())
-                                         : std::string();
-        if (ShaderPrecompileStampMatchesCompiler(prevStamp, compilerId, fastMath)) {
-            std::vector<uint8_t> prevBytes;
-            Fast::Deko3d::ShaderPackIndex prevIndex;
-            if (ReadFileBytes(packPath, prevBytes) && prevIndex.Parse(std::move(prevBytes), nullptr)) {
-                for (const auto& job : jobs) {
-                    Fast::Deko3d::ShaderStage foundStage = job.Stage;
-                    const auto blob = prevIndex.Find(job.Key, &foundStage);
-                    if (!blob.empty() && foundStage == job.Stage) {
-                        const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(blob);
-                        if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes &&
-                            readyKeys.insert(job.Key).second) {
-                            compiled.push_back({job.Stage, job.Key,
-                                                std::vector<uint8_t>(blob.begin(), blob.end())});
-                        }
+        hasValidExistingPack && !existingStamp.empty() &&
+        ShaderPrecompileStampMatchesCompiler(existingStamp, compilerId, fastMath)) {
+        std::vector<uint8_t> prevBytes;
+        Fast::Deko3d::ShaderPackIndex prevIndex;
+        if (ReadFileBytes(packPath, prevBytes) && prevIndex.Parse(std::move(prevBytes), nullptr)) {
+            for (const auto& job : jobs) {
+                Fast::Deko3d::ShaderStage foundStage = job.Stage;
+                const auto blob = prevIndex.Find(job.Key, &foundStage);
+                if (!blob.empty() && foundStage == job.Stage) {
+                    const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(blob);
+                    if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes &&
+                        readyKeys.insert(job.Key).second) {
+                        compiled.push_back({job.Stage, job.Key,
+                                            std::vector<uint8_t>(blob.begin(), blob.end())});
                     }
                 }
             }
@@ -3048,6 +3130,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             pending.push_back(&job);
         }
     }
+    OrderPendingPrecompileJobs(pending, bootBudget.IsUpdate);
 
     // Run UAM compilation on a dedicated 4 MiB stack thread (libnx main/std::thread
     // stacks are too small for Mesa/uam GLSL recursion) while checking appletMainLoop()
@@ -3059,7 +3142,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         size_t TotalJobs = 0U;
         size_t AlreadyDone = 0U;
         bool UpdatingExistingPack = false;
+        PrecompileBootBudget Budget{};
+        std::chrono::steady_clock::time_point TotalStart{};
         std::atomic<bool> Cancel{false};
+        std::atomic<bool> BudgetReached{false};
         std::atomic<bool> Done{false};
         std::atomic<size_t> CompiledOk{0U};
         std::atomic<size_t> CompiledFailed{0U};
@@ -3071,117 +3157,154 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     ctx.PartPath = &partPath;
     ctx.TotalJobs = jobs.size();
     ctx.AlreadyDone = reusedCount;
-    ctx.UpdatingExistingPack = updatingExistingPack;
+    ctx.UpdatingExistingPack = updatingExistingPack || bootBudget.IsUpdate;
+    ctx.Budget = bootBudget;
+    ctx.TotalStart = totalStart;
 
     if (!pending.empty()) {
-        auto workerEntry = [](void* arg) {
-            auto* c = static_cast<CompileCtx*>(arg);
-            std::vector<CompiledShaderBlob> batch;
-            batch.reserve(64U);
-            const size_t total = std::max<size_t>(1U, c->TotalJobs);
-            const size_t pendingTotal = c->Pending->size();
-            size_t pendingVert = 0U;
-            size_t pendingFrag = 0U;
-            for (const StaticPrecompileShaderJob* j : *c->Pending) {
-                if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
-                    ++pendingVert;
-                } else {
-                    ++pendingFrag;
+        const double preCompileElapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - totalStart).count();
+        if (ShouldStopPrecompileForBudget(bootBudget, preCompileElapsed)) {
+            ctx.BudgetReached.store(true, std::memory_order_release);
+        } else {
+            auto workerEntry = [](void* arg) {
+                auto* c = static_cast<CompileCtx*>(arg);
+                std::vector<CompiledShaderBlob> batch;
+                batch.reserve(64U);
+                const size_t total = std::max<size_t>(1U, c->TotalJobs);
+                const size_t pendingTotal = c->Pending->size();
+                size_t pendingVert = 0U;
+                size_t pendingFrag = 0U;
+                for (const StaticPrecompileShaderJob* j : *c->Pending) {
+                    if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                        ++pendingVert;
+                    } else {
+                        ++pendingFrag;
+                    }
                 }
-            }
-            size_t doneVert = 0U;
-            size_t doneFrag = 0U;
-            double vertElapsedSec = 0.0;
-            double fragElapsedSec = 0.0;
-            const auto compileStart = std::chrono::steady_clock::now();
-            auto lastUiUpdate = compileStart - std::chrono::milliseconds(200);
-            for (size_t i = 0U; i < pendingTotal; ++i) {
-                if (c->Cancel.load(std::memory_order_acquire)) break;
-                const StaticPrecompileShaderJob* job = (*c->Pending)[i];
-                const auto stageStart = std::chrono::steady_clock::now();
-                std::vector<uint8_t> dksh;
-                if (Fast::Deko3d::CompileGlslStageToDksh(job->Stage, job->Glsl, dksh)) {
-                    const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
-                    if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
-                        batch.push_back({job->Stage, job->Key, dksh});
-                        c->Compiled->push_back({job->Stage, job->Key, std::move(dksh)});
-                        c->CompiledOk.fetch_add(1U, std::memory_order_relaxed);
+                size_t doneVert = 0U;
+                size_t doneFrag = 0U;
+                double vertElapsedSec = 0.0;
+                double fragElapsedSec = 0.0;
+                const auto compileStart = std::chrono::steady_clock::now();
+                auto lastUiUpdate = compileStart - std::chrono::milliseconds(200);
+                for (size_t i = 0U; i < pendingTotal; ++i) {
+                    if (c->Cancel.load(std::memory_order_acquire)) break;
+                    const auto iterStart = std::chrono::steady_clock::now();
+                    const double totalElapsedBefore =
+                        std::chrono::duration<double>(iterStart - c->TotalStart).count();
+                    if (ShouldStopPrecompileForBudget(c->Budget, totalElapsedBefore)) {
+                        c->BudgetReached.store(true, std::memory_order_release);
+                        break;
+                    }
+                    const StaticPrecompileShaderJob* job = (*c->Pending)[i];
+                    std::vector<uint8_t> dksh;
+                    if (Fast::Deko3d::CompileGlslStageToDksh(job->Stage, job->Glsl, dksh)) {
+                        const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
+                        if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
+                            batch.push_back({job->Stage, job->Key, dksh});
+                            c->Compiled->push_back({job->Stage, job->Key, std::move(dksh)});
+                            c->CompiledOk.fetch_add(1U, std::memory_order_relaxed);
+                        } else {
+                            c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
+                        }
                     } else {
                         c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
                     }
-                } else {
-                    c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
+                    const auto now = std::chrono::steady_clock::now();
+                    const double stageSec = std::chrono::duration<double>(now - iterStart).count();
+                    if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                        ++doneVert;
+                        vertElapsedSec += stageSec;
+                    } else {
+                        ++doneFrag;
+                        fragElapsedSec += stageSec;
+                    }
+                    if (batch.size() >= 64U) {
+                        (void)AppendPartialPrecompileLog(*c->PartPath, batch);
+                        batch.clear();
+                    }
+                    const bool isLast = (i + 1U == pendingTotal);
+                    if (isLast || (now - lastUiUpdate) >= std::chrono::milliseconds(100)) {
+                        lastUiUpdate = now;
+                        const size_t doneNow = c->AlreadyDone + i + 1U;
+                        const double totalElapsedNow =
+                            std::chrono::duration<double>(now - c->TotalStart).count();
+                        const float jobRatio = static_cast<float>(doneNow) / static_cast<float>(total);
+                        const float progressRatio =
+                            c->Budget.MaxWallSeconds > 0.0
+                                ? std::max(jobRatio,
+                                           static_cast<float>(std::clamp(
+                                               totalElapsedNow / c->Budget.MaxWallSeconds, 0.0, 1.0)))
+                                : jobRatio;
+                        const unsigned pct = static_cast<unsigned>(
+                            std::clamp(progressRatio, 0.0F, 1.0F) * 100.0F);
+                        const float barFrac = 0.07F + 0.78F * std::clamp(progressRatio, 0.0F, 1.0F);
+                        char detail[112];
+                        const double elapsed = std::chrono::duration<double>(now - compileStart).count();
+                        const size_t remaining = pendingTotal - (i + 1U);
+                        const char* phaseLabel =
+                            c->UpdatingExistingPack ? "Updating shader cache" : "First-time setup";
+                        if (i + 1U >= 12U && remaining > 0U && elapsed >= 0.5) {
+                            double remSec = EstimatePrecompileRemainingSeconds(
+                                doneVert, pendingVert - doneVert, vertElapsedSec,
+                                doneFrag, pendingFrag - doneFrag, fragElapsedSec);
+                            if (c->Budget.MaxWallSeconds > 0.0) {
+                                const double remCap = std::max(0.0, c->Budget.MaxWallSeconds - totalElapsedNow);
+                                remSec = std::min(remSec, remCap);
+                            }
+                            const unsigned eta = static_cast<unsigned>(std::max(1.0, std::ceil(remSec)));
+                            std::snprintf(detail, sizeof(detail),
+                                          "%s: %u%% (%zu / %zu) - ~%us left",
+                                          phaseLabel, pct, doneNow, total, eta);
+                        } else {
+                            std::snprintf(detail, sizeof(detail),
+                                          "%s: %u%% (%zu / %zu)",
+                                          phaseLabel, pct, doneNow, total);
+                        }
+                        SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
+                    }
                 }
-                const auto now = std::chrono::steady_clock::now();
-                const double stageSec = std::chrono::duration<double>(now - stageStart).count();
-                if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) {
-                    ++doneVert;
-                    vertElapsedSec += stageSec;
-                } else {
-                    ++doneFrag;
-                    fragElapsedSec += stageSec;
-                }
-                if (batch.size() >= 64U) {
+                if (!batch.empty()) {
                     (void)AppendPartialPrecompileLog(*c->PartPath, batch);
                     batch.clear();
                 }
-                const bool isLast = (i + 1U == pendingTotal);
-                if (isLast || (now - lastUiUpdate) >= std::chrono::milliseconds(100)) {
-                    lastUiUpdate = now;
-                    const size_t doneNow = c->AlreadyDone + i + 1U;
-                    const unsigned pct = static_cast<unsigned>((doneNow * 100U) / total);
-                    const float barFrac =
-                        0.07F + 0.78F * (static_cast<float>(doneNow) / static_cast<float>(total));
-                    char detail[112];
-                    const double elapsed = std::chrono::duration<double>(now - compileStart).count();
-                    const size_t remaining = pendingTotal - (i + 1U);
-                    const char* phaseLabel =
-                        c->UpdatingExistingPack ? "Updating shader cache" : "First-time setup";
-                    if (i + 1U >= 12U && remaining > 0U && elapsed >= 0.5) {
-                        const double remSec = EstimatePrecompileRemainingSeconds(
-                            doneVert, pendingVert - doneVert, vertElapsedSec,
-                            doneFrag, pendingFrag - doneFrag, fragElapsedSec);
-                        const unsigned eta = static_cast<unsigned>(std::max(1.0, std::ceil(remSec)));
-                        std::snprintf(detail, sizeof(detail),
-                                      "%s: %u%% (%zu / %zu) - ~%us left",
-                                      phaseLabel, pct, doneNow, total, eta);
-                    } else {
-                        std::snprintf(detail, sizeof(detail),
-                                      "%s: %u%% (%zu / %zu)",
-                                      phaseLabel, pct, doneNow, total);
-                    }
-                    SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
-                }
-            }
-            if (!batch.empty()) {
-                (void)AppendPartialPrecompileLog(*c->PartPath, batch);
-                batch.clear();
-            }
-            c->Done.store(true, std::memory_order_release);
-        };
+                c->Done.store(true, std::memory_order_release);
+            };
 
-        Thread worker{};
-        if (R_SUCCEEDED(threadCreate(&worker, workerEntry, &ctx, nullptr, 4U << 20, 0x2C, -2)) &&
-            R_SUCCEEDED(svcSetThreadCoreMask(worker.handle, -1, 0x7)) &&
-            R_SUCCEEDED(threadStart(&worker))) {
-            while (!ctx.Done.load(std::memory_order_acquire)) {
-                if (!appletMainLoop()) {
-                    ctx.Cancel.store(true, std::memory_order_release);
-                    break;
+            Thread worker{};
+            if (R_SUCCEEDED(threadCreate(&worker, workerEntry, &ctx, nullptr, 4U << 20, 0x2C, -2)) &&
+                R_SUCCEEDED(svcSetThreadCoreMask(worker.handle, -1, 0x7)) &&
+                R_SUCCEEDED(threadStart(&worker))) {
+                while (!ctx.Done.load(std::memory_order_acquire)) {
+                    if (!appletMainLoop()) {
+                        ctx.Cancel.store(true, std::memory_order_release);
+                        break;
+                    }
+                    svcSleepThread(25'000'000ULL);
                 }
-                svcSleepThread(25'000'000ULL);
+                threadWaitForExit(&worker);
+                threadClose(&worker);
+            } else {
+                std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE failed to start 4 MiB compile thread\n");
+                return true;
             }
-            threadWaitForExit(&worker);
-            threadClose(&worker);
-        } else {
-            std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE failed to start 4 MiB compile thread\n");
-            return true;
         }
     }
 
     if (ctx.Cancel.load(std::memory_order_acquire)) {
         std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE interrupted by HOME close (progress saved)\n");
         return false;
+    }
+
+    const bool budgetCapped = ctx.BudgetReached.load(std::memory_order_acquire);
+    if (budgetCapped && compiled.empty() && hasValidExistingPack) {
+        (void)applyExistingPackDialect();
+        std::fprintf(stderr,
+                     "SM3DL_SHADER_PRECOMPILE update budget (%.0fs) reached before first compile; "
+                     "keeping existing pack\n",
+                     bootBudget.MaxWallSeconds);
+        return true;
     }
 
     SwitchLoadingScreen::Instance().SetProgress(0.86F, "Saving shader cache...");
@@ -3202,12 +3325,16 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
 
     const double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - totalStart).count();
     const uint64_t packBytes = std::filesystem::file_size(packPath, ec);
+    const size_t compiledNow = ctx.CompiledOk.load(std::memory_order_relaxed);
+    const size_t remainingAfterCap =
+        pending.size() > compiledNow ? (pending.size() - compiledNow) : 0U;
     std::fprintf(stderr,
                  "SM3DL_SHADER_PRECOMPILE complete: entries=%zu compiled=%zu reused=%zu failed=%zu "
-                 "pack_kib=%llu elapsed_s=%.2f\n",
-                 packEntries, ctx.CompiledOk.load(std::memory_order_relaxed), reusedCount,
+                 "pack_kib=%llu elapsed_s=%.2f update_budget_capped=%d remaining=%zu fast_math_v8=%d\n",
+                 packEntries, compiledNow, reusedCount,
                  ctx.CompiledFailed.load(std::memory_order_relaxed),
-                 static_cast<unsigned long long>(packBytes >> 10), totalSec);
+                 static_cast<unsigned long long>(packBytes >> 10), totalSec,
+                 budgetCapped ? 1 : 0, remainingAfterCap, compileV8 ? 1 : 0);
     return true;
 #endif
 }

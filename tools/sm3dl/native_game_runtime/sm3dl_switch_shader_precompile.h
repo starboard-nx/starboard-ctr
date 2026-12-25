@@ -13,22 +13,81 @@
 namespace Sm3dlNativeGame {
 
 inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 8U;
-// Minimum compatible recipe version for fast-math packs (deko3d-fast.pack):
-// v8 changes specialized fast-math fragment codegen (hardware early_fragment_tests,
-// branchless lighting/LUT decode, FFMA fusion), so older fast packs must rebuild
-// incrementally on boot (reusing unchanged vertex + uber shaders from the old pack).
-inline constexpr uint32_t kSwitchShaderPrecompileFastCodegenMinVersion = 8U;
+inline constexpr uint32_t kSwitchShaderPrecompileFastV8RecipeVersion = 8U;
+// Minimum recipe version accepted without forcing a blocking boot recompile on
+// existing installations. Keeping this at 2U guarantees users updating from
+// earlier releases (e.g. recipe=2 or recipe=6 packs) boot instantaneously
+// while matching their on-disk pack's fast-math dialect.
+inline constexpr uint32_t kSwitchShaderPrecompileMinCompatibleRecipeVersion = 2U;
+inline constexpr uint32_t kSwitchShaderPrecompileFastCodegenMinVersion = 2U;
+// Hard upper bound (seconds) on blocking boot-time shader precompile when
+// updating an installation that already has a valid DKP1 shader pack on SD.
+// Fresh first-time setups with no existing pack remain uncapped (0.0) and
+// resumable via .part logs.
+inline constexpr double kMaxUpdatePrecompileWallSeconds = 15.0;
+
+enum class FastMathV8Override : uint8_t {
+    Auto = 0,
+    ForceLegacyV7 = 1, // config/shader_fast_v8 = 0
+    ForceV8 = 2,       // config/shader_fast_v8 = 1
+};
+
+struct PrecompileBootBudget {
+    bool IsUpdate = false;
+    double MaxWallSeconds = 0.0; // 0.0 = uncapped (fresh first-time setup)
+};
 
 [[nodiscard]] constexpr uint32_t EffectiveMinCompatibleShaderRecipeVersion(
-    uint32_t titleMinCompatibleRecipeVersion, bool fastMath) noexcept {
-    if (!fastMath) {
+    uint32_t titleMinCompatibleRecipeVersion,
+    bool fastMath,
+    bool forceFastV8Upgrade = false) noexcept {
+    if (fastMath && forceFastV8Upgrade) {
+        return titleMinCompatibleRecipeVersion > kSwitchShaderPrecompileFastV8RecipeVersion
+                   ? titleMinCompatibleRecipeVersion
+                   : kSwitchShaderPrecompileFastV8RecipeVersion;
+    }
+    if (titleMinCompatibleRecipeVersion != 0U) {
         return titleMinCompatibleRecipeVersion;
     }
-    if (titleMinCompatibleRecipeVersion == 0U ||
-        titleMinCompatibleRecipeVersion < kSwitchShaderPrecompileFastCodegenMinVersion) {
-        return kSwitchShaderPrecompileFastCodegenMinVersion;
+    return kSwitchShaderPrecompileMinCompatibleRecipeVersion;
+}
+
+// Selects whether runtime fast-math fragment codegen uses Maxwell v8 GLSL
+// (early_fragment_tests, FMA byte rounding, branchless lighting/LUT decode)
+// or bit-identical legacy v2..v7 fast-math GLSL to maintain 100% cache hits
+// against an existing pre-v8 deko3d-fast.pack on SD.
+[[nodiscard]] constexpr bool ResolveFastMathV8Mode(
+    bool fastMath,
+    bool hasValidExistingPack,
+    uint32_t existingStampRecipeVersion,
+    FastMathV8Override overrideMode = FastMathV8Override::Auto) noexcept {
+    if (!fastMath) {
+        return false;
     }
-    return titleMinCompatibleRecipeVersion;
+    if (overrideMode == FastMathV8Override::ForceV8) {
+        return true;
+    }
+    if (overrideMode == FastMathV8Override::ForceLegacyV7) {
+        return false;
+    }
+    if (hasValidExistingPack &&
+        existingStampRecipeVersion < kSwitchShaderPrecompileFastV8RecipeVersion) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr PrecompileBootBudget ComputePrecompileBootBudget(
+    bool hasValidExistingPack) noexcept {
+    if (hasValidExistingPack) {
+        return {true, kMaxUpdatePrecompileWallSeconds};
+    }
+    return {false, 0.0};
+}
+
+[[nodiscard]] constexpr bool ShouldStopPrecompileForBudget(
+    const PrecompileBootBudget& budget, double elapsedSeconds) noexcept {
+    return budget.MaxWallSeconds > 0.0 && elapsedSeconds >= budget.MaxWallSeconds;
 }
 
 struct StaticPrecompileShaderJob {
@@ -81,6 +140,17 @@ size_t LoadPartialPrecompileLog(const std::filesystem::path& partPath,
 // Appends compiled shader records to a resumable partial precompile log.
 bool AppendPartialPrecompileLog(const std::filesystem::path& partPath,
                                 std::span<const CompiledShaderBlob> entries);
+
+// Extracts the integer recipe version from a precompile stamp string
+// ("recipe=<N> ..."). Returns false if malformed.
+[[nodiscard]] bool ParseShaderPrecompileStampRecipeVersion(std::string_view stamp,
+                                                           uint32_t& outVersion) noexcept;
+
+// Orders pending precompile jobs so update-capped compiles always build
+// fallback parametric uber shaders and vertex shaders first, then highest
+// frequency specialized fragments.
+void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& pending,
+                                bool prioritizeForUpdateCap) noexcept;
 
 // Builds the deterministic stamp string identifying the compiler, fast-math
 // mode, recipe version, and game dump file sizes.

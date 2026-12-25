@@ -3114,6 +3114,41 @@ int main(int argc, char** argv) {
         Require(fsDepthWrite.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
                     fsDepthWrite.Source.find("gl_FragDepth") != std::string::npos,
                 "fast-math fragment shader writing gl_FragDepth must omit early_fragment_tests");
+
+        // Legacy v2..v7 fast-math dialect (FragmentFastMathV8 == false): matches
+        // pre-v8 deko3d-fast.pack keys bit-for-bit (uses fast texture() sampling
+        // and no-op byteround3, keeps precise + legacy byteround1 + no early_fragment_tests).
+        {
+            Sm3dlNativeGame::TevExpressions::ScopedFragmentFastMathV8Override legacyV7(false);
+            Require(Sm3dlNativeGame::TevExpressions::FragmentFastMath() &&
+                        !Sm3dlNativeGame::TevExpressions::FragmentFastMathV8(),
+                    "ScopedFragmentFastMathV8Override(false) must keep fastMath on while disabling v8 dialect");
+            pkt->Registers[0x104U] = 1U | (1U << 4U) | (0x80U << 8U); // alpha_test=ALWAYS
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsLegacyV7;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsLegacyV7, &err), err);
+            Require(fsLegacyV7.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsLegacyV7.Source.find("precise ") != std::string::npos &&
+                        fsLegacyV7.Source.find("return floor(biased)/255.0;") != std::string::npos &&
+                        fsLegacyV7.Source.find("vec3 byteround3(vec3 value) { return value; }") != std::string::npos &&
+                        fsLegacyV7.Source.find("return texture(pica_texture0, coord") != std::string::npos &&
+                        fsLegacyV7.Source.find("uintBitsToFloat(") == std::string::npos,
+                    "legacy v2..v7 fast-math dialect must preserve pre-v8 GLSL text for 100% pack compatibility");
+
+            // Parametric uber shaders stay bit-identical between v7 and v8 fast-math.
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader uberV7;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *pkt, st, uberV7, &err, Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Parametric),
+                    err);
+            Sm3dlNativeGame::TevExpressions::ScopedFragmentFastMathV8Override v8Mode(true);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader uberV8;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *pkt, st, uberV8, &err, Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Parametric),
+                    err);
+            Require(uberV7.Source == uberV8.Source,
+                    "parametric uber shaders must remain bit-identical across v7 and v8 fast-math dialects");
+        }
     }
 
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";

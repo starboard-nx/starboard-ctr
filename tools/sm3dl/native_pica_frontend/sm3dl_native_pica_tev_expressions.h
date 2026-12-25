@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -14,11 +15,18 @@ namespace Sm3dlNativeGame::TevExpressions {
 inline constexpr const char* ByteRoundHelpers =
     "vec3 byteround3(vec3 value) { precise vec3 scaled=value*255.0; precise vec3 biased=scaled+0.5; return floor(biased)/255.0; }\n"
     "float byteround1(float value) { precise float scaled=value*255.0; precise float biased=scaled+0.5; return floor(biased)/255.0; }\n";
-// Fast fragment arithmetic (opt-in, FragmentFastMath()): colours are not
-// rounded to bytes between combiner stages (the colour target rounds the
-// final value; alpha keeps exact byte rounding with FMA + reciprocal multiply
-// so the alpha test and the blend factor are unchanged) and textures are
-// sampled with the GPU's own level selection.
+// Legacy v2..v7 fast fragment arithmetic: colours are not rounded to bytes
+// between combiner stages while alpha keeps the legacy precise byte rounding.
+// Kept bit-identical so existing Switch users updating .nro keep 100% cache
+// hits against on-disk recipe 2..7 deko3d-fast.pack files with zero boot wait.
+inline constexpr const char* ByteRoundHelpersFastLegacy =
+    "vec3 byteround3(vec3 value) { return value; }\n"
+    "float byteround1(float value) { precise float scaled=value*255.0; precise float biased=scaled+0.5; return floor(biased)/255.0; }\n";
+// Maxwell v8 fast fragment arithmetic: colours are not rounded to bytes
+// between combiner stages (the colour target rounds the final value; alpha
+// keeps exact byte rounding with FMA + reciprocal multiply so the alpha test
+// and the blend factor are unchanged) and textures are sampled with the GPU's
+// own level selection.
 inline constexpr const char* ByteRoundHelpersFast =
     "vec3 byteround3(vec3 value) { return value; }\n"
     "float byteround1(float value) { return floor(fma(value, 255.0, 0.5)) * (1.0 / 255.0); }\n";
@@ -49,6 +57,59 @@ inline bool FragmentFastMathConfigured() {
 inline bool FragmentFastMath() {
     return FragmentFastMathConfigured() != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kShader);
 }
+
+namespace Detail {
+inline std::atomic<int8_t>& FastMathV8Override() noexcept {
+    // -1 = unset (platform/env default), 0 = legacy v2..v7 fast-math, 1 = Maxwell v8 fast-math.
+    static std::atomic<int8_t> state{-1};
+    return state;
+}
+} // namespace Detail
+
+// Selects whether fast-math specialized fragment codegen emits Maxwell v8 GLSL
+// (early_fragment_tests, FMA byte rounding, branchless lighting/LUT decode,
+// alpha_test=ALWAYS fold) or bit-identical legacy v2..v7 fast-math GLSL.
+// Switch boot sets this from shadercache/precompile-fast.stamp before any GLSL
+// is generated so existing recipe 2..7 packs boot immediately with 100% pack
+// hit rate, while fresh installs and v8 packs run full Maxwell v8 codegen.
+inline void SetFragmentFastMathV8Enabled(bool enabled) noexcept {
+    Detail::FastMathV8Override().store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+inline void ResetFragmentFastMathV8Override() noexcept {
+    Detail::FastMathV8Override().store(-1, std::memory_order_release);
+}
+
+inline bool FragmentFastMathV8Configured() noexcept {
+    const int8_t ov = Detail::FastMathV8Override().load(std::memory_order_acquire);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+#if defined(__SWITCH__)
+    return true;
+#else
+    const char* value = std::getenv("SM3DL_SHADER_FAST_V8");
+    if (value != nullptr && value[0] == '0') {
+        return false;
+    }
+    return true;
+#endif
+}
+
+inline bool FragmentFastMathV8() {
+    return FragmentFastMath() && FragmentFastMathV8Configured();
+}
+
+struct ScopedFragmentFastMathV8Override {
+    int8_t Prev = -1;
+    explicit ScopedFragmentFastMathV8Override(bool enabled) noexcept
+        : Prev(Detail::FastMathV8Override().exchange(enabled ? 1 : 0, std::memory_order_acq_rel)) {}
+    ~ScopedFragmentFastMathV8Override() {
+        Detail::FastMathV8Override().store(Prev, std::memory_order_release);
+    }
+    ScopedFragmentFastMathV8Override(const ScopedFragmentFastMathV8Override&) = delete;
+    ScopedFragmentFastMathV8Override& operator=(const ScopedFragmentFastMathV8Override&) = delete;
+};
 inline std::string ConcatViews(std::string_view s0, std::string_view s1 = {},
                                std::string_view s2 = {}, std::string_view s3 = {},
                                std::string_view s4 = {}, std::string_view s5 = {},

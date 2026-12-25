@@ -27,7 +27,8 @@
 #   starboard-dev.sh hygiene                              Full privacy, ASCII, fingerprint & SD hygiene gate
 #
 # Environment:
-#   STARBOARD_NO_CCACHE=1  Opt out of ccache compiler launcher / cache lookups
+#   STARBOARD_NO_CCACHE=1              Opt out of ccache compiler launcher / cache lookups
+#   STARBOARD_ALLOW_SHARED_CTR_MOUNT=1 Allow building/testing a pinned port against shared starboard-ctr HEAD
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -90,10 +91,68 @@ apply_game_icon() {
     echo "warning: could not splice the game icon into $nro (it keeps the placeholder icon)" >&2
 }
 
+# Verify that the builder container's /game/deps/starboard-ctr mount matches
+# the port repo's pinned deps/starboard-ctr commit so a pinned port (e.g.
+# <slug>-switch pinned to an older SHA) never silently compiles against a
+# different shared starboard-ctr HEAD.
+check_builder_ctr_mount() {
+  local game="$1"
+  local mode="${2:-strict}" # strict (fail on mismatch) | warn (doctor summary)
+  resolve_builder "$game"
+  local port_sub="$ROOT/${game}-switch/deps/starboard-ctr"
+  if [ ! -e "$port_sub/.git" ]; then
+    return 0
+  fi
+  local pinned_sha
+  pinned_sha="$(git -C "$port_sub" rev-parse HEAD 2>/dev/null || true)"
+  [ -n "$pinned_sha" ] || return 0
+
+  local mounted_src
+  mounted_src="$(podman inspect --format '{{range .Mounts}}{{if eq .Destination "/game/deps/starboard-ctr"}}{{.Source}}{{end}}{{end}}' "$BUILDER_CONTAINER" 2>/dev/null || true)"
+  [ -n "$mounted_src" ] || return 0
+
+  local port_sub_real mounted_real
+  port_sub_real="$(cd "$port_sub" && pwd -P)"
+  mounted_real="$(cd "$mounted_src" 2>/dev/null && pwd -P || printf '%s' "$mounted_src")"
+  if [ "$mounted_real" = "$port_sub_real" ]; then
+    return 0
+  fi
+
+  local mounted_sha="" mounted_dirty="0"
+  if [ -e "$mounted_src/.git" ]; then
+    mounted_sha="$(git -C "$mounted_src" rev-parse HEAD 2>/dev/null || true)"
+    mounted_dirty="$(git -C "$mounted_src" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  fi
+  local pinned_short="${pinned_sha:0:8}"
+  local mounted_short="${mounted_sha:0:8}"
+  [ -n "$mounted_short" ] || mounted_short="unknown"
+
+  if [ "$mounted_sha" != "$pinned_sha" ] || [ "${mounted_dirty:-0}" -gt 0 ]; then
+    local dirty_note=""
+    [ "${mounted_dirty:-0}" -gt 0 ] && dirty_note=" (+${mounted_dirty} dirty)"
+    if [ "$mode" = "warn" ]; then
+      echo "  WARN: $BUILDER_CONTAINER mounts shared $mounted_src ($mounted_short$dirty_note) != ${game}-switch pinned deps/starboard-ctr ($pinned_short)"
+      return 0
+    fi
+    if [ "${STARBOARD_ALLOW_SHARED_CTR_MOUNT:-0}" = "1" ]; then
+      echo "NOTE: $BUILDER_CONTAINER mounts shared $mounted_src ($mounted_short$dirty_note) != ${game}-switch pinned ($pinned_short); continuing because STARBOARD_ALLOW_SHARED_CTR_MOUNT=1" >&2
+      return 0
+    fi
+    echo "error: $BUILDER_CONTAINER mounts $mounted_src ($mounted_short$dirty_note) at /game/deps/starboard-ctr," >&2
+    echo "       which differs from ${game}-switch's pinned deps/starboard-ctr ($pinned_short)." >&2
+    echo "       Refusing to silently compile a mismatched starboard-ctr commit into ${game}.nro." >&2
+    echo "       Fix: sync ${game}-switch/deps/starboard-ctr to $mounted_short, recreate $BUILDER_CONTAINER" >&2
+    echo "       mounting ${game}-switch/deps/starboard-ctr -> /game/deps/starboard-ctr, or set" >&2
+    echo "       STARBOARD_ALLOW_SHARED_CTR_MOUNT=1 to intentionally build against shared starboard-ctr." >&2
+    exit 2
+  fi
+}
+
 build_switch() {
   local game="${1:?Usage: starboard-dev.sh build <slug> [emu|console|both]}"
   local variant="${2:-emu}"
   resolve_builder "$game"
+  check_builder_ctr_mount "$game" strict
 
   local dirs=()
   local outs=()
@@ -153,10 +212,15 @@ run_port_tests() {
         link_srcs+=("$repo/src/sm3dl_cheats_runtime.cpp")
       fi
     fi
+    local ctr_inc_root="$ROOT/starboard-ctr"
+    if [ "${STARBOARD_ALLOW_SHARED_CTR_MOUNT:-0}" != "1" ] &&
+       [ -d "$repo/deps/starboard-ctr/tools/sm3dl/native_game_runtime" ]; then
+      ctr_inc_root="$repo/deps/starboard-ctr"
+    fi
     local cmd_args=(clang++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror
       -I"$repo/src"
-      -I"$ROOT/starboard-ctr/tools/sm3dl/native_game_runtime"
-      -I"$ROOT/starboard-ctr/runtime/three_ds_recomp/include"
+      -I"$ctr_inc_root/tools/sm3dl/native_game_runtime"
+      -I"$ctr_inc_root/runtime/three_ds_recomp/include"
       "$tf")
     for s in "${link_srcs[@]:-}"; do
       [ -n "$s" ] && cmd_args+=("$s")
@@ -813,6 +877,14 @@ doctor() {
   done
   echo "--- Podman builders ---"
   podman ps --format '  container {{.Names}}: {{.Status}}' 2>/dev/null | grep -- '-dev-builder' || echo "  (none running)"
+  for repo_dir in "$ROOT"/*-switch; do
+    [ -d "$repo_dir/.git" ] || continue
+    local slug
+    slug="$(basename "$repo_dir" -switch)"
+    resolve_builder "$slug"
+    podman ps --format '{{.Names}}' 2>/dev/null | grep -qx "$BUILDER_CONTAINER" || continue
+    check_builder_ctr_mount "$slug" warn
+  done
   echo "--- Runtime fingerprint parity (Python vs Rust) ---"
   python3 - "$ROOT" << 'PY'
 import re, sys

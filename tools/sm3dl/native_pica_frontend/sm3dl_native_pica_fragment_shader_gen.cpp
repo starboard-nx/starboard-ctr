@@ -867,16 +867,17 @@ bool GenerateSm3dlPicaFragmentShader(
         Sm3dl::Renderer::PicaShaderSemantic::ViewVector |
         Sm3dl::Renderer::PicaShaderSemantic::CombinerOutput;
     const bool fastMath = TevExpressions::FragmentFastMath();
+    const bool fastMathV8 = TevExpressions::FragmentFastMathV8();
     const uint32_t alphaTest = packet.Registers[0x104U];
     const bool alphaTestEnabled = (alphaTest & 1U) != 0U;
     const uint8_t alphaFunction = static_cast<uint8_t>((alphaTest >> 4U) & 7U);
-    // PICA alpha function 1 is ALWAYS (never discards); fold it out in fast-math
+    // PICA alpha function 1 is ALWAYS (never discards); fold it out in v8 fast-math
     // specialized shaders so it does not disable hardware Early-Z.
     const bool effectiveAlphaTest =
-        alphaTestEnabled && !(fastMath && !parametric && alphaFunction == 1U);
+        alphaTestEnabled && !(fastMathV8 && !parametric && alphaFunction == 1U);
     const bool rasterDepth = Sm3dlPicaFragmentDepthIsRasterDepth(state, mode);
     const bool earlyFragmentTests =
-        fastMath && !parametric && rasterDepth &&
+        fastMathV8 && !parametric && rasterDepth &&
         state.OutputMerger.FragmentOperationMode != 3U && !effectiveAlphaTest;
 
     source << "#version 450\n";
@@ -929,7 +930,9 @@ bool GenerateSm3dlPicaFragmentShader(
         source << "layout(set=0,binding=5,r32ui) uniform uimage2D pica_shadow_buffer;\n";
     }
     source << "layout(location=0) out vec4 pica_color;\n"
-           << (fastMath ? TevExpressions::ByteRoundHelpersFast : TevExpressions::ByteRoundHelpers) <<
+           << (fastMath ? ((fastMathV8 && !parametric) ? TevExpressions::ByteRoundHelpersFast
+                                                       : TevExpressions::ByteRoundHelpersFastLegacy)
+                        : TevExpressions::ByteRoundHelpers) <<
               "float pica_texture_lod(vec2 coord, vec2 size) {\n"
               "    vec2 scaled = coord * size;\n"
               "    vec2 delta = max(abs(dFdx(scaled)), abs(dFdy(scaled)));\n"
@@ -1276,7 +1279,7 @@ bool GenerateSm3dlPicaFragmentShader(
         if (!GenerateSm3dlPicaFragmentLightingSource(
                 packet, bumpTextureSample, shadowTextureSample,
                 lightingDeclarations,
-                lightingMainBody, error, purpose, parametric, fastMath)) {
+                lightingMainBody, error, purpose, parametric, fastMathV8)) {
             return false;
         }
         hooks.Semantics |=
@@ -1305,7 +1308,7 @@ bool GenerateSm3dlPicaFragmentShader(
     hooks.Offsets[static_cast<size_t>(
         Sm3dl::Renderer::PicaShaderHook::MainPrologue)] =
         StreamOffset(source);
-    const char* tevPrec = (fastMath && !parametric) ? "" : "precise ";
+    const char* tevPrec = (fastMathV8 && !parametric) ? "" : "precise ";
     if (parametric || (livePrimaryRgb && livePrimaryAlpha)) {
         source << "    " << tevPrec << "vec4 rounded_primary_color = vec4(byteround3(pica_primary_color.rgb), byteround1(pica_primary_color.a));\n";
     } else if (livePrimaryRgb) {

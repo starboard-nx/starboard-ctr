@@ -950,6 +950,7 @@ struct Sm3dlPicaVulkanFragmentStructuralStateKey {
     //   bit 20     : FragmentFastMath
     //   bit 21     : UberFragments
     //   bit 22     : HasValidLightingLuts
+    //   bit 23     : FragmentFastMathV8
     uint32_t StateFlags;
     uint32_t Reg080;
     uint32_t Reg08F;

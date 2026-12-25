@@ -1318,6 +1318,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             state.Textures[2].Type < 16U) {
             const Sm3dlPicaTevMode tevMode = shaderCache->TevMode;
             const bool fastMath = TevExpressions::FragmentFastMath();
+            const bool fastMathV8 = TevExpressions::FragmentFastMathV8();
             const bool hasValidLuts =
                 packet.LightingLuts != nullptr &&
                 packet.LightingLuts->ContentHashAvailable &&
@@ -1343,6 +1344,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             if (fastMath) flags |= 1U << 20U;
             if (shaderCache->UberFragments) flags |= 1U << 21U;
             if (hasValidLuts) flags |= 1U << 22U;
+            if (fastMathV8) flags |= 1U << 23U;
 
             Sm3dlPicaVulkanShaderSourceCache::FragmentStructuralMap::value_type*
                 fNode = nullptr;
@@ -1490,7 +1492,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         // comparison cycle can turn while the game runs: one cache entry per mode.
         const uint64_t fragmentCacheKey =
             fragmentShaderKey ^
-            (TevExpressions::FragmentFastMath() ? 0x9E3779B97F4A7C15ULL : 0ULL);
+            (TevExpressions::FragmentFastMath() ? 0x9E3779B97F4A7C15ULL : 0ULL) ^
+            (TevExpressions::FragmentFastMathV8() ? 0xD1B54A32D192ED03ULL : 0ULL);
         const auto cachedFragment =
             shaderCache != nullptr
                 ? shaderCache->FragmentSources.find(fragmentCacheKey)
