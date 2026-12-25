@@ -1657,13 +1657,17 @@ void NativeA32WindowSession::RunGuestRefresh(
     const auto initialSecondaryDeadline =
         capSecondaryThreads ? makeSecondaryDeadline(initialHasDraws)
                             : std::chrono::steady_clock::time_point{};
+    const bool allowForegroundSpinWallCap =
+        !(widescreenFilterStorage.has_value() &&
+          widescreenFilterStorage->HasWithheldUpperTransfer());
     Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
         foregroundResumeBackgroundQuantum);
     processResult = RunUntilGuestWait(
         process, launch.WholeAotBlockBudget,
         pauseRefreshAt.has_value() ? nullptr : gxAttention,
         pauseRefreshAt.has_value() ? &*pauseRefreshAt : nullptr,
-        (capSecondaryThreads && !pauseRefreshAt.has_value()) ? &initialSecondaryDeadline : nullptr);
+        (capSecondaryThreads && !pauseRefreshAt.has_value()) ? &initialSecondaryDeadline : nullptr,
+        allowForegroundSpinWallCap);
   }
   phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
   RequireRunnableGuest(processResult);
@@ -1770,11 +1774,15 @@ void NativeA32WindowSession::RunGuestRefresh(
         capSecondaryThreads ? makeSecondaryDeadline(hasDrawsNow)
                             : std::chrono::steady_clock::time_point{};
     {
+      const bool allowForegroundSpinWallCap =
+          !(widescreenFilterStorage.has_value() &&
+            widescreenFilterStorage->HasWithheldUpperTransfer());
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
           foregroundResumeBackgroundQuantum);
       processResult = RunUntilGuestWait(
           process, launch.WholeAotBlockBudget, gxAttention, nullptr,
-          capSecondaryThreads ? &resumeSecondaryDeadline : nullptr);
+          capSecondaryThreads ? &resumeSecondaryDeadline : nullptr,
+          allowForegroundSpinWallCap);
     }
     const double resumedGuestSeconds = FastSecondsSince(resumeStart);
     phaseTiming.GuestSeconds += resumedGuestSeconds;
@@ -1849,11 +1857,15 @@ void NativeA32WindowSession::RunGuestRefresh(
         capSecondaryThreads ? makeSecondaryDeadline(tailHasDraws)
                             : std::chrono::steady_clock::time_point{};
     {
+      const bool allowForegroundSpinWallCap =
+          !(widescreenFilterStorage.has_value() &&
+            widescreenFilterStorage->HasWithheldUpperTransfer());
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
           foregroundResumeBackgroundQuantum);
       processResult = RunUntilGuestWait(
           process, launch.WholeAotBlockBudget, nullptr, nullptr,
-          capSecondaryThreads ? &tailSecondaryDeadline : nullptr);
+          capSecondaryThreads ? &tailSecondaryDeadline : nullptr,
+          allowForegroundSpinWallCap);
     }
     const double resumedGuestSeconds = FastSecondsSince(phaseStart);
     phaseTiming.GuestSeconds += resumedGuestSeconds;

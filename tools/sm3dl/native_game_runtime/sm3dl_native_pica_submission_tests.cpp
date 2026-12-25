@@ -1,6 +1,7 @@
 #include "sm3dl_native_pica_submission.h"
 #include "sm3dl_native_pica_cpu_framebuffer.h"
 #include "sm3dl_native_pica_framebuffer_transfer.h"
+#include "sm3dl_native_guest_wait_policy.h"
 #include "sm3dl_native_a32_memory.h"
 #include "fast/backends/pica_ab_cycle.h"
 
@@ -2210,6 +2211,125 @@ int main() {
         Require(bogusPlan.InitialBoundaryDrawId == 0U &&
                     bogusPlan.AdvancedLastSubmittedDrawId == 0U,
                 "out-of-range completion past queue watermark must remain rejected");
+    }
+
+    // 9. RunUntilGuestWait spin-yield policy regression:
+    //    - waitStart must be captured whenever foregroundSpinSlices != 0 even
+    //      when SM3DL_DIAGNOSE_GUEST_WAIT is unset (leaving waitStart at epoch
+    //      0 tripped the 14 ms cap on the very first Yielded slice).
+    //    - GX worker wakeups (HostAttentionPending) and explicit deadlines
+    //      (PauseDeadlineReached) must precede foreground spin caps so
+    //      mid-frame upper/lower splits never mark gForegroundSpinYielded=true
+    //      and cause superseded=1 + thin_frame drops.
+    //    - Mid-frame withheld upper transfers suppress the 14 ms wall cap
+    //      while preserving the ForegroundSpinSlices upper bound.
+    {
+        using Sm3dlNativeGame::EvaluateGuestWaitYieldAction;
+        using Sm3dlNativeGame::GuestWaitYieldAction;
+        using Sm3dlNativeGame::GuestWaitYieldInput;
+        using Sm3dlNativeGame::ShouldCaptureGuestWaitStart;
+
+        Require(!ShouldCaptureGuestWaitStart(false, 0U),
+                "waitStart not needed when both diagnostics and spin slices are off");
+        Require(ShouldCaptureGuestWaitStart(true, 0U),
+                "waitStart required when diagnostic timeout is enabled");
+        Require(ShouldCaptureGuestWaitStart(false, 64U),
+                "waitStart required whenever foregroundSpinSlices is active");
+
+        // Normal first slice under 14 ms must continue (never falsely yield).
+        {
+            GuestWaitYieldInput in{};
+            in.ForegroundSpinSlicesLimit = 64U;
+            in.CompletedForegroundSlices = 1U;
+            in.ElapsedSinceWaitStart = std::chrono::milliseconds(1);
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::Continue,
+                    "first fast foreground slice must continue");
+        }
+
+        // GX worker wakeup takes priority even if spin count or wall cap were hit.
+        {
+            GuestWaitYieldInput in{};
+            in.HostAttentionPending = true;
+            in.ForegroundSpinSlicesLimit = 64U;
+            in.CompletedForegroundSlices = 64U;
+            in.ElapsedSinceWaitStart = std::chrono::milliseconds(25);
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::HostAttention,
+                    "GX worker attention must not be misclassified as foreground spin yield");
+        }
+
+        // Explicit half-step/boost deadline takes priority over foreground spin cap.
+        {
+            GuestWaitYieldInput in{};
+            in.PauseDeadlineReached = true;
+            in.ForegroundSpinSlicesLimit = 64U;
+            in.CompletedForegroundSlices = 64U;
+            in.ElapsedSinceWaitStart = std::chrono::milliseconds(25);
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::PauseDeadline,
+                    "pause deadline must precede foreground spin yield");
+        }
+
+        // Background-only and secondary deadline keep highest priority.
+        {
+            GuestWaitYieldInput in{};
+            in.OnlyBackgroundThreadsReady = true;
+            in.HostAttentionPending = true;
+            in.ForegroundSpinSlicesLimit = 64U;
+            in.CompletedForegroundSlices = 64U;
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::BackgroundOnlyReady,
+                    "OnlyBackgroundThreadsReady must take highest priority");
+        }
+        {
+            GuestWaitYieldInput in{};
+            in.SecondaryDeadlineYielded = true;
+            in.HostAttentionPending = true;
+            in.ForegroundSpinSlicesLimit = 64U;
+            in.CompletedForegroundSlices = 64U;
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::SecondaryDeadlineYield,
+                    "SecondaryDeadlineYielded must precede attention and spin yield");
+        }
+
+        // Genuine foreground spin triggers on either 14 ms wall cap or slice cap.
+        {
+            GuestWaitYieldInput in{};
+            in.ForegroundSpinSlicesLimit = 64U;
+            in.CompletedForegroundSlices = 3U;
+            in.ElapsedSinceWaitStart = std::chrono::milliseconds(14);
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::ForegroundSpinYield,
+                    "14 ms wall cap must yield a genuine foreground spin");
+        }
+        {
+            GuestWaitYieldInput in{};
+            in.ForegroundSpinSlicesLimit = 64U;
+            in.CompletedForegroundSlices = 64U;
+            in.ElapsedSinceWaitStart = std::chrono::milliseconds(2);
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::ForegroundSpinYield,
+                    "slice cap must yield a genuine foreground spin");
+        }
+
+        // With a withheld upper transfer (mid-frame waiting for lower HUD pass),
+        // the 14 ms wall cap is suppressed while the 64-slice safety cap still holds.
+        {
+            GuestWaitYieldInput in{};
+            in.ForegroundSpinSlicesLimit = 64U;
+            in.CompletedForegroundSlices = 5U;
+            in.AllowForegroundSpinWallCap = false;
+            in.ElapsedSinceWaitStart = std::chrono::milliseconds(20);
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::Continue,
+                    "withheld upper transfer must suppress mid-frame 14 ms wall-cap split");
+            in.CompletedForegroundSlices = 64U;
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::ForegroundSpinYield,
+                    "slice cap must still bound infinite spin even with withheld upper transfer");
+        }
+
+        // ForegroundSpinSlicesLimit == 0 (SM3DL) never spin-yields.
+        {
+            GuestWaitYieldInput in{};
+            in.ForegroundSpinSlicesLimit = 0U;
+            in.CompletedForegroundSlices = 1000U;
+            in.ElapsedSinceWaitStart = std::chrono::milliseconds(500);
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::Continue,
+                    "ForegroundSpinSlicesLimit=0 must never foreground-spin-yield");
+        }
     }
 
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";

@@ -479,6 +479,24 @@ inline constexpr uint32_t kPicaDynamicAddressMaxVersions = 8U;
            entryPhysicalAddress == targetPhysicalAddress && lastUsedFrame < currentFrame;
 }
 
+// Why a resident PICA texture entry is being retired from mTextures.
+// Only genuine VRAM-budget / descriptor-cap / LRU evictions increment
+// TexturesEvicted; intentional in-place HD pack / alpha-glyph font upgrades,
+// pack toggles/switches, colour-transform reloads, and dynamic VRAM address
+// superseding must not be misreported as VRAM pressure evictions.
+enum class PicaTextureRetirementReason : uint8_t {
+    BudgetEviction,
+    InPlaceReplacementUpgrade,
+    PackToggleOff,
+    PackSwitchFallback,
+    ColorTransformReload,
+    DynamicAddressSupersede,
+};
+
+[[nodiscard]] constexpr bool CountsAsVramTextureEviction(PicaTextureRetirementReason reason) noexcept {
+    return reason == PicaTextureRetirementReason::BudgetEviction;
+}
+
 // Per-address stability tracking for title-opt-in 2D world texture upscaling:
 // - Waits until a world texture stays unchanged across multiple distinct frames
 //   before queuing async CPU upscaling, so 1-frame transient or per-frame

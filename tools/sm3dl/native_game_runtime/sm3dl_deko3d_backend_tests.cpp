@@ -629,6 +629,24 @@ void TestSamplerAndTextureKeys() {
                 !CanSupersedeDynamicTextureVersion(false, false, 0U, 0U, 4U, 5U),
             "re-homed or zero-address entries must not be superseded");
   }
+  {
+    // Only genuine VRAM-budget / descriptor-cap / LRU evictions increment
+    // TexturesEvicted; intentional in-place HD pack / PendingAlphaGlyphPatch
+    // BCFNT font upgrades, pack toggles/switches, colour-transform reloads,
+    // and dynamic address superseding must NOT count as evictions.
+    Require(CountsAsVramTextureEviction(PicaTextureRetirementReason::BudgetEviction),
+            "true VRAM budget/LRU eviction must increment TexturesEvicted");
+    Require(!CountsAsVramTextureEviction(PicaTextureRetirementReason::InPlaceReplacementUpgrade),
+            "in-place HD pack / alpha-glyph font upgrade must not increment TexturesEvicted");
+    Require(!CountsAsVramTextureEviction(PicaTextureRetirementReason::PackToggleOff),
+            "toggling HD texture packs off must not increment TexturesEvicted");
+    Require(!CountsAsVramTextureEviction(PicaTextureRetirementReason::PackSwitchFallback),
+            "pack switch fallback to base must not increment TexturesEvicted");
+    Require(!CountsAsVramTextureEviction(PicaTextureRetirementReason::ColorTransformReload),
+            "colour transform reload must not increment TexturesEvicted");
+    Require(!CountsAsVramTextureEviction(PicaTextureRetirementReason::DynamicAddressSupersede),
+            "dynamic VRAM address superseding must not increment TexturesEvicted");
+  }
   view.NativeType = 3;
   Require(ClassifyPicaTexture(view) == PicaTextureUse::Color, "type 3 in slot 0 = color");
   for (uint8_t disabledType : {uint8_t{5}, uint8_t{6}, uint8_t{7}}) {

@@ -2,6 +2,7 @@
 #include "sm3dl_native_a32_window.h"
 #include "sm3dl_native_a32_savestate.h"
 #include "sm3dl_native_a32_window_session.h"
+#include "sm3dl_native_guest_wait_policy.h"
 #include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
 #include "sm3dl_native_a32_window_summary.h"
 #include "sm3dl_hang_watchdog.h"
@@ -268,7 +269,8 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
                   uint32_t wholeAotBlockBudget,
                   const std::atomic<bool> *attention,
                   const std::chrono::steady_clock::time_point *deadline,
-                  const std::chrono::steady_clock::time_point *secondaryDeadline) {
+                  const std::chrono::steady_clock::time_point *secondaryDeadline,
+                  bool allowForegroundSpinWallCap) {
   // With `attention` (GX worker): the run also returns, with threads still
   // ready, once the flag is set and a system call has been handled.
   struct AttentionScope {
@@ -277,8 +279,10 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
   } attentionScope{process};
   process.SetHostAttention(attention);
   static const bool diagnoseWait = std::getenv("SM3DL_DIAGNOSE_GUEST_WAIT") != nullptr;
-  const auto waitStart = diagnoseWait ? std::chrono::steady_clock::now()
-                                    : std::chrono::steady_clock::time_point{};
+  const bool trackWaitStart = Sm3dlNativeGame::ShouldCaptureGuestWaitStart(
+      diagnoseWait, gForegroundSpinSlices);
+  const auto waitStart = trackWaitStart ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
   // A block-limit exit unwinds the native whole-AOT call chain. The caller
   // resumes it immediately: this is a stack-safety boundary, not an SDL event
   // pump or guest scheduling boundary.
@@ -372,21 +376,51 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
     // Low-priority workers may poll indefinitely. Once the foreground is
     // waiting, let the host deliver its timers, HID and GPU completions.
     // The worker stays Ready and resumes after those events, not next boot.
-    if (process.OnlyBackgroundThreadsReady()) return result;
-    if (applySecondaryDeadline()) return result;
-    // A spinning foreground thread (ForegroundSpinSlices, ctr_title_profile.h)
-    // also lets the host deliver them; the next run starts with the
-    // highest-priority ready thread. Cap wall-clock spin time at 14 ms so
-    // heavy LZSS/archive decompression yields smoothly without 350+ ms stalls.
-    if (gForegroundSpinSlices != 0U &&
-        (++foregroundSlices >= gForegroundSpinSlices ||
-         (std::chrono::steady_clock::now() - waitStart) >= std::chrono::milliseconds(14))) {
-      gForegroundSpinYielded = true;
-      return result;
+    // GX worker wakeups (attention) and explicit pause/boost deadlines MUST
+    // precede the foreground spin limit so mid-frame GX completions never
+    // count as spin slices or mark gForegroundSpinYielded=true.
+    const bool onlyBg = process.OnlyBackgroundThreadsReady();
+    const bool secondaryYielded = !onlyBg && applySecondaryDeadline();
+    const bool attentionPending =
+        !onlyBg && !secondaryYielded &&
+        attention != nullptr && attention->load(std::memory_order_acquire);
+    const auto now =
+        (!onlyBg && !secondaryYielded && !attentionPending &&
+         (deadline != nullptr || trackWaitStart))
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
+    const bool deadlineReached =
+        !onlyBg && !secondaryYielded && !attentionPending &&
+        deadline != nullptr && now >= *deadline;
+    if (!onlyBg && !secondaryYielded && !attentionPending && !deadlineReached &&
+        gForegroundSpinSlices != 0U) {
+      ++foregroundSlices;
     }
-    if (attention != nullptr && attention->load(std::memory_order_acquire)) return result;
-    if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) return result;
-    if (diagnoseWait && std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(20)) {
+    Sm3dlNativeGame::GuestWaitYieldInput yieldInput{};
+    yieldInput.OnlyBackgroundThreadsReady = onlyBg;
+    yieldInput.SecondaryDeadlineYielded = secondaryYielded;
+    yieldInput.HostAttentionPending = attentionPending;
+    yieldInput.PauseDeadlineReached = deadlineReached;
+    yieldInput.ForegroundSpinSlicesLimit = gForegroundSpinSlices;
+    yieldInput.CompletedForegroundSlices = foregroundSlices;
+    yieldInput.AllowForegroundSpinWallCap = allowForegroundSpinWallCap;
+    yieldInput.ElapsedSinceWaitStart =
+        trackWaitStart ? (now - waitStart) : std::chrono::nanoseconds{0};
+    const auto yieldAction =
+        Sm3dlNativeGame::EvaluateGuestWaitYieldAction(yieldInput);
+    switch (yieldAction) {
+      case Sm3dlNativeGame::GuestWaitYieldAction::BackgroundOnlyReady:
+      case Sm3dlNativeGame::GuestWaitYieldAction::SecondaryDeadlineYield:
+      case Sm3dlNativeGame::GuestWaitYieldAction::HostAttention:
+      case Sm3dlNativeGame::GuestWaitYieldAction::PauseDeadline:
+        return result;
+      case Sm3dlNativeGame::GuestWaitYieldAction::ForegroundSpinYield:
+        gForegroundSpinYielded = true;
+        return result;
+      case Sm3dlNativeGame::GuestWaitYieldAction::Continue:
+        break;
+    }
+    if (diagnoseWait && (now - waitStart) > std::chrono::seconds(20)) {
       for (uint32_t id = 0; id < process.ThreadCount(); ++id) {
         const auto* thread = process.ThreadState(id);
         if (thread != nullptr)

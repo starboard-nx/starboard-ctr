@@ -43,6 +43,12 @@ constexpr uint32_t kTempStagingThresholdBytes = 256U << 10;
 // texture still uploads when mReplacementBytesThisFrame == 0).
 constexpr uint64_t kUpscaleBytesPerFrame = 4ULL << 20;
 
+void AccountTextureRetirement(PicaResourceStats& stats, PicaTextureRetirementReason reason) noexcept {
+    if (CountsAsVramTextureEviction(reason)) {
+        ++stats.TexturesEvicted;
+    }
+}
+
 template <typename DrawView>
 [[nodiscard]] constexpr bool DrawFragmentUniformBytesFrameStable(const DrawView& draw) noexcept {
     if constexpr (requires(const DrawView& d) { d.FragmentUniformBytesFrameStable; }) {
@@ -1403,7 +1409,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     mTextureBytes -= std::min(mTextureBytes, it->second.Bytes);
                     RetireImage(it->second, std::min(it->second.LastUsedFrame, mFrame));
                     it = mTextures.erase(it);
-                    ++mStats.TexturesEvicted;
+                    AccountTextureRetirement(mStats, PicaTextureRetirementReason::PackToggleOff);
                 } else {
                     it->second.PackPending = false;
                     it->second.PackNeedsResolve = false;
@@ -1469,7 +1475,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
                              it->first.Levels});
                     }
                     it = mTextures.erase(it);
-                    ++mStats.TexturesEvicted;
+                    AccountTextureRetirement(mStats, PicaTextureRetirementReason::ColorTransformReload);
                     ++evicted;
                 } else {
                     ++it;
@@ -1546,7 +1552,7 @@ void PicaResources::Evict() {
         mTextureBytes -= std::min(mTextureBytes, found->second.Bytes);
         RetireImage(found->second, std::min(found->second.LastUsedFrame, mFrame));
         mTextures.erase(found);
-        ++mStats.TexturesEvicted;
+        AccountTextureRetirement(mStats, PicaTextureRetirementReason::BudgetEviction);
         if (!key.IsReplacement && key.Levels != 0U) {
             Sm3dl::SharedPicaPredecodeCache().Forget(
                 {key.ContentHash, key.Width, key.Height, key.Format, key.Levels});
@@ -1719,6 +1725,7 @@ void PicaResources::TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey&
                     {victimKey.ContentHash, victimKey.Width, victimKey.Height, victimKey.Format, victimKey.Levels});
             }
             mTextures.erase(found);
+            AccountTextureRetirement(mStats, PicaTextureRetirementReason::DynamicAddressSupersede);
         }
     }
     history.push_back(imageKey);
@@ -1972,7 +1979,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     mTextureBytes -= std::min(mTextureBytes, refreshed->second.Bytes);
                     RetireImage(refreshed->second, std::min(refreshed->second.LastUsedFrame, mFrame));
                     mTextures.erase(refreshed);
-                    ++mStats.TexturesEvicted;
+                    AccountTextureRetirement(mStats, PicaTextureRetirementReason::PackSwitchFallback);
                     mStats.TextureBytes = mTextureBytes;
                     InvalidateTextureL1();
                 } else if (refreshed != mTextures.end()) {
@@ -2868,7 +2875,7 @@ DkResHandle PicaResources::UploadReplacement(
         RetireImage(existing->second, std::min(existing->second.LastUsedFrame, mFrame));
         existing->second = texture;
         finalImageSlot = existing->second.ImageSlot;
-        ++mStats.TexturesEvicted;
+        AccountTextureRetirement(mStats, PicaTextureRetirementReason::InPlaceReplacementUpgrade);
         mStats.TextureBytes = mTextureBytes;
     } else {
         const auto inserted = mTextures.emplace(key, texture).first;
