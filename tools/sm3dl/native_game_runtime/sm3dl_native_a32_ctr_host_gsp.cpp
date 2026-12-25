@@ -164,6 +164,7 @@ bool NativeA32CtrHostServices::FinishGspCommandPacket(
                (packet.Control & 0xFFU) ==
                    static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
                submissionResult.DisplayTransferDeferredToGpu &&
+               !submissionResult.DisplayTransferCpuCopySuppressed &&
                mConfig.OnDeferredRawTextureCopy) {
         submitted = mConfig.OnDeferredRawTextureCopy(&picaError);
     }

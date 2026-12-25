@@ -198,6 +198,18 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
 bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer, bool* deferredToGpu,
                                std::string* error,
                                bool* cpuCopySuppressed) {
+    const auto finishSuppressedTransfer = [&]() noexcept {
+        if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
+        // Queue PPF behind preceding P3D/PSC0 work in the submission queue so
+        // async GX worker delivery never raises PPF ahead of P3D to the guest.
+        if (mQueue.DefersGpuBackedDisplayTransfers() &&
+            mQueue.SubmitInterruptAfterGpuWork(Sm3dlPicaInterruptId::Ppf, nullptr)) {
+            if (deferredToGpu != nullptr) *deferredToGpu = true;
+        } else if (deferredToGpu != nullptr) {
+            *deferredToGpu = false;
+        }
+        return true;
+    };
     if (transfer.TextureCopyBytes != 0U) {
         if (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
             mInterleavedRightEyeColorPhys != 0U) {
@@ -207,9 +219,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 if (outPhys.has_value()) {
                     AddTaintedRightEyeRange(*outPhys, transfer.TextureCopyBytes);
                 }
-                if (deferredToGpu != nullptr) *deferredToGpu = false;
-                if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
-                return true;
+                return finishSuppressedTransfer();
             }
             if (outPhys.has_value()) {
                 ClearTaintedRightEyeOverlapping(*outPhys, transfer.TextureCopyBytes);
@@ -247,9 +257,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             if (outPhys.has_value() && outBytes > 0U) {
                 AddTaintedRightEyeRange(*outPhys, outBytes);
             }
-            if (deferredToGpu != nullptr) *deferredToGpu = false;
-            if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
-            return true;
+            return finishSuppressedTransfer();
         }
         if (outPhys.has_value() && outBytes > 0U) {
             ClearTaintedRightEyeOverlapping(*outPhys, outBytes);
@@ -277,9 +285,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             if (mInterleavedRightEyeColorPhys != 0U &&
                 *upperInPhys == mInterleavedRightEyeColorPhys) {
                 ++mUpperTransfersThisFrame;
-                if (deferredToGpu != nullptr) *deferredToGpu = false;
-                if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
-                return true;
+                return finishSuppressedTransfer();
             }
             if (mUpperTransfersThisFrame >= 1U && mLastUpperColorPhys.has_value() &&
                 *upperInPhys != *mLastUpperColorPhys &&
@@ -312,9 +318,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 mSkippingRightEye = false;
                 mRightEyeSkipInputAddr = 0U;
             }
-            if (deferredToGpu != nullptr) *deferredToGpu = false;
-            if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
-            return true;
+            return finishSuppressedTransfer();
         }
         if (mHeldFillActive) {
             ReleaseWithheldUpperTransfer(error);
@@ -444,9 +448,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mComposedColorPhys = *mLastUpperColorPhys;
             mEmittedSubtitleScrimThisPass = false;
             mSkippingRightEye = (mUpperTransfersPerFrame >= 2U);
-            if (deferredToGpu != nullptr) *deferredToGpu = false;
-            if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
-            return true;
+            return finishSuppressedTransfer();
         }
         if (!mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed)) {
             return false;

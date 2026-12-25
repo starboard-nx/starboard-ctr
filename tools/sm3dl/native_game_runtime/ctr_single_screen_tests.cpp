@@ -9999,6 +9999,27 @@ int main() {
         (void)noHudDraws;
         Require(wf.ActiveAutoModeIndex() == -1,
                 "RequireLowerHudMatch auto-mode rule must fast-exit when lower HUD stops matching");
+        // Withheld upper transfer must queue PPF into PendingCompletions strictly behind P3D
+        // and report deferredToGpu=true when GPU-backed display transfers are deferred, so
+        // async GX worker delivery never delivers PPF ahead of P3D to the guest.
+        (void)runCustomLower({standaloneGem, digit1});
+        (void)q.TakePendingCompletions();
+        (void)q.TakePendingDisplayTransfers();
+        (void)q.TakePendingDraws();
+        Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+        Require(wf.SubmitInterruptAfterGpuWork(Sm3dlPicaInterruptId::P3d, &err), err);
+        bool withheldDeferred = false;
+        bool withheldSuppressed = false;
+        Require(wf.SubmitDisplayTransfer(upperXfer, &withheldDeferred, &err, &withheldSuppressed), err);
+        Require(withheldDeferred && withheldSuppressed,
+                "withheld upper transfer must defer PPF through submission queue with CPU copy suppressed");
+        const auto orderedCompletions = q.TakePendingCompletions();
+        Require(orderedCompletions.size() == 2U &&
+                    orderedCompletions[0].Interrupt == Sm3dlPicaInterruptId::P3d &&
+                    orderedCompletions[1].Interrupt == Sm3dlPicaInterruptId::Ppf,
+                "withheld upper transfer must order PPF strictly after preceding P3D completion");
+        Require(wf.SubmitDrawPacket(standaloneGem, &err), err);
+        Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
     }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;

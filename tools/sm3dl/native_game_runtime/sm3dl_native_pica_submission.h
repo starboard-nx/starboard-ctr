@@ -723,6 +723,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // Needs SetGpuRawTextureCopies and a backend that resolves
     // PicaDisplayTransferView::InputCopyReferences (deko3d).
     void SetGpuRawCopyDisplayTransfers(bool enabled) noexcept { mGpuRawCopyDisplayTransfers = enabled; }
+    [[nodiscard]] bool DefersGpuBackedDisplayTransfers() const noexcept {
+        return mDeferGpuBackedDisplayTransfers;
+    }
     [[nodiscard]] bool DefersRawTextureCopies() const noexcept {
         return mDeferGpuBackedDisplayTransfers && mGpuRawTextureCopies && HasGuestWriteObservation();
     }
