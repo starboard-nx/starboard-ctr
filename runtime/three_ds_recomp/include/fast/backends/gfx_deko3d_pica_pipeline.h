@@ -1119,19 +1119,24 @@ struct PicaScanoutPostParams {
     float AoStepV = 0.0F;          // and Y
     float AoPivot = 1.0F;          // depth value of the far side (1: z/w with far at 1; 0: reversed or w-buffer)
     float AoSign = 1.0F;           // +1 when larger depth values are farther
-    // pica_post6: Tegra X1 AO variants.
+    // pica_post6: Tegra X1 AO variants + precomputed reciprocals.
     float AoPairMode = 0.0F;       // 0: four pairs (9 depth fetches); 1: two diagonal pairs (5 fetches)
     float AoAsymLimit = 0.0F;      // one-sided relative step at which a pair is dropped (silhouette halo; 0 = off)
-    float AoReserved0 = 0.0F;
-    float AoReserved1 = 0.0F;
+    float AoInvHalfGap = 0.0F;     // precomputed 1 / max(AoMaxRelative * 0.5, 1e-6)
+    float AoInvHalfAsym = 0.0F;    // precomputed 1 / max(AoAsymLimit * 0.5, 1e-6) (0 when AoAsymLimit == 0)
     // pica_post7: active sub-rect of the alloc-sized bloom image (DRS-safe).
     // Default (1, 1, 1, 1) samples the full [0, 1] bloom image.
     float BloomUvScaleU = 1.0F;    // contentBloomW / allocBloomW
     float BloomUvScaleV = 1.0F;    // contentBloomH / allocBloomH
     float BloomUvMaxU = 1.0F;      // (contentBloomW - 0.5) / allocBloomW (MinU = ScaleU - MaxU)
     float BloomUvMaxV = 1.0F;      // (contentBloomH - 0.5) / allocBloomH (MinV = ScaleV - MaxV)
+    // pica_post8: CPU-precomputed post-pass constants (fills the 256-byte UBO slot at zero extra cost).
+    float CasPeak = 0.0F;          // -1 / mix(8, 5, clamp(SharpenStrength, 0, 1))
+    float GiInvBlackFade = 0.0F;   // 1 / max(GiBlackFade, 1/256)
+    float AoFarInvSpan = 0.0F;     // AoFarFade > 0 ? 1 / max(AoFarFade * 0.6, 1e-6) : 0
+    float AoFarLo = 0.0F;          // AoFarFade * 0.4
 };
-static_assert(sizeof(PicaScanoutPostParams) == 240);
+static_assert(sizeof(PicaScanoutPostParams) == 256);
 
 // The PD80-style bloom stage of the default cinematic preset (BloomMix 0.377,
 // BloomLimit 0.28, GreyValue 0.333, BlurSigma 30 at BLOOM_QUALITY 2, i.e. 30
@@ -1557,7 +1562,17 @@ struct PicaLightroomBands {
         bands.Hue[i] = from + (to - from) * t;
         bands.Sat[i] = 1.0F + kPicaLightroomSaturation[i] * strength;
     }
+    // Wrap slot 7 to band 0 (red) so scanout_post_fsh.glsl reads b = a + 1 without branching.
+    bands.Hue[7] = bands.Hue[0];
+    bands.Sat[7] = bands.Sat[0];
     return bands;
+}
+
+// True when the post pass actually samples the blurred bloom/local-luma image
+// (either for PD80 bloom glow or for Fake GI shadow fill). When false, the
+// three bloom passes can be skipped without affecting grade/Lightroom/AO.
+[[nodiscard]] constexpr bool PicaPostNeedsBloomImage(const PicaPostTuning& tuning) noexcept {
+    return tuning.BloomMix > 0.0F || tuning.GiStrength > 0.0F;
 }
 
 // The remaster look. Grade = filmic tone-map stage (Exposure 0.11 EV,
@@ -1577,6 +1592,7 @@ struct PicaLightroomBands {
     if (grade) {
         params.SharpenStrength = tuning.SharpenStrength;
         params.SharpenLimit = tuning.SharpenLimit;
+        params.CasPeak = -1.0F / (8.0F - 3.0F * std::clamp(tuning.SharpenStrength, 0.0F, 1.0F));
         params.Exposure = tuning.Exposure;
         params.Gamma = tuning.Gamma;
         params.Saturation = tuning.Saturation;
@@ -1586,8 +1602,9 @@ struct PicaLightroomBands {
             params.Lift = tuning.Lift;
             params.BloomMix = tuning.BloomMix;
             params.GiStrength = tuning.GiStrength;
-            params.GiSaturation = tuning.GiSaturation;
+            params.GiSaturation = std::clamp(tuning.GiSaturation, 0.0F, 1.0F);
             params.GiBlackFade = tuning.GiBlackFade;
+            params.GiInvBlackFade = 1.0F / std::max(tuning.GiBlackFade, 1.0F / 256.0F);
             params.AoDebug = static_cast<float>(tuning.Debug);
             params.Lightroom = tuning.LightroomStrength > 0.0F ? 1.0F : 0.0F;
             const PicaLightroomBands bands = BuildPicaLightroomBands(tuning.LightroomStrength);
@@ -1622,6 +1639,12 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
     params.AoFarFade = tuning.AoDepthMode <= 1U ? tuning.AoFar : 0.0F;
     params.AoPairMode = tuning.AoPairs == 2U ? 1.0F : 0.0F;
     params.AoAsymLimit = tuning.AoAsym;
+    params.AoInvHalfGap = 1.0F / std::max(params.AoMaxRelative * 0.5F, 1.0e-6F);
+    params.AoInvHalfAsym =
+        params.AoAsymLimit > 0.0F ? (1.0F / std::max(params.AoAsymLimit * 0.5F, 1.0e-6F)) : 0.0F;
+    params.AoFarLo = params.AoFarFade * 0.4F;
+    params.AoFarInvSpan =
+        params.AoFarFade > 0.0F ? (1.0F / std::max(params.AoFarFade * 0.6F, 1.0e-6F)) : 0.0F;
 }
 
 // CPU reference of the AO's distance fade in scanout_post_fsh.glsl (CreaseAo):
@@ -1702,7 +1725,9 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
     return std::clamp(sum * kPicaAoTwoPairWeight, 0.0F, 1.0F) * farW;
 }
 
-// Uniforms of scanout_bloom_{down,blur}_fsh.glsl (std140, six vec4s).
+// Uniforms of scanout_bloom_{down,blur}_fsh.glsl (std140, 208 bytes <= 256-byte UBO slot).
+// Passes 1/2 carry the exact CPU-precomputed normalized bilinear Gaussian taps
+// (eliminating all 24 exp() and 14 RCP instructions per texel on Tegra X1).
 struct PicaBloomPassParams {
     PicaScanoutUvParams Uv;
     float Threshold = 0.0F;
@@ -1716,9 +1741,15 @@ struct PicaBloomPassParams {
     float Lift = 1.0F;
     float StepU = 0.0F;  // blur step (uv per texel along the pass axis)
     float StepV = 0.0F;
-    float Reserved = 0.0F;
+    float BlurCenterWeight = 1.0F; // 1 / wsum (blur passes)
+    float BlurTapOffset[12] = {};  // precomputed bilinear tap offsets in texels
+    float BlurTapWeight[12] = {};  // precomputed normalized pair weights (w_i / wsum)
+    float PassLoopCount = 0.0F;    // 8.0 for down pass (8 horizontal pairs); [0..12] active blur pairs
+    float LiftMinusOne = 0.0F;     // Lift - 1.0 (down pass)
+    float DownGainScale = 0.0F;    // Gain * (1/16) (down pass)
+    float Reserved1 = 0.0F;
 };
-static_assert(sizeof(PicaBloomPassParams) == 96);
+static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) <= 256);
 
 // pass 0: threshold + 1/8 downsample of the source content rect (identity
 // orientation, flip as the in-target post pass); 1: horizontal (U) blur;
@@ -1740,6 +1771,9 @@ static_assert(sizeof(PicaBloomPassParams) == 96);
         params.Saturation = grade.Saturation;
         params.Vibrance = grade.Vibrance;
         params.Lift = grade.Lift;
+        params.PassLoopCount = 8.0F;
+        params.LiftMinusOne = grade.Lift - 1.0F;
+        params.DownGainScale = plan.Gain * (1.0F / 16.0F);
         return params;
     }
     const uint32_t allocW = std::max<uint32_t>(1U, std::max(plan.AllocWidth, plan.Width));
@@ -1761,6 +1795,35 @@ static_assert(sizeof(PicaBloomPassParams) == 96);
     params.Sigma = pass == 1 ? plan.SigmaU : plan.SigmaV;
     params.StepU = pass == 1 ? rcpW : 0.0F;
     params.StepV = pass == 1 ? 0.0F : rcpH;
+    // Precompute exact normalized bilinear Gaussian tap offsets & weights on CPU.
+    const double sigma = std::max(static_cast<double>(params.Sigma), 0.5);
+    const double k = -0.5 / (sigma * sigma);
+    const double maxRadius = sigma * 3.0 + 1.0;
+    double rawWeights[12] = {};
+    double rawOffsets[12] = {};
+    double wsum = 1.0;
+    int pairCount = 0;
+    for (int i = 0; i < 12; ++i) {
+        const double o1 = static_cast<double>(2 * i + 1);
+        if (o1 > maxRadius) {
+            break;
+        }
+        const double o2 = o1 + 1.0;
+        const double w1 = std::exp(o1 * o1 * k);
+        const double w2 = std::exp(o2 * o2 * k);
+        const double w = w1 + w2;
+        rawWeights[i] = w;
+        rawOffsets[i] = (o1 * w1 + o2 * w2) / w;
+        wsum += 2.0 * w;
+        pairCount = i + 1;
+    }
+    const double invWsum = 1.0 / wsum;
+    params.BlurCenterWeight = static_cast<float>(invWsum);
+    params.PassLoopCount = static_cast<float>(pairCount);
+    for (int i = 0; i < pairCount; ++i) {
+        params.BlurTapOffset[i] = static_cast<float>(rawOffsets[i]);
+        params.BlurTapWeight[i] = static_cast<float>(rawWeights[i] * invWsum);
+    }
     return params;
 }
 

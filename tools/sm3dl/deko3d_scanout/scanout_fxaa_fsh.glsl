@@ -27,17 +27,19 @@ void main() {
     vec2 baseUv = clamp(uv * pica_params.zw + pica_offset.xy, pica_offset.zw, pica_clamp.xy);
     vec2 rcp = pica_clamp.zw;
 
-    vec4 rgbaM = SampleClamped(baseUv);
+    // baseUv is already clamped to [minUv, maxUv].
+    vec4 rgbaM = texture(pica_scanout, baseUv);
     if (rcp.x <= 0.0 || rcp.y <= 0.0) {
         pica_color = rgbaM;
         return;
     }
 
+    // Directional 1-axis clamps replace 16 MIN/MAX ops with 4 while keeping GPRs minimal.
     float lumaM = Luma(rgbaM.rgb);
-    float lumaN = Luma(SampleClamped(baseUv + vec2(0.0, -rcp.y)).rgb);
-    float lumaS = Luma(SampleClamped(baseUv + vec2(0.0,  rcp.y)).rgb);
-    float lumaW = Luma(SampleClamped(baseUv + vec2(-rcp.x, 0.0)).rgb);
-    float lumaE = Luma(SampleClamped(baseUv + vec2( rcp.x, 0.0)).rgb);
+    float lumaN = Luma(texture(pica_scanout, vec2(baseUv.x, max(baseUv.y - rcp.y, pica_offset.w))).rgb);
+    float lumaS = Luma(texture(pica_scanout, vec2(baseUv.x, min(baseUv.y + rcp.y, pica_clamp.y))).rgb);
+    float lumaW = Luma(texture(pica_scanout, vec2(max(baseUv.x - rcp.x, pica_offset.z), baseUv.y)).rgb);
+    float lumaE = Luma(texture(pica_scanout, vec2(min(baseUv.x + rcp.x, pica_clamp.x), baseUv.y)).rgb);
 
     float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
     float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
@@ -49,10 +51,12 @@ void main() {
         return;
     }
 
-    float lumaNW = Luma(SampleClamped(baseUv + vec2(-rcp.x, -rcp.y)).rgb);
-    float lumaNE = Luma(SampleClamped(baseUv + vec2( rcp.x, -rcp.y)).rgb);
-    float lumaSW = Luma(SampleClamped(baseUv + vec2(-rcp.x,  rcp.y)).rgb);
-    float lumaSE = Luma(SampleClamped(baseUv + vec2( rcp.x,  rcp.y)).rgb);
+    vec2 uvNW = max(baseUv - rcp, pica_offset.zw);
+    vec2 uvSE = min(baseUv + rcp, pica_clamp.xy);
+    float lumaNW = Luma(texture(pica_scanout, uvNW).rgb);
+    float lumaNE = Luma(texture(pica_scanout, vec2(uvSE.x, uvNW.y)).rgb);
+    float lumaSW = Luma(texture(pica_scanout, vec2(uvNW.x, uvSE.y)).rgb);
+    float lumaSE = Luma(texture(pica_scanout, uvSE).rgb);
 
     vec2 dir;
     dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));

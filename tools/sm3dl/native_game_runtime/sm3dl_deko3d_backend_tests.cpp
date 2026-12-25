@@ -1102,8 +1102,12 @@ void TestTransferAndScanout() {
                 offsetof(PicaScanoutPostParams, BloomUvScaleV) == 228 &&
                 offsetof(PicaScanoutPostParams, BloomUvMaxU) == 232 &&
                 offsetof(PicaScanoutPostParams, BloomUvMaxV) == 236 &&
-                sizeof(PicaScanoutPostParams) == 240 && sizeof(PicaScanoutPostParams) <= 256U,
-            "post params: bloom/Lightroom/fake GI fields match the scanout_post_fsh.glsl std140 layout");
+                offsetof(PicaScanoutPostParams, CasPeak) == 240 &&
+                offsetof(PicaScanoutPostParams, GiInvBlackFade) == 244 &&
+                offsetof(PicaScanoutPostParams, AoFarInvSpan) == 248 &&
+                offsetof(PicaScanoutPostParams, AoFarLo) == 252 &&
+                sizeof(PicaScanoutPostParams) == 256 && sizeof(PicaScanoutPostParams) <= 256U,
+            "post params: bloom/Lightroom/fake GI/precomputed fields match the scanout_post_fsh.glsl std140 layout");
     // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
     Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
                 bloomed.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
@@ -1216,8 +1220,10 @@ void TestTransferAndScanout() {
             "lightroom: band hues follow red +0.05, orange -0.019, yellow -0.1, blue -0.25");
     Require(near(bands.Sat[0], 1.0F) && near(bands.Sat[1], 1.05F) && near(bands.Sat[4], 1.05F) &&
                 near(bands.Sat[5], 1.0F) && bloomed.LightroomHue[5] == bands.Hue[5] &&
-                bloomed.LightroomSat[1] == bands.Sat[1],
-            "lightroom: orange and aqua saturation +0.05, the rest unchanged, carried into the post params");
+                bloomed.LightroomSat[1] == bands.Sat[1] &&
+                bands.Hue[7] == bands.Hue[0] && bands.Sat[7] == bands.Sat[0] &&
+                bloomed.LightroomHue[7] == bands.Hue[0] && bloomed.LightroomSat[7] == bands.Sat[0],
+            "lightroom: orange and aqua saturation +0.05, band 7 wraps to red, carried into the post params");
   }
   {
     // Wave 19 depth crease AO (config/post_ao, post_tune ao/aor/aok/aomax/aolight/aodepth/debug).
@@ -1373,11 +1379,45 @@ void TestTransferAndScanout() {
                 blurV.StepV == 1.0F / 240.0F && blurV.Sigma == docked.SigmaV && blurV.Uv.MaxV < 1.0F &&
                 blurV.Uv.MinV > 0.0F,
             "bloom passes 1/2: separable U then V blur of the bloom image, clamped to texel centres");
-    Require(sizeof(Fast::Deko3d::PicaBloomPassParams) == 96 &&
+    Require(sizeof(Fast::Deko3d::PicaBloomPassParams) == 208 &&
+                sizeof(Fast::Deko3d::PicaBloomPassParams) <= 256U &&
                 offsetof(Fast::Deko3d::PicaBloomPassParams, Threshold) == 48 &&
                 offsetof(Fast::Deko3d::PicaBloomPassParams, Exposure) == 64 &&
-                offsetof(Fast::Deko3d::PicaBloomPassParams, Lift) == 80,
+                offsetof(Fast::Deko3d::PicaBloomPassParams, Lift) == 80 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, BlurCenterWeight) == 92 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, BlurTapOffset) == 96 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, BlurTapWeight) == 144 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, PassLoopCount) == 192,
             "bloom params: std140 layout of scanout_bloom_{down,blur}_fsh.glsl");
+    // Verify precomputed Gaussian kernel weights normalize to 1.0 and match exact exp() math.
+    {
+        for (const auto& blurPass : {blurU, blurV}) {
+            const int pairs = static_cast<int>(blurPass.PassLoopCount);
+            Require(pairs >= 1 && pairs <= 12, "bloom blur: active pair count within [1, 12]");
+            double weightSum = static_cast<double>(blurPass.BlurCenterWeight);
+            double prevOff = 0.0;
+            for (int i = 0; i < pairs; ++i) {
+                Require(blurPass.BlurTapOffset[i] > prevOff && blurPass.BlurTapWeight[i] > 0.0F,
+                        "bloom blur: precomputed offsets strictly increase with positive weights");
+                prevOff = blurPass.BlurTapOffset[i];
+                weightSum += 2.0 * static_cast<double>(blurPass.BlurTapWeight[i]);
+            }
+            for (int i = pairs; i < 12; ++i) {
+                Require(blurPass.BlurTapWeight[i] == 0.0F && blurPass.BlurTapOffset[i] == 0.0F,
+                        "bloom blur: inactive tail slots remain zero");
+            }
+            Require(std::fabs(weightSum - 1.0) < 1e-5, "bloom blur: normalized Gaussian weights sum to 1.0");
+        }
+        Require(down.PassLoopCount == 8.0F &&
+                    std::fabs(down.LiftMinusOne - (down.Lift - 1.0F)) < 1e-6F &&
+                    std::fabs(down.DownGainScale - down.Gain / 16.0F) < 1e-6F,
+                "bloom down: precomputed loop count, lift-1, and gain/16 match");
+        Require(Fast::Deko3d::PicaPostNeedsBloomImage(Fast::Deko3d::ParsePicaPostTuning("")) &&
+                    Fast::Deko3d::PicaPostNeedsBloomImage(Fast::Deko3d::ParsePicaPostTuning("bloom=0 gi=0.1")) &&
+                    Fast::Deko3d::PicaPostNeedsBloomImage(Fast::Deko3d::ParsePicaPostTuning("bloom=0.1 gi=0")) &&
+                    !Fast::Deko3d::PicaPostNeedsBloomImage(Fast::Deko3d::ParsePicaPostTuning("bloom=0 gi=0")),
+                "PicaPostNeedsBloomImage skips bloom passes only when both BloomMix and GiStrength are zero");
+    }
   }
   Fast::Deko3d::SetTexturePackDetected(true);
   Require(Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(true) reports installed pack");

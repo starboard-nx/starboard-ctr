@@ -9,56 +9,90 @@
 // the HUD never feeds the bloom. Alpha carries the mean luma of the graded
 // taps (before the threshold): the blur passes spread it into the local
 // scene brightness the post pass uses for its fake GI shadow fill.
+// Tegra X1 optimization: a uniform-bounded 8-pair loop (2 taps per iteration)
+// shrinks the compiled shader from 20 KB (overflowing Maxwell's 12 KB SM L1
+// I-cache) to < 3 KB at 24 GPRs, issues 2 TEX fetches back-to-back per step,
+// hoists the 4 X-clamps outside the loop, and checks each uniform grade switch
+// once per pair instead of 16 times.
 layout(binding = 0) uniform sampler2D pica_source;
 layout(std140, binding = 0) uniform BloomParams {
-    vec4 pica_params; // x: flip (0/1), y: 1 (identity UV), zw: uv scale of the source content
-    vec4 pica_offset; // xy: uv offset, zw: min uv clamp
-    vec4 pica_clamp;  // xy: max uv clamp, zw: source texel size (uv)
-    vec4 pica_bloom0; // x: threshold, y: gain, z: blur sigma (texels), w: grade (0/1)
-    vec4 pica_bloom1; // x: exposure multiplier, y: gamma, z: saturation, w: vibrance
-    vec4 pica_bloom2; // x: mid-tone lift k, yz: blur step (uv), w: unused
+    vec4 pica_params;       // x: flip (0/1), y: 1 (identity UV), zw: uv scale of the source content
+    vec4 pica_offset;       // xy: uv offset, zw: min uv clamp
+    vec4 pica_clamp;        // xy: max uv clamp, zw: source texel size (uv)
+    vec4 pica_bloom0;       // x: threshold, y: gain, z: blur sigma (texels), w: grade (0/1)
+    vec4 pica_bloom1;       // x: exposure multiplier, y: gamma, z: saturation, w: vibrance
+    vec4 pica_bloom2;       // x: mid-tone lift k, yz: blur step (uv), w: blur centre weight (unused here)
+    vec4 pica_blur_off[3];  // blur offsets (unused here)
+    vec4 pica_blur_w[3];    // blur weights (unused here)
+    vec4 pica_bloom3;       // x: pair count (8.0), y: lift - 1.0, z: gain / 16.0, w: unused
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
 
-// Match scanout_post_fsh.glsl uniform identity early-outs so neutral look
-// skips 48 pow() (96 MUFU ops) and 96 divides per bloom texel across the 4x4 tap loop.
-vec3 Grade(vec3 c) {
-    c = clamp(c * pica_bloom1.x, 0.0, 1.0);
-    if (pica_bloom1.y != 1.0) {
-        c = pow(c, vec3(pica_bloom1.y));
-    }
-    if (pica_bloom1.z != 0.0) {
-        vec3 diff = (c - vec3(dot(c, vec3(1.0 / 3.0)))) * pica_bloom1.z;
-        c = (c + diff) / (vec3(1.0) + diff);
-    }
-    if (pica_bloom1.w != 0.0) {
-        float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-        float luma = dot(c, vec3(0.299, 0.587, 0.114));
-        c = clamp(mix(vec3(luma), c, 1.0 + pica_bloom1.w * (1.0 - sat)), 0.0, 1.0);
-    }
-    float k = pica_bloom2.x;
-    if (k != 1.0) {
-        c = c * k / (vec3(1.0) + (k - 1.0) * c);
-    }
-    return c;
+vec3 SatStep(vec3 c) {
+    vec3 diff = (c - vec3(dot(c, vec3(1.0 / 3.0)))) * pica_bloom1.z;
+    return (c + diff) / (vec3(1.0) + diff);
+}
+
+vec3 VibStep(vec3 c) {
+    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    float luma = dot(c, vec3(0.299, 0.587, 0.114));
+    return clamp(c + (c - vec3(luma)) * (pica_bloom1.w * (1.0 - sat)), 0.0, 1.0);
+}
+
+vec3 LiftStep(vec3 c) {
+    return (c * pica_bloom2.x) / (vec3(1.0) + pica_bloom3.y * c);
 }
 
 void main() {
     vec2 uv = pica_uv;
     if (pica_params.x != 0.0) uv.y = 1.0 - uv.y;
     vec2 center = uv * pica_params.zw + pica_offset.xy;
-    vec2 texel = pica_clamp.zw;
+
+    // Hoist the 4 X tap coordinates once outside the loop (saves 12 adds + 12 clamps).
+    float u0 = clamp(center.x - 3.0 * pica_clamp.z, pica_offset.z, pica_clamp.x);
+    float u1 = clamp(center.x - pica_clamp.z, pica_offset.z, pica_clamp.x);
+    float u2 = clamp(center.x + pica_clamp.z, pica_offset.z, pica_clamp.x);
+    float u3 = clamp(center.x + 3.0 * pica_clamp.z, pica_offset.z, pica_clamp.x);
+
+    int pairs = int(pica_bloom3.x);
     vec3 sum = vec3(0.0);
     float lumaSum = 0.0;
-    for (int j = 0; j < 4; ++j) {
-        for (int i = 0; i < 4; ++i) {
-            vec2 o = vec2(float(i) * 2.0 - 3.0, float(j) * 2.0 - 3.0) * texel;
-            vec3 c = texture(pica_source, clamp(center + o, pica_offset.zw, pica_clamp.xy)).rgb;
-            if (pica_bloom0.w != 0.0) c = Grade(c);
-            lumaSum += dot(c, vec3(0.299, 0.587, 0.114));
-            sum += max(c - vec3(pica_bloom0.x), vec3(0.0));
+
+    for (int p = 0; p < pairs; ++p) {
+        int row = p >> 1;
+        bool hi = (p & 1) != 0;
+        float v = clamp(center.y + (float(row) * 2.0 - 3.0) * pica_clamp.w, pica_offset.w, pica_clamp.y);
+        float xa = hi ? u2 : u0;
+        float xb = hi ? u3 : u1;
+        vec3 c0 = texture(pica_source, vec2(xa, v)).rgb;
+        vec3 c1 = texture(pica_source, vec2(xb, v)).rgb;
+
+        if (pica_bloom0.w != 0.0) {
+            c0 = clamp(c0 * pica_bloom1.x, 0.0, 1.0);
+            c1 = clamp(c1 * pica_bloom1.x, 0.0, 1.0);
+            if (pica_bloom1.y != 1.0) {
+                c0 = pow(c0, vec3(pica_bloom1.y));
+                c1 = pow(c1, vec3(pica_bloom1.y));
+            }
+            if (pica_bloom1.z != 0.0) {
+                c0 = SatStep(c0);
+                c1 = SatStep(c1);
+            }
+            if (pica_bloom1.w != 0.0) {
+                c0 = VibStep(c0);
+                c1 = VibStep(c1);
+            }
+            if (pica_bloom2.x != 1.0) {
+                c0 = LiftStep(c0);
+                c1 = LiftStep(c1);
+            }
         }
+
+        // Luma is linear: summing before dot halves DP3 ops across all 16 taps.
+        lumaSum += dot(c0 + c1, vec3(0.299, 0.587, 0.114));
+        sum += max(c0 - vec3(pica_bloom0.x), vec3(0.0)) +
+               max(c1 - vec3(pica_bloom0.x), vec3(0.0));
     }
-    pica_color = vec4(sum * (pica_bloom0.y * (1.0 / 16.0)), lumaSum * (1.0 / 16.0));
+    pica_color = vec4(sum * pica_bloom3.z, lumaSum * (1.0 / 16.0));
 }

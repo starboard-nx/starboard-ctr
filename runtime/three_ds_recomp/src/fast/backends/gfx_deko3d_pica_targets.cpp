@@ -701,8 +701,9 @@ bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
     // Counted into LiveTargetBytes only when both images exist (CommitPicaGroupBytes).
     uint64_t pendingBytes = 0U;
     for (int i = 0; i < 2; ++i) {
-        ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, kDefaultRenderFlags, width,
-                                        height)};
+        // Honour mRenderFlags (includes DkImageFlags_HwCompression when enabled)
+        // so Maxwell ROP delta compression cuts DRAM bandwidth on dark bloom tiles.
+        ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, mRenderFlags, width, height)};
         uint64_t bytes = 0U;
         if (!Place({&image}, bytes)) {
             DestroyBloom(true);
