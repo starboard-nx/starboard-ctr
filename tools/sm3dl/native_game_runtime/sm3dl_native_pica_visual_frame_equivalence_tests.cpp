@@ -1120,6 +1120,61 @@ void TestNonNw4cCameraCutDetection() {
                 "non-NW4C camera warp/cut must be detected via CameraDiscontinuousDraws");
     }
 
+    // 3. Permuted DP4 projection (c0, c1, c3, c2) + View (c4..c6) + World (c8..c10):
+    //    must measure CameraMatchedDraws == 1 AND spatially pair multi-draw groups
+    //    when a frustum-culled rock shifts draw ordinals.
+    {
+        auto permProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        permProg->UsesWorldProjectionRows = false;
+        permProg->OutputSemantics[0] = {0U, 0U};
+        permProg->OutputSemantics[1] = {0U, 1U};
+        permProg->OutputSemantics[2] = {0U, 2U};
+        permProg->OutputSemantics[3] = {0U, 3U};
+        permProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            // uWorld (c8..c10): r17 = uWorld * r16
+            dp4(17U, 8U, 16U), dp4(17U, 9U, 16U), dp4(17U, 10U, 16U),
+            // uView (c4..c6): r18 = uView * r17
+            dp4(18U, 4U, 17U), dp4(18U, 5U, 17U), dp4(18U, 6U, 17U),
+            // uProjection (c0, c1, c3, c2 permuted): o0 = uProjection * r18
+            dp4(0U, 0U, 18U), dp4(0U, 1U, 18U), dp4(0U, 3U, 18U), dp4(0U, 2U, 18U),
+            0x21U << 26U,
+        });
+        const auto makeRock = [&](uint64_t subId, float wx, float wy, float wz) {
+            auto d = make3dDraw(subId, 5001U, 0.0F, 0.0F, false, false, true, permProg);
+            d.VertexCount = 24U;
+            auto& fl = d.VertexShader.Uniforms.Floats;
+            // Camera at (0, 0, 20) looking down -Z.
+            fl[4U] = {1.0F, 0.0F, 0.0F, 0.0F};
+            fl[5U] = {0.0F, 1.0F, 0.0F, 0.0F};
+            fl[6U] = {0.0F, 0.0F, 1.0F, -20.0F};
+            // World matrix at c8..c10.
+            fl[8U] = {1.0F, 0.0F, 0.0F, wx};
+            fl[9U] = {0.0F, 1.0F, 0.0F, wy};
+            fl[10U] = {0.0F, 0.0F, 1.0F, wz};
+            return d;
+        };
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 905U;
+        cur.Sequence = 906U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        // Prev has Rock A at x=-8, Rock B at x=+8. Cur culls Rock A, leaving only Rock B at x=+8.1.
+        prev.Draws.push_back(makeRock(1U, -8.0F, 0.0F, 0.0F));
+        prev.Draws.push_back(makeRock(2U, 8.0F, 0.0F, 0.0F));
+        cur.Draws.push_back(makeRock(11U, 8.1F, 0.0F, 0.0F));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameSample sample;
+        Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.5F, stats, sample),
+                "permuted DP4 spatial pairing AnalyzeAndSample failed");
+        Require(stats.CameraMatchedDraws == 1U && stats.CameraDiscontinuousDraws == 0U,
+                "permuted DP4 projection (c0,c1,c3,c2) must measure camera delta");
+        Require(sample.Draws.size() == 1U, "expected 1 rock draw in cur");
+        const float midX = sample.Draws[0].VertexShader.Uniforms.Floats[8U][3];
+        Require(std::fabs(midX - 8.05F) < 0.05F,
+                "non-NW4C spatial world pairing must match Rock B to Rock B (not culled Rock A)");
+    }
+
     SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
 }
 

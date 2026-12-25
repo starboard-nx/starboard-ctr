@@ -299,6 +299,10 @@ struct TitleVirtualRomFsFile {
     std::vector<uint8_t> StaticData;
     std::function<bool(const TitleRomFsReadRangeFn& readBaseRange,
                        std::vector<uint8_t>& outBytes)> LazyGenerator;
+    // Optional non-zero prefetch group ID for sequential lazy files (e.g.
+    // slide-by-slide Prologue art): reading one member warms subsequent
+    // members in registration order on a low-priority background worker.
+    uint32_t PrefetchGroup = 0U;
 };
 
 // Load-time AArch64 AOT immediate-constant patch applied within a single

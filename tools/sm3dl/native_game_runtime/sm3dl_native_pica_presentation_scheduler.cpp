@@ -296,19 +296,40 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
       sample.TopTransfer.InputPhysicalAddress == 0U) {
     return;
   }
-  const auto extent = [](uint32_t address, uint32_t size,
-                         uint32_t textureCopyBytes) -> BottomSkipRange {
+  const auto formatBpp = [](uint32_t fmt) -> uint64_t {
+    return fmt == 0U ? 4U : (fmt == 1U ? 3U : (fmt <= 4U ? 2U : 4U));
+  };
+  const auto inputExtent = [&](uint32_t address, uint32_t size, uint32_t flags,
+                               uint32_t textureCopyBytes) -> BottomSkipRange {
     if (address == 0U) return {};
+    const uint64_t bpp = formatBpp((flags >> 8U) & 7U);
     const uint64_t bytes =
         textureCopyBytes != 0U
             ? textureCopyBytes
-            : static_cast<uint64_t>(size & 0xFFFFU) * (size >> 16U) * 4U;
+            : static_cast<uint64_t>(size & 0xFFFFU) * (size >> 16U) * bpp;
+    return {address, BottomSkipEnd(address, bytes == 0U ? 1U : bytes)};
+  };
+  const auto outputExtent = [&](uint32_t address, uint32_t size, uint32_t flags,
+                                uint32_t textureCopyBytes) -> BottomSkipRange {
+    if (address == 0U) return {};
+    const uint32_t scaling = (flags >> 24U) & 3U;
+    const uint32_t hShift = scaling != 0U ? 1U : 0U;
+    const uint32_t vShift = scaling == 2U ? 1U : 0U;
+    const uint32_t outW = (size & 0xFFFFU) >> hShift;
+    const uint32_t outH = (size >> 16U) >> vShift;
+    const uint64_t bpp = formatBpp((flags >> 12U) & 7U);
+    const uint64_t bytes =
+        textureCopyBytes != 0U
+            ? textureCopyBytes
+            : static_cast<uint64_t>(outW) * outH * bpp;
     return {address, BottomSkipEnd(address, bytes == 0U ? 1U : bytes)};
   };
   mDeadUpperTransfers.clear();
   mDeadUpperTransfers.reserve(sample.DisplayTransfers.size() + 1U);
   bool hasUnpresentedUpper = false;
   bool topAmongTransfers = false;
+  bool hasPrimaryUpperInTransfers = false;
+  bool hasAnyUpperLcdInTransfers = false;
   for (const auto &transfer : sample.DisplayTransfers) {
     const bool isTop = SameTransfer(transfer, sample.TopTransfer);
     topAmongTransfers = topAmongTransfers || isTop;
@@ -325,20 +346,39 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     const bool isLowerLcd =
         !isRaw && !dontSwizzle && scaling <= 1U &&
         (outW == 240U || outW == 256U) && outH > 0U && outH <= 320U;
-    if (isUpperLcd && !isTop &&
-        transfer.InputPhysicalAddress != sample.TopTransfer.InputPhysicalAddress) {
-      hasUnpresentedUpper = true;
+    if (isUpperLcd) {
+      hasAnyUpperLcdInTransfers = true;
+      if (transfer.InputPhysicalAddress ==
+          sample.TopTransfer.InputPhysicalAddress) {
+        hasPrimaryUpperInTransfers = true;
+      } else if (!isTop) {
+        hasUnpresentedUpper = true;
+      }
     }
     DeadUpperTransfer rec{};
     rec.CompletionId = transfer.CompletionId;
     rec.AfterDrawSubmissionId = transfer.AfterDrawSubmissionId;
-    rec.Input = extent(transfer.InputPhysicalAddress, transfer.Transfer.InputSize,
-                       transfer.Transfer.TextureCopyBytes);
-    rec.Output = extent(transfer.OutputPhysicalAddress, transfer.Transfer.OutputSize,
-                        transfer.Transfer.TextureCopyBytes);
+    rec.Input = inputExtent(transfer.InputPhysicalAddress,
+                            transfer.Transfer.InputSize,
+                            transfer.Transfer.Flags,
+                            transfer.Transfer.TextureCopyBytes);
+    rec.Output = outputExtent(transfer.OutputPhysicalAddress,
+                              transfer.Transfer.OutputSize,
+                              transfer.Transfer.Flags,
+                              transfer.Transfer.TextureCopyBytes);
     for (const auto &ref : transfer.InputCopyReferences) {
+      bool dup = false;
+      for (uint8_t k = 0U; k < rec.InputCopyRefCount; ++k) {
+        if (rec.InputCopyRefIds[k] == ref.CompletionId) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
       if (rec.InputCopyRefCount < rec.InputCopyRefIds.size()) {
         rec.InputCopyRefIds[rec.InputCopyRefCount++] = ref.CompletionId;
+      } else {
+        rec.InputCopyRefOverflow = true;
       }
     }
     rec.IsTop = isTop;
@@ -349,17 +389,38 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     mDeadUpperTransfers.push_back(rec);
   }
   if (!hasUnpresentedUpper) {
-    return;
+    bool hasSecondaryUpperDraw = false;
+    for (const auto &view : sample.Draws) {
+      const auto &fb = view.BasePlan->State.Framebuffer;
+      if (IsUpperScreenFramebufferDims(fb.Width, fb.Height) &&
+          fb.ColorPhysicalAddress != 0U &&
+          fb.ColorPhysicalAddress != sample.TopTransfer.InputPhysicalAddress) {
+        hasSecondaryUpperDraw = true;
+        break;
+      }
+    }
+    if (!hasSecondaryUpperDraw) {
+      return;
+    }
   }
-  if (!topAmongTransfers) {
+  if (!topAmongTransfers && !hasPrimaryUpperInTransfers) {
+    if (hasAnyUpperLcdInTransfers) {
+      // Sample has current-frame upper LCD transfers from a different address
+      // than a stale TopTransfer; do not guess which eye is primary.
+      return;
+    }
     const auto &top = sample.TopTransfer;
     DeadUpperTransfer rec{};
     rec.CompletionId = top.CompletionId;
     rec.AfterDrawSubmissionId = top.AfterDrawSubmissionId;
-    rec.Input = extent(top.InputPhysicalAddress, top.Transfer.InputSize,
-                       top.Transfer.TextureCopyBytes);
-    rec.Output = extent(top.OutputPhysicalAddress, top.Transfer.OutputSize,
-                        top.Transfer.TextureCopyBytes);
+    if (!sample.Draws.empty() &&
+        rec.AfterDrawSubmissionId < sample.Draws.front().BasePlan->SubmissionId) {
+      rec.AfterDrawSubmissionId = sample.Draws.back().BasePlan->SubmissionId;
+    }
+    rec.Input = inputExtent(top.InputPhysicalAddress, top.Transfer.InputSize,
+                            top.Transfer.Flags, top.Transfer.TextureCopyBytes);
+    rec.Output = outputExtent(top.OutputPhysicalAddress, top.Transfer.OutputSize,
+                              top.Transfer.Flags, top.Transfer.TextureCopyBytes);
     rec.IsTop = true;
     rec.IsUpperLcd = true;
     mDeadUpperTransfers.push_back(rec);
@@ -379,17 +440,71 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     uint8_t copyTexMask = 0U;
     for (const auto &tex : plan.Textures) {
       if (!tex.CopyReferences.empty()) {
-        if (tex.Slot < 3U) copyTexMask |= static_cast<uint8_t>(1U << tex.Slot);
+        bool overflowed = false;
         for (const auto &ref : tex.CopyReferences) {
+          bool dup = false;
+          for (uint8_t k = 0U; k < rec.CopyRefCount; ++k) {
+            if (rec.CopyRefIds[k] == ref.CompletionId) {
+              dup = true;
+              break;
+            }
+          }
+          if (dup) continue;
           if (rec.CopyRefCount < rec.CopyRefIds.size()) {
             rec.CopyRefIds[rec.CopyRefCount++] = ref.CompletionId;
+          } else {
+            overflowed = true;
           }
+        }
+        if (!overflowed && tex.Slot < 3U) {
+          copyTexMask |= static_cast<uint8_t>(1U << tex.Slot);
         }
       }
     }
     for (uint8_t u = 0U; u < 3U; ++u) {
       if (!rec.Textures[u].Empty() && (copyTexMask & (1U << u)) == 0U) {
         rec.PlainTextureMask |= static_cast<uint8_t>(1U << u);
+      }
+    }
+    const auto &fb = plan.State.Framebuffer;
+    const auto &om = plan.State.OutputMerger;
+    const auto &vp = plan.State.Viewport;
+    const auto &sc = plan.State.Scissor;
+    rec.ReadsDepth =
+        (om.Depth.TestEnabled &&
+         om.Depth.Compare != Sm3dlPicaCompareFunction::Always) ||
+        om.Stencil.Enabled;
+    rec.WritesDepth =
+        fb.DepthStencilWriteEnabled &&
+        (om.Depth.WriteEnabled ||
+         (om.Stencil.Enabled && om.Stencil.WriteMask != 0U));
+    if (rec.CopyRefCount > 0U && plan.VertexCount >= 3U &&
+        plan.VertexCount <= 6U && fb.ColorWriteEnabled &&
+        (om.ColorWriteMask & 0x7U) == 0x7U && !rec.ReadsDepth) {
+      const bool fullViewport =
+          vp.CornerX <= 0 && vp.CornerY <= 0 &&
+          static_cast<float>(vp.CornerX) + vp.HalfWidth * 2.0F >=
+              static_cast<float>(fb.Width) - 0.5F &&
+          static_cast<float>(vp.CornerY) + vp.HalfHeight * 2.0F >=
+              static_cast<float>(fb.Height) - 0.5F;
+      const bool fullScissor =
+          sc.Mode == Sm3dlPicaScissorMode::Disabled ||
+          (sc.Mode == Sm3dlPicaScissorMode::Include && sc.X1 == 0U &&
+           sc.Y1 == 0U &&
+           static_cast<uint32_t>(sc.X2) + 1U >= fb.Width &&
+           static_cast<uint32_t>(sc.Y2) + 1U >= fb.Height);
+      const bool opaqueColor =
+          !om.Blend.Enabled
+              ? om.LogicOperation == Sm3dlPicaLogicOperation::Copy
+              : (om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Add &&
+                 om.Blend.SourceColor == Sm3dlPicaBlendFactor::One &&
+                 om.Blend.DestinationColor == Sm3dlPicaBlendFactor::Zero);
+      if (fullViewport && fullScissor && opaqueColor) {
+        const std::string_view fragText = plan.ResolvedFragmentShaderSource();
+        if (!fragText.empty() &&
+            fragText.find("discard") == std::string_view::npos) {
+          rec.IsFullColorOverwrite = true;
+        }
       }
     }
     mDeadUpperDraws.push_back(rec);

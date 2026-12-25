@@ -1234,6 +1234,80 @@ void TestLazyVirtualRomFsAsyncWarmAndCache() {
     Require(gotBase.has_value() && *gotBase == bigBase, "Warmed base RomFS bytes match");
 }
 
+void TestLazyVirtualRomFsSequentialPrefetchGroup() {
+    TempDirGuard tmp("prefetch_group");
+    const std::vector<uint8_t> base0(4096U, 0x11U);
+    const std::vector<uint8_t> base1(4096U, 0x22U);
+    const std::vector<uint8_t> base2(4096U, 0x33U);
+    const std::vector<uint8_t> base3(4096U, 0x44U);
+    SyntheticRomFsBuilder builder;
+    builder.AddFile("Slides/s0.bin", base0);
+    builder.AddFile("Slides/s1.bin", base1);
+    builder.AddFile("Slides/s2.bin", base2);
+    builder.AddFile("Slides/s3.bin", base3);
+    const std::filesystem::path baseImg = tmp.Path / "base_prefetch.romfs";
+    WriteBytes(baseImg, builder.Build(/*wrapIvfc=*/true));
+
+    std::array<std::atomic<int>, 4> genCalls{};
+    for (auto& c : genCalls) c.store(0);
+
+    Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts;
+    opts.BaseRomFsPath = baseImg;
+    opts.BuildVirtualFiles = [&genCalls](const StarboardCtr::TitleRomFsReader& reader,
+                                         std::vector<StarboardCtr::TitleVirtualRomFsFile>& out) {
+        const std::array<const char*, 4> names = {
+            "/Slides/s0.bin", "/Slides/s1.bin", "/Slides/s2.bin", "/Slides/s3.bin"
+        };
+        for (size_t i = 0U; i < names.size(); ++i) {
+            uint64_t off = 0U, sz = 0U;
+            Require(reader.LocateFile(reader.Context, names[i], &off, &sz),
+                    "LocateFile for prefetch member");
+            StarboardCtr::TitleVirtualRomFsFile vf{};
+            vf.Path = names[i];
+            vf.VirtualSize = sz;
+            vf.PrefetchGroup = 1U;
+            vf.LazyGenerator = [&genCalls, i, off, sz](
+                                   const StarboardCtr::TitleRomFsReadRangeFn& readRange,
+                                   std::vector<uint8_t>& bytes) -> bool {
+                genCalls[i].fetch_add(1);
+                bytes.resize(static_cast<size_t>(sz));
+                if (!readRange(off, bytes)) return false;
+                bytes[0] ^= 0x5AU;
+                return true;
+            };
+            out.push_back(std::move(vf));
+        }
+    };
+
+    std::string err;
+    auto layered = Sm3dlNativeGame::CtrLayeredRomFs::Build(opts, {}, &err);
+    Require(layered != nullptr && err.empty(), "Build prefetch layered RomFS");
+    Level3RomFsVerifier verifier(*layered);
+
+    const auto got0 = verifier.ReadVerified("Slides/s0.bin");
+    Require(got0.has_value() && got0->size() == 4096U && (*got0)[0] == (0x11U ^ 0x5AU),
+            "First slide bytes patched correctly");
+
+    // Wait briefly for the background prefetcher to materialize s1, s2, s3.
+    for (int iter = 0; iter < 200; ++iter) {
+        if (genCalls[1].load() >= 1 && genCalls[2].load() >= 1 && genCalls[3].load() >= 1) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    Require(genCalls[1].load() == 1 && genCalls[2].load() == 1 && genCalls[3].load() == 1,
+            "PrefetchGroup warmed follower lazy files exactly once in background");
+
+    const auto got1 = verifier.ReadVerified("Slides/s1.bin");
+    const auto got2 = verifier.ReadVerified("Slides/s2.bin");
+    const auto got3 = verifier.ReadVerified("Slides/s3.bin");
+    Require(got1.has_value() && (*got1)[0] == (0x22U ^ 0x5AU), "Prefetched s1 matches");
+    Require(got2.has_value() && (*got2)[0] == (0x33U ^ 0x5AU), "Prefetched s2 matches");
+    Require(got3.has_value() && (*got3)[0] == (0x44U ^ 0x5AU), "Prefetched s3 matches");
+    Require(genCalls[1].load() == 1 && genCalls[2].load() == 1 && genCalls[3].load() == 1,
+            "Subsequent reads hit prefetched cache without regenerating");
+}
+
 } // namespace
 
 int main() {
@@ -1246,6 +1320,7 @@ int main() {
     TestChainedPatchesAcrossModsAndBadConfig();
     TestBaseRomFsUsesCachedCoalescedBacking();
     TestLazyVirtualRomFsAsyncWarmAndCache();
+    TestLazyVirtualRomFsSequentialPrefetchGroup();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);

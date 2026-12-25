@@ -5448,6 +5448,88 @@ int main() {
               "cross-matched stencil shadow-volume front and back passes must stay coupled with identical uniforms");
     }
 
+    // Non-NW4C 3D jump rejection + cameraRowsOnly: when a single StrictUnique
+    // rock/floor slab cross-pairs across a large NDC jump (e.g. Slab A at x=-12
+    // paired with Slab B at x=+12 while camera shifts slightly), it must be
+    // demoted to VertexUniformsCameraOnly, blending ONLY uProjection(c0..c3) +
+    // uView(c4..c6) and leaving uWorld(c8..c10) snapped to current (+12) and
+    // light uniforms (c86..c92) untouched!
+    {
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+        const auto dp4Instr = [](uint32_t dest, uint32_t src1Row, uint32_t src2) noexcept -> uint32_t {
+            return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | (((0x20U + src1Row) & 0x7FU) << 12U) |
+                   ((src2 & 0x1FU) << 7U);
+        };
+        auto msrProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        msrProg->UsesWorldProjectionRows = false;
+        msrProg->OutputSemantics[0] = {0U, 0U};
+        msrProg->OutputSemantics[1] = {0U, 1U};
+        msrProg->OutputSemantics[2] = {0U, 2U};
+        msrProg->OutputSemantics[3] = {0U, 3U};
+        msrProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            dp4Instr(17U, 8U, 16U), dp4Instr(17U, 9U, 16U), dp4Instr(17U, 10U, 16U),
+            dp4Instr(18U, 4U, 17U), dp4Instr(18U, 5U, 17U), dp4Instr(18U, 6U, 17U),
+            dp4Instr(0U, 0U, 18U), dp4Instr(0U, 1U, 18U), dp4Instr(0U, 3U, 18U), dp4Instr(0U, 2U, 18U),
+            0x21U << 26U,
+        });
+        const auto makeSlab = [&](uint64_t subId, float camX, float worldX, float lightR) {
+            Sm3dlPicaVulkanDrawPlan p;
+            p.SubmissionId = subId;
+            p.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            p.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+            p.VertexShader.StateKey = 0x99887766ULL;
+            p.FragmentShader.StateKey = 0x11223344ULL;
+            p.VertexShader.TemporalProgram = msrProg;
+            p.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            p.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            p.State.Framebuffer.Width = 240U;
+            p.State.Framebuffer.Height = 400U;
+            p.State.Viewport.HalfWidth = 120.0F;
+            p.State.Viewport.HalfHeight = 200.0F;
+            p.State.Viewport.DepthRange = 1.0F;
+            p.State.OutputMerger.ColorWriteMask = 0x0FU;
+            p.State.OutputMerger.Depth.TestEnabled = true;
+            p.State.OutputMerger.Depth.WriteEnabled = true;
+            p.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Less;
+            p.VertexCount = 36U;
+            auto& fl = p.VertexShader.Uniforms.Floats;
+            fl[0U] = {1.2F, 0.0F, 0.0F, 0.0F};
+            fl[1U] = {0.0F, 2.0F, 0.0F, 0.0F};
+            fl[2U] = {0.0F, 0.0F, -1.002F, -2.002F};
+            fl[3U] = {0.0F, 0.0F, -1.0F, 0.0F};
+            fl[4U] = {1.0F, 0.0F, 0.0F, -camX};
+            fl[5U] = {0.0F, 1.0F, 0.0F, 0.0F};
+            fl[6U] = {0.0F, 0.0F, 1.0F, -20.0F};
+            fl[8U] = {1.0F, 0.0F, 0.0F, worldX};
+            fl[9U] = {0.0F, 1.0F, 0.0F, 0.0F};
+            fl[10U] = {0.0F, 0.0F, 1.0F, 0.0F};
+            fl[0x56U] = {lightR, 0.0F, 0.0F, 1.0F};
+            return p;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 17400U;
+        f1.Sequence = 17401U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1.TopTransfer.InputPhysicalAddress = kTopColor;
+        f0.Draws.push_back(makeSlab(1U, 0.0F, -12.0F, 0.1F));
+        f1.Draws.push_back(makeSlab(2U, 2.0F, +12.0F, 0.9F));
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                  sample.Draws.size() == 1U,
+              "non-NW4C jumped slab transition prepares");
+        const auto& u = sample.Draws[0].VertexUniforms.has_value()
+                            ? sample.Draws[0].VertexUniforms->Floats
+                            : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+        Check(std::fabs(u[4U][3] - (-1.0F)) < 1.0e-3F,
+              "non-NW4C jumped draw must still blend detected uView row c4 smoothly");
+        Check(std::fabs(u[8U][3] - 12.0F) < 1.0e-3F,
+              "non-NW4C jumped draw must NOT blend uWorld across mismatched slabs");
+        Check(std::fabs(u[0x56U][0] - 0.9F) < 1.0e-3F,
+              "non-NW4C cameraRowsOnly must NOT touch non-camera light uniforms at c86..c92");
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

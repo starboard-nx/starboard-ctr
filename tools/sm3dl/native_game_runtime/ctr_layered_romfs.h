@@ -4,8 +4,10 @@
 #include "starboard_title_hooks.h"
 
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -14,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace Sm3dlNativeGame {
@@ -116,7 +119,7 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
         size_t SourceIndex = 0;     // HostFile / MemoryBuffer index.
     };
 
-    ~CtrLayeredRomFs() override = default;
+    ~CtrLayeredRomFs() override;
 
     // Builds a layered RomFS directly from explicit options and an already
     // discovered enabled mod list. Returns nullptr without error if no enabled
@@ -169,9 +172,12 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     bool ReadBaseRomFsBytes(uint64_t absoluteOffset, std::span<uint8_t> dst);
     bool ReadHostFileBytes(size_t pathIndex, uint64_t fileOffset,
                            std::span<uint8_t> dst);
-    bool EnsureLazyBufferCached(size_t generatorIndex, uint64_t expectedLength);
+    bool EnsureLazyBufferCached(size_t generatorIndex, uint64_t expectedLength,
+                                bool triggerPrefetch = true);
     bool ReadLazyMemoryBytes(size_t generatorIndex, uint64_t fileOffset,
                              uint64_t expectedLength, std::span<uint8_t> dst);
+    void EnqueueLazyPrefetchFollowers(size_t generatorIndex);
+    void LazyPrefetchWorkerMain();
 
     struct CachedHostStream {
         size_t PathIndex = static_cast<size_t>(-1);
@@ -185,7 +191,14 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
         uint64_t LastUse = 0;
         std::vector<uint8_t> Data;
     };
-    static constexpr size_t kLazyBufferCacheSlots = 12U;
+    static constexpr size_t kLazyBufferCacheSlots = 16U;
+
+    struct LazyPrefetchMeta {
+        uint64_t ExpectedLength = 0U;
+        uint32_t Group = 0U;
+        uint32_t GroupIndex = 0U;
+        uint32_t PositionInGroup = 0U;
+    };
 
     using LazyGeneratorFn = std::function<bool(const StarboardCtr::TitleRomFsReadRangeFn&,
                                                std::vector<uint8_t>&)>;
@@ -202,14 +215,25 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     std::vector<std::filesystem::path> mHostFilePaths;
     std::vector<std::vector<uint8_t>> mMemoryBuffers;
     std::vector<LazyGeneratorFn> mLazyGenerators;
+    std::vector<LazyPrefetchMeta> mLazyPrefetchMeta;
+    std::vector<std::vector<size_t>> mLazyPrefetchGroups;
 
     std::array<CachedHostStream, kHostStreamCacheSlots> mHostStreamCache{};
     uint64_t mHostStreamUseCounter = 0;
     std::mutex mHostStreamMutex;
 
     std::array<CachedLazyBuffer, kLazyBufferCacheSlots> mLazyBufferCache{};
+    std::vector<uint8_t> mLazyInFlight;
     uint64_t mLazyBufferUseCounter = 0;
     mutable std::mutex mLazyBufferMutex;
+    std::condition_variable mLazyBufferCv;
+
+    std::mutex mPrefetchMutex;
+    std::condition_variable mPrefetchCv;
+    std::deque<size_t> mPrefetchQueue;
+    bool mPrefetchStop = false;
+    bool mPrefetchStarted = false;
+    std::thread mPrefetchThread;
 
     std::vector<std::string> mActiveModNames;
     std::vector<std::filesystem::path> mExeFsOverrideDirectories;

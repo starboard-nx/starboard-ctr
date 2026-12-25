@@ -433,14 +433,17 @@ bool HasPerspectiveProjectionAt(const std::array<std::array<float, 4>, 96>& floa
 struct Dp4CameraUniformRows {
     size_t ProjectionFirstRow = 0U;
     size_t ViewFirstRow = 0U;
+    size_t ModelFirstRow = 0U;
     bool HasProjection = false;
     bool HasView = false;
+    bool HasModel = false;
 };
 
 // Scans a PICA vertex shader for a 4-row DP4 projection matrix
-// (c[projRow..projRow+3]) writing clip position (or a temporary moved into it)
-// and, if fed by a temporary register, the non-indexed 3-row DP4 view/modelview
-// matrix (c[viewRow..viewRow+2]) writing that temporary register.
+// (c[projRow..projRow+3], consecutive or permuted such as c0,c1,c3,c2) writing
+// clip position (or a temporary moved into it) and, if fed by temporary
+// registers, the non-indexed 3-row DP4 view matrix (c[viewRow..viewRow+2]) and
+// 3-row DP4 model/world matrix (c[modelRow..modelRow+2]) feeding it.
 Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgram& program) noexcept {
     Dp4CameraUniformRows result{};
     if (!program.ProgramWords || program.ProgramWords->size() < 4U) {
@@ -452,6 +455,56 @@ Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgr
         return result;
     }
     const auto& words = *program.ProgramWords;
+    const auto matchDp4Run = [&](size_t at, uint32_t count, bool checkDest, uint32_t expectedDest,
+                                 uint32_t& outDest, uint32_t& outSrc2, size_t& outFirstRow) noexcept -> bool {
+        if (at + count > words.size()) {
+            return false;
+        }
+        const uint32_t w0 = words[at];
+        if ((w0 >> 26U) != 0x02U || ((w0 >> 19U) & 3U) != 0U) {
+            return false;
+        }
+        const uint32_t dest = (w0 >> 21U) & 0x1FU;
+        if (checkDest && dest != expectedDest) {
+            return false;
+        }
+        const uint32_t src2 = (w0 >> 7U) & 0x1FU;
+        uint32_t src1s[4]{};
+        uint32_t minSrc1 = 0xFFU;
+        for (uint32_t i = 0U; i < count; ++i) {
+            const uint32_t wi = words[at + i];
+            if ((wi >> 26U) != 0x02U || ((wi >> 19U) & 3U) != 0U ||
+                ((wi >> 21U) & 0x1FU) != dest || ((wi >> 7U) & 0x1FU) != src2) {
+                return false;
+            }
+            const uint32_t s1 = (wi >> 12U) & 0x7FU;
+            if (s1 < 0x20U) {
+                return false;
+            }
+            src1s[i] = s1;
+            if (s1 < minSrc1) {
+                minSrc1 = s1;
+            }
+        }
+        if (minSrc1 - 0x20U + count > 96U) {
+            return false;
+        }
+        uint32_t mask = 0U;
+        for (uint32_t i = 0U; i < count; ++i) {
+            const uint32_t off = src1s[i] - minSrc1;
+            if (off >= count) {
+                return false;
+            }
+            mask |= (1U << off);
+        }
+        if (mask != ((1U << count) - 1U)) {
+            return false;
+        }
+        outDest = dest;
+        outSrc2 = src2;
+        outFirstRow = static_cast<size_t>(minSrc1 - 0x20U);
+        return true;
+    };
     struct Dp4Run {
         uint32_t Dest = 0U;
         uint32_t Src2 = 0U;
@@ -462,30 +515,12 @@ Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgr
     bool hasTempCandidate = false;
     Dp4Run projRun{};
     for (size_t at = 0U; at + 4U <= words.size(); ++at) {
-        const uint32_t w0 = words[at];
-        if ((w0 >> 26U) != 0x02U || ((w0 >> 19U) & 3U) != 0U) {
+        uint32_t dest = 0U;
+        uint32_t src2 = 0U;
+        size_t firstRow = 0U;
+        if (!matchDp4Run(at, 4U, false, 0U, dest, src2, firstRow)) {
             continue;
         }
-        const uint32_t src10 = (w0 >> 12U) & 0x7FU;
-        if (src10 < 0x20U || src10 - 0x20U + 3U >= 96U) {
-            continue;
-        }
-        const uint32_t dest = (w0 >> 21U) & 0x1FU;
-        const uint32_t src2 = (w0 >> 7U) & 0x1FU;
-        bool consecutive = true;
-        for (uint32_t row = 1U; row < 4U; ++row) {
-            const uint32_t wi = words[at + row];
-            if ((wi >> 26U) != 0x02U || ((wi >> 19U) & 3U) != 0U ||
-                ((wi >> 21U) & 0x1FU) != dest || ((wi >> 7U) & 0x1FU) != src2 ||
-                ((wi >> 12U) & 0x7FU) != src10 + row) {
-                consecutive = false;
-                break;
-            }
-        }
-        if (!consecutive) {
-            continue;
-        }
-        const size_t firstRow = static_cast<size_t>(src10 - 0x20U);
         if (dest == posReg) {
             projRun = {dest, src2, firstRow, at};
             result.ProjectionFirstRow = firstRow;
@@ -512,35 +547,30 @@ Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgr
         return result;
     }
     // Look for a non-indexed 3-row DP4 view/modelview chain writing projRun.Src2.
+    Dp4Run viewRun{};
     const size_t scanLimit = projRun.WordIndex;
     for (size_t at = 0U; at + 3U <= scanLimit; ++at) {
-        const uint32_t w0 = words[at];
-        if ((w0 >> 26U) != 0x02U || ((w0 >> 19U) & 3U) != 0U) {
-            continue;
-        }
-        const uint32_t dest = (w0 >> 21U) & 0x1FU;
-        if (dest != projRun.Src2) {
-            continue;
-        }
-        const uint32_t src10 = (w0 >> 12U) & 0x7FU;
-        if (src10 < 0x20U || src10 - 0x20U + 2U >= 96U) {
-            continue;
-        }
-        const uint32_t src2 = (w0 >> 7U) & 0x1FU;
-        bool consecutive = true;
-        for (uint32_t row = 1U; row < 3U; ++row) {
-            const uint32_t wi = words[at + row];
-            if ((wi >> 26U) != 0x02U || ((wi >> 19U) & 3U) != 0U ||
-                ((wi >> 21U) & 0x1FU) != dest || ((wi >> 7U) & 0x1FU) != src2 ||
-                ((wi >> 12U) & 0x7FU) != src10 + row) {
-                consecutive = false;
-                break;
-            }
-        }
-        if (consecutive) {
-            result.ViewFirstRow = static_cast<size_t>(src10 - 0x20U);
+        uint32_t dest = 0U;
+        uint32_t src2 = 0U;
+        size_t firstRow = 0U;
+        if (matchDp4Run(at, 3U, true, projRun.Src2, dest, src2, firstRow)) {
+            viewRun = {dest, src2, firstRow, at};
+            result.ViewFirstRow = firstRow;
             result.HasView = true;
             break;
+        }
+    }
+    if (result.HasView && viewRun.Src2 >= 0x10U) {
+        // Look for a non-indexed 3-row DP4 model/world matrix writing viewRun.Src2.
+        for (size_t at = 0U; at + 3U <= viewRun.WordIndex; ++at) {
+            uint32_t dest = 0U;
+            uint32_t src2 = 0U;
+            size_t firstRow = 0U;
+            if (matchDp4Run(at, 3U, true, viewRun.Src2, dest, src2, firstRow)) {
+                result.ModelFirstRow = firstRow;
+                result.HasModel = true;
+                break;
+            }
         }
     }
     return result;
@@ -825,7 +855,10 @@ bool PerVertexBlendAllowed(const Sm3dlPicaVulkanDrawPlan& current) {
     }();
     if (off) return false;
     if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
-        return !NonNw4cFlatOrthoDraw(current);
+        return !NonNw4cFlatOrthoDraw(current) &&
+               (!current.VertexShader.TemporalProgram ||
+                !current.VertexShader.TemporalProgram->ProgramWords ||
+                current.VertexShader.TemporalProgram->Hooks.Transform.Available());
     }
     return current.VertexShader.TemporalProgram &&
            current.VertexShader.TemporalProgram->Hooks.Transform.Available();
@@ -3997,6 +4030,314 @@ struct VisualPreparedViews {
     }
 };
 
+struct NonNw4cWorldPlace {
+    std::array<float, 3> WorldPos{};
+    std::array<float, 2> NdcPos{};
+    float ClipW = 0.0F;
+    float Det = 0.0F;
+    std::array<std::array<float, 3>, 3> Basis{};
+    std::array<float, 3> AxisNorm{};
+    bool Valid = false;
+};
+
+bool ExtractNonNw4cWorldPlace(const std::array<std::array<float, 4>, 96>& floats,
+                              const std::array<std::array<float, 4>, 96>& cameraFloats,
+                              size_t projRow, size_t viewRow, size_t matRow,
+                              NonNw4cWorldPlace& out) noexcept {
+    out = {};
+    if (projRow + 4U > 96U || viewRow + 3U > 96U || matRow + 3U > 96U) {
+        return false;
+    }
+    for (size_t r = 0U; r < 3U; ++r) {
+        if (!PlainFloat(floats[matRow + r][3])) {
+            return false;
+        }
+        out.WorldPos[r] = floats[matRow + r][3];
+        float normSq = 0.0F;
+        for (size_t c = 0U; c < 3U; ++c) {
+            const float v = floats[matRow + r][c];
+            if (!PlainFloat(v)) {
+                return false;
+            }
+            out.Basis[r][c] = v;
+            normSq += v * v;
+        }
+        const float n = std::sqrt(normSq);
+        if (!PlainFloat(n) || n <= 1.0e-6F) {
+            return false;
+        }
+        out.AxisNorm[r] = n;
+    }
+    const auto& b = out.Basis;
+    const float det = b[0][0] * (b[1][1] * b[2][2] - b[1][2] * b[2][1]) -
+                      b[0][1] * (b[1][0] * b[2][2] - b[1][2] * b[2][0]) +
+                      b[0][2] * (b[1][0] * b[2][1] - b[1][1] * b[2][0]);
+    if (!PlainFloat(det) || std::fabs(det) <= 1.0e-8F) {
+        return false;
+    }
+    out.Det = det;
+    float viewPt[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+    for (size_t r = 0U; r < 3U; ++r) {
+        const auto& vr = cameraFloats[viewRow + r];
+        viewPt[r] = vr[0] * out.WorldPos[0] + vr[1] * out.WorldPos[1] +
+                    vr[2] * out.WorldPos[2] + vr[3];
+        if (!PlainFloat(viewPt[r])) {
+            return false;
+        }
+    }
+    const auto dot4 = [&](size_t row) noexcept {
+        const auto& pr = cameraFloats[row];
+        return pr[0] * viewPt[0] + pr[1] * viewPt[1] + pr[2] * viewPt[2] + pr[3];
+    };
+    const float clipX = dot4(projRow + 0U);
+    const float clipY = dot4(projRow + 1U);
+    const float clipW = dot4(projRow + 3U);
+    if (!PlainFloat(clipX) || !PlainFloat(clipY) || !PlainFloat(clipW)) {
+        return false;
+    }
+    out.ClipW = clipW;
+    if (std::fabs(clipW) > 1.0e-4F) {
+        const float invW = 1.0F / clipW;
+        out.NdcPos = {clipX * invW, clipY * invW};
+    }
+    out.Valid = true;
+    return true;
+}
+
+bool NonNw4cPlacesCompatible(const NonNw4cWorldPlace& a, const NonNw4cWorldPlace& b,
+                             float& outNdcDist, bool& outBadBasisOrScale) noexcept {
+    outNdcDist = 100.0F;
+    outBadBasisOrScale = false;
+    if (!a.Valid || !b.Valid) {
+        return false;
+    }
+    if ((a.Det > 0.0F) != (b.Det > 0.0F)) {
+        outBadBasisOrScale = true;
+    } else {
+        for (size_t r = 0U; r < 3U; ++r) {
+            const float ratio = a.AxisNorm[r] / b.AxisNorm[r];
+            if (ratio > 2.0F || ratio < 0.5F) {
+                outBadBasisOrScale = true;
+                break;
+            }
+            const float dot = a.Basis[r][0] * b.Basis[r][0] +
+                              a.Basis[r][1] * b.Basis[r][1] +
+                              a.Basis[r][2] * b.Basis[r][2];
+            if (dot < 0.0F) {
+                outBadBasisOrScale = true;
+                break;
+            }
+        }
+    }
+    const bool aFront = a.ClipW > 1.0e-4F;
+    const bool bFront = b.ClipW > 1.0e-4F;
+    if (aFront != bFront || (!aFront && !bFront && std::fabs(a.ClipW) <= 1.0e-4F)) {
+        outNdcDist = 10.0F;
+        return true;
+    }
+    outNdcDist = std::hypot(b.NdcPos[0] - a.NdcPos[0], b.NdcPos[1] - a.NdcPos[1]);
+    return PlainFloat(outNdcDist);
+}
+
+bool NonNw4cDrawTransformJumps(const Sm3dlPicaVulkanDrawPlan& previousDraw,
+                               const Sm3dlPicaVulkanDrawPlan& currentDraw,
+                               bool prevDeltaKnown, const std::array<float, 3>& prevDelta,
+                               std::array<float, 3>& outWorldDelta, bool& outDeltaValid) noexcept {
+    outWorldDelta = {};
+    outDeltaValid = false;
+    const auto& curProgram = currentDraw.VertexShader.TemporalProgram;
+    const auto& prevProgram = previousDraw.VertexShader.TemporalProgram;
+    if (!curProgram || !prevProgram ||
+        currentDraw.VertexShader.StateKey != previousDraw.VertexShader.StateKey ||
+        NonNw4cFlatOrthoDraw(currentDraw)) {
+        return false;
+    }
+    const Dp4CameraUniformRows dp4Rows = FindDp4CameraUniformRows(*curProgram);
+    if (!dp4Rows.HasProjection || !dp4Rows.HasView || !dp4Rows.HasModel) {
+        return false;
+    }
+    const auto& prevFloats = previousDraw.VertexShader.Uniforms.Floats;
+    const auto& curFloats = currentDraw.VertexShader.Uniforms.Floats;
+    if (!HasPerspectiveProjectionAt(curFloats, dp4Rows.ProjectionFirstRow)) {
+        return false;
+    }
+    const size_t matRow = dp4Rows.ModelFirstRow;
+    if (matRow + 3U > 96U) {
+        return false;
+    }
+    const bool modelChanged =
+        !SameFloatRowBits(prevFloats[matRow + 0U], curFloats[matRow + 0U]) ||
+        !SameFloatRowBits(prevFloats[matRow + 1U], curFloats[matRow + 1U]) ||
+        !SameFloatRowBits(prevFloats[matRow + 2U], curFloats[matRow + 2U]);
+    if (modelChanged) {
+        NonNw4cWorldPlace placePrev{};
+        NonNw4cWorldPlace placeCur{};
+        if (ExtractNonNw4cWorldPlace(prevFloats, curFloats, dp4Rows.ProjectionFirstRow,
+                                     dp4Rows.ViewFirstRow, matRow, placePrev) &&
+            ExtractNonNw4cWorldPlace(curFloats, curFloats, dp4Rows.ProjectionFirstRow,
+                                     dp4Rows.ViewFirstRow, matRow, placeCur)) {
+            outWorldDelta = {
+                placeCur.WorldPos[0] - placePrev.WorldPos[0],
+                placeCur.WorldPos[1] - placePrev.WorldPos[1],
+                placeCur.WorldPos[2] - placePrev.WorldPos[2],
+            };
+            outDeltaValid = true;
+            float ndcDist = 0.0F;
+            bool badBasisOrScale = false;
+            if (NonNw4cPlacesCompatible(placePrev, placeCur, ndcDist, badBasisOrScale)) {
+                if (badBasisOrScale) {
+                    return true;
+                }
+                constexpr float kNonNw4cMaxStepNdc = 0.35F;
+                if (ndcDist > kNonNw4cMaxStepNdc) {
+                    bool collinear = false;
+                    if (prevDeltaKnown) {
+                        const float dSq = outWorldDelta[0] * outWorldDelta[0] +
+                                          outWorldDelta[1] * outWorldDelta[1] +
+                                          outWorldDelta[2] * outWorldDelta[2];
+                        const float errX = outWorldDelta[0] - prevDelta[0];
+                        const float errY = outWorldDelta[1] - prevDelta[1];
+                        const float errZ = outWorldDelta[2] - prevDelta[2];
+                        const float errSq = errX * errX + errY * errY + errZ * errZ;
+                        collinear = dSq > 1.0e-6F && errSq <= 0.25F * dSq;
+                    }
+                    if (!collinear) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool PairNonNw4cGroupByWorldMatrix(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisualFrame& current,
+                                   std::span<const VisualKeyedDraw> previousIndices,
+                                   std::span<const VisualKeyedDraw> currentIndices,
+                                   std::vector<std::optional<VisualDrawMatch>>& previousByCurrent,
+                                   uint8_t* previousMatched, uint8_t* currentMatched, VisualDrawMatchKind kind,
+                                   size_t& matches) {
+    const size_t currentCount = currentIndices.size();
+    const size_t previousCount = previousIndices.size();
+    const auto* const previousDraws = previous.Draws.data();
+    const auto* const currentDraws = current.Draws.data();
+    const auto& lead = currentDraws[currentIndices[0].second];
+    if (!lead.VertexShader.TemporalProgram || NonNw4cFlatOrthoDraw(lead)) {
+        return false;
+    }
+    const Dp4CameraUniformRows dp4Rows = FindDp4CameraUniformRows(*lead.VertexShader.TemporalProgram);
+    if (!dp4Rows.HasProjection || !dp4Rows.HasView || !dp4Rows.HasModel) {
+        return false;
+    }
+    const auto& camFloats = lead.VertexShader.Uniforms.Floats;
+    if (!HasPerspectiveProjectionAt(camFloats, dp4Rows.ProjectionFirstRow)) {
+        return false;
+    }
+    const size_t matRow = dp4Rows.ModelFirstRow;
+    if (matRow + 3U > 96U) {
+        return false;
+    }
+    // Verify the model matrix actually varies across the multi-draw frame.
+    const bool useCurrentSide = currentCount >= 2U;
+    const Sm3dlPicaVulkanDrawPlan* const diffDraws = useCurrentSide ? currentDraws : previousDraws;
+    const std::span<const VisualKeyedDraw> diffIndices = useCurrentSide ? currentIndices : previousIndices;
+    const auto& refFloats = diffDraws[diffIndices[0].second].VertexShader.Uniforms.Floats;
+    bool differs = false;
+    for (size_t n = 1U; n < diffIndices.size() && !differs; ++n) {
+        const auto& f = diffDraws[diffIndices[n].second].VertexShader.Uniforms.Floats;
+        if (!SameFloatRowBits(refFloats[matRow + 0U], f[matRow + 0U]) ||
+            !SameFloatRowBits(refFloats[matRow + 1U], f[matRow + 1U]) ||
+            !SameFloatRowBits(refFloats[matRow + 2U], f[matRow + 2U])) {
+            differs = true;
+        }
+    }
+    if (!differs) {
+        return false;
+    }
+    std::vector<NonNw4cWorldPlace> prevPlaces(previousCount);
+    std::vector<NonNw4cWorldPlace> curPlaces(currentCount);
+    for (size_t p = 0U; p < previousCount; ++p) {
+        if (!ExtractNonNw4cWorldPlace(previousDraws[previousIndices[p].second].VertexShader.Uniforms.Floats,
+                                      camFloats, dp4Rows.ProjectionFirstRow, dp4Rows.ViewFirstRow,
+                                      matRow, prevPlaces[p])) {
+            return false;
+        }
+    }
+    for (size_t c = 0U; c < currentCount; ++c) {
+        if (!ExtractNonNw4cWorldPlace(currentDraws[currentIndices[c].second].VertexShader.Uniforms.Floats,
+                                      camFloats, dp4Rows.ProjectionFirstRow, dp4Rows.ViewFirstRow,
+                                      matRow, curPlaces[c])) {
+            return false;
+        }
+    }
+    constexpr float kMaxPairNdc = 0.35F;
+    if (currentCount == previousCount) {
+        bool orderQuiet = true;
+        for (size_t n = 0U; n < currentCount; ++n) {
+            float ndcDist = 0.0F;
+            bool badBasis = false;
+            if (!NonNw4cPlacesCompatible(prevPlaces[n], curPlaces[n], ndcDist, badBasis) ||
+                badBasis || ndcDist > 0.05F) {
+                orderQuiet = false;
+                break;
+            }
+        }
+        if (orderQuiet) {
+            return false;
+        }
+    }
+    struct PairCand {
+        size_t Cur = 0U;
+        size_t Prev = 0U;
+        float Cost = 0.0F;
+    };
+    std::vector<PairCand> cands;
+    cands.reserve(currentCount * previousCount);
+    for (size_t c = 0U; c < currentCount; ++c) {
+        for (size_t p = 0U; p < previousCount; ++p) {
+            float ndcDist = 0.0F;
+            bool badBasis = false;
+            if (!NonNw4cPlacesCompatible(prevPlaces[p], curPlaces[c], ndcDist, badBasis) ||
+                badBasis || ndcDist > kMaxPairNdc) {
+                continue;
+            }
+            const float dx = curPlaces[c].WorldPos[0] - prevPlaces[p].WorldPos[0];
+            const float dy = curPlaces[c].WorldPos[1] - prevPlaces[p].WorldPos[1];
+            const float dz = curPlaces[c].WorldPos[2] - prevPlaces[p].WorldPos[2];
+            const float tieWorld = std::sqrt(dx * dx + dy * dy + dz * dz) * 1.0e-5F;
+            cands.push_back({c, p, ndcDist + tieWorld});
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const PairCand& a, const PairCand& b) noexcept {
+        if (a.Cost != b.Cost) return a.Cost < b.Cost;
+        if (a.Cur != b.Cur) return a.Cur < b.Cur;
+        return a.Prev < b.Prev;
+    });
+    std::vector<uint8_t> usedCur(currentCount, 0U);
+    std::vector<uint8_t> usedPrev(previousCount, 0U);
+    const bool equalCardinality = (currentCount == previousCount);
+    for (const auto& cand : cands) {
+        if (usedCur[cand.Cur] != 0U || usedPrev[cand.Prev] != 0U) {
+            continue;
+        }
+        const size_t curIdx = currentIndices[cand.Cur].second;
+        const size_t prevIdx = previousIndices[cand.Prev].second;
+        if (currentMatched[curIdx] != 0U || previousMatched[prevIdx] != 0U) {
+            continue;
+        }
+        if (!HaveMatchingStructuralLayout(previousDraws[prevIdx], currentDraws[curIdx])) {
+            continue;
+        }
+        usedCur[cand.Cur] = 1U;
+        usedPrev[cand.Prev] = 1U;
+        currentMatched[curIdx] = 1U;
+        previousMatched[prevIdx] = 1U;
+        previousByCurrent[curIdx] = VisualDrawMatch{prevIdx, kind, equalCardinality};
+        ++matches;
+    }
+    return true;
+}
+
 bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisualFrame& current,
                       std::span<const VisualKeyedDraw> previousIndices,
                       std::span<const VisualKeyedDraw> currentIndices,
@@ -4019,7 +4360,12 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     const auto& lead = currentDraws[currentIndices[0].second];
     if (StencilDraw(lead)) {
         if (!StencilPlacePairingEnabled()) return false;
-    } else if (!ModelPlacePairingEnabled() || !gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ||
+    } else if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
+        if (!ModelPlacePairingEnabled()) return false;
+        return PairNonNw4cGroupByWorldMatrix(previous, current, previousIndices, currentIndices,
+                                             previousByCurrent, previousMatched, currentMatched,
+                                             kind, matches);
+    } else if (!ModelPlacePairingEnabled() ||
                !lead.VertexShader.TemporalProgram || !lead.VertexShader.TemporalProgram->UsesWorldProjectionRows) {
         return false;
     }
@@ -6076,6 +6422,24 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                         }
                         jumps = !along;
                     }
+                }
+            } else if (!nw4cView && PlaceJumpRulesEnabled() && continuousVertexUniformsDiffer) {
+                const size_t previousIndex = matching.PreviousByCurrent[currentIndex]->PreviousIndex;
+                const bool prevHistOk = moveHistoryStore.Sequence == previous.Sequence &&
+                                        previousIndex < moveHistoryStore.Known.size() &&
+                                        moveHistoryStore.Known[previousIndex] == 1U;
+                const std::array<float, 3> prevDelta =
+                    prevHistOk ? moveHistoryStore.Delta[previousIndex] : std::array<float, 3>{};
+                std::array<float, 3> curDelta{};
+                bool curDeltaValid = false;
+                if (NonNw4cDrawTransformJumps(previousDraw, currentDraw, prevHistOk, prevDelta,
+                                              curDelta, curDeltaValid)) {
+                    jumps = true;
+                }
+                if (curDeltaValid) {
+                    moveBuildingStore.Delta[currentIndex] = curDelta;
+                    moveBuildingStore.Known[currentIndex] = 1U;
+                    moveBuildingStore.HasEntries = true;
                 }
             }
             if (jumps) {
@@ -11224,6 +11588,37 @@ void InterpolateVisualVertexUniforms(
         initializedFromCurrent = true;
     }
 
+    if (cameraRowsOnly && !nw4cView) {
+        if (current.VertexShader.TemporalProgram) {
+            const Dp4CameraUniformRows dp4Rows = FindDp4CameraUniformRows(*current.VertexShader.TemporalProgram);
+            const auto blendRowRange = [&](size_t first, size_t count) noexcept {
+                const size_t end = std::min(first + count, vertexUniforms.Floats.size());
+                for (size_t row = first; row < end; ++row) {
+                    if (SameFloatRowBits(before[row], after[row])) {
+                        continue;
+                    }
+                    if (alpha == 0.0F) {
+                        vertexUniforms.Floats[row] = before[row];
+                    } else if (alpha == 1.0F) {
+                        vertexUniforms.Floats[row] = after[row];
+                    } else {
+                        for (size_t comp = 0U; comp < 4U; ++comp) {
+                            vertexUniforms.Floats[row][comp] =
+                                InterpolateFinite(before[row][comp], after[row][comp], alpha);
+                        }
+                    }
+                }
+            };
+            if (dp4Rows.HasProjection) {
+                blendRowRange(dp4Rows.ProjectionFirstRow, 4U);
+            }
+            if (dp4Rows.HasView) {
+                blendRowRange(dp4Rows.ViewFirstRow, 3U);
+            }
+        }
+        return;
+    }
+
     if (!cameraRowsOnly) {
         if (alpha == 0.0F) {
             if (dstNonZeroPageMask != nullptr && !initializedFromCurrent &&
@@ -12932,10 +13327,17 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
             const bool dynamicFlatWipe = IsDynamicFlatWipePair(previousDraw, currentDraw, *match);
             const bool dynamicFlatUi = IsDynamicFlatUiPair(previousDraw, currentDraw, *match);
             const bool flatUnique = match->Kind == VisualDrawMatchKind::StrictUnique || dynamicFlatWipe;
+            bool nonNw4cJump = false;
+            if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) && PlaceJumpRulesEnabled()) {
+                std::array<float, 3> ignoredDelta{};
+                bool ignoredValid = false;
+                nonNw4cJump = NonNw4cDrawTransformJumps(previousDraw, currentDraw, false, {},
+                                                        ignoredDelta, ignoredValid);
+            }
             const bool weakPair =
                 (match->Kind == VisualDrawMatchKind::StructuralOrdinal &&
                  !textureSwapAllowed && !confidentStencil && !dynamicFlatWipe && !dynamicFlatUi) ||
-                match->Kind == VisualDrawMatchKind::PipelineOrdinal;
+                match->Kind == VisualDrawMatchKind::PipelineOrdinal || nonNw4cJump;
             const bool weakStencil =
                 stencilScaleSnap || (!confidentStencil && WeakStencilDraw(previousDraw, currentDraw, match->Kind));
             const VisualFactoredPalette* palette = palettes.empty() ? nullptr : &palettes.Draws[currentIndex];
