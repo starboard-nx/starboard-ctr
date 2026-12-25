@@ -242,7 +242,8 @@ class PicaTargets {
     // requested scale and clears the colour (what the frame leaves undrawn is
     // black, not pixels at the other scale). True when the extent changed.
     bool ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& target);
-    void ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, PicaTarget& target);
+    // Returns true when FxaaAltView was cleared and render-target state was rebound.
+    bool ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, PicaTarget& target);
     bool ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget& target);
     [[nodiscard]] float NamespaceScale(uint64_t targetNamespace) const noexcept;
     bool SetNamespaceScale(uint64_t targetNamespace, float scale);

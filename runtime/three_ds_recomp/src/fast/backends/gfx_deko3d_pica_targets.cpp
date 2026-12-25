@@ -703,7 +703,10 @@ bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
     for (int i = 0; i < 2; ++i) {
         // Honour mRenderFlags (includes DkImageFlags_HwCompression when enabled)
         // so Maxwell ROP delta compression cuts DRAM bandwidth on dark bloom tiles.
-        ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, mRenderFlags, width, height)};
+        // Bloom buffers are only rendered to and sampled (never 2D-blitted), so
+        // drop Usage2DEngine which can prevent HW compression on Tegra X1.
+        const uint32_t bloomFlags = mRenderFlags & ~static_cast<uint32_t>(DkImageFlags_Usage2DEngine);
+        ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, bloomFlags, width, height)};
         uint64_t bytes = 0U;
         if (!Place({&image}, bytes)) {
             DestroyBloom(true);
@@ -797,6 +800,13 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
     dkImageViewDefaults(&target.FxaaAltView, &target.FxaaAltColor);
     target.FxaaAltSlot = altSlot;
     mResources->WriteImageDescriptor(target.FxaaAltSlot, target.FxaaAltColor);
+    if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
+        const DkImageView* colors[] = {&target.FxaaAltView};
+        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
+        dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
+    }
     target.FxaaAltBytes = bytes;
     target.FxaaAltWidth = target.Alloc.Width;
     target.FxaaAltHeight = target.Alloc.Height;
@@ -859,9 +869,10 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
     const float nsScale = NamespaceScale(key.Namespace);
     depth.Alloc = PlanPicaTargetExtent(key.Width, key.Height, nsScale, mWidescreenFactor,
                                        Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
-    ImagePlacement depthPlacement{MakeLayout(mDevice->Handle(), DkImageFormat_Z24S8,
-                                             DkImageFlags_UsageRender | DkImageFlags_HwCompression, depth.Alloc.Width,
-                                             depth.Alloc.Height)};
+    const uint32_t depthFlags =
+        DkImageFlags_UsageRender | (mRenderFlags & static_cast<uint32_t>(DkImageFlags_HwCompression));
+    ImagePlacement depthPlacement{
+        MakeLayout(mDevice->Handle(), DkImageFormat_Z24S8, depthFlags, depth.Alloc.Width, depth.Alloc.Height)};
     uint64_t bytes = 0U;
     if (!Place({&depthPlacement}, bytes) ||
         (depth.Memory = mDevice->MakeBlock(static_cast<uint32_t>(bytes),
@@ -985,10 +996,15 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
         target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
     }
     DkCmdBuf cmd = mDevice->Cmd();
-    const DkImageView* colors[] = {&target.ColorView};
-    dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+    if (target.FxaaAltMemory != nullptr) {
+        const DkImageView* altColors[] = {&target.FxaaAltView};
+        dkCmdBufBindRenderTargets(cmd, altColors, 1, nullptr);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
+    }
+    const DkImageView* colors[] = {&target.ColorView};
+    dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
     BumpTargetWrite(target);
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
@@ -996,9 +1012,9 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
     return true;
 }
 
-void PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, PicaTarget& target) {
+bool PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, PicaTarget& target) {
     if (!target.DynamicEligible) {
-        return;
+        return false;
     }
     const auto& dynamic = PicaGlDynamicScale::gState;
     const float allocNominal = PicaTargetNominalScale(target.Alloc);
@@ -1011,7 +1027,7 @@ void PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
     const float chosen = PicaGlDynamicScale::ScaleAtColourClear(phase, dynamic.FrameSerial, desired);
     target.ScaleSerial = phase.Serial;
     if (chosen == previous) {
-        return;
+        return false;
     }
     if (chosen == allocNominal) {
         target.Extent = target.Alloc;
@@ -1034,6 +1050,20 @@ void PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
         target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
     }
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
+    // When dynamic scale shrinks, the ping-pong FXAA/post alternate buffer still
+    // holds larger-extent pixels outside the new content rectangle; clear its
+    // full allocation so the next post pass cannot leave stale edge bands.
+    if (chosen < previous && target.FxaaAltMemory != nullptr) {
+        if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
+            const DkImageView* altColors[] = {&target.FxaaAltView};
+            dkCmdBufBindRenderTargets(cmd, altColors, 1, nullptr);
+            const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
+            dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool PicaTargets::ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget& target) {
@@ -1056,10 +1086,15 @@ bool PicaTargets::ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget&
         target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
     }
     DkCmdBuf cmd = mDevice->Cmd();
-    const DkImageView* colors[] = {&target.ColorView};
-    dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+    if (target.FxaaAltMemory != nullptr) {
+        const DkImageView* altColors[] = {&target.FxaaAltView};
+        dkCmdBufBindRenderTargets(cmd, altColors, 1, nullptr);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+    }
+    const DkImageView* colors[] = {&target.ColorView};
+    dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
     BumpTargetWrite(target);
     return true;
@@ -1267,13 +1302,21 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     const DkImageRect dstRect = {0U, 0U, 0U, stored.Meta.ImageWidth, stored.Meta.ImageHeight, 1U};
     dkCmdBufBlitImage(cmd, &sourceTarget.ColorView, &srcRect, &stored.View, &dstRect,
                       DkBlitFlag_FlipY | DkBlitFlag_FilterNearest, 0);
-    dkCmdBufBarrier(cmd, DkBarrier_Full,
-                    DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
 
     // If the raw TextureCopy writes into an existing compatible render target,
     // update that GPU attachment in-place from the immutable snapshot so
     // subsequent draws or transfers see the copied image (including self-copies).
-    bool updatedAnyDestination = false;
+    const bool hasDestinationUpdates =
+        !plan.DestinationUpdates.empty() && !targets.DestinationUpdates.empty();
+    if (hasDestinationUpdates) {
+        // Order the blit into stored.View before reading it below; coalesce
+        // cache and descriptor invalidations into the single post-loop barrier.
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+    } else {
+        (void)mResources->TakeDescriptorWritten();
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+    }
     for (size_t i = 0U; i < plan.DestinationUpdates.size() && i < targets.DestinationUpdates.size(); ++i) {
         const PicaColorTargetKey* dstKey = targets.DestinationUpdates[i].first;
         PicaTarget* dstTarget = targets.DestinationUpdates[i].second;
@@ -1296,14 +1339,15 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
                                           rect.DestinationY1 - rect.DestinationY0, 1U};
             dkCmdBufBlitImage(cmd, &stored.View, &uSrcRect, &dstTarget->ColorView, &uDstRect,
                               DkBlitFlag_FlipY | DkBlitFlag_FilterNearest, 0);
-            updatedAnyDestination = true;
         }
         dstTarget->LastUsedFrame = mFrame;
         dstTarget->FxaaAppliedSinceClear = false;
         BumpTargetWrite(*dstTarget);
     }
-    if (updatedAnyDestination) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    if (hasDestinationUpdates) {
+        (void)mResources->TakeDescriptorWritten();
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
     }
     // Retire stale or layout-incompatible targets overwritten by this raw copy
     // (for example an earlier offscreen RTT whose VRAM/FCRAM address was reused).
@@ -1490,7 +1534,7 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F,
                                 PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat) ? 0.0F : 1.0F);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
         const auto& group = resolution.Groups.front();
         const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
         const uint32_t blitFlags = plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
@@ -1550,12 +1594,13 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
             }
         }
     } else {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
         const DkImageRect srcRect = {0U, 0U, 0U, sourceImageWidth, sourceImageHeight, 1U};
         const DkImageRect dstRect = {0U, 0U, 0U, imageWidth, imageHeight, 1U};
         dkCmdBufBlitImage(cmd, sourceView, &srcRect, &stored.View, &dstRect,
                           plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
     }
+    (void)mResources->TakeDescriptorWritten();
     dkCmdBufBarrier(cmd, DkBarrier_Full,
                     DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
     mDevice->Checkpoint("copytransfer", imageWidth, imageHeight);
@@ -1874,7 +1919,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
         (hasValidUnion && unionMaxY < resolution.ImageHeight)
             ? std::min<uint32_t>(padTexelsY, resolution.ImageHeight - unionMaxY)
             : 0U;
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
     for (const auto& group : resolution.Groups) {
         const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
         for (const auto& region : group.Regions) {
@@ -1939,6 +1984,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             }
         }
     }
+    (void)mResources->TakeDescriptorWritten();
     dkCmdBufBarrier(cmd, DkBarrier_Full,
                     DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
     mDevice->Checkpoint("derivedcopy", resolution.ImageWidth, resolution.ImageHeight);

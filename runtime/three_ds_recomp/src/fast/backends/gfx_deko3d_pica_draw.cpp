@@ -442,20 +442,25 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
         const uint32_t ch = snap.Plan.ContentHeight;
         const uint32_t bandX = std::min<uint32_t>(2U, snap.Plan.AllocWidth - cw);
         const uint32_t bandY = std::min<uint32_t>(2U, snap.Plan.AllocHeight - ch);
+        const uint32_t srcLastX = snap.Plan.SourceWidth - 1U;
+        const uint32_t srcLastY = snap.Plan.SourceY + snap.Plan.SourceHeight - 1U;
         if (bandX > 0U) {
-            dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
-            const DkImageRect from = {cw - 1U, 0, 0, 1, ch, 1};
+            const DkImageRect from = {srcLastX, snap.Plan.SourceY, 0, 1, snap.Plan.SourceHeight, 1};
             const DkImageRect to = {cw, 0, 0, bandX, ch, 1};
-            dkCmdBufBlitImage(cmd, &display->View, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
+            dkCmdBufBlitImage(cmd, &target.ColorView, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
         }
         if (bandY > 0U) {
-            dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
-            const DkImageRect from = {0, ch - 1U, 0, cw + bandX, 1, 1};
-            const DkImageRect to = {0, ch, 0, cw + bandX, bandY, 1};
-            dkCmdBufBlitImage(cmd, &display->View, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
+            const DkImageRect from = {0, srcLastY, 0, snap.Plan.SourceWidth, 1, 1};
+            const DkImageRect to = {0, ch, 0, cw, bandY, 1};
+            dkCmdBufBlitImage(cmd, &target.ColorView, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
+        }
+        if (bandX > 0U && bandY > 0U) {
+            const DkImageRect from = {srcLastX, srcLastY, 0, 1, 1, 1};
+            const DkImageRect to = {cw, ch, 0, bandX, bandY, 1};
+            dkCmdBufBlitImage(cmd, &target.ColorView, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
         }
     }
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(cmd, mScanoutBarrier, DkInvalidateFlags_Image);
     display->LastCopy = {target.Id, target.Version, snap.Plan.SourceY, snap.Plan.SourceWidth, snap.Plan.SourceHeight,
                          snap.Plan.Linear};
     display->LastCompletionId = snap.CompletionId;
@@ -532,7 +537,11 @@ void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView
     if (target.PendingDirectSnapshot.has_value()) [[unlikely]] {
         PreservePicaDirectSnapshot(target);
     }
-    mTargets.ApplyDynamicScaleAtColorClear(key, target);
+    if (mTargets.ApplyDynamicScaleAtColorClear(key, target)) {
+        mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
+        mDrawState.ScissorValid = false;
+    }
     BindPicaTarget(target, nullptr);
     DkCmdBuf cmd = mDevice.Cmd();
     MarkDrawRun();
@@ -2260,23 +2269,28 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         if (plan.ContentWidth < plan.AllocWidth || plan.ContentHeight < plan.AllocHeight) {
             // Dynamic resolution: the bilinear scanout reads up to two texels
             // past the content, where an older, larger copy may still lie:
-            // replicate the last column, then the last row (with that
-            // border), into a two-texel band (GL does the same).
+            // replicate the source target's edge column, row, and corner
+            // directly into the two-texel guard band (no intermediate barriers).
             const uint32_t cw = plan.ContentWidth;
             const uint32_t ch = plan.ContentHeight;
             const uint32_t bandX = std::min<uint32_t>(2U, plan.AllocWidth - cw);
             const uint32_t bandY = std::min<uint32_t>(2U, plan.AllocHeight - ch);
+            const uint32_t srcLastX = plan.SourceWidth - 1U;
+            const uint32_t srcLastY = plan.SourceY + plan.SourceHeight - 1U;
             if (bandX > 0U) {
-                dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
-                const DkImageRect from = {cw - 1U, 0, 0, 1, ch, 1};
+                const DkImageRect from = {srcLastX, plan.SourceY, 0, 1, plan.SourceHeight, 1};
                 const DkImageRect to = {cw, 0, 0, bandX, ch, 1};
-                dkCmdBufBlitImage(cmd, &display->View, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
+                dkCmdBufBlitImage(cmd, &source->ColorView, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
             }
             if (bandY > 0U) {
-                dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
-                const DkImageRect from = {0, ch - 1U, 0, cw + bandX, 1, 1};
-                const DkImageRect to = {0, ch, 0, cw + bandX, bandY, 1};
-                dkCmdBufBlitImage(cmd, &display->View, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
+                const DkImageRect from = {0, srcLastY, 0, plan.SourceWidth, 1, 1};
+                const DkImageRect to = {0, ch, 0, cw, bandY, 1};
+                dkCmdBufBlitImage(cmd, &source->ColorView, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
+            }
+            if (bandX > 0U && bandY > 0U) {
+                const DkImageRect from = {srcLastX, srcLastY, 0, 1, 1, 1};
+                const DkImageRect to = {cw, ch, 0, bandX, bandY, 1};
+                dkCmdBufBlitImage(cmd, &source->ColorView, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
             }
         }
         dkCmdBufBarrier(cmd, mScanoutBarrier, DkInvalidateFlags_Image);
@@ -2457,6 +2471,11 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
     if (params.Cpu == nullptr) {
         target.FxaaAppliedSinceClear = true; // settled: no retry this clear
+        const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+        mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
+        mDrawState.Reset();
+        mDrawState.ViewportSwizzleSet = swizzleSet;
         return;
     }
     DkCmdBuf cmd = mDevice.Cmd();
