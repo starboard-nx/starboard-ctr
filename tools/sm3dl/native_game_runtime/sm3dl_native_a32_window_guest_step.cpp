@@ -1117,24 +1117,68 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
     signaledPicaCompletion = true;
     return true;
   };
+  // Merge-drain completions, display transfers, and memory fills that belong
+  // at or before a given draw boundary in strict ascending CompletionId /
+  // OrderCompletionId order so queued 0-draw P3D, suppressed PPF, deferred
+  // display-transfer PPF, and PSC0/PSC1 memory-fill interrupts always reach
+  // the guest in exact GSP submission FIFO order.
+  const auto drainOrderedBoundary =
+      [&](uint64_t upToDrawId, uint64_t maxFillBeforeDrawId,
+          const auto &onBeforeFirstEvent) -> bool {
+    bool paused = false;
+    for (;;) {
+      const bool hasComp =
+          completionIndex < completions.size() &&
+          completions[completionIndex].AfterDrawSubmissionId <= upToDrawId;
+      const bool hasXfer =
+          displayTransferIndex < displayTransfers.size() &&
+          displayTransfers[displayTransferIndex].AfterDrawSubmissionId <=
+              upToDrawId;
+      const bool hasFill =
+          memoryFillIndex < memoryFills.size() &&
+          memoryFills[memoryFillIndex].BeforeDrawSubmissionId <=
+              maxFillBeforeDrawId;
+      if (!hasComp && !hasXfer && !hasFill) {
+        return true;
+      }
+      if (!paused) {
+        onBeforeFirstEvent();
+        paused = true;
+      }
+      const uint64_t compKey =
+          hasComp ? completions[completionIndex].Id : UINT64_MAX;
+      const uint64_t xferKey =
+          hasXfer ? displayTransfers[displayTransferIndex].CompletionId
+                  : UINT64_MAX;
+      const uint64_t fillKey =
+          hasFill ? memoryFills[memoryFillIndex].OrderCompletionId
+                  : UINT64_MAX;
+      // OrderCompletionId is captured from mNextCompletionId before advancing,
+      // so a fill ordered before completion/transfer C has fillKey <= C.Id,
+      // while a fill ordered after C has fillKey > C.Id.
+      if (hasFill && fillKey <= compKey && fillKey <= xferKey) {
+        if (!submitMemoryFill(memoryFills[memoryFillIndex++])) {
+          return false;
+        }
+      } else if (hasComp && (!hasXfer || compKey <= xferKey)) {
+        if (!signalDrawCompletion(completions[completionIndex++])) {
+          return false;
+        }
+      } else {
+        if (!submitDisplayTransfer(displayTransfers[displayTransferIndex++])) {
+          return false;
+        }
+      }
+    }
+  };
   // A command list that submitted no draw of its own (a pass the
-  // single-screen composer dropped, or a list of state only) completes
-  // after a draw of an earlier batch: nothing in this batch carries its
-  // id, so it is delivered before this batch's draws, like the display
-  // transfers below.
-  while (completionIndex < completions.size() &&
-         completions[completionIndex].AfterDrawSubmissionId <=
-             lastSubmittedDrawId) {
-    if (!signalDrawCompletion(completions[completionIndex++])) {
-      return false;
-    }
-  }
-  while (displayTransferIndex < displayTransfers.size() &&
-         displayTransfers[displayTransferIndex].AfterDrawSubmissionId <=
-             lastSubmittedDrawId) {
-    if (!submitDisplayTransfer(displayTransfers[displayTransferIndex++])) {
-      return false;
-    }
+  // single-screen composer or right-eye skip dropped, or a list of state only)
+  // completes after a draw of an earlier batch: drain all boundary work up to
+  // lastSubmittedDrawId (and fills before lastSubmittedDrawId + 1) in strict
+  // FIFO completion order.
+  if (!drainOrderedBoundary(lastSubmittedDrawId, lastSubmittedDrawId + 1U,
+                            [] {})) {
+    return false;
   }
   // Deferred planning: each draw enters the accumulator as a placeholder
   // (identity and decoded state only) and its plan is built off this
@@ -1426,28 +1470,9 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
         picaPresentationScheduler.Capture(std::move(plan));
       }
     }
-    if (completionIndex < completions.size() &&
-        completions[completionIndex].AfterDrawSubmissionId == draw.Id) {
-      pauseBatchPlanTimer();
-      do {
-        if (!signalDrawCompletion(completions[completionIndex++])) {
-          return false;
-        }
-      } while (completionIndex < completions.size() &&
-               completions[completionIndex].AfterDrawSubmissionId == draw.Id);
-    }
     lastSubmittedDrawId = draw.Id;
-    if (displayTransferIndex < displayTransfers.size() &&
-        displayTransfers[displayTransferIndex].AfterDrawSubmissionId ==
-            draw.Id) {
-      pauseBatchPlanTimer();
-      do {
-        if (!submitDisplayTransfer(displayTransfers[displayTransferIndex++])) {
-          return false;
-        }
-      } while (displayTransferIndex < displayTransfers.size() &&
-               displayTransfers[displayTransferIndex].AfterDrawSubmissionId ==
-                   draw.Id);
+    if (!drainOrderedBoundary(draw.Id, draw.Id + 1U, pauseBatchPlanTimer)) {
+      return false;
     }
     ++picaStats.DrawCount;
   }

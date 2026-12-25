@@ -3646,6 +3646,79 @@ int main() {
                     "savestate load must invalidate savedata snapshot cache and re-read");
         }
 
+        // Fix #6b regression: Switch RAM headroom check must include free
+        // capacity inside the pre-reserved libnx newlib heap (heapCap - arena),
+        // AND setting 1min (60s) live must trigger and populate a Rewind snapshot.
+        {
+            constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+            constexpr uint64_t kMinHeadroomBytes = 96ULL * kMiB;
+            // Real Switch telemetry (SM3DL v0.4.2): total=3189 MiB, used=3185 MiB,
+            // heapCap=3159 MiB, heapArena=901 MiB -> ~2262 MiB actually free.
+            const uint64_t sm3dlAvail = ComputeSwitchAutoSaveAvailableRamBytes(
+                3189ULL * kMiB, 3185ULL * kMiB, 3159ULL * kMiB, 901ULL * kMiB);
+            Require(sm3dlAvail == 2262ULL * kMiB &&
+                        sm3dlAvail >= (64ULL * kMiB + kMinHeadroomBytes),
+                    "Switch headroom calculation must count unused pre-reserved newlib heap");
+            // Tight heap exhaustion (heapArena=3100 MiB -> only 63 MiB free): must still reject.
+            const uint64_t lowAvail = ComputeSwitchAutoSaveAvailableRamBytes(
+                3189ULL * kMiB, 3185ULL * kMiB, 3159ULL * kMiB, 3100ULL * kMiB);
+            Require(lowAvail == 63ULL * kMiB &&
+                        lowAvail < (64ULL * kMiB + kMinHeadroomBytes),
+                    "Switch headroom calculation must still reject genuinely exhausted heap");
+            // Underflow safety when used > total or arena > cap.
+            Require(ComputeSwitchAutoSaveAvailableRamBytes(100U, 200U, 50U, 90U) == 0U,
+                    "Switch headroom calculation must clamp underflows cleanly to 0");
+
+            // End-to-end 1-minute (60s) live interval transition & auto-save trigger.
+            const auto oneMinDir = root / "autosave-1min-e2e";
+            std::filesystem::create_directories(oneMinDir / "saves", cleanupError);
+            std::filesystem::create_directories(oneMinDir / "thumbs", cleanupError);
+            auto oneMinLib = std::make_shared<SavestateLibrary>(
+                oneMinDir / "prefs.json", oneMinDir / "saves", oneMinDir / "thumbs");
+            AutoSavestateScheduler sched;
+            AutoSavestateGateSignals sig{};
+            sig.IntervalSeconds = 0; // starts Off
+            sig.PicaQuiescent = true;
+            for (int f = 0; f < 60; ++f) {
+                Require(!sched.Tick(1.0 / 60.0, sig), "Off interval must never fire");
+            }
+            // User switches Auto-save interval to 1m (60s) in Settings.
+            sig.IntervalSeconds = 60;
+            bool firedBefore60s = false;
+            bool firedAt60s = false;
+            for (int f = 0; f < 3605; ++f) {
+                const bool due = sched.Tick(1.0 / 60.0, sig);
+                if (f < 3598 && due) firedBefore60s = true;
+                if (due) {
+                    firedAt60s = true;
+                    break;
+                }
+            }
+            Require(!firedBefore60s && firedAt60s,
+                    "switching Auto-save interval live from Off to 1m (60s) must fire at 60s");
+            int ringIdx = -1;
+            const auto oneMinPath = oneMinLib->NextAutoSavePath(10, &ringIdx);
+            NativeA32SavestateRuntimeState rt{};
+            rt.FrameCount = 3600U;
+            AutoSavestateOptions opts;
+            opts.OnWriteSucceededBackground = [oneMinLib, ringIdx]() {
+                oneMinLib->NoteAutoSaveWritten(ringIdx);
+            };
+            Require(TrySaveNativeA32StateAutoAsync(
+                        oneMinPath, benchCompat, rt, benchProcess, benchHost,
+                        benchFrontend, benchSubmission, benchDsp, opts,
+                        nullptr, &error) == AutoSavestateStatus::Started,
+                    "1m live auto-save start failed: " + error);
+            std::string joinErr;
+            Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+            (void)ConsumeAutoSavestateCompleted();
+            sched.NoteStarted();
+            const auto listed = oneMinLib->ListAutoSavesNewestFirst(10);
+            Require(listed.size() == 1U && listed[0].RingIndex == ringIdx &&
+                        std::filesystem::exists(oneMinPath),
+                    "1m live auto-save must persist and appear in Rewind snapshot list");
+        }
+
         ReleaseAutoSavestateResources();
     }
 

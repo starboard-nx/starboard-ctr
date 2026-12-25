@@ -1053,7 +1053,7 @@ bool NativeA32WindowSession::RunFrame() {
           (singleScreenComposerStorage.has_value() &&
            singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
           (widescreenFilterStorage.has_value() &&
-           widescreenFilterStorage->UpperFullscreenFadeActive());
+           widescreenFilterStorage->UpperOpaqueFullscreenFadeActive());
       const Fast::Deko3d::SceneTransitionSyncSignals signals{
           .UpperFadeActive = upperFadeActive,
           .LoadingPhase = !preparationScreen.Done() ||
@@ -2632,17 +2632,18 @@ bool NativeA32WindowSession::RunFrame() {
       ? programPreparation->PreparationStatus()
       : Fast::Renderer3ds::PicaPreparationStatus{};
   {
-    // Hold the boot loading screen briefly while installed HD texture packs
-    // finish indexing and decoding their critical blocking boot set (title
-    // seeds + UI sheets; non-UI 3D prewarm entries continue decoding in the
-    // background). Capped at 2.0 s so a slow card can never stall boot.
+    // Hold the boot loading screen while installed HD texture packs finish
+    // indexing and decoding their critical blocking boot set (title seeds +
+    // UI sheets; non-UI 3D prewarm entries continue decoding in the background).
+    // Capped at 6.0 s so cold index/prewarm completes cleanly on the loading
+    // screen without flashing native title textures.
     static const auto kPackPrewarmBootStart = std::chrono::steady_clock::now();
     static bool sPackPrewarmDoneRecorded = false;
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - kPackPrewarmBootStart).count();
     uint32_t packDone = 0U;
     uint32_t packTotal = 0U;
-    if (elapsedMs < 2000 &&
+    if (elapsedMs < 6000 &&
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().BootPrewarmProgress(
             packDone, packTotal)) {
       preparationStatus.Parts += static_cast<size_t>(packTotal);
@@ -3072,16 +3073,10 @@ bool NativeA32WindowSession::RunFrame() {
       centeredOverlayOpenProgress =
           std::min(1.0F, centeredOverlayOpenProgress + animDt * 9.0F);
       centeredOverlayWasAutoModal = ovPost.AutoModalActive;
-    } else if (!settingsMenuOpen && centeredOverlayWasAutoModal &&
-               !lastAutoModalChromeSpec.HasUpperCard &&
-               centeredOverlayOpenProgress > 0.01F) {
-      centeredOverlayOpenProgress =
-          std::max(0.0F, centeredOverlayOpenProgress - animDt * 8.5F);
-      if (centeredOverlayOpenProgress <= 0.01F) {
-        centeredOverlayOpenProgress = 0.0F;
-        centeredOverlayWasAutoModal = false;
-      }
     } else {
+      // Never linger modal chrome after PICA stops presenting the lower-screen
+      // content, which otherwise paints a hollow black outline box for several
+      // frames when dismissing floating AutoModal popups.
       centeredOverlayOpenProgress = 0.0F;
       centeredOverlayWasAutoModal = false;
     }
@@ -3244,15 +3239,6 @@ bool NativeA32WindowSession::RunFrame() {
             ovList->AddText(hintFont, hintSize, ImVec2(hx, hy), IM_COL32(242, 238, 224, 245), hintText);
           }
         }
-      } else if (centeredOverlayWasAutoModal && !lastAutoModalChromeSpec.HasUpperCard &&
-                 centeredOverlayOpenProgress > 0.01F &&
-                 titleProfile.OverlayStyledModalChrome) {
-        auto fadeSpec = lastAutoModalChromeSpec;
-        fadeSpec.WindowWidth = width;
-        fadeSpec.WindowHeight = height;
-        fadeSpec.OpenProgress = centeredOverlayOpenProgress;
-        fadeSpec.CursorActive = false;
-        Sm3dlNativeGame::SettingsMenuRuntime::DrawBottomScreenModalChrome(fadeSpec);
       } else if (ovPost.CornerVisible && titleProfile.OverlayStyledModalChrome) {
         const auto &mm =
             ovPost.AutoCornerCardActive && ovPost.AutoModeRule != nullptr

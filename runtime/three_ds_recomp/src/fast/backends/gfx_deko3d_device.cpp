@@ -468,6 +468,7 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     }
     SetSwapchainImageCount(mSwapchainCount);
     mLastTailFinishedBeforeSwap = false;
+    mPreHandoffRenderPending = false;
     SetLastTailFinishedBeforeSwap(false);
     // When a pre-swapchain handoff callback is registered (CPU loading screen),
     // defer dkSwapchainCreate() until the very first AcquireWindow() or Resize()
@@ -928,6 +929,7 @@ void Device::Destroy() noexcept {
     }
     gPerfLive.store(false, std::memory_order_release);
     mLastTailFinishedBeforeSwap = false;
+    mPreHandoffRenderPending = false;
     SetLastTailFinishedBeforeSwap(false);
     SetLastGpuAcquireWaitMs(0.0);
     SetLastCpuAcquireWaitMs(0.0);
@@ -1169,6 +1171,17 @@ const DkImageView& Device::AcquireWindow(AcquireHook hook) {
     BeginFrame();
     if (mWindowSlot < 0) {
         if (mSwapchain == nullptr) {
+            if (!mMailbox && GetPreSwapchainCreateCallback() != nullptr) {
+                // Pre-render Frame 1 directly into mSwapchainImages[0] while
+                // the CPU loading screen is still scanning out on
+                // nwindowGetDefault(). EndFrame() waits for GPU idle, tears
+                // down the CPU framebuffer right after VSync, creates the
+                // swapchain, and immediately presents the already-finished
+                // image (<0.5 ms gap, zero black frame).
+                mWindowSlot = 0;
+                mPreHandoffRenderPending = true;
+                return mSwapchainViews[0];
+            }
             // Submit any pre-acquire GPU work (e.g., ImGui font atlas upload on
             // frame 1) while the CPU loading screen is still scanned out, so
             // the GPU is completely idle before EnsureSwapchain() tears down
@@ -1291,7 +1304,35 @@ void Device::EndFrame(AcquireHook hook) {
         }
     }
     const uint64_t presentBegin = NowNanoseconds();
-    if (mMailbox) {
+    if (mPreHandoffRenderPending) {
+        mPreHandoffRenderPending = false;
+        // Finish Frame 1 GPU rendering into mSwapchainImages[0] while the CPU
+        // loading screen is still live so the bqDisconnect -> present gap is
+        // sub-millisecond with an already-signaled GPU fence.
+        dkQueueWaitIdle(mQueue);
+        if (EnsureSwapchain() && mSwapchain != nullptr) {
+            dkSwapchainSetSwapInterval(mSwapchain, 0);
+            const int acquiredSlot = dkQueueAcquireImage(mQueue, mSwapchain);
+            if (acquiredSlot >= 0 && acquiredSlot < static_cast<int>(mSwapchainCount)) {
+                if (acquiredSlot != 0) {
+                    const DkImageRect rect{0, 0, 0, mWidth, mHeight, 1};
+                    dkCmdBufCopyImage(mCmd, &mSwapchainViews[0], &rect,
+                                      &mSwapchainViews[static_cast<size_t>(acquiredSlot)], &rect, 0);
+                    Submit();
+                    dkQueueWaitIdle(mQueue);
+                }
+                mWindowSlot = acquiredSlot;
+                if (mPresentThreaded) {
+                    QueuePresent(mWindowSlot);
+                } else {
+                    dkQueuePresentImage(mQueue, mSwapchain, mWindowSlot);
+                }
+            } else {
+                Log("dkQueueAcquireImage returned %d during handoff", acquiredSlot);
+            }
+            dkSwapchainSetSwapInterval(mSwapchain, 1);
+        }
+    } else if (mMailbox) {
         QueueMailbox();
     } else if (mPresentThreaded) {
         QueuePresent(mWindowSlot);

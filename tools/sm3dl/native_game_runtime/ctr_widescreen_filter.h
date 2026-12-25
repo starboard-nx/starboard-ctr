@@ -463,6 +463,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool UpperFullscreenFadeActive() const noexcept {
         return mUpperFullscreenFadeActive.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] bool UpperOpaqueFullscreenFadeActive() const noexcept {
+        return mUpperOpaqueFullscreenFadeActive.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] bool HasWithheldUpperTransfer() const noexcept {
         return mWithheldUpperOutputRange.load(std::memory_order_acquire) != 0U;
     }
@@ -588,6 +591,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 return mQueue.SubmitDrawPacketSource(lazy.MaterializeSource(), innerError);
             },
             error);
+    }
+
+    bool QueuesInterruptsAfterGpuWork() const noexcept override {
+        return mQueue.QueuesInterruptsAfterGpuWork();
     }
 
     bool SubmitInterruptAfterGpuWork(Sm3dlPicaInterruptId interrupt,
@@ -1307,7 +1314,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint8_t mUpperModalSuppressGracePasses = 0U;
     bool mUpperDimScrimSeenThisPass = false;
     bool mUpperFullscreenFadeCoverSeenThisPass = false;
+    bool mUpperOpaqueFullscreenFadeSeenThisPass = false;
     std::atomic<bool> mUpperFullscreenFadeActive{false};
+    std::atomic<bool> mUpperOpaqueFullscreenFadeActive{false};
     bool mUpperPauseMenuSeenThisPass = false;
     bool mUpperCenterModalSeenThisPass = false;
     bool mUpperBandDialogSeenThisPass = false;

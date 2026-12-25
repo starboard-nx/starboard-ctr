@@ -435,6 +435,9 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
                                 std::string* error = nullptr) override;
     bool SubmitLazyDrawPacketSource(const Sm3dlPicaLazyDrawSource& lazy,
                                     std::string* error = nullptr) override;
+    bool QueuesInterruptsAfterGpuWork() const noexcept override {
+        return mQueue.QueuesInterruptsAfterGpuWork();
+    }
     bool SubmitInterruptAfterGpuWork(Sm3dlPicaInterruptId interrupt,
                                      std::string* error = nullptr) override;
     bool SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer, bool* deferredToGpu,

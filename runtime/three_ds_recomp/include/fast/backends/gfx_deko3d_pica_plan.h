@@ -1835,7 +1835,7 @@ inline void SetTexturePackLivePreviewBoost(bool active) noexcept {
     return detail::TexturePackLivePreviewBoostFlag().load(std::memory_order_acquire);
 }
 
-constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
+constexpr uint32_t kNormalPackResolvesPerFrame = 16U;
 // Modern packs (use_new_hash=true, no legacy textures) hash raw PICA bytes in
 // ~5 us without CPU pixel decode, so queueing an entire newly entered room on
 // frame 0 avoids multi-frame trickle pop-in while keeping legacy packs paced.
@@ -1847,18 +1847,16 @@ constexpr uint64_t kNormalReplacementBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kTransitionSyncPackBytesPerFrame = 48ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
-// Live gameplay frames must never synchronously block waiting for texture-pack
-// PNG decoding. During boot/title/file-select transitions (preferSyncPack), keep
-// per-frame wait and upload budgets tight enough to avoid multi-frame hitches on
-// live 3D title animations while still upgrading boot-prewarmed UI promptly.
-// During hard scene/room transitions (black fades, RomFS load bursts, stage
-// changes), expand budgets to drain newly loaded 4K textures and missing shader
-// compiles behind the transition before revealing frame 1.
+// Live 3D world gameplay textures decode asynchronously without blocking,
+// while confirmed HD replacements during Title/File Select/Menus
+// (preferSyncPack), ANY 2D UI element (is2dUi), or true opaque transitions
+// (transitionBlockingWait) wait cleanly so native low-res textures never flash
+// before installed HD packs finish decoding.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
-constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 2U;
-constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 2'000'000ULL;
-constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 8U;
-constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 16'000'000ULL;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 200U;
+constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 200'000'000ULL;
+constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 200U;
+constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 200'000'000ULL;
 constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 24'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.

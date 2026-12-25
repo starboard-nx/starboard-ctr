@@ -2988,7 +2988,12 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
                 ((request >> 24U) & 0xFFU) == ((compare >> 24U) & 0xFFU);
             if (byteMatches) {
                 if (!drawSubmitted) {
-                    mPendingInterrupts.push_back(Sm3dlPicaInterruptId::P3d);
+                    if (!(mPacketSink != nullptr &&
+                          mPacketSink->QueuesInterruptsAfterGpuWork() &&
+                          mPacketSink->SubmitInterruptAfterGpuWork(
+                              Sm3dlPicaInterruptId::P3d, nullptr))) {
+                        mPendingInterrupts.push_back(Sm3dlPicaInterruptId::P3d);
+                    }
                 } else if (mPacketSink != nullptr &&
                            !mPacketSink->SubmitInterruptAfterGpuWork(
                                Sm3dlPicaInterruptId::P3d, error)) {

@@ -1422,6 +1422,19 @@ struct CtrCenteredOverlayTabController {
             CtrBootOverlayPhaseActive(profile, autoHiddenAfterBoot));
 }
 
+// Empty-lower-screen fade hold threshold (in consecutive empty lower frames):
+// side-by-side split overlays stay mounted for 20 frames across sub-panel swaps
+// so the upper screen never pops fullscreen mid-transition, while floating or
+// centered AutoModal popups use the fast 2-frame fade so dismissal never
+// lingers as an empty black frame.
+[[nodiscard]] constexpr uint32_t CtrOverlayEmptyFadeThreshold(
+    Sm3dl::Renderer::UiOverlayAnchor anchor) noexcept {
+    return (anchor == Sm3dl::Renderer::UiOverlayAnchor::SplitLeft ||
+            anchor == Sm3dl::Renderer::UiOverlayAnchor::SplitRight)
+               ? 20U
+               : 2U;
+}
+
 // Single source of truth resolving the active overlay layout spec across
 // scanout, modal chrome, handheld touch, and docked virtual cursor.
 [[nodiscard]] constexpr Sm3dl::Renderer::UiOverlayLayoutSpec ResolveActiveOverlayLayout(

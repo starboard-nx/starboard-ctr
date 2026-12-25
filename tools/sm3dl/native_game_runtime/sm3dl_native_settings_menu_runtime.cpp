@@ -4646,28 +4646,32 @@ bool Sample(Buttons buttons) {
                 state.RewindMoveSeconds = 0.0;
                 state.RewindMoveRepeats = 0;
             }
-            // Auto-save interval row: Left/Right steps clean presets, A opens Custom Interval modal.
-            if (onIntervalRow && !buttons.Up && !buttons.Down) {
-                if (aEdgeMenu) {
-                    state.AutoSaveCustomModal.OpenWithSeconds(state.AutoSaveIntervalSeconds);
-                    StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
-                    state.PrevMenuX = buttons.X;
-                    state.PrevMenuY = buttons.Y;
-                    state.PrevMenuR = buttons.R;
-                    return true;
+            // Auto-save interval row: Left/Right steps presets cleanly in
+            // strict monotonic order, A opens Custom Interval modal. Always
+            // clear Left/Right/A before TheMenu.Update() so holding a button
+            // across frames never triggers a second step in TheMenu (+2 mod 9).
+            if (onIntervalRow) {
+                if (!buttons.Up && !buttons.Down) {
+                    if (aEdgeMenu) {
+                        state.AutoSaveCustomModal.OpenWithSeconds(state.AutoSaveIntervalSeconds);
+                        StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
+                        state.PrevMenuX = buttons.X;
+                        state.PrevMenuY = buttons.Y;
+                        state.PrevMenuR = buttons.R;
+                        return true;
+                    }
+                    if (leftEdge != rightEdge) {
+                        const int nextSec = StepAutoSaveIntervalPreset(
+                            state.AutoSaveIntervalSeconds, rightEdge ? 1 : -1);
+                        PersistAutoSaveIntervalSeconds(state, nextSec, /*writeConfig=*/true);
+                        StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tick);
+                        StarboardCtr::HdRumble::TriggerPreset(
+                            StarboardCtr::HdRumblePreset::SettingsConfirm, 0.45F, 0.45F, true);
+                    }
                 }
-                if (leftEdge != rightEdge) {
-                    const int nextSec = StepAutoSaveIntervalPreset(
-                        state.AutoSaveIntervalSeconds, rightEdge ? 1 : -1);
-                    PersistAutoSaveIntervalSeconds(state, nextSec, /*writeConfig=*/true);
-                    StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tick);
-                    StarboardCtr::HdRumble::TriggerPreset(
-                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.45F, 0.45F, true);
-                    state.PrevMenuX = buttons.X;
-                    state.PrevMenuY = buttons.Y;
-                    state.PrevMenuR = buttons.R;
-                    return true;
-                }
+                buttons.Left = false;
+                buttons.Right = false;
+                buttons.A = false;
             }
         } else {
             state.RewindMoveDir = 0;

@@ -953,6 +953,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // the frontend state instead of two).
     bool SubmitDrawPacketSource(const Sm3dlPicaDrawPacketSource& source,
                                 std::string* error = nullptr) override;
+    bool QueuesInterruptsAfterGpuWork() const noexcept override {
+        return true;
+    }
     bool SubmitInterruptAfterGpuWork(
         Sm3dlPicaInterruptId interrupt,
         std::string* error = nullptr) override;

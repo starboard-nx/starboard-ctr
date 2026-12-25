@@ -382,6 +382,24 @@ struct AutoSavestateGateSignals {
     }
 };
 
+// Computes available Switch RAM for auto-savestate headroom checks. On Switch,
+// libnx reserves nearly the entire process pool into the newlib heap upfront
+// (leaving totalMem - usedMem at ~4 MiB even with >2 GiB free in the heap), so
+// combine unallocated process memory with unused newlib heap capacity.
+[[nodiscard]] constexpr uint64_t ComputeSwitchAutoSaveAvailableRamBytes(
+    uint64_t processTotalBytes, uint64_t processUsedBytes,
+    uint64_t heapCapacityBytes, uint64_t heapArenaUsedBytes) noexcept {
+    const uint64_t unallocatedProcessBytes =
+        processTotalBytes > processUsedBytes
+            ? (processTotalBytes - processUsedBytes)
+            : 0U;
+    const uint64_t freeHeapBytes =
+        heapCapacityBytes > heapArenaUsedBytes
+            ? (heapCapacityBytes - heapArenaUsedBytes)
+            : 0U;
+    return unallocatedProcessBytes + freeHeapBytes;
+}
+
 // Pure frame-loop scheduler for periodic rolling auto-savestates. Accumulates
 // only active, safe gameplay time and returns true strictly at a quiescent
 // gameplay frame boundary when an auto-save should be captured.

@@ -1424,27 +1424,32 @@ void TestTransferAndScanout() {
   Fast::Deko3d::SetTexturePackDetected(false);
   Require(!Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(false) clears installed pack flag");
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost defaults to off");
-  Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live frames never block on texture-pack waits");
-  Require(Fast::Deko3d::RemainingSyncPackWaitBudgetMs(0ULL) == Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs &&
+  Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live 3D frames never block on texture-pack waits");
+  Require(Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs >= 150U &&
+              Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs <= 250U &&
+              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs >= 150'000'000ULL &&
+              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs <= 250'000'000ULL &&
+              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(0ULL) == Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs -
                                                           1'000'000ULL) == 1U &&
-              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U &&
-              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs <= 2'000'000ULL,
-          "cumulative per-frame sync pack wait budget decays monotonically to zero within 2 ms");
-  Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 2U, "normal pack resolves/frame is 2");
+              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U,
+          "Title/UI sync pack wait budget waits cleanly (150-250 ms) and decays monotonically to zero");
+  Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 16U, "normal pack resolves/frame is 16");
   Require(Fast::Deko3d::kNormalModernPackResolvesPerFrame == 32U &&
               Fast::Deko3d::kTransitionSyncPackResolvesPerFrame == 64U,
           "modern and transition pack resolves/frame are expanded");
   Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (8ULL << 20), "normal replacement bytes/frame is 8 MiB");
   Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'500'000ULL,
           "normal replacement time budget is 2.5 ms");
-  Require(Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(0ULL) ==
-              Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
-          Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
-              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs - 4'000'000ULL) == 4U &&
-          Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
-              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs) == 0U,
-          "transition sync pack wait budget decays monotonically to zero");
+  Require(Fast::Deko3d::kTransitionSyncPackWaitBudgetMs >= 150U &&
+              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs >= 150'000'000ULL &&
+              Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(0ULL) ==
+                  Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
+              Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
+                  Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs - 4'000'000ULL) == 4U &&
+              Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
+                  Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs) == 0U,
+          "transition sync pack wait budget waits cleanly and decays monotonically to zero");
   Require(Fast::Deko3d::RemainingTransitionShaderWaitNs(0ULL) ==
               Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs &&
           Fast::Deko3d::RemainingTransitionShaderWaitNs(10'000'000ULL) ==

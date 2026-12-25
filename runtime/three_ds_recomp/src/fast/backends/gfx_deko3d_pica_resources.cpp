@@ -1774,12 +1774,15 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const bool transitionSync = packRuntime.SceneTransitionSync();
         const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-        const bool syncWaitBootPrewarmOnly = !transitionBlockingWait && preferSyncPack && !is2dUi;
+        const bool syncWaitBootPrewarmOnly = false;
         if (entry.PackNeedsResolve) {
             if (!packRuntime.IsIndexReady()) {
                 return 0U;
             }
-            if (!packRuntime.HasIndexedTextures()) {
+            if (!packRuntime.HasIndexedTextures() ||
+                (!mDumpTextures && !packRuntime.MayHaveAnyTexture(static_cast<uint16_t>(view.Width),
+                                                                  static_cast<uint16_t>(view.Height),
+                                                                  view.NativeFormat))) {
                 entry.PackNeedsResolve = false;
                 entry.PackPending = false;
                 return 0U;
@@ -1811,8 +1814,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             const uint32_t syncWaitMs =
                 transitionBlockingWait
                     ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                    : (preferSyncPack ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                                      : kLiveFrameSyncPackWaitBudgetMs);
+                    : ((preferSyncPack || is2dUi)
+                           ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
+                           : kLiveFrameSyncPackWaitBudgetMs);
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ::Sm3dl::Renderer::AzaharTextureResolveResult resolved;
@@ -1883,14 +1887,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             return 0U;
         }
-        // Keep all live-frame texture-pack polls strictly non-blocking so
-        // menus, File Select, and gameplay never stall on PNG decoding; during
-        // fade/load transitions, drain pending HD replacements synchronously.
+        // Wait cleanly for confirmed HD replacements in Title/File Select/Menus,
+        // any 2D UI texture, or true opaque transitions so native low-res art
+        // never flashes before the installed HD pack finishes decoding.
         const bool alreadyHasReplacement = (entry.PackSourceId != 0U && entry.ReplacementWidth != 0U);
         const bool allowSyncPoll =
             !alreadyHasReplacement &&
-            (transitionBlockingWait ||
-             (preferSyncPack && (is2dUi || packRuntime.IsBootPrewarmHash(entry.PackHash))));
+            (transitionBlockingWait || preferSyncPack || is2dUi);
         const uint32_t pollWaitMs =
             allowSyncPoll
                 ? (transitionBlockingWait ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
@@ -2156,12 +2159,15 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const bool transitionSync = packRuntime.SceneTransitionSync();
         const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-        const bool syncWaitBootPrewarmOnly = !transitionBlockingWait && preferSyncPack && !is2dUi;
+        const bool syncWaitBootPrewarmOnly = false;
         if (!packRuntime.IsIndexReady()) {
             pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Pending;
             packChecked = true;
             packNeedsResolve = true;
-        } else if (!packRuntime.HasIndexedTextures()) {
+        } else if (!packRuntime.HasIndexedTextures() ||
+                   (!mDumpTextures && !packRuntime.MayHaveAnyTexture(static_cast<uint16_t>(view.Width),
+                                                                     static_cast<uint16_t>(view.Height),
+                                                                     view.NativeFormat))) {
             pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Missing;
             packChecked = true;
         } else if (packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures() && !mDumpTextures) {
@@ -2170,8 +2176,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 const uint32_t syncWaitMs =
                     transitionBlockingWait
                         ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                        : (preferSyncPack ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                                          : kLiveFrameSyncPackWaitBudgetMs);
+                        : ((preferSyncPack || is2dUi)
+                               ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
+                               : kLiveFrameSyncPackWaitBudgetMs);
                 const auto waitStart =
                     syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
@@ -2300,12 +2307,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             const bool transitionSync = packRuntime.SceneTransitionSync();
             const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
             const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-            const bool syncWaitBootPrewarmOnly = !transitionBlockingWait && preferSyncPack && !is2dUi;
+            const bool syncWaitBootPrewarmOnly = false;
             const uint32_t syncWaitMs =
                 transitionBlockingWait
                     ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                    : (preferSyncPack ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                                      : kLiveFrameSyncPackWaitBudgetMs);
+                    : ((preferSyncPack || is2dUi)
+                           ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
+                           : kLiveFrameSyncPackWaitBudgetMs);
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
@@ -2558,34 +2566,33 @@ DkResHandle PicaResources::UploadReplacement(
     const bool livePreviewBoosted = TexturePackLivePreviewBoost();
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool transitionSync = !livePreviewBoosted && packRuntime.SceneTransitionSync();
-    const bool uiSyncTransition =
-        !livePreviewBoosted && !transitionSync && packRuntime.PreferSyncUiPackDecode();
-    const bool isBootPrewarm =
-        uiSyncTransition && !is2dUi && packRuntime.IsBootPrewarmHash(replacement.NativeHash);
-    const bool uiSyncBoosted = uiSyncTransition && (is2dUi || isBootPrewarm);
-    const bool boosted = livePreviewBoosted || transitionSync || uiSyncBoosted;
+    const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
+    const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
+    const bool bypassUploadCap =
+        livePreviewBoosted || transitionBlockingWait || preferSyncPack || is2dUi;
+    const bool boosted = bypassUploadCap || transitionSync;
     const uint64_t replacementBytesPerFrame =
         livePreviewBoosted
             ? kBoostedReplacementBytesPerFrame
             : (transitionSync ? kTransitionSyncPackBytesPerFrame
-                              : (uiSyncBoosted ? kPreferSyncUiPackBytesPerFrame
-                                               : kNormalReplacementBytesPerFrame));
+                              : (preferSyncPack ? kPreferSyncUiPackBytesPerFrame
+                                                : kNormalReplacementBytesPerFrame));
     const uint64_t replacementUploadBudgetNs =
         livePreviewBoosted
             ? kBoostedReplacementUploadBudgetNs
             : (transitionSync ? kTransitionSyncPackUploadBudgetNs
-                              : (uiSyncBoosted ? kPreferSyncUiPackUploadBudgetNs
-                                               : kNormalReplacementUploadBudgetNs));
+                              : (preferSyncPack ? kPreferSyncUiPackUploadBudgetNs
+                                                : kNormalReplacementUploadBudgetNs));
     const uint64_t usedBytesThisFrame =
         boosted ? mReplacementBytesThisFrame : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
-    if (ShouldDeferOptionalTextureUpload(boosted || is2dUi, mNativeTexCreateNsThisFrame, mGeometryUploadBytesThisFrame,
-                                         mConsecutiveOptionalDeferFrames)) {
-        mOptionalUploadDeferredThisFrame = true;
-        return 0U; // defer optional HD upgrade by 1 frame during heavy native/geometry burst
-    }
-    if (!AllowsReplacementTextureUpload(usedBytesThisFrame, srcBaseBytes, replacementBytesPerFrame,
+    // Already-decoded HD pack replacements are never deferred behind optional
+    // native/geometry bursts; in Title/File Select/Menus, 2D UI, opaque
+    // transitions, or live preview they also bypass tight per-frame upload caps
+    // so native low-res art never flashes before installed HD packs appear.
+    if (!bypassUploadCap &&
+        !AllowsReplacementTextureUpload(usedBytesThisFrame, srcBaseBytes, replacementBytesPerFrame,
                                         mReplacementUploadNsThisFrame, replacementUploadBudgetNs)) {
-        return 0U; // the native texture is drawn this frame; the next frames upload it
+        return 0U;
     }
 
     const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();

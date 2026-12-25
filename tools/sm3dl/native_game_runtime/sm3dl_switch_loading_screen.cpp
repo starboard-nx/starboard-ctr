@@ -1461,9 +1461,15 @@ void WaitForSingleDisplayVsyncBeforeHandoff() noexcept {
             eventLoadRemote(&vsync, evtHandle, false);
             // Clear any previously latched VSync pulse so we synchronize to
             // the start of a fresh 16.67 ms refresh period (25 ms cap so an
-            // emulator without VSync signals never stalls).
+            // emulator without VSync signals never stalls). Wait 2 ms past the
+            // VSync edge so nvflinger's VSync composition callback finishes
+            // latching the final CPU loading frame before framebufferClose()
+            // disconnects the BufferQueue, leaving ~14.5 ms before the next
+            // VSync for Deko3D's already-rendered Frame 1 present.
             eventClear(&vsync);
-            (void)eventWait(&vsync, 25'000'000ULL);
+            if (R_SUCCEEDED(eventWait(&vsync, 25'000'000ULL))) {
+                svcSleepThread(2'000'000LL);
+            }
             eventClose(&vsync);
         }
         (void)serviceDispatchIn(&viAppDisplay, 1020, displayId);

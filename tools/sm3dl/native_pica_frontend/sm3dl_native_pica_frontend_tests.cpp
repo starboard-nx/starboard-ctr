@@ -2968,6 +2968,58 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 0-draw command list P3D ordering (e.g. right-eye-skipped stereo pass):
+    // when the sink queues interrupts after GPU work and accepts P3D (GPU work
+    // has started), 0-draw P3D MUST route through SubmitInterruptAfterGpuWork
+    // instead of mPendingInterrupts so it cannot overtake queued PPF/P3D work.
+    {
+        struct QueuedIrqSink final : Sm3dlNativeGame::Sm3dlPicaPacketSink {
+            bool Accept = false;
+            std::vector<Sm3dlNativeGame::Sm3dlPicaInterruptId> Queued;
+            bool SubmitHardwareRegisterWrite(
+                const Sm3dlNativeGame::Sm3dlPicaHardwareRegisterWrite&,
+                std::string*) override {
+                return true;
+            }
+            bool SubmitDrawPacket(const Sm3dlNativeGame::Sm3dlPicaDrawPacket&,
+                                  std::string*) override {
+                return true;
+            }
+            bool QueuesInterruptsAfterGpuWork() const noexcept override {
+                return true;
+            }
+            bool SubmitInterruptAfterGpuWork(
+                Sm3dlNativeGame::Sm3dlPicaInterruptId interrupt,
+                std::string*) override {
+                if (!Accept) return false;
+                Queued.push_back(interrupt);
+                return true;
+            }
+        } sink;
+        Sm3dlNativeGame::Sm3dlNativePicaFrontend orderedFe(&sink);
+        const std::array<uint32_t, 4> zeroDrawIrqList{
+            0x12345678U, 0x000F0020U,
+            0x12345678U, 0x000F0010U};
+        Sm3dlNativeGame::Sm3dlGspCommandPacket pkt{};
+        pkt.Control = 1U;
+        pkt.Parameters[0] = 0x14006000U;
+        pkt.Parameters[1] = static_cast<uint32_t>(zeroDrawIrqList.size() * 4U);
+        // Before GPU work starts (Accept=false): falls back cleanly to inline interrupts.
+        Require(orderedFe.SubmitGspCommand(pkt, zeroDrawIrqList, &error), error);
+        const auto preDrawIrqs = orderedFe.TakePendingInterrupts();
+        Require(preDrawIrqs.size() == 1U &&
+                    preDrawIrqs[0] == Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d &&
+                    sink.Queued.empty(),
+                "0-draw P3D before first GPU draw must fall back to inline pending interrupts");
+        // After GPU work starts (Accept=true): routes through SubmitInterruptAfterGpuWork.
+        sink.Accept = true;
+        Require(orderedFe.SubmitGspCommand(pkt, zeroDrawIrqList, &error), error);
+        const auto postDrawIrqs = orderedFe.TakePendingInterrupts();
+        Require(postDrawIrqs.empty() && sink.Queued.size() == 1U &&
+                    sink.Queued[0] == Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d,
+                "0-draw P3D after GPU work starts must queue through SubmitInterruptAfterGpuWork, not inline");
+    }
+
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
     return 0;
 }

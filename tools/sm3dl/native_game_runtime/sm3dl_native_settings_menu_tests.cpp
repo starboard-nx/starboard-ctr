@@ -3311,6 +3311,15 @@ int main() {
                     FormatAutoSaveIntervalShort(3600) == "60m",
                 "rewind: FormatAutoSaveIntervalShort formats clean compact labels");
 
+        // Preset table must be strictly monotonic: Off (0), then ascending intervals.
+        Require(kAutoSaveIntervalPresetsSec.size() >= 2U &&
+                    kAutoSaveIntervalPresetsSec.front() == 0,
+                "rewind: kAutoSaveIntervalPresetsSec must start with Off (0)");
+        for (size_t i = 1U; i < kAutoSaveIntervalPresetsSec.size(); ++i) {
+            Require(kAutoSaveIntervalPresetsSec[i] > kAutoSaveIntervalPresetsSec[i - 1U],
+                    "rewind: kAutoSaveIntervalPresetsSec must be strictly monotonically ascending");
+        }
+
         // Preset stepping (including stepping cleanly from custom non-preset intervals).
         Require(StepAutoSaveIntervalPreset(0, 1) == 10 &&
                     StepAutoSaveIntervalPreset(10, 1) == 15 &&
@@ -3323,6 +3332,69 @@ int main() {
                     StepAutoSaveIntervalPreset(90, 1) == 120 &&
                     StepAutoSaveIntervalPreset(90, -1) == 60,
                 "rewind: StepAutoSaveIntervalPreset cycles presets cleanly from both preset and custom values");
+
+        // Multi-frame held Right/Left on autosave_interval_sec must advance by
+        // exactly +1/-1 per press (never double-stepping via TheMenu.Update).
+        {
+            Row intervalRow;
+            intervalRow.Key = "autosave_interval_sec";
+            intervalRow.Label = "Auto-save interval";
+            intervalRow.When = Applies::Now;
+            for (const int sec : kAutoSaveIntervalPresetsSec) {
+                intervalRow.Values.push_back(Value{
+                    FormatAutoSaveIntervalShort(sec),
+                    sec > 0 ? std::optional<std::string>(std::to_string(sec)) : std::nullopt,
+                    0U,
+                });
+            }
+            intervalRow.Configured = intervalRow.Current = 0;
+            Menu intervalMenu({intervalRow});
+            // Open menu via hold combo and move focus onto the row.
+            Buttons openCombo{};
+            openCombo.L3 = true;
+            openCombo.R3 = true;
+            intervalMenu.Update(openCombo, 1.0);
+            intervalMenu.Update(Buttons{}, 1.0 / 60.0);
+            Require(intervalMenu.Open(), "rewind: test menu must open");
+            int curSec = 0;
+            bool prevLeft = false;
+            bool prevRight = false;
+            std::vector<int> observed;
+            observed.push_back(curSec);
+            for (size_t step = 0U; step < kAutoSaveIntervalPresetsSec.size(); ++step) {
+                for (int holdFrame = 0; holdFrame < 4; ++holdFrame) {
+                    Buttons b{};
+                    b.Right = true;
+                    const bool leftEdge = b.Left && !prevLeft;
+                    const bool rightEdge = b.Right && !prevRight;
+                    prevLeft = b.Left;
+                    prevRight = b.Right;
+                    if (leftEdge != rightEdge) {
+                        curSec = StepAutoSaveIntervalPreset(curSec, rightEdge ? 1 : -1);
+                        const int idx = AutoSaveIntervalPresetIndex(curSec);
+                        (void)intervalMenu.SyncRowValue("autosave_interval_sec", idx >= 0 ? idx : 1);
+                    }
+                    b.Left = false;
+                    b.Right = false;
+                    b.A = false;
+                    const auto change = intervalMenu.Update(b, 1.0 / 60.0);
+                    Require(!change.has_value(),
+                            "rewind: masked Right hold must never trigger a second change inside Menu::Update");
+                }
+                // Release for 1 frame before next press.
+                prevLeft = false;
+                prevRight = false;
+                intervalMenu.Update(Buttons{}, 1.0 / 60.0);
+                observed.push_back(curSec);
+            }
+            Require(observed.size() == kAutoSaveIntervalPresetsSec.size() + 1U &&
+                        observed.back() == 0,
+                    "rewind: full Right cycle visits every preset once and wraps cleanly to Off");
+            for (size_t i = 0U; i < kAutoSaveIntervalPresetsSec.size(); ++i) {
+                Require(observed[i] == kAutoSaveIntervalPresetsSec[i],
+                        "rewind: multi-frame Right stepping must stay strictly monotonic without double-stepping");
+            }
+        }
 
         // 2. Max snapshots kept (1..20, default 10).
         Require(ParseAutoSaveMaxKeep(std::nullopt) == 10 &&

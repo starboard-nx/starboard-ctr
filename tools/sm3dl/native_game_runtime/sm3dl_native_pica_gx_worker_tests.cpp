@@ -43,6 +43,12 @@ class RecordingSink final : public Sm3dlPicaPacketSink {
         *deferredToGpu = true;
         return true;
     }
+    bool SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer&, bool* deferredToGpu,
+                               std::string*, bool* cpuCopySuppressed) override {
+        if (deferredToGpu != nullptr) *deferredToGpu = true;
+        if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
+        return true;
+    }
     // A fill with this value throws, as a sink that hits an internal error.
     static constexpr uint32_t kThrowingValue = 0xDEADU;
     std::mutex Mutex;
@@ -185,6 +191,39 @@ int main() {
             worker.AcquireJobBuffers(recycledCmd, &recycledSpans);
             Require(recycledSpans.capacity() >= 2U,
                     "AcquireJobBuffers did not recycle composition spans");
+        }
+
+        // Suppressed/withheld DisplayTransfer (deferredToGpu=true,
+        // cpuCopySuppressed=true) must still raise host Attention even while
+        // subsequent jobs remain queued, so Core 0 promptly drains preceding
+        // draws and queued P3D/PPF completions instead of stalling on WaitIdle.
+        {
+            sink.SlowMilliseconds = 30;
+            worker.Attention().store(false, std::memory_order_release);
+            std::vector<NativePicaGxJob> batch;
+            NativePicaGxJob suppressedXfer;
+            suppressedXfer.Packet.Control = static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer);
+            batch.push_back(suppressedXfer);
+            batch.push_back(FillJob(1701U));
+            batch.push_back(FillJob(1702U));
+            worker.SubmitBatch(batch);
+            bool wokeBeforeIdle = false;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (worker.Attention().load(std::memory_order_acquire)) {
+                    wokeBeforeIdle = worker.Busy();
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            worker.WaitIdle();
+            sink.SlowMilliseconds = 0;
+            finished.clear();
+            worker.TakeFinished(finished);
+            Require(wokeBeforeIdle && finished.size() == 3U &&
+                        finished[0].Result.DisplayTransferDeferredToGpu &&
+                        finished[0].Result.DisplayTransferCpuCopySuppressed,
+                    "suppressed DisplayTransfer must raise host Attention immediately while later jobs still run");
         }
 
         // Turned off: nothing is accepted, queued work is still finished.

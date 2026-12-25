@@ -1527,6 +1527,9 @@ class Sm3dlPicaPacketSink {
                                             std::string* error = nullptr) {
         return SubmitDrawPacketSource(lazy.MaterializeSource(), error);
     }
+    virtual bool QueuesInterruptsAfterGpuWork() const noexcept {
+        return false;
+    }
     virtual bool SubmitInterruptAfterGpuWork(
         Sm3dlPicaInterruptId interrupt, std::string* error = nullptr) {
         (void)interrupt;

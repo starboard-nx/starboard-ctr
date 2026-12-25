@@ -29,7 +29,14 @@
 #include <arm_neon.h>
 #endif
 #if defined(__SWITCH__)
+#include <malloc.h>
 #include <switch.h>
+
+extern "C" {
+extern struct mallinfo __malloc_current_mallinfo __attribute__((weak));
+extern char* fake_heap_start;
+extern char* fake_heap_end;
+}
 #endif
 
 namespace Sm3dlNativeGame {
@@ -2025,9 +2032,19 @@ bool CaptureV4SavestateSnapshot(
                                        CUR_PROCESS_HANDLE, 0)) &&
                 R_SUCCEEDED(svcGetInfo(&totalMem, InfoType_TotalMemorySize,
                                        CUR_PROCESS_HANDLE, 0))) {
-                if (totalMem <= usedMem ||
-                    (totalMem - usedMem) <
-                        incrementalAllocBytes + effectiveHeadroom) {
+                const uint64_t heapCapBytes =
+                    fake_heap_end > fake_heap_start
+                        ? static_cast<uint64_t>(fake_heap_end - fake_heap_start)
+                        : 0U;
+                const uint64_t heapArenaBytes =
+                    (&__malloc_current_mallinfo != nullptr)
+                        ? static_cast<uint64_t>(__malloc_current_mallinfo.arena)
+                        : 0U;
+                const uint64_t availableBytes =
+                    ComputeSwitchAutoSaveAvailableRamBytes(
+                        totalMem, usedMem, heapCapBytes, heapArenaBytes);
+                if (availableBytes <
+                    incrementalAllocBytes + effectiveHeadroom) {
                     if (outSkippedLowRam != nullptr) {
                         *outSkippedLowRam = true;
                     }

@@ -3000,3 +3000,216 @@ TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmBlocksOnlyCriticalUiAndSeedsNot3dE
     EXPECT_TRUE(rt.IsBootPrewarmHash(worldHashes.back()));
     EXPECT_EQ(rt.LoadedTexturesCount(), 42U);
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSkipsUnmatchedSeedsPrioritizesUiAndPersistsPreferSync) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "zero_native_prewarm_pack";
+    const auto manifestPath = Root / "zero_native_prewarm.txt";
+    std::filesystem::create_directories(packDir);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    const std::vector<uint8_t> hdRgba(16U * 16U * 4U, 0xDDU);
+
+    // 1. Register 80 unmatched seeds + 64 matched non-UI seeds + 6 learned
+    //    UiTexture=true manifest entries. Unmatched seeds must take ZERO slots,
+    //    blocking cap must reach 64, and ALL 6 learned UI textures must never
+    //    be crowded out by the 64 non-UI seeds.
+    std::vector<AzaharBootPrewarmSeed> seeds;
+    for (uint32_t i = 0U; i < 80U; ++i) {
+        seeds.push_back(AzaharBootPrewarmSeed{0xDEAD000000000001ULL + i, true, 8U, 8U, 0U});
+    }
+    std::vector<uint64_t> matchedNonUiSeedHashes;
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        std::vector<uint8_t> raw(8U * 8U * 4U, static_cast<uint8_t>(0x10U + i));
+        raw[0] = 0xA1U;
+        const uint64_t h = AzaharCityHash64(raw);
+        matchedNonUiSeedHashes.push_back(h);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, h, 0U, 0U), 16U, 16U, hdRgba);
+        seeds.push_back(AzaharBootPrewarmSeed{h, true, 8U, 8U, 0U});
+    }
+
+    std::vector<uint64_t> learnedUiHashes;
+    {
+        std::ofstream mf(manifestPath);
+        mf << "v1\n";
+        for (uint32_t i = 0U; i < 6U; ++i) {
+            std::vector<uint8_t> raw(8U * 8U * 4U, static_cast<uint8_t>(0x80U + i));
+            raw[0] = 0xB2U;
+            const uint64_t h = AzaharCityHash64(raw);
+            learnedUiHashes.push_back(h);
+            WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, h, 0U, 0U), 16U, 16U, hdRgba);
+            mf << std::hex << h << std::dec << " 1 8 8 0 1\n";
+        }
+    }
+
+    // Add a 3D/billboard Title logo texture that will be observed during preferSyncPack.
+    std::vector<uint8_t> titleLogoNative(8U * 8U * 4U, 0xF5U);
+    const uint64_t titleLogoHash = AzaharCityHash64(titleLogoNative);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, titleLogoHash, 0U, 0U), 16U, 16U, hdRgba);
+
+    {
+        AzaharTexturePackRuntime rt;
+        rt.SetBootPrewarmSeeds(seeds);
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = manifestPath,
+        });
+        rt.WaitForPendingLoads();
+
+        uint32_t done = 0U;
+        uint32_t total = 0U;
+        EXPECT_FALSE(rt.BootPrewarmProgress(done, total));
+        EXPECT_EQ(total, 64U);
+        EXPECT_EQ(done, 64U);
+        // Every learned UI entry must be ready in cache (prioritized ahead of non-UI seeds).
+        for (const uint64_t h : learnedUiHashes) {
+            EXPECT_TRUE(rt.IsBootPrewarmHash(h));
+        }
+
+        // Observing a 3D/billboard Title logo (UiTexture=false) while
+        // PreferSyncUiPackDecode is active must persist it as UiTexture=true!
+        rt.SetPreferSyncUiPackDecode(true);
+        const auto resolved = rt.ResolveOrQueue({
+            .Width = 8U,
+            .Height = 8U,
+            .NativeFormat = 0U,
+            .MipLevel = 0U,
+            .NativeBytes = titleLogoNative,
+            .UiTexture = false,
+            .SyncWaitMs = 200U,
+            .SyncWaitBootPrewarmOnly = false,
+        });
+        ASSERT_EQ(resolved.State, AzaharTextureResolveState::Ready);
+        ASSERT_NE(resolved.Replacement, nullptr);
+        rt.SetPreferSyncUiPackDecode(false);
+        rt.WaitForPendingLoads();
+    }
+
+    // Verify the persisted manifest marks the Title logo with ui=1 so the next
+    // boot prewarms it blocking on the loading screen with 0 ms stall.
+    std::ifstream persisted(manifestPath);
+    ASSERT_TRUE(persisted.good());
+    std::ostringstream expectedToken;
+    expectedToken << std::hex << titleLogoHash << std::dec << " 1 8 8 0 1";
+    std::string fileText((std::istreambuf_iterator<char>(persisted)),
+                         std::istreambuf_iterator<char>());
+    EXPECT_NE(fileText.find(expectedToken.str()), std::string::npos);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, ShapeFilterSkipsHashingForAbsentShapesInLegacyAndModernPacks) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "nsmb2_legacy_shape_pack";
+    std::filesystem::create_directories(packDir);
+
+    std::vector<uint8_t> hdRgba(16U * 16U * 4U, 255U);
+    for (size_t i = 0U; i < hdRgba.size(); i += 4U) {
+        hdRgba[i + 0U] = 240U;
+        hdRgba[i + 1U] = 180U;
+        hdRgba[i + 2U] = 40U;
+        hdRgba[i + 3U] = 255U;
+    }
+
+    // Legacy pack (no pack.json, like NSMB2_HD_0.9.9) with:
+    // 1. A 16x16 RGBA8 (format 0) texture that should match via legacy hash.
+    // 2. A 1024x1024 ETC1A4 (format 13) texture (same dimensions as NSMB2's
+    //    dynamic 1024x1024 RGBA8 tileset, but DIFFERENT format!).
+    std::vector<uint8_t> native16(16U * 16U * 4U, 0x3AU);
+    native16[0] = 0x77U;
+    const uint64_t legacyHash16 = ComputeAzaharTextureHash({16U, 16U, 0U, 0U, native16, {}}, false);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, legacyHash16, 0U, 0U), 16U, 16U, hdRgba);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(1024U, 1024U, 0x123456789ABCDEF0ULL, 13U, 0U),
+                          16U, 16U, hdRgba);
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    ASSERT_TRUE(rt.IsIndexReady());
+    EXPECT_TRUE(rt.PackHasLegacyTextures());
+    EXPECT_TRUE(rt.MayHaveAnyTexture(16U, 16U, 0U));
+    EXPECT_TRUE(rt.MayHaveAnyTexture(1024U, 1024U, 13U));
+    // Exact format mismatch: 1024x1024 RGBA8 (format 0) is absent even though
+    // 1024x1024 ETC1A4 (format 13) exists.
+    EXPECT_FALSE(rt.MayHaveAnyTexture(1024U, 1024U, 0U));
+    EXPECT_FALSE(rt.MayHaveAnyTexture(512U, 512U, 0U));
+
+    // Passing empty NativeBytes for an absent shape proves O(1) early return:
+    // if MakeLegacyHashBytes() ran, it would throw/fail ("source is truncated")
+    // instead of returning Missing with NativeHashAvailable == false!
+    const auto skipped = rt.ResolveOrQueue({
+        .Width = 1024U,
+        .Height = 1024U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = {},
+        .NativeRgba8 = {},
+    });
+    EXPECT_EQ(skipped.State, AzaharTextureResolveState::Missing);
+    EXPECT_FALSE(skipped.NativeHashAvailable);
+    EXPECT_EQ(skipped.NativeHash, 0U);
+    EXPECT_EQ(rt.ResolveOverlayRgba8({
+                  .Width = 1024U,
+                  .Height = 1024U,
+                  .NativeFormat = 0U,
+                  .MipLevel = 0U,
+                  .NativeBytes = {},
+                  .NativeRgba8 = {},
+              }),
+              nullptr);
+
+    // A matching (16, 16, 0) texture still hashes and resolves to Ready.
+    const auto matched = rt.ResolveOrQueue({
+        .Width = 16U,
+        .Height = 16U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = native16,
+        .SyncWaitMs = 500U,
+    });
+    ASSERT_EQ(matched.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(matched.Replacement, nullptr);
+    EXPECT_EQ(matched.NativeHash, legacyHash16);
+
+    // Custom-mapped file without tex1_WxH_hash_fmt name sets unclassified shape
+    // so MayHaveAnyTexture stays conservatively true and resolves properly.
+    const auto customPackDir = Root / "custom_mapped_shape_pack";
+    std::filesystem::create_directories(customPackDir);
+    WriteAzaharTexturePng(customPackDir / "hero_logo.png", 16U, 16U, hdRgba);
+    {
+        std::ofstream packJson(customPackDir / "pack.json");
+        std::ostringstream hexHash;
+        hexHash << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << legacyHash16;
+        packJson << nlohmann::json{
+            {"options", {{"use_new_hash", false}, {"flip_png_files", true}}},
+            {"textures", {{hexHash.str(), "hero_logo.png"}}},
+        };
+    }
+    AzaharTexturePackRuntime customRt;
+    customRt.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = customPackDir,
+    });
+    customRt.WaitForPendingLoads();
+    EXPECT_TRUE(customRt.MayHaveAnyTexture(1024U, 1024U, 0U));
+    const auto customMatched = customRt.ResolveOrQueue({
+        .Width = 16U,
+        .Height = 16U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = native16,
+        .SyncWaitMs = 500U,
+    });
+    ASSERT_EQ(customMatched.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(customMatched.Replacement, nullptr);
+}

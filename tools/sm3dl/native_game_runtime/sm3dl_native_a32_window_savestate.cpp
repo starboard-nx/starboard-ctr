@@ -1063,6 +1063,20 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   }
 
   const auto *saveJournal = TryGetSaveJournal(hostServices);
+  // When the interval has elapsed, drain any trailing async GX worker
+  // submissions before checking PicaQuiescent so in-between async completions
+  // never starve auto-save triggering.
+  if (intervalSeconds > 0 && !submissionQueue.IsQuiescent() &&
+      !guestRefreshInterrupted && hostServices.ParkedFileReadCount() == 0U &&
+      autoSavestateScheduler.ElapsedGameplaySeconds() +
+              ((dtSeconds > 0.0 && dtSeconds < 1.0) ? dtSeconds : 0.0) >=
+          static_cast<double>(intervalSeconds)) {
+    (void)hostServices.SynchronizePicaAsync(process.Memory());
+    if (!submissionQueue.IsQuiescent()) {
+      std::string drainError;
+      (void)DrainSubmittedPicaWork(&drainError);
+    }
+  }
   const Sm3dlNativeGame::AutoSavestateGateSignals signals{
       .IntervalSeconds = intervalSeconds,
       .BootOrTitlePhase = bootOrTitle,
@@ -1138,8 +1152,16 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     }
   }
 
-  // Ensure any finished GX worker reply is synced before snapshotting.
+  // Ensure any finished GX worker reply is synced and drained before
+  // snapshotting (matching manual SaveState()), so in-between async GX
+  // completions never abort auto-save quiescence.
   (void)hostServices.SynchronizePicaAsync(process.Memory());
+  if (!submissionQueue.IsQuiescent()) {
+    std::string drainError;
+    if (!DrainSubmittedPicaWork(&drainError)) {
+      return;
+    }
+  }
   if (!submissionQueue.IsQuiescent() ||
       hostServices.ParkedFileReadCount() != 0U ||
       renderStream.ShutdownRequested()) {

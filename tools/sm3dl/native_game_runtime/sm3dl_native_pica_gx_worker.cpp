@@ -239,7 +239,8 @@ void NativePicaGxWorker::Loop() {
              !finished.Result.MemoryFillDeferredToGpu) ||
             ((finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) ||
               finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy)) &&
-             !finished.Result.DisplayTransferDeferredToGpu);
+             (!finished.Result.DisplayTransferDeferredToGpu ||
+              finished.Result.DisplayTransferCpuCopySuppressed));
 
         lock.lock();
         if (!job.CommandList.empty() &&

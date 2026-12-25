@@ -472,6 +472,12 @@ class AzaharTexturePackRuntime final {
     // decoding for legacy-hash fallback without a fixed texel ceiling.
     [[nodiscard]] bool MayHaveModernTexture(uint16_t width, uint16_t height,
                                             uint8_t nativeFormat) const noexcept;
+    // Fast check: returns true if ANY active pack index (modern or legacy)
+    // may contain a texture matching (width, height, nativeFormat), or if
+    // indexing is not ready / PBR materials / hash aliases / unclassified
+    // shapes are present. Skips expensive legacy detile+hash on absent shapes.
+    [[nodiscard]] bool MayHaveAnyTexture(uint16_t width, uint16_t height,
+                                         uint8_t nativeFormat) const noexcept;
     [[nodiscard]] uint64_t PackGeneration() const noexcept;
     [[nodiscard]] uint64_t LoadedTexturesCount() const noexcept;
     [[nodiscard]] bool HasPendingLoads() const noexcept;

@@ -10020,6 +10020,132 @@ int main() {
                 "withheld upper transfer must order PPF strictly after preceding P3D completion");
         Require(wf.SubmitDrawPacket(standaloneGem, &err), err);
         Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+
+        // Fix #1 regression: when lower HUD compose is off (no withheld upper
+        // transfer) and two consecutive stereo frames submit (upperL, upperR)
+        // without an intervening lower transfer, mUpperTransfersThisFrame must
+        // reset to 0 on the next frame's first upper transfer so upperR stays
+        // suppressed instead of leaking right-eye display transfers.
+        {
+            wf.SetLowerHudComposeEnabled(false);
+            wf.SetFilterSkipsRightEye(true);
+            // Teach mUpperTransfersPerFrame = 2 with one full stereo frame.
+            (void)q.TakePendingDraws();
+            (void)q.TakePendingDisplayTransfers();
+            (void)q.TakePendingCompletions();
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            bool rightSuppressed = false;
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, &rightSuppressed), err);
+            Require(wf.SubmitDrawPacket(standaloneGem, &err), err);
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+            (void)q.TakePendingDisplayTransfers();
+            (void)q.TakePendingCompletions();
+            // Now run two consecutive upper-only frames (no lowerXfer between them).
+            for (int f = 0; f < 2; ++f) {
+                bool leftDef = false, leftSup = false;
+                bool rightDef = false, rightSup = false;
+                Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                Require(wf.SubmitDisplayTransfer(upperXfer, &leftDef, &err, &leftSup), err);
+                Require(!leftSup, "first upper transfer of upper-only stereo frame must not be suppressed");
+                Require(wf.SubmitDisplayTransfer(upperXfer, &rightDef, &err, &rightSup), err);
+                Require(rightSup, "second upper transfer (right eye) must stay suppressed across consecutive upper-only frames");
+            }
+            const auto leakedTransfers = q.TakePendingDisplayTransfers();
+            Require(leakedTransfers.size() == 2U,
+                    "only the 2 left-eye upper transfers should reach the submission queue (0 right-eye leaks)");
+            Require(wf.SubmitDrawPacket(standaloneGem, &err), err);
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+        }
+
+        // Fix #4 regression: semi-transparent fullscreen dim quads in visible
+        // cutscenes must keep UpperFullscreenFadeActive() (for HUD suppression)
+        // WITHOUT activating UpperOpaqueFullscreenFadeActive() (which drives
+        // SceneTransitionSyncTracker blocking waits); genuinely opaque covers
+        // (alpha >= 0.85 or non-blended) MUST set UpperOpaqueFullscreenFadeActive().
+        {
+            wf.SetLowerHudSuppressOnFullscreenFade(true);
+            auto makeUpperFullQuad = [&](bool alphaBlend, uint8_t alphaByte) {
+                const float verts[24] = {
+                    -1.0F, -1.0F, 0.0F, 1.0F,  1.0F, -1.0F, 0.0F, 1.0F,  1.0F,  1.0F, 0.0F, 1.0F,
+                    -1.0F, -1.0F, 0.0F, 1.0F,  1.0F,  1.0F, 0.0F, 1.0F, -1.0F,  1.0F, 0.0F, 1.0F,
+                };
+                const uint32_t off = vboCursor;
+                vboCursor += sizeof(verts);
+                Require(mem.WriteBytes(kGuestBase + off,
+                                       std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                        "write upper fullscreen fade verts");
+                Sm3dlPicaDrawPacket p;
+                p.VertexShader = sh;
+                p.VertexShader.FloatUniforms[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+                p.VertexShader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+                p.VertexShader.FloatUniforms[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+                p.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+                p.Registers[0x11CU] = (kPhysicalBase + kDepthOffset) / 8U;
+                p.Registers[0x11DU] = (kPhysicalBase + kColorOffset) / 8U;
+                p.Registers[0x11EU] = 240U | (399U << 12U) | (1U << 24U);
+                p.Registers[0x041U] = encF24(120.0F);
+                p.Registers[0x043U] = encF24(200.0F);
+                p.Registers[0x2BDU] = 1U;
+                p.Registers[0x050U] = 0x03020100U;
+                p.Registers[0x080U] = 0U; // untextured
+                p.Registers[0x107U] = 0x0F00U; // depthless color overlay
+                p.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
+                p.Registers[0x201U] = 0x0000000FU;
+                p.Registers[0x203U] = off;
+                p.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+                p.Registers[0x228U] = 6U;
+                if (alphaBlend) {
+                    p.Registers[0x100U] = 0x0100U; // blend enabled
+                    // Src=ConstantAlpha(12), Dst=OneMinusConstantAlpha(13)
+                    p.Registers[0x101U] = (13U << 20U) | (12U << 16U);
+                    p.Registers[0x103U] = (static_cast<uint32_t>(alphaByte) << 24U);
+                } else {
+                    p.Registers[0x100U] = 0x0000U; // non-blended opaque cover
+                }
+                return p;
+            };
+            const auto semiDim = makeUpperFullQuad(true, 90U);      // ~0.35 alpha
+            const auto opaqueAlpha = makeUpperFullQuad(true, 230U); // ~0.90 alpha
+            const auto opaqueSolid = makeUpperFullQuad(false, 255U);
+
+            // 1) Semi-transparent dim quad (alpha=0.35): HUD fade active, opaque transition fade FALSE.
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDrawPacket(semiDim, &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            Require(wf.UpperFullscreenFadeActive() && !wf.UpperOpaqueFullscreenFadeActive(),
+                    "semi-transparent upper dim quad must keep HUD suppression without triggering opaque transition fade");
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+
+            // 2) Opaque alpha-blended blackout (alpha=0.90 >= 0.85): opaque transition fade TRUE.
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDrawPacket(opaqueAlpha, &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            Require(wf.UpperFullscreenFadeActive() && wf.UpperOpaqueFullscreenFadeActive(),
+                    "opaque alpha-blended fullscreen fade (>= 0.85) must activate UpperOpaqueFullscreenFadeActive");
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+
+            // 3) Non-blended opaque post-3D cover: opaque transition fade TRUE.
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDrawPacket(opaqueSolid, &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            Require(wf.UpperFullscreenFadeActive() && wf.UpperOpaqueFullscreenFadeActive(),
+                    "non-blended opaque fullscreen cover must activate UpperOpaqueFullscreenFadeActive");
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+        }
+
+        // Fix #5b regression: split overlays hold across 20 empty frames,
+        // while centered/docked floating AutoModal popups (e.g. Weather Vane
+        // map popup) fade out in 2 empty frames instead of lingering black.
+        {
+            using Sm3dl::Renderer::UiOverlayAnchor;
+            Require(CtrOverlayEmptyFadeThreshold(UiOverlayAnchor::SplitLeft) == 20U &&
+                        CtrOverlayEmptyFadeThreshold(UiOverlayAnchor::SplitRight) == 20U &&
+                        CtrOverlayEmptyFadeThreshold(UiOverlayAnchor::Center) == 2U &&
+                        CtrOverlayEmptyFadeThreshold(UiOverlayAnchor::DockLeft) == 2U &&
+                        CtrOverlayEmptyFadeThreshold(UiOverlayAnchor::DockRight) == 2U,
+                    "split overlays must use 20-frame empty-fade hold while floating AutoModals use 2 frames");
+        }
     }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;

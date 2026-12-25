@@ -1030,6 +1030,8 @@ struct MultiPackIndexResult {
     std::unordered_map<uint64_t, IndexedMaterialEntry> Materials;
     std::unordered_set<uint64_t> ModernTextureShapes;
     bool ModernHasUnclassifiedShape = false;
+    std::unordered_set<uint64_t> LegacyTextureShapes;
+    bool LegacyHasUnclassifiedShape = false;
     size_t UnsupportedFiles = 0U;
     bool AnyConfigurationFound = false;
     bool EffectiveUseNewHash = false;
@@ -1867,12 +1869,13 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                 ++candidate.UnsupportedFiles;
                 continue;
             }
-            const uint16_t shapeW = parsedInfo.has_value() ? parsedInfo->Width : 0U;
-            const uint16_t shapeH = parsedInfo.has_value() ? parsedInfo->Height : 0U;
-            const uint8_t shapeFmt = parsedInfo.has_value() ? parsedInfo->Format : 0xFFU;
             for (const uint64_t hash : hashes) {
                 if (seenHashes.insert(hash).second) {
-                    candidate.UniqueTextures.push_back({hash, path, shapeW, shapeH, shapeFmt});
+                    const bool fromFilename = parsedInfo.has_value() && hash == parsedInfo->Hash;
+                    const uint16_t entryW = fromFilename ? parsedInfo->Width : 0U;
+                    const uint16_t entryH = fromFilename ? parsedInfo->Height : 0U;
+                    const uint8_t entryFmt = fromFilename ? parsedInfo->Format : 0xFFU;
+                    candidate.UniqueTextures.push_back({hash, path, entryW, entryH, entryFmt});
                 }
             }
         }
@@ -2025,15 +2028,17 @@ MultiPackIndexResult IndexScannedPacks(const PackScan& scan,
             result.HasAutoHashTextures = true;
         }
         auto& targetIndex = pack.State.UseNewHash ? result.ModernIndex : result.LegacyIndex;
+        auto& targetShapes = pack.State.UseNewHash ? result.ModernTextureShapes : result.LegacyTextureShapes;
+        bool& targetUnclassified =
+            pack.State.UseNewHash ? result.ModernHasUnclassifiedShape : result.LegacyHasUnclassifiedShape;
         for (const auto& tex : pack.UniqueTextures) {
             const auto [it, inserted] = targetIndex.try_emplace(
                 tex.Hash, IndexedTexture{tex.Path, pack.State.FlipPngFiles, priority, pack.State.UseNewHash, autoHash});
-            if (inserted && pack.State.UseNewHash) {
+            if (inserted) {
                 if (tex.Width > 0U && tex.Height > 0U && tex.Format <= 13U) {
-                    result.ModernTextureShapes.insert(
-                        PackTextureShapeKey(tex.Width, tex.Height, tex.Format));
+                    targetShapes.insert(PackTextureShapeKey(tex.Width, tex.Height, tex.Format));
                 } else {
-                    result.ModernHasUnclassifiedShape = true;
+                    targetUnclassified = true;
                 }
             }
         }
@@ -2676,7 +2681,7 @@ struct LoadJob {
     bool UiTexture = false;
 };
 
-static constexpr size_t kMaxBlockingBootPrewarmEntries = 24U;
+static constexpr size_t kMaxBlockingBootPrewarmEntries = 64U;
 
 struct BootPrewarmEntry {
     uint64_t Hash = 0U;
@@ -3334,6 +3339,8 @@ class AzaharTexturePackRuntime::Impl {
         mLegacyIndex.clear();
         mModernTextureShapes.clear();
         mModernHasUnclassifiedShape = false;
+        mLegacyTextureShapes.clear();
+        mLegacyHasUnclassifiedShape = false;
         mHasAutoHashTextures = false;
         mMaterialIndex.clear();
         mReplacementCache.clear();
@@ -3522,7 +3529,12 @@ class AzaharTexturePackRuntime::Impl {
         bool hasLegacy = false;
         bool hasAutoHash = false;
         bool defaultUseNewHash = true;
+        bool shapeInModern = false;
+        bool shapeInLegacy = false;
         uint64_t generation = 0U;
+        const bool validShape = request.Width > 0U && request.Height > 0U && request.NativeFormat <= 13U;
+        const uint64_t shapeKey =
+            validShape ? PackTextureShapeKey(request.Width, request.Height, request.NativeFormat) : 0U;
         {
             std::scoped_lock lock(mMutex);
             if (!mConfigured || !mIndexReady || !mConfiguration.LoadCustomTextures) {
@@ -3532,14 +3544,22 @@ class AzaharTexturePackRuntime::Impl {
             hasLegacy = !mLegacyIndex.empty();
             hasAutoHash = mHasAutoHashTextures;
             defaultUseNewHash = mUseNewHash;
+            const bool bypassShapeFilter = !validShape || !mHashAliases.empty();
+            shapeInModern = hasModern && (bypassShapeFilter || mModernHasUnclassifiedShape ||
+                                          mModernTextureShapes.contains(shapeKey));
+            shapeInLegacy = hasLegacy && (bypassShapeFilter || mLegacyHasUnclassifiedShape ||
+                                          mLegacyTextureShapes.contains(shapeKey));
             generation = mGeneration;
+        }
+        if (!shapeInModern && !shapeInLegacy) {
+            return nullptr;
         }
         std::optional<uint64_t> modern;
         std::optional<uint64_t> legacy;
-        const bool needModern = hasModern || hasAutoHash || (!hasLegacy && defaultUseNewHash);
+        const bool needModern = shapeInModern || (hasAutoHash && shapeInLegacy);
         const bool canLegacy = !(request.NativeFormat >= 5U && request.NativeRgba8.empty());
-        const bool legacyInModern = request.LegacyHashFallback && hasModern;
-        const bool needLegacy = canLegacy && (hasLegacy || (!hasModern && !defaultUseNewHash) || legacyInModern);
+        const bool legacyInModern = request.LegacyHashFallback && shapeInModern;
+        const bool needLegacy = canLegacy && (shapeInLegacy || legacyInModern);
         if (needModern) {
             std::string err;
             const uint64_t h = ComputeAzaharTextureHash(request, true, &err);
@@ -3635,8 +3655,14 @@ class AzaharTexturePackRuntime::Impl {
         bool hasModern = false;
         bool hasLegacy = false;
         bool hasAutoHash = false;
+        bool hasMaterials = false;
+        bool shapeInModern = false;
+        bool shapeInLegacy = false;
         uint64_t generation = 0U;
         std::filesystem::path dumpDirectory;
+        const bool validShape = request.Width > 0U && request.Height > 0U && request.NativeFormat <= 13U;
+        const uint64_t shapeKey =
+            validShape ? PackTextureShapeKey(request.Width, request.Height, request.NativeFormat) : 0U;
         {
             std::scoped_lock lock(mMutex);
             if (!mConfigured) return {};
@@ -3648,6 +3674,12 @@ class AzaharTexturePackRuntime::Impl {
             hasModern = !mModernIndex.empty();
             hasLegacy = !mLegacyIndex.empty();
             hasAutoHash = mHasAutoHashTextures;
+            hasMaterials = !mMaterialIndex.empty();
+            const bool bypassShapeFilter = !validShape || hasMaterials || !mHashAliases.empty();
+            shapeInModern = hasModern && (bypassShapeFilter || mModernHasUnclassifiedShape ||
+                                          mModernTextureShapes.contains(shapeKey));
+            shapeInLegacy = hasLegacy && (bypassShapeFilter || mLegacyHasUnclassifiedShape ||
+                                          mLegacyTextureShapes.contains(shapeKey));
             generation = mGeneration;
             if (dumpEnabled) dumpDirectory = mDumpDirectory;
         }
@@ -3685,10 +3717,25 @@ class AzaharTexturePackRuntime::Impl {
             return {AzaharTextureResolveState::Disabled, *hash, nullptr, true, defaultUseNewHash};
         }
 
-        const bool needModern = hasModern || hasAutoHash || (!hasLegacy && defaultUseNewHash);
+        // O(1) shape filter: when no active pack (modern or legacy) contains
+        // any texture with this (width, height, format) and no PBR materials,
+        // hash aliases, or unclassified filenames are active, skip hashing
+        // completely (avoiding multi-megabyte legacy CPU detiling on dynamic
+        // atlases such as NSMB2's 1024x1024 RGBA8 tileset).
+        if (!hasMaterials && validShape && !shapeInModern && !shapeInLegacy) {
+            return {AzaharTextureResolveState::Missing, 0U, nullptr, false, defaultUseNewHash};
+        }
+
+        const bool needModern =
+            shapeInModern || (hasAutoHash && shapeInLegacy) ||
+            ((!validShape || hasMaterials) && (hasModern || hasAutoHash || (!hasLegacy && defaultUseNewHash)));
         const bool canLegacy = !(request.NativeFormat >= 5U && request.NativeRgba8.empty());
-        const bool legacyInModern = request.LegacyHashFallback && hasModern;
-        const bool needLegacy = canLegacy && (hasLegacy || (!hasModern && !defaultUseNewHash) || legacyInModern);
+        const bool legacyInModern = request.LegacyHashFallback && shapeInModern;
+        const bool needLegacy =
+            canLegacy &&
+            (shapeInLegacy || legacyInModern ||
+             ((!validShape || hasMaterials) &&
+              (hasLegacy || (!hasModern && !defaultUseNewHash) || (request.LegacyHashFallback && hasModern))));
         if (needModern) {
             (void)computeHash(true, &error);
             if (!error.empty()) {
@@ -3779,26 +3826,38 @@ class AzaharTexturePackRuntime::Impl {
 
         const uint64_t lookupHash = chosen.LookupHash;
         const IndexedTexture& chosenTexture = *chosen.Indexed;
-        if (mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire) &&
-            !mPrewarmCachePath.empty() &&
-            mObservedBootPrewarm.size() < kMaxBootPrewarmEntries) {
+        const bool preferSyncActive = mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
+        const bool persistUi = request.UiTexture || preferSyncActive;
+        if (persistUi && !mPrewarmCachePath.empty()) {
             bool alreadySeen = false;
             for (BootPrewarmEntry& existing : mObservedBootPrewarm) {
                 if (existing.Hash == lookupHash) {
                     alreadySeen = true;
-                    existing.UiTexture = existing.UiTexture || request.UiTexture;
+                    existing.UiTexture = existing.UiTexture || persistUi;
                     break;
                 }
             }
             if (!alreadySeen) {
-                mObservedBootPrewarm.push_back({
+                const BootPrewarmEntry entry{
                     lookupHash,
                     chosenUseNewHash,
                     request.Width,
                     request.Height,
                     request.NativeFormat,
-                    request.UiTexture,
-                });
+                    persistUi,
+                };
+                if (mObservedBootPrewarm.size() < kMaxBootPrewarmEntries) {
+                    mObservedBootPrewarm.push_back(entry);
+                } else {
+                    // Preserve learned Title/File Select/UI textures by evicting
+                    // the last non-UI entry if the manifest cap is already full.
+                    for (auto it = mObservedBootPrewarm.rbegin(); it != mObservedBootPrewarm.rend(); ++it) {
+                        if (!it->UiTexture) {
+                            *it = entry;
+                            break;
+                        }
+                    }
+                }
             }
         }
         const uint64_t sourceId = ReplacementSourceId(
@@ -4093,10 +4152,31 @@ class AzaharTexturePackRuntime::Impl {
             return false;
         }
         std::scoped_lock lock(mMutex);
-        if (mModernHasUnclassifiedShape) {
+        if (mModernHasUnclassifiedShape || !mHashAliases.empty()) {
             return true;
         }
         return mModernTextureShapes.contains(PackTextureShapeKey(width, height, nativeFormat));
+    }
+    bool MayHaveAnyTexture(uint16_t width, uint16_t height, uint8_t nativeFormat) const noexcept {
+        if (width == 0U || height == 0U || nativeFormat > 13U) {
+            return false;
+        }
+        if (!mIndexReadyAtomic.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::scoped_lock lock(mMutex);
+        if (!mIndexReady) {
+            return true;
+        }
+        if (mModernIndex.empty() && mLegacyIndex.empty() && mMaterialIndex.empty()) {
+            return false;
+        }
+        if (!mMaterialIndex.empty() || !mHashAliases.empty() ||
+            mModernHasUnclassifiedShape || mLegacyHasUnclassifiedShape) {
+            return true;
+        }
+        const uint64_t key = PackTextureShapeKey(width, height, nativeFormat);
+        return mModernTextureShapes.contains(key) || mLegacyTextureShapes.contains(key);
     }
     uint64_t LoadedTexturesCount() const noexcept {
         return mLoadedTexturesAtomic.load(std::memory_order_acquire);
@@ -4319,6 +4399,8 @@ class AzaharTexturePackRuntime::Impl {
                     indexed.LegacyIndex.clear();
                     indexed.ModernTextureShapes.clear();
                     indexed.ModernHasUnclassifiedShape = false;
+                    indexed.LegacyTextureShapes.clear();
+                    indexed.LegacyHasUnclassifiedShape = false;
                     indexed.Materials.clear();
                     indexed.DiscoveredPacks.clear();
                 }
@@ -4331,6 +4413,8 @@ class AzaharTexturePackRuntime::Impl {
                 mLegacyIndex = std::move(indexed.LegacyIndex);
                 mModernTextureShapes = std::move(indexed.ModernTextureShapes);
                 mModernHasUnclassifiedShape = indexed.ModernHasUnclassifiedShape;
+                mLegacyTextureShapes = std::move(indexed.LegacyTextureShapes);
+                mLegacyHasUnclassifiedShape = indexed.LegacyHasUnclassifiedShape;
                 mMaterialIndex = std::move(indexed.Materials);
                 mPackConfigurationFound = indexed.AnyConfigurationFound;
                 mHasAutoHashTextures = indexed.HasAutoHashTextures;
@@ -4388,13 +4472,38 @@ class AzaharTexturePackRuntime::Impl {
                 }
                 if (shouldLoadPrewarm && error.empty() && mConfiguration.LoadCustomTextures && !mBootPrewarmQueued) {
                     mBootPrewarmQueued = true;
-                    // Partition boot prewarm into a small critical blocking set
-                    // (built-in title seeds + UI textures, capped at
-                    // kMaxBlockingBootPrewarmEntries) queued first, followed by
-                    // non-blocking background 3D textures that decode while the
-                    // guest runs intro logos/fades instead of stalling boot.
+                    // Partition boot prewarm into a blocking critical set
+                    // (matched UI seeds + matched learned UI textures + remaining
+                    // matched title seeds, capped at kMaxBlockingBootPrewarmEntries)
+                    // queued first, followed by non-blocking background 3D textures.
+                    // Check index membership BEFORE counting against caps so
+                    // unmatched seeds never starve real pack textures, and enqueue
+                    // learned UI entries ahead of non-UI seeds so 64 non-UI seeds
+                    // can never crowd out learned Title/File Select/HUD sheets.
+                    const auto findIndexedTexture = [&](const BootPrewarmEntry& e) -> const IndexedTexture* {
+                        if (e.Hash == 0U) {
+                            return nullptr;
+                        }
+                        if (e.UseNewHash) {
+                            if (const auto it = mModernIndex.find(e.Hash); it != mModernIndex.end()) {
+                                return &it->second;
+                            }
+                            if (mHasAutoHashTextures) {
+                                if (const auto it2 = mLegacyIndex.find(e.Hash);
+                                    it2 != mLegacyIndex.end() && it2->second.AcceptsModernHash) {
+                                    return &it2->second;
+                                }
+                            }
+                            return nullptr;
+                        }
+                        if (const auto it = mLegacyIndex.find(e.Hash); it != mLegacyIndex.end()) {
+                            return &it->second;
+                        }
+                        return nullptr;
+                    };
                     struct QueuedPrewarmItem {
                         BootPrewarmEntry Entry;
+                        const IndexedTexture* FoundTex = nullptr;
                         bool Blocking = false;
                     };
                     std::vector<QueuedPrewarmItem> blockingItems;
@@ -4405,34 +4514,48 @@ class AzaharTexturePackRuntime::Impl {
                     auto totalQueued = [&]() noexcept {
                         return blockingItems.size() + backgroundItems.size();
                     };
-                    // 1. Built-in title seeds first (critical intro/title assets).
+                    auto enqueueEntry = [&](const BootPrewarmEntry& e, bool allowBlocking) {
+                        if (totalQueued() >= kMaxBootPrewarmEntries || e.Hash == 0U) {
+                            return;
+                        }
+                        const IndexedTexture* foundTex = findIndexedTexture(e);
+                        if (foundTex == nullptr) {
+                            return;
+                        }
+                        if (!seenHashes.insert(e.Hash).second) {
+                            return;
+                        }
+                        if (allowBlocking && blockingItems.size() < kMaxBlockingBootPrewarmEntries) {
+                            blockingItems.push_back({e, foundTex, true});
+                        } else {
+                            backgroundItems.push_back({e, foundTex, false});
+                        }
+                    };
+                    // 1a. Matched built-in UI title seeds first.
                     for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
-                        if (totalQueued() >= kMaxBootPrewarmEntries) break;
-                        if (e.Hash != 0U && seenHashes.insert(e.Hash).second) {
-                            if (blockingItems.size() < kMaxBlockingBootPrewarmEntries) {
-                                blockingItems.push_back({e, true});
-                            } else {
-                                backgroundItems.push_back({e, false});
-                            }
+                        if (e.UiTexture) {
+                            enqueueEntry(e, true);
                         }
                     }
-                    // 2. Persisted manifest UI textures next (critical HUD/title sheets).
+                    // 1b. Matched persisted manifest UI textures next (guaranteed
+                    //     never crowded out by non-UI seeds).
                     for (const BootPrewarmEntry& e : prewarmEntries) {
-                        if (totalQueued() >= kMaxBootPrewarmEntries) break;
-                        if (e.UiTexture && e.Hash != 0U && seenHashes.insert(e.Hash).second) {
-                            if (blockingItems.size() < kMaxBlockingBootPrewarmEntries) {
-                                blockingItems.push_back({e, true});
-                            } else {
-                                backgroundItems.push_back({e, false});
-                            }
+                        if (e.UiTexture) {
+                            enqueueEntry(e, true);
                         }
                     }
-                    // 3. Remaining persisted manifest 3D/world textures decode
-                    //    asynchronously in the background after boot starts.
+                    // 1c. Remaining matched built-in non-UI title seeds fill any
+                    //     remaining blocking slots, then overflow to background.
+                    for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
+                        if (!e.UiTexture) {
+                            enqueueEntry(e, true);
+                        }
+                    }
+                    // 2. Remaining matched persisted manifest 3D/world textures
+                    //    decode asynchronously in the background after boot starts.
                     for (const BootPrewarmEntry& e : prewarmEntries) {
-                        if (totalQueued() >= kMaxBootPrewarmEntries) break;
-                        if (!e.UiTexture && e.Hash != 0U && seenHashes.insert(e.Hash).second) {
-                            backgroundItems.push_back({e, false});
+                        if (!e.UiTexture) {
+                            enqueueEntry(e, false);
                         }
                     }
                     std::vector<QueuedPrewarmItem> merged;
@@ -4451,21 +4574,7 @@ class AzaharTexturePackRuntime::Impl {
                     if (!merged.empty()) {
                         for (const QueuedPrewarmItem& item : merged) {
                             const BootPrewarmEntry& e = item.Entry;
-                            const IndexedTexture* foundTex = nullptr;
-                            if (e.UseNewHash) {
-                                if (const auto it = mModernIndex.find(e.Hash); it != mModernIndex.end()) {
-                                    foundTex = &it->second;
-                                } else if (mHasAutoHashTextures) {
-                                    if (const auto it2 = mLegacyIndex.find(e.Hash);
-                                        it2 != mLegacyIndex.end() && it2->second.AcceptsModernHash) {
-                                        foundTex = &it2->second;
-                                    }
-                                }
-                            } else {
-                                if (const auto it = mLegacyIndex.find(e.Hash); it != mLegacyIndex.end()) {
-                                    foundTex = &it->second;
-                                }
-                            }
+                            const IndexedTexture* foundTex = item.FoundTex;
                             if (foundTex == nullptr) {
                                 continue;
                             }
@@ -4948,6 +5057,8 @@ class AzaharTexturePackRuntime::Impl {
     std::unordered_map<uint64_t, IndexedTexture> mLegacyIndex;
     std::unordered_set<uint64_t> mModernTextureShapes;
     bool mModernHasUnclassifiedShape = false;
+    std::unordered_set<uint64_t> mLegacyTextureShapes;
+    bool mLegacyHasUnclassifiedShape = false;
     std::unordered_map<uint64_t, IndexedMaterialEntry> mMaterialIndex;
     std::unordered_map<uint64_t, std::shared_ptr<const AzaharTextureReplacement>> mReplacementCache;
     std::vector<std::shared_ptr<const AzaharTextureReplacement>> mRetiredReplacements;
@@ -5109,6 +5220,11 @@ bool AzaharTexturePackRuntime::HasIndexedTextures() const noexcept {
 bool AzaharTexturePackRuntime::MayHaveModernTexture(uint16_t width, uint16_t height,
                                                     uint8_t nativeFormat) const noexcept {
     return mImpl->MayHaveModernTexture(width, height, nativeFormat);
+}
+
+bool AzaharTexturePackRuntime::MayHaveAnyTexture(uint16_t width, uint16_t height,
+                                                 uint8_t nativeFormat) const noexcept {
+    return mImpl->MayHaveAnyTexture(width, height, nativeFormat);
 }
 
 uint64_t AzaharTexturePackRuntime::PackGeneration() const noexcept {

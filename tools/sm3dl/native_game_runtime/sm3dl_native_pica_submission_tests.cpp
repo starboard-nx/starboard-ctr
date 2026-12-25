@@ -2097,6 +2097,53 @@ int main() {
         copyMem.SetWriteObserver({});
     }
 
+    // 7. Strict monotonic FIFO ordering across P3D, DisplayTransfer, MemoryFill,
+    //    0-draw right-eye P3D, and suppressed PPF sharing the same draw boundary.
+    {
+        Require(queue.QueuesInterruptsAfterGpuWork(),
+                "submission queue must advertise QueuesInterruptsAfterGpuWork");
+        (void)queue.TakePendingBatch();
+        Require(queue.SubmitDrawPacket(packet, &error), error);
+        Require(queue.SubmitInterruptAfterGpuWork(
+                    Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d, &error),
+                error);
+        deferredToGpu = false;
+        Require(queue.SubmitDisplayTransfer(
+                    {0x14000200U, 0x14000300U, 0x00100010U, 0x00100010U, 0U},
+                    &deferredToGpu, &error) && deferredToGpu,
+                error);
+        Require(queue.SubmitMemoryFill(fillCommand, &deferredToGpu, &error) &&
+                    deferredToGpu,
+                error);
+        // Simulate right-eye 0-draw P3D and suppressed PPF arriving after the fill.
+        Require(queue.SubmitInterruptAfterGpuWork(
+                    Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d, &error),
+                error);
+        Require(queue.SubmitInterruptAfterGpuWork(
+                    Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf, &error),
+                error);
+        const auto fifoBatch = queue.TakePendingBatch();
+        Require(fifoBatch.Draws.size() == 1U &&
+                    fifoBatch.Completions.size() == 3U &&
+                    fifoBatch.DisplayTransfers.size() == 1U &&
+                    fifoBatch.MemoryFills.size() == 2U,
+                "FIFO ordering batch counts mismatch");
+        const uint64_t drawId = fifoBatch.Draws[0].Id;
+        const uint64_t p3dLeftId = fifoBatch.Completions[0].Id;
+        const uint64_t dtLeftId = fifoBatch.DisplayTransfers[0].CompletionId;
+        const uint64_t fillOrderId = fifoBatch.MemoryFills[0].OrderCompletionId;
+        const uint64_t p3dRightId = fifoBatch.Completions[1].Id;
+        const uint64_t ppfRightId = fifoBatch.Completions[2].Id;
+        Require(fifoBatch.Completions[0].AfterDrawSubmissionId == drawId &&
+                    fifoBatch.DisplayTransfers[0].AfterDrawSubmissionId == drawId &&
+                    fifoBatch.MemoryFills[0].BeforeDrawSubmissionId == drawId + 1U &&
+                    fifoBatch.Completions[1].AfterDrawSubmissionId == drawId &&
+                    fifoBatch.Completions[2].AfterDrawSubmissionId == drawId &&
+                    p3dLeftId < dtLeftId && dtLeftId < fillOrderId &&
+                    fillOrderId <= p3dRightId && p3dRightId < ppfRightId,
+                "FIFO CompletionId/OrderCompletionId order must be P3D_L < DT_L < Fill <= P3D_R < PPF_R");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }
