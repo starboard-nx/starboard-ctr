@@ -802,6 +802,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             mDrawState.ScissorValid = false;
         }
     }
+    mResources.SetDrsLodBiasQuarters(ComputePicaDrsLodBiasQuarters(
+        PicaTargetNominalScale(target->Extent), PicaTargetNominalScale(target->Alloc)));
     if (target->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
         ApplyPendingPicaColorFills(colorKey, *target);
     }
@@ -2525,8 +2527,11 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
     if (grade) {
+        const bool fxaaActive = PicaPostFxaaActiveAtScale(
+            mFrameFxaaActive, true, mPostTuning.SharpenStrength,
+            PicaTargetNominalScale(target.Extent), PicaTargetNominalScale(target.Alloc));
         PicaScanoutPostParams post =
-            BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true, bloomPost, mPostTuning);
+            BuildPicaScanoutPostParams(uvParams, fxaaActive, true, bloomPost, mPostTuning);
         if (bloomRendered) {
             SetPicaScanoutPostBloomSubrect(post, bloomPlan);
         }

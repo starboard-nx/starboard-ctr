@@ -184,6 +184,9 @@ if [ "${USE_NATIVE_DEVKITPRO:-1}" != "0" ] && [ -n "$NATIVE_DKP" ] && \
     }
     KT_CMAKE_ARGS=()
     [ -x "$KIT_TOOLS_BIN" ] && KT_CMAKE_ARGS=(-DSM3DL_KIT_TOOLS_BIN="$KIT_TOOLS_BIN")
+    if [ "${STARBOARD_NO_CCACHE:-0}" != "1" ] && command -v ccache >/dev/null 2>&1; then
+      KT_CMAKE_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+    fi
     cmake -S "$REPO" -B "$BUILD_DIR" -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
       -DCMAKE_BUILD_TYPE=Release \
@@ -260,6 +263,7 @@ else
     -v "$REPO:/repo:ro" -v "$GAME_DIR:/game:ro" -v "$OUT_DIR:/out" \
     -e HOME=/out/.home -e JOBS="$JOBS" -e HEAP_MB="$HEAP_MB" -e SHARDS="$SHARDS" -e VERSION="$VERSION" \
     -e NRO_TITLE="$NRO_TITLE" -e CONTAINER_ICON="$CONTAINER_ICON" \
+    -e STARBOARD_NO_CCACHE="${STARBOARD_NO_CCACHE:-0}" \
     "$IMAGE" bash -lc '
 set -euo pipefail
 mkdir -p /out/.home /out/build/sem_registro_a32
@@ -271,6 +275,11 @@ fi
 CMAKE_CFG_STAMP="${HEAP_MB}:${SHARDS}"
 if [ ! -f /out/build/build.ninja ] || [ "$(cat /out/build/.cfg-stamp 2>/dev/null || true)" != "$CMAKE_CFG_STAMP" ]; then
   EXTRA=()
+  if [ "${STARBOARD_NO_CCACHE:-0}" != "1" ] && command -v ccache >/dev/null 2>&1; then
+    export CCACHE_DIR="${CCACHE_DIR:-/out/ccache}"
+    mkdir -p "$CCACHE_DIR"
+    EXTRA+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+  fi
   if [ -d "$DEPS/imgui" ]; then
     PATCH=/repo/runtime/three_ds_recomp/cmake/dependencies/patches/imgui-fixes-and-config.patch
     PATCH_HASH=$(sha256sum "$PATCH" | awk "{print \$1}")

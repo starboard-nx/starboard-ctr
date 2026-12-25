@@ -4180,6 +4180,11 @@ bool Sm3dlNativePicaSubmissionQueue::IsQuiescent() const noexcept {
            mPendingMemoryFills.empty();
 }
 
+uint64_t Sm3dlNativePicaSubmissionQueue::LastSubmittedDrawId() const {
+    BatchAwareQueueLock guard(this, mQueueMutex);
+    return mNextSubmissionId > 1U ? mNextSubmissionId - 1U : 0U;
+}
+
 bool Sm3dlNativePicaSubmissionQueue::RenderTargetWrittenSinceDraw(
     uint32_t physicalAddress) const {
     BatchAwareQueueLock guard(this, mQueueMutex);

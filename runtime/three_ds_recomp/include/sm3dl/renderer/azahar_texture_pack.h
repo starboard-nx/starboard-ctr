@@ -2,6 +2,7 @@
 
 #include "fast/renderer3ds/pica_pbr_material.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -24,12 +25,89 @@ enum class AzaharTexturePixelFormat : uint8_t {
     R8WhiteAlpha = 4,
 };
 
+struct AzaharSwitchTextureLimits {
+    uint32_t MaxDimension = 2048U;
+    uint64_t MaxBytes = 8ULL << 20;
+    uint64_t UiKeepMaxBytes = 16ULL << 20;
+    uint32_t UiKeepScale = 4U;
+
+    bool operator==(const AzaharSwitchTextureLimits&) const = default;
+};
+
+inline constexpr uint32_t kAzaharSwitchDefaultWorldMaxDim = 1024U;
+inline constexpr uint32_t kAzaharSwitchDefaultLargeNativeThreshold = 512U;
+
+[[nodiscard]] constexpr uint32_t ParseAzaharTextureMaxDimension(std::string_view text) noexcept {
+    size_t start = 0U;
+    while (start < text.size() &&
+           (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n')) {
+        ++start;
+    }
+    size_t end = text.size();
+    while (end > start &&
+           (text[end - 1U] == ' ' || text[end - 1U] == '\t' || text[end - 1U] == '\r' || text[end - 1U] == '\n')) {
+        --end;
+    }
+    const std::string_view trimmed = text.substr(start, end - start);
+    if (trimmed.empty() || trimmed == "0" || trimmed == "auto") {
+        return 0U;
+    }
+    uint32_t value = 0U;
+    for (const char ch : trimmed) {
+        if (ch < '0' || ch > '9') {
+            return 0U;
+        }
+        value = value * 10U + static_cast<uint32_t>(ch - '0');
+        if (value > 4096U) {
+            return 4096U;
+        }
+    }
+    if (value == 0U) {
+        return 0U;
+    }
+    return std::clamp<uint32_t>(value, 256U, 4096U);
+}
+
+// Switch 1080p HD texture pack budget policy:
+// - 2D UI / fonts / icons and large native panoramas/maps (>= 512px) keep the
+//   full 2048px / 8 MiB (16 MiB UI) budget so 1080p artwork never blurs.
+// - 3D world textures (< 512px native, typically 32..256px) default to 1024px /
+//   4 MiB level-0 so 4K 2048px sheets downscale cleanly by 1 step during decode
+//   for 4x lower VRAM and Tegra X1 LPDDR4 bandwidth without losing 1080p detail.
+// - Explicit configuredWorldMaxDim (config/hd_texture_max_dim) overrides the
+//   3D world cap (e.g. 2048 for uncapped 4K, 512 for bandwidth-constrained runs).
+[[nodiscard]] constexpr AzaharSwitchTextureLimits ResolveSwitchTexturePackLimits(
+    bool uiTexture, uint16_t nativeWidth, uint16_t nativeHeight,
+    uint32_t configuredWorldMaxDim = 0U) noexcept {
+    AzaharSwitchTextureLimits limits{};
+    if (uiTexture || nativeWidth >= kAzaharSwitchDefaultLargeNativeThreshold ||
+        nativeHeight >= kAzaharSwitchDefaultLargeNativeThreshold) {
+        return limits;
+    }
+    if (configuredWorldMaxDim == 0U && nativeWidth == 0U && nativeHeight == 0U) {
+        return limits;
+    }
+    const uint32_t worldDim = configuredWorldMaxDim != 0U
+        ? std::clamp<uint32_t>(configuredWorldMaxDim, 256U, 4096U)
+        : kAzaharSwitchDefaultWorldMaxDim;
+    limits.MaxDimension = worldDim;
+    if (worldDim <= 512U) {
+        limits.MaxBytes = 1ULL << 20;
+    } else if (worldDim <= 1024U) {
+        limits.MaxBytes = 4ULL << 20;
+    } else {
+        limits.MaxBytes = 8ULL << 20;
+    }
+    return limits;
+}
+
 struct AzaharTexturePackConfiguration {
     bool DumpTextures = false;
     bool LoadCustomTextures = false;
     bool GenerateMipmaps = false;
     bool CompactFormats = false;
     uint8_t DownscaleShift = 0U; // 0 = Full, 1 = Half, 2 = Quarter
+    uint32_t MaxWorldDimension = 0U; // 0 = platform auto (1024px for <512px 3D world textures on Switch)
     uint64_t TitleId = kSm3dlEuropeanTitleId;
     std::filesystem::path UserDirectory;
     std::filesystem::path LoadDirectory;

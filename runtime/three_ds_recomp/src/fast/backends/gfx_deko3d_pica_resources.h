@@ -243,6 +243,10 @@ class PicaResources {
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
     void BeginFrame(uint64_t frame);
+    void SetDrsLodBiasQuarters(int8_t quarters) noexcept {
+        mDrsLodBiasQuarters = static_cast<int8_t>(
+            std::clamp<int>(quarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0));
+    }
     [[nodiscard]] bool ToppedUpWarmSlabThisFrame() const noexcept { return mToppedUpWarmSlabThisFrame; }
     void ClearExternalUniformPointers() noexcept {
         mLastVertexUniforms.ClearExternalPointers();
@@ -657,6 +661,7 @@ class PicaResources {
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
     float mMaxAnisotropy = kPicaDefaultMaxAnisotropy; // config/deko3d_aniso ("0" off, "2"/"4"/"8"/"16")
+    int8_t mDrsLodBiasQuarters = 0;            // per-draw DRS mip LOD bias in 1/4-mip steps ([-3..0])
     void TraceTexturePackResolve(const Renderer3ds::PicaTextureView& view, bool ui,
                                  const ::Sm3dl::Renderer::AzaharTextureResolveResult& resolved);
     // Dev diagnostics: config/texture_pack_trace logs one line per native

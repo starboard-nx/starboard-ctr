@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -80,6 +81,7 @@ struct PicaSamplerKey {
     int16_t LodBiasRaw = 0; // 1/256 units, as the GL backend's GL_TEXTURE_LOD_BIAS
     uint8_t MinLevel = 0;   // GL_TEXTURE_BASE_LEVEL
     uint8_t MaxLevel = 0;   // GL_TEXTURE_MAX_LEVEL (clamped to the uploaded chain)
+    int8_t DrsLodBiasQuarters = 0; // [-3..0]: -0.25 mip steps applied when DRS dips below native
     uint32_t BorderColor = 0; // packed RGBA8 when WrapS/WrapT == ClampToBorder, else 0
 
     bool operator==(const PicaSamplerKey&) const = default;
@@ -91,7 +93,8 @@ struct PicaSamplerKeyHash {
                          (static_cast<uint64_t>(key.Mip) << 2U) | (static_cast<uint64_t>(key.WrapS) << 4U) |
                          (static_cast<uint64_t>(key.WrapT) << 7U) |
                          (static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 10U) |
-                         (static_cast<uint64_t>(key.MinLevel) << 26U) | (static_cast<uint64_t>(key.MaxLevel) << 34U);
+                         (static_cast<uint64_t>(key.MinLevel) << 26U) | (static_cast<uint64_t>(key.MaxLevel) << 34U) |
+                         (static_cast<uint64_t>(static_cast<uint8_t>(key.DrsLodBiasQuarters)) << 42U);
         value ^= static_cast<uint64_t>(key.BorderColor) + 0x9E3779B97F4A7C15ULL + (value << 6U) + (value >> 2U);
         value *= 0x9E3779B97F4A7C15ULL;
         return static_cast<size_t>(value ^ (value >> 32U));
@@ -99,6 +102,31 @@ struct PicaSamplerKeyHash {
 };
 
 constexpr uint32_t kMaxPicaMipLevels = 16U;
+inline constexpr int8_t kPicaMinDrsLodBiasQuarters = -3; // -0.75 mip levels max
+inline constexpr float kPicaDrsMaxAnisotropy = 4.0F;
+
+// Quantized negative mip LOD bias (in 1/4-mip units, [-3..0]) compensating for
+// wider UV derivatives when dynamic resolution renders below the target's
+// allocated scale, so mipmapped HD texture packs stay crisp during DRS dips.
+[[nodiscard]] inline int8_t ComputePicaDrsLodBiasQuarters(float currentNominalScale,
+                                                          float allocNominalScale) noexcept {
+    if (!(currentNominalScale > 0.0F) || !(allocNominalScale > 0.0F) ||
+        currentNominalScale >= allocNominalScale * 0.96F) {
+        return 0;
+    }
+    const float ratio = currentNominalScale / allocNominalScale;
+    const float bias = std::clamp(std::log2(ratio), -0.75F, 0.0F);
+    const int rounded = static_cast<int>(std::lround(bias * 4.0F));
+    return static_cast<int8_t>(std::clamp(rounded, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0));
+}
+
+// Packs the 2-bit upscale mode (0..2) and 2-bit DRS LOD bias magnitude (0..3)
+// into PicaTextureKey::UpscaleMode without growing the 32-byte L1 key.
+[[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode, int8_t drsLodBiasQuarters) noexcept {
+    const int clamped = std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0);
+    const uint8_t biasCode = static_cast<uint8_t>(-clamped) & 0x3U;
+    return static_cast<uint8_t>((upscaleMode & 0x3U) | (biasCode << 2U));
+}
 
 // Hardware anisotropic filtering (config/deko3d_aniso: "0" off, "2"/"4"/"8"/
 // "16" a level, anything else the default). Only filtered samplers with a
@@ -136,7 +164,14 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
         key.MaxLevel <= key.MinLevel) {
         return 1.0F;
     }
-    return level < 16.0F ? level : 16.0F;
+    float effective = level < 16.0F ? level : 16.0F;
+    // When DRS has lowered resolution to relieve GPU bandwidth, cap anisotropy
+    // at 4x (cutting texture-unit fetch amplification in half) while keeping
+    // full configured anisotropy at native resolution.
+    if (key.DrsLodBiasQuarters < 0 && effective > kPicaDrsMaxAnisotropy) {
+        effective = kPicaDrsMaxAnisotropy;
+    }
+    return effective;
 }
 
 // mipLevels: levels actually uploaded (PicaTextureMipCount).
@@ -166,7 +201,8 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
 [[nodiscard]] constexpr PicaSamplerKey MakePicaReplacementSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                                      uint32_t replacementWidth,
                                                                      uint32_t replacementHeight,
-                                                                     uint32_t replacementMipLevels = 1U) noexcept {
+                                                                     uint32_t replacementMipLevels = 1U,
+                                                                     int8_t drsLodBiasQuarters = 0) noexcept {
     const uint32_t mipLevels = std::clamp<uint32_t>(replacementMipLevels, 1U, kMaxPicaMipLevels);
     PicaSamplerKey key = MakePicaSamplerKey(texture, mipLevels);
     if (replacementWidth > texture.Width || replacementHeight > texture.Height) {
@@ -180,6 +216,8 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
         if (key.LodBiasRaw > 0) {
             key.LodBiasRaw = 0;
         }
+        key.DrsLodBiasQuarters = static_cast<int8_t>(
+            std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0));
     }
     return key;
 }

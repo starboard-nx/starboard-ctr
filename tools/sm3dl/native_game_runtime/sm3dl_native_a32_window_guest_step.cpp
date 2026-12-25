@@ -1175,8 +1175,33 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
   // single-screen composer or right-eye skip dropped, or a list of state only)
   // completes after a draw of an earlier batch: drain all boundary work up to
   // lastSubmittedDrawId (and fills before lastSubmittedDrawId + 1) in strict
-  // FIFO completion order.
-  if (!drainOrderedBoundary(lastSubmittedDrawId, lastSubmittedDrawId + 1U,
+  // FIFO completion order. Guard against pre-e3fa3b25 / legacy savestate
+  // restores where lastSubmittedDrawId may trail mNextSubmissionId - 1.
+  uint64_t initialBoundaryDrawId = lastSubmittedDrawId;
+  if (!completions.empty() || !displayTransfers.empty()) {
+    uint64_t maxQueuedAfterDrawId = 0U;
+    for (const auto &completion : completions) {
+      maxQueuedAfterDrawId =
+          std::max(maxQueuedAfterDrawId, completion.AfterDrawSubmissionId);
+    }
+    for (const auto &transfer : displayTransfers) {
+      maxQueuedAfterDrawId =
+          std::max(maxQueuedAfterDrawId, transfer.AfterDrawSubmissionId);
+    }
+    const uint64_t firstBatchDrawId = draws.empty() ? 0U : draws.front().Id;
+    if (maxQueuedAfterDrawId > lastSubmittedDrawId &&
+        (firstBatchDrawId > 1U || firstBatchDrawId == 0U)) {
+      const uint64_t queueLastDrawId =
+          firstBatchDrawId == 0U ? submissionQueue.LastSubmittedDrawId() : 0U;
+      const auto boundaryPlan =
+          Sm3dlNativeGame::PlanSm3dlPicaInitialDrainBoundary(
+              lastSubmittedDrawId, firstBatchDrawId, queueLastDrawId,
+              maxQueuedAfterDrawId);
+      initialBoundaryDrawId = boundaryPlan.InitialBoundaryDrawId;
+      lastSubmittedDrawId = boundaryPlan.AdvancedLastSubmittedDrawId;
+    }
+  }
+  if (!drainOrderedBoundary(initialBoundaryDrawId, initialBoundaryDrawId + 1U,
                             [] {})) {
     return false;
   }

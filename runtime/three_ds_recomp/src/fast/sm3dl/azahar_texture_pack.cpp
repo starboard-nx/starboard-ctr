@@ -2108,7 +2108,8 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
 // AzaharTextureReplacement::SourceId: never 0.
 uint64_t ReplacementSourceId(const std::filesystem::path& path, bool flipPng, bool useNewHash,
                              bool generateMipmaps, bool compactFormats, uint8_t downscaleShift,
-                             uint64_t scanEpoch, bool uiTexture = false) noexcept {
+                             uint64_t scanEpoch, bool uiTexture = false,
+                             uint32_t maxWorldDimension = 0U) noexcept {
     uint64_t hash = 0xCBF29CE484222325ULL;
     const auto mix = [&hash](uint64_t value, unsigned bytes) noexcept {
         for (unsigned index = 0U; index < bytes; ++index) {
@@ -2122,6 +2123,7 @@ uint64_t ReplacementSourceId(const std::filesystem::path& path, bool flipPng, bo
             (uiTexture ? 16U : 0U),
         1U);
     mix(downscaleShift, 1U);
+    mix(maxWorldDimension, 4U);
     mix(scanEpoch, 8U);
     return hash | 1ULL;
 }
@@ -2389,7 +2391,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false,
     uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U,
     bool compactFormats = false, uint64_t sourceId = 0U, uint8_t nativeFormat = 0xFFU,
-    std::span<const uint8_t> nativeBytes = {}, bool uiTexture = false) {
+    std::span<const uint8_t> nativeBytes = {}, bool uiTexture = false, uint32_t maxWorldDimension = 0U) {
     // 2D UI art and alpha/luminance atlases use opacity-correct filtering:
     // alpha-weighted box filters, plus colour bleed into fully transparent
     // texels, so HD UI keeps clean edges at every mip level. 3D textures keep
@@ -2415,10 +2417,13 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const uint32_t minWidth = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeWidth));
     const uint32_t minHeight = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeHeight));
 #if defined(__SWITCH__)
-    constexpr uint32_t kSwitchMaxDim = 2048U;
-    constexpr uint64_t kSwitchMaxBytes = 8ULL << 20;
-    constexpr uint32_t kStreamMaxDim = kSwitchMaxDim;
+    const AzaharSwitchTextureLimits switchLimits =
+        ResolveSwitchTexturePackLimits(uiTexture, nativeWidth, nativeHeight, maxWorldDimension);
+    const uint32_t kSwitchMaxDim = switchLimits.MaxDimension;
+    const uint64_t kSwitchMaxBytes = switchLimits.MaxBytes;
+    const uint32_t kStreamMaxDim = kSwitchMaxDim;
 #else
+    (void)maxWorldDimension;
     constexpr uint32_t kStreamMaxDim = 0U;
 #endif
     std::shared_ptr<std::vector<uint8_t>> pixels;
@@ -2538,8 +2543,8 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     // 2D UI is magnified far more than world textures on a 1080p single
     // screen (icon atlases reach ~4 output px per native texel), so UI keeps
     // up to 4x native detail within a 16 MiB level-0 cap.
-    constexpr uint64_t kSwitchUiMaxBytes = 16ULL << 20;
-    constexpr uint32_t kSwitchUiKeepScale = 4U;
+    const uint64_t kSwitchUiMaxBytes = switchLimits.UiKeepMaxBytes;
+    const uint32_t kSwitchUiKeepScale = switchLimits.UiKeepScale;
     const auto overByteCap = [&]() noexcept {
         const uint64_t bytes = static_cast<uint64_t>(curW) * curH * bpp;
         if (bytes <= kSwitchMaxBytes) {
@@ -2665,6 +2670,7 @@ struct LoadJob {
     bool CompactFormats = false;
     bool UseNewHash = true;
     uint8_t DownscaleShift = 0U;
+    uint32_t MaxWorldDimension = 0U;
     uint16_t NativeWidth = 0U;
     uint16_t NativeHeight = 0U;
     uint8_t NativeFormat = 0xFFU;
@@ -3862,13 +3868,15 @@ class AzaharTexturePackRuntime::Impl {
         }
         const uint64_t sourceId = ReplacementSourceId(
             chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash, mConfiguration.GenerateMipmaps,
-            mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch, request.UiTexture);
+            mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch, request.UiTexture,
+            mConfiguration.MaxWorldDimension);
         // A UI-quality decode also satisfies a non-UI request for the same file.
         const uint64_t uiSourceId =
             request.UiTexture ? sourceId
                               : ReplacementSourceId(chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash,
                                                     mConfiguration.GenerateMipmaps, mConfiguration.CompactFormats,
-                                                    mConfiguration.DownscaleShift, mScanEpoch, true);
+                                                    mConfiguration.DownscaleShift, mScanEpoch, true,
+                                                    mConfiguration.MaxWorldDimension);
         if (request.LoadedSourceId != 0U &&
             (request.LoadedSourceId == sourceId || request.LoadedSourceId == uiSourceId)) {
             // The packs were reordered or toggled, and this texture still
@@ -3889,6 +3897,7 @@ class AzaharTexturePackRuntime::Impl {
             job.CompactFormats = mConfiguration.CompactFormats;
             job.UseNewHash = chosenUseNewHash;
             job.DownscaleShift = mConfiguration.DownscaleShift;
+            job.MaxWorldDimension = mConfiguration.MaxWorldDimension;
             job.NativeWidth = request.Width;
             job.NativeHeight = request.Height;
             job.NativeFormat = request.NativeFormat;
@@ -4586,7 +4595,7 @@ class AzaharTexturePackRuntime::Impl {
                             const uint64_t srcId = ReplacementSourceId(
                                 tex.Path, tex.FlipPngFiles, e.UseNewHash, mConfiguration.GenerateMipmaps,
                                 mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch,
-                                e.UiTexture);
+                                e.UiTexture, mConfiguration.MaxWorldDimension);
                             mPendingLoadGenerations.emplace(e.Hash, PendingLoadInfo{mGeneration, e.UseNewHash});
                             LoadJob job;
                             job.Hash = e.Hash;
@@ -4595,6 +4604,7 @@ class AzaharTexturePackRuntime::Impl {
                             job.CompactFormats = mConfiguration.CompactFormats;
                             job.UseNewHash = e.UseNewHash;
                             job.DownscaleShift = mConfiguration.DownscaleShift;
+                            job.MaxWorldDimension = mConfiguration.MaxWorldDimension;
                             job.NativeWidth = e.Width;
                             job.NativeHeight = e.Height;
                             job.NativeFormat = e.NativeFormat;
@@ -4724,7 +4734,7 @@ class AzaharTexturePackRuntime::Impl {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
                                                 job.DownscaleShift, job.NativeWidth, job.NativeHeight,
                                                 job.CompactFormats, job.SourceId, job.NativeFormat,
-                                                job.NativeBytes, job.UiTexture);
+                                                job.NativeBytes, job.UiTexture, job.MaxWorldDimension);
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);

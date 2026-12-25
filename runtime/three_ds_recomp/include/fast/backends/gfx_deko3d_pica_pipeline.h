@@ -1948,4 +1948,26 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
     return out;
 }
 
+// Below 78% of allocated scale (e.g. 2.50x..3.25x on a 4.50x docked target),
+// scanout_post_fsh.glsl skips AMD CAS whenever the FXAA edge branch fires,
+// blurring sub-native macro-pixels before scanout upscaling while spending
+// 8 extra RGBA8 texture fetches per edge pixel. Bypass FXAA when post-grade
+// CAS sharpening is active below this ratio; keep FXAA on at near-native
+// scale or whenever CAS is disabled.
+inline constexpr float kPicaDrsFxaaBypassScaleRatio = 0.78F;
+
+[[nodiscard]] constexpr bool PicaPostFxaaActiveAtScale(
+    bool fxaaConfigured, bool gradeActive, float sharpenStrength,
+    float currentNominalScale, float allocNominalScale) noexcept {
+    if (!fxaaConfigured) {
+        return false;
+    }
+    if (gradeActive && sharpenStrength > 0.0F && allocNominalScale > 1.0F &&
+        currentNominalScale > 0.0F &&
+        currentNominalScale < allocNominalScale * kPicaDrsFxaaBypassScaleRatio) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace Fast::Deko3d

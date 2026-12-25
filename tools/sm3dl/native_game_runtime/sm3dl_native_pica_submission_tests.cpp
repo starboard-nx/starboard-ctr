@@ -2144,6 +2144,74 @@ int main() {
                 "FIFO CompletionId/OrderCompletionId order must be P3D_L < DT_L < Fill <= P3D_R < PPF_R");
     }
 
+    // 8. Pre-e3fa3b25 / legacy savestate restore guard: restoring a queue whose
+    //    mNextSubmissionId > lastSubmittedDrawId + 1 followed by a 0-draw P3D
+    //    completion must synchronize lastSubmittedDrawId and drain cleanly
+    //    without aborting, while still rejecting out-of-range draw IDs.
+    {
+        const uint64_t expectedRestoredDrawId = queue.LastSubmittedDrawId();
+        Require(expectedRestoredDrawId >= 4U,
+                "queue must have advanced past multiple submitted draws");
+        const auto legacySnapshot = queue.CaptureState();
+        Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView legacyMem(
+            memory, {{0x20000000U, 0x14000000U, 0x2000U}});
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue legacyQueue(
+            std::move(legacyMem), true);
+        Require(legacyQueue.LastSubmittedDrawId() == 0U,
+                "fresh queue LastSubmittedDrawId must start at 0");
+        Require(legacyQueue.RestoreState(legacySnapshot, &error), error);
+        Require(legacyQueue.LastSubmittedDrawId() == expectedRestoredDrawId,
+                "restored queue LastSubmittedDrawId must match mNextSubmissionId - 1");
+
+        // 0-draw P3D completion immediately after restore (e.g. skipped eye / state-only list).
+        Require(legacyQueue.SubmitInterruptAfterGpuWork(
+                    Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d, &error),
+                error);
+        const auto zeroDrawBatch = legacyQueue.TakePendingBatch();
+        Require(zeroDrawBatch.Draws.empty() &&
+                    zeroDrawBatch.Completions.size() == 1U &&
+                    zeroDrawBatch.Completions[0].AfterDrawSubmissionId ==
+                        expectedRestoredDrawId,
+                "0-draw P3D completion after restore must target mNextSubmissionId - 1");
+
+        // Synchronize helper restores watermark even when visual replay had 0 or stale id.
+        Require(Sm3dlNativeGame::SynchronizeRestoredPicaLastSubmittedDrawId(
+                    0U, legacyQueue.LastSubmittedDrawId()) == expectedRestoredDrawId &&
+                    Sm3dlNativeGame::SynchronizeRestoredPicaLastSubmittedDrawId(
+                        1U, legacyQueue.LastSubmittedDrawId()) == expectedRestoredDrawId &&
+                    Sm3dlNativeGame::SynchronizeRestoredPicaLastSubmittedDrawId(
+                        7U, 0U) == 7U,
+                "SynchronizeRestoredPicaLastSubmittedDrawId mismatch");
+
+        // Drain boundary guard handles stale lastSubmittedDrawId < mNextSubmissionId - 1
+        // on both 0-draw batches and pre-batch + new-draw batches.
+        const auto zeroDrawPlan = Sm3dlNativeGame::PlanSm3dlPicaInitialDrainBoundary(
+            /*lastSubmittedDrawId=*/0U, /*firstBatchDrawId=*/0U,
+            legacyQueue.LastSubmittedDrawId(),
+            zeroDrawBatch.Completions[0].AfterDrawSubmissionId);
+        Require(zeroDrawPlan.InitialBoundaryDrawId == expectedRestoredDrawId &&
+                    zeroDrawPlan.AdvancedLastSubmittedDrawId == expectedRestoredDrawId,
+                "0-draw drain boundary must advance to restored completion draw id");
+
+        const auto mixedBatchPlan = Sm3dlNativeGame::PlanSm3dlPicaInitialDrainBoundary(
+            /*lastSubmittedDrawId=*/0U,
+            /*firstBatchDrawId=*/expectedRestoredDrawId + 1U,
+            /*queueLastSubmittedDrawId=*/0U,
+            /*maxQueuedAfterDrawId=*/expectedRestoredDrawId + 1U);
+        Require(mixedBatchPlan.InitialBoundaryDrawId == expectedRestoredDrawId &&
+                    mixedBatchPlan.AdvancedLastSubmittedDrawId == expectedRestoredDrawId,
+                "mixed-batch drain boundary must stop strictly before firstBatchDrawId");
+
+        // Out-of-range completion past queue watermark must NOT be silently clamped.
+        const auto bogusPlan = Sm3dlNativeGame::PlanSm3dlPicaInitialDrainBoundary(
+            /*lastSubmittedDrawId=*/0U, /*firstBatchDrawId=*/0U,
+            legacyQueue.LastSubmittedDrawId(),
+            expectedRestoredDrawId + 5U);
+        Require(bogusPlan.InitialBoundaryDrawId == 0U &&
+                    bogusPlan.AdvancedLastSubmittedDrawId == 0U,
+                "out-of-range completion past queue watermark must remain rejected");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

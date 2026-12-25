@@ -250,7 +250,11 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
     latestVisualTransitionContinuous = false;
     visualSampleCadence.Reset();
     displayTransfersByOutput.clear();
-    lastSubmittedDrawId = 0U;
+    lastSubmittedDrawId =
+        Sm3dlNativeGame::SynchronizeRestoredPicaLastSubmittedDrawId(
+            0U, submissionQueueStorage.has_value()
+                    ? submissionQueueStorage->LastSubmittedDrawId()
+                    : 0U);
     lastSelectedTopTransferCompletionId = 0U;
     lastSelectedTopTransfer.reset();
     ++visualContinuityEpoch;
@@ -316,7 +320,12 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
       }
     }
   }
-  lastSubmittedDrawId = state.LastSubmittedDrawId;
+  lastSubmittedDrawId =
+      Sm3dlNativeGame::SynchronizeRestoredPicaLastSubmittedDrawId(
+          state.LastSubmittedDrawId,
+          submissionQueueStorage.has_value()
+              ? submissionQueueStorage->LastSubmittedDrawId()
+              : 0U);
   savestateStats.PicaVisualReplayBytesRestored +=
       runtime.PicaVisualReplayState.size();
 }
@@ -812,11 +821,14 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     drainedCompletions.clear();
     drainedDisplayTransfers.clear();
     drainedMemoryFills.clear();
-    lastSubmittedDrawId = 0;
+    lastSubmittedDrawId = submissionQueue.LastSubmittedDrawId();
     lastSelectedTopTransferCompletionId = 0;
     lastSelectedTopTransfer.reset();
     ++visualContinuityEpoch;
     RestoreSavestatePicaVisualReplayState(runtime);
+    lastSubmittedDrawId =
+        Sm3dlNativeGame::SynchronizeRestoredPicaLastSubmittedDrawId(
+            lastSubmittedDrawId, submissionQueue.LastSubmittedDrawId());
     holdPreservedTopAfterSavestateLoad = displayTransfersByOutput.empty();
     autoSavestateScheduler.Reset();
     autoSaveDataSnapshotCache.Invalidate();

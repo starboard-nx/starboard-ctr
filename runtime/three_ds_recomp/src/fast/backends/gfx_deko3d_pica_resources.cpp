@@ -658,6 +658,7 @@ void PicaResources::Shutdown() noexcept {
     mLastTexturePackDownscaleShift = 0U;
     mLastTexturePackGeneration = 0U;
     mLastColorTransformRevision = 0U;
+    mDrsLodBiasQuarters = 0;
     mTexturePackDir.clear();
     SetTexturePackDetected(false);
     SetTexturePackDownscaleShift(0U);
@@ -725,6 +726,21 @@ bool PicaResources::TopUpOneWarmSlab() noexcept {
     return false;
 }
 
+uint32_t ReadTexturePackWorldMaxDimConfig() {
+    if (ConfigFilePresent("hd_texture_max_dim")) {
+        if (std::ifstream cfg(SwitchPath("config/hd_texture_max_dim")); cfg) {
+            std::string line;
+            if (std::getline(cfg, line)) {
+                return ::Sm3dl::Renderer::ParseAzaharTextureMaxDimension(line);
+            }
+        }
+    }
+    if (const char* env = std::getenv("SM3DL_HD_TEXTURE_MAX_DIM"); env != nullptr && *env != '\0') {
+        return ::Sm3dl::Renderer::ParseAzaharTextureMaxDimension(env);
+    }
+    return 0U;
+}
+
 void PicaResources::EnsureTexturePackConfigured() {
     if (!mTexturePack || mTexturePackRuntimeConfigured || mTexturePackDir.empty()) {
         return;
@@ -741,6 +757,7 @@ void PicaResources::EnsureTexturePackConfigured() {
     configuration.GenerateMipmaps = true;
     configuration.CompactFormats = true;
     configuration.DownscaleShift = TexturePackDownscaleShift();
+    configuration.MaxWorldDimension = ReadTexturePackWorldMaxDimConfig();
     configuration.LoadDirectory = mTexturePackDir;
     if (mTexturePackConfigured) {
         configuration.PrewarmCachePath = SwitchPath("shadercache/pack_boot_prewarm.txt");
@@ -1009,9 +1026,10 @@ uint32_t PicaResources::SamplerSlot(const PicaSamplerKey& key) {
     sampler.lodClampMin = 0.0F;
     sampler.lodClampMax = static_cast<float>(key.MaxLevel - key.MinLevel);
     // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
-    // to texture(..., bias) / textureLod(...), so keep sampler lodBias at 0.0F
-    // (matching the Vulkan backend) to avoid applying LOD bias twice.
-    sampler.lodBias = 0.0F;
+    // to texture(..., bias) / textureLod(...), so keep native sampler lodBias
+    // at 0.0F and only apply DRS compensation (key.DrsLodBiasQuarters <= 0) for
+    // multi-level HD pack replacements when dynamic resolution dips below native.
+    sampler.lodBias = static_cast<float>(key.DrsLodBiasQuarters) * 0.25F;
     DkSamplerDescriptor descriptor;
     dkSamplerDescriptorInitialize(&descriptor, &sampler);
     std::memcpy(&mSamplerDescriptors[slot], &descriptor, sizeof(descriptor));
@@ -1365,6 +1383,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mFrameUseNewCaches = PicaAbCycle::UseNewCaches();
     mFrameUiUpscaleActive = UiUpscaleActive();
     mFrameWorldUpscaleActive = mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures();
+    mDrsLodBiasQuarters = 0;
     const bool packActive = TexturePackActive();
     mFrameTexturePackActive = packActive;
     if (packActive != mLastTexturePackActive) {
@@ -1726,7 +1745,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     const bool wantUpscale = upscaleFactor > 1U;
     const bool wantUiUpscale = wantUpscale && !isWorldUpscale;
-    const uint8_t textureKeyUpscaleMode = wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U;
+    const int8_t effectiveDrsLodBias = is2dUi ? 0 : mDrsLodBiasQuarters;
+    const uint8_t textureKeyUpscaleMode =
+        PackPicaTextureKeyMode(wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U, effectiveDrsLodBias);
     const PicaTextureKey key = MakePicaTextureKey(view, contentHash, textureKeyUpscaleMode);
     const size_t l1Slot = TextureL1Index(contentHash, key);
     {
@@ -1754,7 +1775,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     // The handle of an entry that already holds a pack replacement.
     auto replacementEntryHandle = [&](Texture& entry) -> DkResHandle {
         const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
-            view, entry.ReplacementWidth, entry.ReplacementHeight, entry.ReplacementLevels);
+            view, entry.ReplacementWidth, entry.ReplacementHeight, entry.ReplacementLevels, effectiveDrsLodBias);
         uint32_t samplerSlot = 0U;
         if (entry.LastSamplerValid && entry.LastSamplerKey == replSamplerKey) {
             samplerSlot = entry.LastSamplerSlot;
@@ -1957,7 +1978,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 } else if (refreshed != mTextures.end()) {
                     const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
                         view, refreshed->second.ReplacementWidth, refreshed->second.ReplacementHeight,
-                        refreshed->second.ReplacementLevels);
+                        refreshed->second.ReplacementLevels, effectiveDrsLodBias);
                     uint32_t samplerSlot = 0U;
                     if (refreshed->second.LastSamplerValid && refreshed->second.LastSamplerKey == replSamplerKey) {
                         samplerSlot = refreshed->second.LastSamplerSlot;
@@ -1972,7 +1993,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             } else {
                 const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
                     view, found->second.ReplacementWidth, found->second.ReplacementHeight,
-                    found->second.ReplacementLevels);
+                    found->second.ReplacementLevels, effectiveDrsLodBias);
                 uint32_t samplerSlot = 0U;
                 if (found->second.LastSamplerValid && found->second.LastSamplerKey == replSamplerKey) {
                     samplerSlot = found->second.LastSamplerSlot;
@@ -2051,7 +2072,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return replaced;
             }
             const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(
-                view, upscaled.ReplacementWidth, upscaled.ReplacementHeight, upscaled.ReplacementLevels);
+                view, upscaled.ReplacementWidth, upscaled.ReplacementHeight, upscaled.ReplacementLevels,
+                effectiveDrsLodBias);
             uint32_t samplerSlot = 0U;
             if (upscaled.LastSamplerValid && upscaled.LastSamplerKey == upSamplerKey) {
                 samplerSlot = upscaled.LastSamplerSlot;
@@ -2780,8 +2802,8 @@ DkResHandle PicaResources::UploadReplacement(
     for (uint32_t level = 0U; level < levels; ++level) {
         UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
     }
-    const PicaSamplerKey replSamplerKey =
-        MakePicaReplacementSamplerKey(view, replacement.Width, replacement.Height, levels);
+    const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
+        view, replacement.Width, replacement.Height, levels, is2dUi ? 0 : mDrsLodBiasQuarters);
     const uint32_t samplerSlot = SamplerSlot(replSamplerKey);
     texture.SamplerSlot = samplerSlot;
     texture.LastSamplerKey = replSamplerKey;
@@ -3819,6 +3841,7 @@ void Deko3dBeginEarlyTexturePackInit() noexcept {
         configuration.GenerateMipmaps = true;
         configuration.CompactFormats = true;
         configuration.DownscaleShift = Deko3d::TexturePackDownscaleShift();
+        configuration.MaxWorldDimension = Deko3d::ReadTexturePackWorldMaxDimConfig();
         configuration.LoadDirectory = std::move(packDir);
         if (hdTexturesEnabled) {
             configuration.PrewarmCachePath = Deko3d::SwitchPath("shadercache/pack_boot_prewarm.txt");

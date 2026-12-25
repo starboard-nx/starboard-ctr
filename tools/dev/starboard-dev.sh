@@ -8,16 +8,21 @@
 #   starboard-dev.sh build <slug> [emu|console|both]      Build Switch NRO(s)
 #   starboard-dev.sh compile-check [slug|all] [emu|console]  Fast Switch-only object compile check (no link)
 #   starboard-dev.sh test [ctr|<slug>|recomp|kit|all]     Build & run host tests (+ privacy/ASCII kit)
+#   starboard-dev.sh gate [frames-dir] [--logs D] [--nro F]  Run step=1 1-frame glitch, telemetry & NRO gate
+#   starboard-dev.sh pull-session <game> [--since TS] [...]  Read-only Switch FTP session puller & analyzer
 #   starboard-dev.sh analyze-logs <logs-dir> [--top N] [--compare <base>]  Triage Switch/Ryujinx logs
 #   starboard-dev.sh push-hw <ip[:port]> [slug|all] [--clean-logs]         FTP upload console NRO(s) & telemetry config
 #   starboard-dev.sh pull-hw <ip[:port]> [slug|all] [--compare <base>]     FTP pull Switch logs, archive & auto-triage
 #   starboard-dev.sh verify [slug|all] [--hw-parity]      Run hidden Switch-parity savestate verification suite
 #   starboard-dev.sh check-elf <slug> [emu|console]       Check ELF hygiene (0 FEAT_GCS, 0 host paths)
 #   starboard-dev.sh bench-tu <slug> <tu-substr> [emu|console]  Cold compile & project-header benchmark
-#   starboard-dev.sh ccache                               Show shared ccache stats
+#   starboard-dev.sh ccache [stats|enable]                Show shared ccache stats or wire ccache into build dirs
 #   starboard-dev.sh pch <on|off>                         Toggle STARBOARD_ENABLE_PCH across Switch builders
 #   starboard-dev.sh doctor                               Workspace, container, fingerprint, NRO & SD health check
 #   starboard-dev.sh hygiene                              Full privacy, ASCII, fingerprint & SD hygiene gate
+#
+# Environment:
+#   STARBOARD_NO_CCACHE=1  Opt out of ccache compiler launcher / cache lookups
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -101,7 +106,9 @@ build_switch() {
     local t0 t1 dt
     t0=$(timer_now)
     echo "=== Building $game ($bdir) in $BUILDER_CONTAINER (-j$jobs) ==="
-    podman exec "$BUILDER_CONTAINER" sh -c "CCACHE_DIR=/devbuild/ccache ninja -j '$jobs' -C '$bdir' sm3dl_native_game_nro"
+    local ccache_env="CCACHE_DIR=/devbuild/ccache"
+    [ "${STARBOARD_NO_CCACHE:-0}" = "1" ] && ccache_env="CCACHE_DISABLE=1"
+    podman exec "$BUILDER_CONTAINER" sh -c "$ccache_env ninja -j '$jobs' -C '$bdir' sm3dl_native_game_nro"
     mkdir -p "$(dirname "$dest")"
     podman exec "$BUILDER_CONTAINER" cat "$bdir/starboard-ctr/sm3dl_native_game.nro" > "$dest"
     apply_game_icon "$game" "$dest"
@@ -165,9 +172,11 @@ run_tests() {
   t0=$(timer_now)
   case "$scope" in
     ctr)
-      podman exec starboard-dev-builder sh -c '
+      local ctr_ccache_args=(-e CCACHE_DIR=/devbuild/ccache)
+      [ "${STARBOARD_NO_CCACHE:-0}" = "1" ] && ctr_ccache_args=(-e CCACHE_DISABLE=1)
+      podman exec "${ctr_ccache_args[@]}" -e "STARBOARD_NO_CCACHE=${STARBOARD_NO_CCACHE:-0}" starboard-dev-builder sh -c '
         set -e
-        CCACHE_DIR=/devbuild/ccache ninja -C /devbuild/build-starboard-host \
+        ninja -C /devbuild/build-starboard-host \
           ctr_single_screen_layout_tests ctr_single_screen_tests ctr_docked_touch_nav_tests \
           ctr_right_eye_skip_tests ctr_widescreen_frustum_tests ctr_gateway_cheats_tests \
           starboard_coop_tests starboard_coop_input_tests \
@@ -210,6 +219,9 @@ run_tests() {
       python3 "$ROOT/starboard-ctr/tools/dev/test_run_ryujinx_report.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_dev_layout_tools.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_analyze_hw_logs.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_check_frame_glitches.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_pull_switch_session.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_switch_version_cmake.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_verify_suite.py"
       python3 "$ROOT/starboard-ctr/tools/sm3dl/test_cgfx_tev_registers.py"
       python3 "$ROOT/starboard-ctr/tools/sm3dl_release/tests/test_translated_title_sources.py"
@@ -244,6 +256,10 @@ toggle_pch() {
   local mode="${1:?Usage: starboard-dev.sh pch <on|off>}"
   local val="OFF"
   [ "$mode" = "on" ] || [ "$mode" = "ON" ] && val="ON"
+  local ccache_cmake_args=()
+  if [ "${STARBOARD_NO_CCACHE:-0}" != "1" ]; then
+    ccache_cmake_args=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+  fi
   for repo_dir in "$ROOT"/*-switch; do
     [ -d "$repo_dir" ] || continue
     local slug
@@ -253,9 +269,53 @@ toggle_pch() {
     for d in "$BUILDER_EMU_DIR" "$BUILDER_CON_DIR"; do
       podman exec "$BUILDER_CONTAINER" test -f "$d/CMakeCache.txt" || continue
       echo "=== Setting STARBOARD_ENABLE_PCH=$val in $BUILDER_CONTAINER:$d ==="
-      podman exec "$BUILDER_CONTAINER" cmake -S /game -B "$d" -DSTARBOARD_ENABLE_PCH="$val" >/dev/null
+      podman exec "$BUILDER_CONTAINER" cmake -S /game -B "$d" \
+        -DSTARBOARD_ENABLE_PCH="$val" \
+        ${ccache_cmake_args[@]+"${ccache_cmake_args[@]}"} >/dev/null
     done
   done
+}
+
+manage_ccache() {
+  local action="${1:-stats}"
+  case "$action" in
+    stats)
+      podman exec starboard-dev-builder sh -c 'CCACHE_DIR=/devbuild/ccache ccache -s'
+      ;;
+    enable)
+      if [ "${STARBOARD_NO_CCACHE:-0}" = "1" ]; then
+        echo "STARBOARD_NO_CCACHE=1 is set; skipping ccache enable."
+        return 0
+      fi
+      for repo_dir in "$ROOT"/*-switch; do
+        [ -d "$repo_dir" ] || continue
+        local slug
+        slug="$(basename "$repo_dir" -switch)"
+        resolve_builder "$slug"
+        podman ps --format '{{.Names}}' | grep -qx "$BUILDER_CONTAINER" || continue
+        for d in "$BUILDER_EMU_DIR" "$BUILDER_CON_DIR"; do
+          podman exec "$BUILDER_CONTAINER" test -f "$d/CMakeCache.txt" || continue
+          if ! podman exec "$BUILDER_CONTAINER" grep -q "CMAKE_CXX_COMPILER_LAUNCHER.*=ccache" "$d/CMakeCache.txt"; then
+            echo "=== Enabling ccache in $BUILDER_CONTAINER:$d ==="
+            podman exec "$BUILDER_CONTAINER" cmake -S /game -B "$d" \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache >/dev/null
+          fi
+        done
+      done
+      if podman exec starboard-dev-builder test -f /devbuild/build-starboard-host/CMakeCache.txt; then
+        if ! podman exec starboard-dev-builder grep -q "CMAKE_CXX_COMPILER_LAUNCHER.*=ccache" /devbuild/build-starboard-host/CMakeCache.txt; then
+          echo "=== Enabling ccache in starboard-dev-builder:/devbuild/build-starboard-host ==="
+          podman exec starboard-dev-builder cmake -B /devbuild/build-starboard-host \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache >/dev/null
+        fi
+      fi
+      podman exec starboard-dev-builder sh -c 'CCACHE_DIR=/devbuild/ccache ccache -s | grep -E "Hits:|Cache size"'
+      ;;
+    *)
+      echo "error: expected 'ccache [stats|enable]'" >&2
+      exit 2
+      ;;
+  esac
 }
 
 check_elf() {
@@ -420,12 +480,15 @@ if not matched:
 ordered = sorted(matched)
 print(f"compile-check: compiling {len(ordered)} Switch object(s) (skipping ELF/NRO link)...")
 env = dict(os.environ)
-env["CCACHE_DIR"] = "/devbuild/ccache"
+if os.environ.get("STARBOARD_NO_CCACHE") == "1":
+    env["CCACHE_DISABLE"] = "1"
+else:
+    env["CCACHE_DIR"] = "/devbuild/ccache"
 r = subprocess.run(["ninja", "-j", jobs] + ordered, env=env)
 sys.exit(r.returncode)
 PY
 )
-  podman exec "$BUILDER_CONTAINER" python3 -c "$py_check" "$bdir" "$jobs" "$changed"
+  podman exec -e "STARBOARD_NO_CCACHE=${STARBOARD_NO_CCACHE:-0}" "$BUILDER_CONTAINER" python3 -c "$py_check" "$bdir" "$jobs" "$changed"
   t1=$(timer_now)
   dt=$(timer_diff "$t0" "$t1")
   echo "-> compile-check ($game/$variant) OK in ${dt}s"
@@ -450,6 +513,14 @@ compile_check() {
 
 analyze_logs() {
   python3 "$SCRIPT_DIR/analyze_hw_logs.py" "$@"
+}
+
+run_gate() {
+  python3 "$SCRIPT_DIR/check_frame_glitches.py" "$@"
+}
+
+pull_session() {
+  python3 "$SCRIPT_DIR/pull_switch_session.py" "$@"
 }
 
 collect_slugs_for_hw() {
@@ -775,9 +846,10 @@ PY
     podman ps --format '{{.Names}}' | grep -qx "$BUILDER_CONTAINER" || continue
     for d in "$BUILDER_EMU_DIR" "$BUILDER_CON_DIR"; do
       podman exec "$BUILDER_CONTAINER" test -f "$d/CMakeCache.txt" || continue
-      local v
+      local v cc
       v=$(podman exec "$BUILDER_CONTAINER" sh -c "sed -n 's/^STARBOARD_ENABLE_PCH:BOOL=//p' '$d/CMakeCache.txt' 2>/dev/null || echo UNSET")
-      printf "  pch %-22s %-32s %s\n" "$BUILDER_CONTAINER" "$d" "${v:-UNSET}"
+      cc=$(podman exec "$BUILDER_CONTAINER" sh -c "sed -n 's/^CMAKE_CXX_COMPILER_LAUNCHER:.*=//p' '$d/CMakeCache.txt' 2>/dev/null || echo NONE")
+      printf "  pch %-22s %-32s pch=%-5s launcher=%s\n" "$BUILDER_CONTAINER" "$d" "${v:-UNSET}" "${cc:-NONE}"
       pch_vals="${pch_vals}${v:-UNSET} "
     done
   done
@@ -841,6 +913,8 @@ case "$cmd" in
   build)         build_switch "$@" ;;
   compile-check) compile_check "$@" ;;
   test)          run_tests "$@" ;;
+  gate)          run_gate "$@" ;;
+  pull-session)  pull_session "$@" ;;
   analyze-logs)  analyze_logs "$@" ;;
   push-hw)       push_hw "$@" ;;
   pull-hw)       pull_hw "$@" ;;
@@ -848,10 +922,10 @@ case "$cmd" in
   check-elf)     check_elf "$@" ;;
   bench-tu)      bench_tu "$@" ;;
   pch)           toggle_pch "$@" ;;
-  ccache)        podman exec starboard-dev-builder sh -c 'CCACHE_DIR=/devbuild/ccache ccache -s' ;;
+  ccache)        manage_ccache "$@" ;;
   doctor)        doctor ;;
   hygiene)       hygiene ;;
   *)
-    sed -n '2,18p' "$0"
+    sed -n '2,22p' "$0"
     ;;
 esac

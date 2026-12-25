@@ -11,6 +11,7 @@
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/gfx_deko3d_ui_plan.h"
 #include "fast/renderer3ds/pica_lighting_program.h"
+#include "sm3dl/renderer/azahar_texture_pack.h"
 #include "sm3dl/renderer/ui_presentation_layout.h"
 #include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_deko3d_scanout_dksh.h"
 
@@ -3516,8 +3517,82 @@ void TestDeko3dConfigDirIndex() {
   Fast::Deko3d::SetSwitchRootDir(prevRoot);
 }
 
+void TestDrsMipLodBiasAndFxaaPolicy() {
+  using namespace Fast::Deko3d;
+  Require(ComputePicaDrsLodBiasQuarters(4.5F, 4.5F) == 0 &&
+              ComputePicaDrsLodBiasQuarters(4.4F, 4.5F) == 0 &&
+              ComputePicaDrsLodBiasQuarters(3.75F, 4.5F) == -1 &&
+              ComputePicaDrsLodBiasQuarters(3.25F, 4.5F) == -2 &&
+              ComputePicaDrsLodBiasQuarters(2.75F, 4.5F) == -3 &&
+              ComputePicaDrsLodBiasQuarters(2.50F, 4.5F) == -3 &&
+              ComputePicaDrsLodBiasQuarters(0.0F, 4.5F) == 0 &&
+              ComputePicaDrsLodBiasQuarters(2.50F, 0.0F) == 0,
+          "DRS mip LOD bias quantizes smoothly to [-3..0] quarter-mip steps");
+
+  Fast::Renderer3ds::PicaTextureView view{};
+  view.Width = 128U;
+  view.Height = 128U;
+  view.MinLinear = true;
+  view.MagLinear = true;
+  view.MipLinear = true;
+  const auto nativeRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, 0);
+  const auto drsRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3);
+  const auto singleLevelRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 1U, -3);
+  Require(nativeRepl.DrsLodBiasQuarters == 0 && drsRepl.DrsLodBiasQuarters == -3 &&
+              singleLevelRepl.DrsLodBiasQuarters == 0,
+          "DRS LOD bias applies only to multi-level HD replacements");
+  PicaSamplerKeyHash samplerHash;
+  Require(!(nativeRepl == drsRepl) && samplerHash(nativeRepl) != samplerHash(drsRepl),
+          "DRS LOD bias differentiates sampler keys and hashes");
+  Require(PicaSamplerMaxAnisotropy(nativeRepl, 8.0F) == 8.0F &&
+              PicaSamplerMaxAnisotropy(drsRepl, 8.0F) == 4.0F &&
+              PicaSamplerMaxAnisotropy(drsRepl, 16.0F) == 4.0F &&
+              PicaSamplerMaxAnisotropy(drsRepl, 2.0F) == 2.0F &&
+              PicaSamplerMaxAnisotropy(drsRepl, 1.0F) == 1.0F,
+          "DRS dip caps anisotropy at 4x while preserving native 8x/16x and lower user settings");
+  Require(PackPicaTextureKeyMode(0U, 0) == 0x0U && PackPicaTextureKeyMode(1U, 0) == 0x1U &&
+              PackPicaTextureKeyMode(2U, 0) == 0x2U && PackPicaTextureKeyMode(0U, -3) == 0xCU &&
+              PackPicaTextureKeyMode(2U, -2) == 0xAU,
+          "PackPicaTextureKeyMode packs upscale mode and DRS bias cleanly into one byte");
+
+  Require(!PicaPostFxaaActiveAtScale(false, true, 0.63F, 4.5F, 4.5F) &&
+              PicaPostFxaaActiveAtScale(true, true, 0.63F, 4.5F, 4.5F) &&
+              PicaPostFxaaActiveAtScale(true, true, 0.63F, 3.75F, 4.5F) &&
+              !PicaPostFxaaActiveAtScale(true, true, 0.63F, 3.50F, 4.5F) &&
+              !PicaPostFxaaActiveAtScale(true, true, 0.63F, 2.50F, 4.5F) &&
+              PicaPostFxaaActiveAtScale(true, true, 0.63F, 2.50F, 3.0F) &&
+              PicaPostFxaaActiveAtScale(true, false, 0.63F, 2.50F, 4.5F) &&
+              PicaPostFxaaActiveAtScale(true, true, 0.0F, 2.50F, 4.5F),
+          "sub-native DRS bypasses FXAA only when post grade + CAS sharpening are active below 78% scale");
+
+  using namespace Sm3dl::Renderer;
+  Require(ParseAzaharTextureMaxDimension("") == 0U &&
+              ParseAzaharTextureMaxDimension("auto\n") == 0U &&
+              ParseAzaharTextureMaxDimension("1024") == 1024U &&
+              ParseAzaharTextureMaxDimension("2048\r\n") == 2048U &&
+              ParseAzaharTextureMaxDimension("128") == 256U &&
+              ParseAzaharTextureMaxDimension("8192") == 4096U &&
+              ParseAzaharTextureMaxDimension("bogus") == 0U,
+          "ParseAzaharTextureMaxDimension parses and clamps config/hd_texture_max_dim");
+  const auto uiLim = ResolveSwitchTexturePackLimits(true, 128U, 128U, 512U);
+  const auto panoLim = ResolveSwitchTexturePackLimits(false, 512U, 256U, 0U);
+  const auto unknownLim = ResolveSwitchTexturePackLimits(false, 0U, 0U, 0U);
+  const auto worldLim = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U);
+  const auto world4kLim = ResolveSwitchTexturePackLimits(false, 256U, 256U, 2048U);
+  const auto world512Lim = ResolveSwitchTexturePackLimits(false, 128U, 128U, 512U);
+  Require(uiLim.MaxDimension == 2048U && uiLim.MaxBytes == (8ULL << 20) &&
+              uiLim.UiKeepMaxBytes == (16ULL << 20) && uiLim.UiKeepScale == 4U &&
+              panoLim.MaxDimension == 2048U && panoLim.MaxBytes == (8ULL << 20) &&
+              unknownLim.MaxDimension == 2048U && unknownLim.MaxBytes == (8ULL << 20) &&
+              worldLim.MaxDimension == 1024U && worldLim.MaxBytes == (4ULL << 20) &&
+              world4kLim.MaxDimension == 2048U && world4kLim.MaxBytes == (8ULL << 20) &&
+              world512Lim.MaxDimension == 512U && world512Lim.MaxBytes == (1ULL << 20),
+          "ResolveSwitchTexturePackLimits preserves 1080p UI/panoramas while capping 3D world sheets to 1024px");
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
+  TestDrsMipLodBiasAndFxaaPolicy();
   TestPendingFragmentPolicyAndZeroPopIn();
   TestBloomBytesAndPostSettle();
   TestPostPassSceneComposite();

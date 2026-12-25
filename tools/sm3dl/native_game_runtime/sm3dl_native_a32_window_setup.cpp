@@ -2717,6 +2717,18 @@ void NativeA32WindowSession::Setup() {
       options.ReducedAlways = trimmed(*text) == "always";
     if (const auto text = readText("native_replay", "SM3DL_NATIVE_REPLAY"))
       options.ForceNativeReplay = trimmed(*text) == "1";
+    // Initialize skipNativeReplay before the guest loop begins so backends
+    // that never observe native-namespace readbacks (deko3d) do not allocate
+    // dead ns 1 render targets or stall Core 0 on boot-time TextureCopies
+    // before the first Present() runs EnsureInterpolationPacing().
+    if (apiPointer != nullptr) {
+      skipNativeReplay =
+          !options.ForceNativeReplay &&
+          !apiPointer->PicaNativeNamespaceObservable();
+      if (hostServicesStorage.has_value()) {
+        hostServicesStorage->SetHoldPicaAsyncOnTextureCopy(!skipNativeReplay);
+      }
+    }
     // Draws that exist in only one of two guest frames (culling/LOD while
     // the camera turns fast; sm3dl_native_pica_visual_frame.h): the step
     // frame shows the previous guest frame itself (config/interp_exact_step)

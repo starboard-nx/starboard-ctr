@@ -3213,3 +3213,45 @@ TEST_F(Sm3dlAzaharTexturePackTest, ShapeFilterSkipsHashingForAbsentShapesInLegac
     ASSERT_EQ(customMatched.State, AzaharTextureResolveState::Ready);
     ASSERT_NE(customMatched.Replacement, nullptr);
 }
+
+TEST_F(AzaharTexturePackTests, Switch1080pTextureLimitsAndConfigParsing) {
+    EXPECT_EQ(ParseAzaharTextureMaxDimension(""), 0U);
+    EXPECT_EQ(ParseAzaharTextureMaxDimension("0"), 0U);
+    EXPECT_EQ(ParseAzaharTextureMaxDimension(" auto \n"), 0U);
+    EXPECT_EQ(ParseAzaharTextureMaxDimension("1024\r\n"), 1024U);
+    EXPECT_EQ(ParseAzaharTextureMaxDimension("2048"), 2048U);
+    EXPECT_EQ(ParseAzaharTextureMaxDimension("128"), 256U);
+    EXPECT_EQ(ParseAzaharTextureMaxDimension("8192"), 4096U);
+    EXPECT_EQ(ParseAzaharTextureMaxDimension("invalid"), 0U);
+
+    // 2D UI artwork keeps full 2048px / 8 MiB (16 MiB UI keep) budget even if world cap is lowered.
+    const auto uiDefault = ResolveSwitchTexturePackLimits(true, 128U, 128U, 0U);
+    EXPECT_EQ(uiDefault.MaxDimension, 2048U);
+    EXPECT_EQ(uiDefault.MaxBytes, 8ULL << 20);
+    EXPECT_EQ(uiDefault.UiKeepMaxBytes, 16ULL << 20);
+    EXPECT_EQ(uiDefault.UiKeepScale, 4U);
+    EXPECT_EQ(ResolveSwitchTexturePackLimits(true, 128U, 128U, 512U).MaxDimension, 2048U);
+
+    // Large native panoramas/maps (>= 512px) keep full 2048px / 8 MiB budget.
+    const auto largeNative = ResolveSwitchTexturePackLimits(false, 512U, 256U, 0U);
+    EXPECT_EQ(largeNative.MaxDimension, 2048U);
+    EXPECT_EQ(largeNative.MaxBytes, 8ULL << 20);
+    EXPECT_EQ(ResolveSwitchTexturePackLimits(false, 256U, 512U, 0U).MaxDimension, 2048U);
+
+    // Unknown native dimensions stay conservative (2048px) unless explicitly capped.
+    EXPECT_EQ(ResolveSwitchTexturePackLimits(false, 0U, 0U, 0U).MaxDimension, 2048U);
+    EXPECT_EQ(ResolveSwitchTexturePackLimits(false, 0U, 0U, 1024U).MaxDimension, 1024U);
+
+    // 3D world textures (< 512px native) default to 1024px / 4 MiB on Switch for 1080p bandwidth balance.
+    const auto worldDefault = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U);
+    EXPECT_EQ(worldDefault.MaxDimension, 1024U);
+    EXPECT_EQ(worldDefault.MaxBytes, 4ULL << 20);
+
+    // Explicit config overrides scale the 3D world cap cleanly.
+    const auto world4k = ResolveSwitchTexturePackLimits(false, 256U, 256U, 2048U);
+    EXPECT_EQ(world4k.MaxDimension, 2048U);
+    EXPECT_EQ(world4k.MaxBytes, 8ULL << 20);
+    const auto world512 = ResolveSwitchTexturePackLimits(false, 128U, 128U, 512U);
+    EXPECT_EQ(world512.MaxDimension, 512U);
+    EXPECT_EQ(world512.MaxBytes, 1ULL << 20);
+}

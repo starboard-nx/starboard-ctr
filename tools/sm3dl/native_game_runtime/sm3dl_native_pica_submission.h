@@ -997,6 +997,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     std::vector<Sm3dlPicaMemoryFillSubmission> TakePendingMemoryFills();
     Sm3dlPicaSubmissionBatch TakePendingBatch();
     bool IsQuiescent() const noexcept;
+    [[nodiscard]] uint64_t LastSubmittedDrawId() const;
     void RestoreGpuColorRenderTargetOwnership(
         std::span<const uint32_t> colorPhysicalAddresses);
     bool RenderTargetWrittenSinceDraw(uint32_t physicalAddress) const;
@@ -1593,5 +1594,45 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     std::array<uint64_t, 8> mCachedDecodedPageIds{};
     bool mCachedDecodedStateValid = false;
 };
+
+struct Sm3dlPicaDrainBoundaryPlan {
+    uint64_t InitialBoundaryDrawId = 0U;
+    uint64_t AdvancedLastSubmittedDrawId = 0U;
+};
+
+// Synchronizes the window session's lastSubmittedDrawId with the submission
+// queue's restored draw watermark (mNextSubmissionId - 1) so pre-e3fa3b25 and
+// graphics-free savestates never leave lastSubmittedDrawId behind the queue
+// when a 0-draw P3D completion arrives immediately after restore.
+[[nodiscard]] constexpr uint64_t SynchronizeRestoredPicaLastSubmittedDrawId(
+    uint64_t restoredVisualDrawId,
+    uint64_t queueLastSubmittedDrawId) noexcept {
+    return queueLastSubmittedDrawId != 0U ? queueLastSubmittedDrawId
+                                          : restoredVisualDrawId;
+}
+
+// Computes a safe pre-draw drain boundary for DrainSubmittedPicaWork. When a
+// legacy restore or caller leaves lastSubmittedDrawId behind already-issued
+// queue draw IDs, advances the initial boundary only up to work strictly before
+// the first draw in this batch (or up to queueLastSubmittedDrawId for a 0-draw
+// batch), while still rejecting out-of-range completions past the queue
+// watermark.
+[[nodiscard]] constexpr Sm3dlPicaDrainBoundaryPlan
+PlanSm3dlPicaInitialDrainBoundary(uint64_t lastSubmittedDrawId,
+                                  uint64_t firstBatchDrawId,
+                                  uint64_t queueLastSubmittedDrawId,
+                                  uint64_t maxQueuedAfterDrawId) noexcept {
+    uint64_t boundary = lastSubmittedDrawId;
+    if (firstBatchDrawId > 1U) {
+        const uint64_t preBatchCeiling = firstBatchDrawId - 1U;
+        if (boundary < preBatchCeiling) {
+            boundary = preBatchCeiling;
+        }
+    } else if (firstBatchDrawId == 0U && maxQueuedAfterDrawId > boundary &&
+               maxQueuedAfterDrawId <= queueLastSubmittedDrawId) {
+        boundary = maxQueuedAfterDrawId;
+    }
+    return {boundary, boundary};
+}
 
 } // namespace Sm3dlNativeGame
