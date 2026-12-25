@@ -753,6 +753,7 @@ private:
   bool interpolationPacingConfigured = false;
   uint32_t interpolationPacingRateHz = 0U;
   bool skipNativeReplay = false;
+  uint64_t lastDependencyFlushNamespace = 0U;
   // Work taken off the game thread (config/offload_*; sm3dl_native_offload.h).
   Sm3dlNativeGame::NativeOffloadOptions offload;
   // logs/perf.txt through a service thread (config/offload_perf).

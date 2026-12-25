@@ -913,6 +913,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint64_t IndexRangeReuses = 0;
     };
     [[nodiscard]] CaptureCounters Counters() const noexcept;
+    [[nodiscard]] bool IsLockedByCurrentThread() const noexcept;
     void SetTexturePayloadTransform(TexturePayloadTransform transform);
     Sm3dlPicaSubmissionRuntimeProfile RuntimeProfile() const noexcept;
 
@@ -931,6 +932,11 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // not be reached from the renderer's own materialization: that scope is
     // suppressed by the memory object.
     void NotifyGuestWrite(uint32_t guestAddress, size_t byteCount);
+    // Invalidates any GPU raw-copy producer owning bytes in
+    // [physicalAddress, physicalAddress + byteCount) when a higher-level filter
+    // suppresses a right-eye TextureCopy/DisplayTransfer so a stale prior-frame
+    // producer can never be attached to a subsequent transfer.
+    void InvalidateRawCopyRange(uint32_t physicalAddress, size_t byteCount);
     // Appends the producers that still own copy destination bytes right now:
     // the versions a future snapshot can reference. The caller combines them
     // with the references of retained plans to pin the versions the backend
@@ -959,6 +965,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         std::string* error = nullptr) override;
     void BeginCommandListBatch() override;
     void EndCommandListBatch() override;
+    void SetNextRawCopyPreObserved(bool preObserved) noexcept override {
+        mNextRawCopyPreObserved = preObserved;
+    }
 
     std::span<const Sm3dlPicaDrawSubmission> PendingDraws() const;
     // Enabled texture units drawn as disabled because they have no texels
@@ -1154,15 +1163,50 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     struct RawCopyProducer {
         uint64_t CompletionId = 0;
         uint64_t AfterDrawSubmissionId = 0;
+        uint32_t MinAddress = 0;
+        uint64_t MaxEnd = 0;
         std::vector<RawCopySpan> Owned;
 
-        bool operator==(const RawCopyProducer&) const = default;
+        bool operator==(const RawCopyProducer& other) const noexcept {
+            return CompletionId == other.CompletionId &&
+                   AfterDrawSubmissionId == other.AfterDrawSubmissionId &&
+                   Owned.size() == other.Owned.size() &&
+                   std::equal(Owned.begin(), Owned.end(), other.Owned.begin(),
+                              [](const RawCopySpan& a, const RawCopySpan& b) {
+                                  return a.Address == b.Address &&
+                                         a.ByteCount == b.ByteCount;
+                              });
+        }
     };
 
     // Removes [address, address + byteCount) from every span, keeping the parts
     // a write or a newer copy did not touch.
     static void SubtractOwnedSpan(std::vector<RawCopySpan>& spans,
                                   uint32_t address, size_t byteCount);
+    static void NormalizeSortedOwnedSpans(std::vector<RawCopySpan>& spans,
+                                          uint32_t& minAddress,
+                                          uint64_t& maxEnd);
+    void SubtractSortedOwnedSpans(std::vector<RawCopySpan>& spans,
+                                  std::span<const RawCopySpan> removed,
+                                  uint32_t& minAddress,
+                                  uint64_t& maxEnd);
+    std::shared_ptr<const std::vector<uint8_t>> GetZeroCopyBaseBuffer(
+        size_t byteCount);
+    struct CopyBaseCacheKey {
+        uint32_t PhysicalAddress = 0;
+        size_t ByteCount = 0;
+        uint64_t LayoutHash = 0;
+        bool operator==(const CopyBaseCacheKey&) const = default;
+    };
+    struct CopyBaseCacheEntry {
+        CopyBaseCacheKey Key;
+        std::shared_ptr<const std::vector<uint8_t>> Bytes;
+        uint64_t SourceWriteGeneration = 0;
+        uint64_t LastVerifiedGlobalCert = 0;
+        uint64_t LastUsedSequence = 0;
+        uint32_t CachedGuestAddress = 0;
+        bool HasCachedGuestAddress = false;
+    };
     // Certify all aliases, including pointers that escaped since the last draw.
     bool ObservePhysicalWriteSpan(uint32_t address, size_t byteCount);
     std::optional<uint64_t> SnapshotWriteGeneration(uint32_t address, size_t byteCount);
@@ -1236,6 +1280,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     void MoveStagedDrawsToPendingLocked();
     void FlushStagedDrawsLocked();
     void UpdatePendingFlagLocked() noexcept;
+    void PublishCountersLocked() noexcept;
     bool CaptureTextureResources(Sm3dlPicaDrawSubmission &submission,
                                  uint64_t &drawGlobalCert,
                                  size_t l1SetMask,
@@ -1299,6 +1344,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mRestoredDisplayTransfersAwaitingTarget;
     std::vector<RawCopyProducer> mRawCopyProducers;
     std::vector<RawCopySpan> mRawCopyFlatSpans;
+    std::vector<RawCopySpan> mSpanSubtractScratch;
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> mZeroCopyBaseCache;
+    std::vector<CopyBaseCacheEntry> mCopyBaseCache;
+    size_t mCopyBaseCacheBytes = 0U;
+    uint64_t mCopyBaseCacheSequence = 0U;
+    bool mNextRawCopyPreObserved = false;
     uint32_t mRawCopyMinPhys = std::numeric_limits<uint32_t>::max();
     uint64_t mRawCopyMaxPhysEnd = 0U;
     GuestWriteRegistrar mGuestWriteRegistrar;
@@ -1345,6 +1396,13 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mLeanCapture = false;
     CaptureCounters mCounters;
     uint64_t mCountersTicks = 0;
+    struct AtomicCaptureCounters {
+        std::atomic<uint64_t> Draws{0};
+        std::atomic<uint64_t> NanosecondsOrTicks{0};
+        std::atomic<uint64_t> CopiedBytes{0};
+        std::atomic<uint64_t> HashedBytes{0};
+        std::atomic<uint64_t> IndexRangeReuses{0};
+    } mAtomicCounters;
     bool mTimingCaptureActive = false;
     TexturePayloadTransform mTexturePayloadTransform;
     TextureSnapshotTransform mTextureSnapshotTransform;

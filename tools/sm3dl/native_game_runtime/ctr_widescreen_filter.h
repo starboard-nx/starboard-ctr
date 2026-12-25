@@ -604,6 +604,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
 
     void BeginCommandListBatch() override;
     void EndCommandListBatch() override { mQueue.EndCommandListBatch(); }
+    void SetNextRawCopyPreObserved(bool preObserved) noexcept override {
+        mQueue.SetNextRawCopyPreObserved(preObserved);
+    }
 
   private:
     struct CachedProjection {
@@ -1291,8 +1294,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mInterleavedRightEyeColorPhys = 0U;
         mInterleavedRightEyeCandidatePhys = 0U;
         mInterleavedRightEyeConfirmStreak = 0U;
-        mTaintedRightEyeRangeCount = 0U;
-        if (markUnsafe) {
+        if (!markUnsafe) {
+            mTaintedRightEyeRangeCount = 0U;
+        } else {
             mInterleavedRightEyeUnsafe = true;
         }
     }

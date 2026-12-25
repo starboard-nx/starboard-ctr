@@ -655,6 +655,23 @@ void NativeA32WindowSession::Setup() {
   hostConfig.OnDeferredRawTextureCopy = [this](std::string *callbackError) {
     return DrainSubmittedPicaWork(callbackError);
   };
+  hostConfig.ObserveRawCopyDestination = [this](uint32_t guestAddress,
+                                                size_t byteCount) -> bool {
+    if (!copyWritesObservable || !processStorage.has_value() ||
+        !picaMemoryViewStorage.has_value() || byteCount == 0U) {
+      return false;
+    }
+    const auto physical =
+        picaMemoryViewStorage->TranslateGuest(guestAddress, byteCount);
+    if (!physical.has_value()) {
+      return false;
+    }
+    auto &memory = processStorage->Memory();
+    return picaMemoryViewStorage->ForEachGuestAlias(
+        *physical, byteCount, [&](uint32_t aliasAddress, size_t aliasSize) {
+          return memory.ObserveWrites(aliasAddress, aliasSize);
+        });
+  };
   auto &hostServices = hostServicesStorage.emplace(std::move(hostConfig));
   // Overlap the session's verified save backup on a background thread with
   // process mount, renderer, UI, and audio init; joined cleanly before any

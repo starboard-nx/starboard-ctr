@@ -429,7 +429,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                 }
             };
             if (submitted && commandCount != 0U && status == 0U &&
-                shouldStop == 0U && mConfig.PicaAsync != nullptr) {
+                shouldStop == 0U && mConfig.PicaAsync != nullptr &&
+                !mConfig.PicaAsync->Busy()) {
                 DeliverFinishedPicaJobs(memory);
             }
 #endif
@@ -593,17 +594,70 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                 }
 #if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
                 if (submitted && !elideCacheFlush && mConfig.PicaAsync != nullptr) {
-                    const bool queueable =
+                    const bool acceptsAsync =
+                        mConfig.PicaFrontend != nullptr &&
+                        mConfig.PicaAsync->Accepts();
+                    bool queueable =
                         commandId == static_cast<uint32_t>(Sm3dlGspCommandId::SubmitCommandList) ||
                         commandId == static_cast<uint32_t>(Sm3dlGspCommandId::MemoryFill) ||
                         commandId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) ||
                         commandId == static_cast<uint32_t>(Sm3dlGspCommandId::CacheFlush);
-                    if (queueable && mConfig.PicaFrontend != nullptr &&
-                        mConfig.PicaAsync->Accepts()) {
+                    bool rawCopyObserved = false;
+                    if (acceptsAsync &&
+                        commandId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
+                        !mConfig.HoldPicaAsyncOnTextureCopy &&
+                        mConfig.ObserveRawCopyDestination) {
+                        Sm3dlPicaTextureCopyPlan copyPlan;
+                        if (BuildSm3dlPicaTextureCopyPlan(packet, copyPlan, nullptr) &&
+                            !copyPlan.Spans.empty()) {
+                            bool allObserved = true;
+                            for (const auto& span : copyPlan.Spans) {
+                                if (!mConfig.ObserveRawCopyDestination(
+                                        span.OutputAddress, span.Size)) {
+                                    allObserved = false;
+                                    break;
+                                }
+                            }
+                            if (allObserved) {
+                                queueable = true;
+                                rawCopyObserved = true;
+                            }
+                        }
+                    }
+                    if (queueable && acceptsAsync) {
                         NativePicaGxJob job;
                         job.Packet = packet;
+                        job.RawCopyObserved = rawCopyObserved;
                         if (mConfig.PicaCompositionDomain != nullptr) {
                             job.CompositionDomain = *mConfig.PicaCompositionDomain;
+                        }
+                        if (commandId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) &&
+                            mConfig.ObserveRawCopyDestination) {
+                            const uint32_t flags = packet.Parameters[4];
+                            const uint32_t scaling = (flags >> 24U) & 3U;
+                            const uint32_t inputFormat = (flags >> 8U) & 7U;
+                            const uint32_t outputFormat = (flags >> 12U) & 7U;
+                            if ((flags & 0x0FU) == 0U && (flags & 0x20U) != 0U &&
+                                scaling <= 2U && inputFormat <= 4U &&
+                                inputFormat == outputFormat) {
+                                const uint32_t hShift = scaling != 0U ? 1U : 0U;
+                                const uint32_t vShift = scaling == 2U ? 1U : 0U;
+                                const uint32_t outW =
+                                    (packet.Parameters[3] & 0xFFFFU) >> hShift;
+                                const uint32_t outH =
+                                    (packet.Parameters[3] >> 16U) >> vShift;
+                                const uint64_t bpp =
+                                    inputFormat == 0U ? 4U
+                                                      : (inputFormat == 1U ? 3U : 2U);
+                                const uint64_t outBytes =
+                                    uint64_t{outW} * outH * bpp;
+                                if (outBytes > 0U && outBytes <= 0x7FFFFFFFULL &&
+                                    mConfig.ObserveRawCopyDestination(
+                                        packet.Parameters[1],
+                                        static_cast<size_t>(outBytes))) {
+                                    job.RawCopyObserved = true;
+                                }
+                            }
                         }
                         if (commandId == static_cast<uint32_t>(Sm3dlGspCommandId::SubmitCommandList) &&
                             mConfig.PicaCompositionProvider != nullptr) {

@@ -109,7 +109,9 @@ inline void PlanDeadUpperTargetSkip(
     const std::vector<DeadUpperTransfer> &transfers,
     uint32_t topTransferInputAddr,
     bool bottomNeeded,
-    DeadUpperSkipPlan &plan) {
+    DeadUpperSkipPlan &plan,
+    const uint64_t *previouslySkippedCompletions = nullptr,
+    size_t previouslySkippedCompletionCount = 0U) {
   plan.Active = false;
   plan.SkippedDraws = 0U;
   plan.SkippedTransfers = 0U;
@@ -212,8 +214,46 @@ inline void PlanDeadUpperTargetSkip(
     }
   }
 
-  // Only engage when at least one secondary upper target is present.
+  // Only engage full dead-target epoch analysis when at least one secondary
+  // upper target is present. Even with a single target, still prune any
+  // transfer whose input copy reference depends on a previously skipped
+  // completion from an earlier sample (and cascade within this sample).
   if (targetCount < 2U) {
+    if (previouslySkippedCompletions != nullptr &&
+        previouslySkippedCompletionCount != 0U) {
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (size_t i = 0U; i < transfers.size(); ++i) {
+          if (plan.SkipTransfer[i] != 0U || transfers[i].IsTop ||
+              transfers[i].MaterializeGuest ||
+              transfers[i].InputCopyRefCount == 0U) {
+            continue;
+          }
+          bool dependsOnSkipped = false;
+          for (uint8_t r = 0U; r < transfers[i].InputCopyRefCount && !dependsOnSkipped; ++r) {
+            const uint64_t refCid = transfers[i].InputCopyRefIds[r];
+            for (size_t k = 0U; k < previouslySkippedCompletionCount; ++k) {
+              if (previouslySkippedCompletions[k] == refCid) {
+                dependsOnSkipped = true;
+                break;
+              }
+            }
+            for (size_t j = 0U; j < transfers.size() && !dependsOnSkipped; ++j) {
+              if (plan.SkipTransfer[j] != 0U && transfers[j].CompletionId == refCid) {
+                dependsOnSkipped = true;
+              }
+            }
+          }
+          if (dependsOnSkipped) {
+            plan.SkipTransfer[i] = 1U;
+            ++plan.SkippedTransfers;
+            plan.Active = true;
+            changed = true;
+          }
+        }
+      }
+    }
     return;
   }
 
@@ -493,8 +533,16 @@ inline void PlanDeadUpperTargetSkip(
 
   // Step 5: Preserve any copy transfer sourced from a LIVE epoch (or live
   // external buffer) even if unread within this sample, so cross-frame history
-  // buffers stay intact. Dead-epoch copies and chains derived from them stay
+  // buffers stay intact. Dead-epoch copies and chains derived from them (or
+  // referencing a completion skipped by an earlier dead-upper pass) stay
   // skipped.
+  const auto wasPreviouslySkipped = [&](uint64_t cid) noexcept -> bool {
+    if (cid == 0U || previouslySkippedCompletions == nullptr) return false;
+    for (size_t i = 0U; i < previouslySkippedCompletionCount; ++i) {
+      if (previouslySkippedCompletions[i] == cid) return true;
+    }
+    return false;
+  };
   bool transferPreserveProgress = true;
   while (transferPreserveProgress) {
     transferPreserveProgress = false;
@@ -506,6 +554,10 @@ inline void PlanDeadUpperTargetSkip(
       if (t.InputCopyRefCount > 0U && !t.InputCopyRefOverflow) {
         for (uint8_t r = 0U; r < t.InputCopyRefCount; ++r) {
           const uint64_t cid = t.InputCopyRefIds[r];
+          if (wasPreviouslySkipped(cid)) {
+            sourceIsDead = true;
+            break;
+          }
           for (size_t pj = 0U; pj < transfers.size(); ++pj) {
             if (transfers[pj].CompletionId == cid && xferLive[pj] == 0U) {
               sourceIsDead = true;

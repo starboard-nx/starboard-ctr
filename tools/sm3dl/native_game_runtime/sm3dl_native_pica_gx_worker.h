@@ -60,6 +60,9 @@ struct NativePicaGxJob {
     // make the target look overwritten (a captured frame of a screen wipe
     // would be the clear colour).
     bool CpuFillDone = false;
+    // The raw-copy destination spans were already registered with the guest
+    // write observer on the game thread before this job was queued.
+    bool RawCopyObserved = false;
 };
 
 struct NativePicaGxFinishedJob {

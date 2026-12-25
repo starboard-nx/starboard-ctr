@@ -617,17 +617,26 @@ template <uint32_t Capacity> class DescriptorSlots {
   public:
     explicit constexpr DescriptorSlots(uint32_t reserved = 0U) noexcept : mNext(std::min(reserved, Capacity)) {}
 
-    // Capacity when full.
+    // Capacity when full. Allocates fresh slots before recycling freed ones
+    // in FIFO order so TIC descriptor slots have maximum reuse cooldown across
+    // in-flight command buffers.
     [[nodiscard]] uint32_t Allocate() noexcept {
-        if (mFreeCount != 0U) {
-            return mFree[--mFreeCount];
+        if (mNext < Capacity) {
+            return mNext++;
         }
-        return mNext < Capacity ? mNext++ : Capacity;
+        if (mFreeCount != 0U) {
+            const uint32_t slot = mFree[mFreeHead];
+            mFreeHead = (mFreeHead + 1U) % Capacity;
+            --mFreeCount;
+            return slot;
+        }
+        return Capacity;
     }
 
     void Free(uint32_t slot) noexcept {
         if (slot < mNext && mFreeCount < Capacity) {
-            mFree[mFreeCount++] = slot;
+            mFree[(mFreeHead + mFreeCount) % Capacity] = slot;
+            ++mFreeCount;
         }
     }
 
@@ -637,6 +646,7 @@ template <uint32_t Capacity> class DescriptorSlots {
 
   private:
     std::array<uint32_t, Capacity> mFree{};
+    uint32_t mFreeHead = 0;
     uint32_t mFreeCount = 0;
     uint32_t mNext = 0;
 };

@@ -519,7 +519,9 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
   PlanDeadUpperTargetSkip(mDeadUpperDraws, mDeadUpperFills,
                           mDeadUpperTransfers,
                           sample.TopTransfer.InputPhysicalAddress,
-                          mBottomDisplayTransferNeeded, mDeadUpperSkip);
+                          mBottomDisplayTransferNeeded, mDeadUpperSkip,
+                          mDeadUpperSkippedCompletions.data(),
+                          mDeadUpperSkippedCount);
 }
 
 namespace {
@@ -1279,9 +1281,22 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (&transfer >= transfers.data() &&
         &transfer < transfers.data() + transfers.size()) {
       const size_t xferIdx = static_cast<size_t>(&transfer - transfers.data());
-      if ((mBottomSkip.Active && mBottomSkip.SkipTransfer[xferIdx] != 0U) ||
-          (mDeadUpperSkip.Active && mDeadUpperSkip.SkipTransfer[xferIdx] != 0U))
+      if (mBottomSkip.Active && mBottomSkip.SkipTransfer[xferIdx] != 0U) {
         return true;
+      }
+      if (mDeadUpperSkip.Active && mDeadUpperSkip.SkipTransfer[xferIdx] != 0U) {
+        RecordDeadUpperSkippedCompletion(transfer.CompletionId);
+        return true;
+      }
+    }
+    if (presentation && mDeadUpperSkippedCount > 0U &&
+        !transfer.InputCopyReferences.empty()) {
+      for (const auto& ref : transfer.InputCopyReferences) {
+        if (WasDeadUpperSkippedCompletion(ref.CompletionId)) {
+          RecordDeadUpperSkippedCompletion(transfer.CompletionId);
+          return true;
+        }
+      }
     }
     // Out of a lower target skipped in an earlier sample: no GPU image to
     // copy (the backend threw "source is missing"). Left out, and that
@@ -1716,6 +1731,9 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   mFreshNonPrimaryTransferCount.store(0U, std::memory_order_release);
   mBottomSkipTracker.Reset();
   mBottomSkipMenuGate.Reset();
+  mDeadUpperSkippedCompletions = {};
+  mDeadUpperSkippedCount = 0U;
+  mDeadUpperSkippedNext = 0U;
   mDepthPrepassPlainFragmentL1 = {};
   mDepthPrepassPlainFragment.clear();
   mTimings = {};

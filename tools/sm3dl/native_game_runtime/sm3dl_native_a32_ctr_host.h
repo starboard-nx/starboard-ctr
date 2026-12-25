@@ -307,6 +307,11 @@ struct NativeA32CtrHostConfig {
     // following command in the same TriggerCmdReqQueue burst reads the copy
     // destination.
     std::function<bool(std::string* error)> OnDeferredRawTextureCopy;
+    // Optional callback invoked on the guest thread to register guest write
+    // observation on raw-copy destination spans before queuing TextureCopy or
+    // raw-copy DisplayTransfer jobs to the async GX worker.
+    std::function<bool(uint32_t guestAddress, size_t byteCount)>
+        ObserveRawCopyDestination;
     NativeA32CtrPicaBridge* PicaBridge = nullptr;
     const Sm3dlPicaCompositionDomain* PicaCompositionDomain = nullptr;
     Sm3dlPicaCommandListCompositionProvider* PicaCompositionProvider = nullptr;

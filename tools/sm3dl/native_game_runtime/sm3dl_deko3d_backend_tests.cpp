@@ -657,6 +657,15 @@ void TestMipPlanAndSlots() {
   Require(slots.Live() == 3 && slots.Allocate() == 2, "free slot reused");
   slots.Free(9);
   Require(slots.Live() == 4, "out-of-range slot ignored");
+  // Fresh slots are allocated before recycling freed ones, and freed slots
+  // recycle in FIFO order for maximum TIC descriptor reuse cooldown.
+  DescriptorSlots<6> fifoSlots(2);
+  Require(fifoSlots.Allocate() == 2 && fifoSlots.Allocate() == 3, "fifo initial");
+  fifoSlots.Free(2);
+  fifoSlots.Free(3);
+  Require(fifoSlots.Allocate() == 4 && fifoSlots.Allocate() == 5, "fresh slots precede recycled");
+  Require(fifoSlots.Allocate() == 2 && fifoSlots.Allocate() == 3, "recycled slots follow FIFO order");
+  Require(fifoSlots.Allocate() == 6, "fifo full returns capacity");
 }
 
 void TestTileHeight() {

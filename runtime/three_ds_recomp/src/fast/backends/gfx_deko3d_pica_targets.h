@@ -337,6 +337,7 @@ class PicaTargets {
         DkImageView View{};
         uint32_t ImageSlot = PicaResources::kMaxImages;
         uint64_t LastUsedFrame = 0;
+        bool Unprocessed3d = false;
         std::vector<uint64_t> ProducerIdentities;
     };
     struct PicaDirectRttSnapshot {

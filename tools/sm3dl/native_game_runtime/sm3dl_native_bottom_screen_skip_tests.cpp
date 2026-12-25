@@ -764,6 +764,52 @@ void TestDeadUpperSkipKeepsPrimaryDoubleBufferedTopAndLiftedHud() {
         plan.SkipFill[3] == 1U);
 }
 
+void TestDeadUpperSkipPrunesCrossSampleOrphanCopyReference() {
+  constexpr uint32_t kEye1Color = 0x1808CA00U;
+  constexpr uint32_t kEye2Copy = 0x184B8A00U;
+  constexpr uint32_t kBloomScratch = 0x185B8A00U;
+  constexpr uint32_t kTopDisplay = 0x18000000U;
+  constexpr uint32_t kFbBytes = 240U * 400U * 4U;
+
+  std::vector<DeadUpperDraw> draws;
+  {
+    DeadUpperDraw d{};
+    d.SubmissionId = 200U;
+    d.FramebufferWidth = 240U;
+    d.FramebufferHeight = 400U;
+    d.Color = Range(kEye1Color, kFbBytes);
+    draws.push_back(d);
+  }
+  std::vector<DeadUpperTransfer> transfers;
+  {
+    DeadUpperTransfer orphanBloom{};
+    orphanBloom.CompletionId = 210U;
+    orphanBloom.AfterDrawSubmissionId = 200U;
+    orphanBloom.Input = Range(kEye2Copy, kFbBytes);
+    orphanBloom.Output = Range(kBloomScratch, 0x20000U);
+    orphanBloom.InputCopyRefIds[0] = 11U; // Skipped in a previous sample!
+    orphanBloom.InputCopyRefCount = 1U;
+    transfers.push_back(orphanBloom);
+  }
+  {
+    DeadUpperTransfer top{};
+    top.CompletionId = 211U;
+    top.AfterDrawSubmissionId = 200U;
+    top.Input = Range(kEye1Color, kFbBytes);
+    top.Output = Range(kTopDisplay, kFbBytes);
+    top.IsTop = true;
+    top.IsUpperLcd = true;
+    transfers.push_back(top);
+  }
+  const std::array<uint64_t, 1> prevSkipped{11U};
+  DeadUpperSkipPlan plan;
+  PlanDeadUpperTargetSkip(draws, {}, transfers, kEye1Color, false, plan,
+                          prevSkipped.data(), prevSkipped.size());
+  CHECK(plan.Active);
+  CHECK(plan.SkipTransfer.size() == 2U && plan.SkipTransfer[0] == 1U &&
+        plan.SkipTransfer[1] == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -784,6 +830,7 @@ int main() {
   TestDeadUpperSkipPrunesOrphanRightEyeWithoutLcdTransfer();
   TestDeadUpperSkipHandlesPingPongBounceEpochs();
   TestDeadUpperSkipKeepsPrimaryDoubleBufferedTopAndLiftedHud();
+  TestDeadUpperSkipPrunesCrossSampleOrphanCopyReference();
   if (gFailures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", gFailures);
     return 1;

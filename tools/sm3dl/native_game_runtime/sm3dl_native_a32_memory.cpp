@@ -1341,30 +1341,31 @@ void NativeA32Memory::DiscardDeferredWrites(uint32_t address, size_t size) const
         const auto at = std::lower_bound(mDeferredPages.begin(), mDeferredPages.end(), firstPage);
         if (at == mDeferredPages.end() || *at > lastPage) return;
     }
-    bool tableChangeAnnounced = false;
-    for (size_t index = 0; index < mDeferredWrites.size();) {
+    // mDeferredWrites is sorted by Address and pairwise non-overlapping.
+    auto it = std::lower_bound(mDeferredWrites.begin(), mDeferredWrites.end(), address,
+        [](const DeferredWrite& write, uint32_t target) {
+            return uint64_t{write.Address} + write.Size <= target;
+        });
+    if (it == mDeferredWrites.end() || it->Address >= end) return;
+    GuestMemoryBeforeTableChange();
+    size_t index = static_cast<size_t>(it - mDeferredWrites.begin());
+    while (index < mDeferredWrites.size()) {
         auto& write = mDeferredWrites[index];
+        if (write.Address >= end) break;
         const uint64_t writeEnd = uint64_t{write.Address} + write.Size;
-        if (writeEnd <= address || write.Address >= end) { ++index; continue; }
-        if (!tableChangeAnnounced) {
-            // The list changes from here on (the index stays valid: another
-            // reader never changes the list).
-            GuestMemoryBeforeTableChange();
-            tableChangeAnnounced = true;
-        }
         if (write.Address < address && writeEnd > end) {
             DeferredWrite right{static_cast<uint32_t>(end),
                                 static_cast<size_t>(writeEnd - end), write.Reader};
             write.Size = address - write.Address;
             mDeferredWrites.insert(mDeferredWrites.begin() + index + 1, std::move(right));
-            index += 2;
+            break;
         } else if (write.Address < address) {
             write.Size = address - write.Address;
             ++index;
         } else if (writeEnd > end) {
             write.Address = static_cast<uint32_t>(end);
             write.Size = static_cast<size_t>(writeEnd - end);
-            ++index;
+            break;
         } else {
             mDeferredWrites.erase(mDeferredWrites.begin() + index);
         }
@@ -1385,24 +1386,119 @@ bool NativeA32Memory::DeferWrites(
                 })) return false;
     }
     auto owner = std::make_shared<const DeferredRead>(std::move(reader));
-    for (const auto& [address, size] : ranges) {
-        DiscardDeferredWrites(address, size);
-        mDeferredWrites.push_back({address, size, owner});
-        const size_t last = (uint64_t{address} + size - 1U) >> PageShift;
-        for (size_t page = address >> PageShift; page <= last; ++page) {
-            const auto at = std::lower_bound(mDeferredPages.begin(), mDeferredPages.end(), page);
-            if (at == mDeferredPages.end() || *at != page) mDeferredPages.insert(at, page);
-            auto& group = mFastPageGroups[page / FastGroupPageCount];
-            if (group) {
-                group[page & FastGroupPageMask].Read = nullptr;
-                SetFlatRead(page, nullptr);
-                group[page & FastGroupPageMask].Write = nullptr;
-                group[page & FastGroupPageMask].Bytes = nullptr;
+    // Sort and coalesce incoming ranges so we merge with sorted mDeferredWrites
+    // in one O(N + M) pass instead of N separate erase/shift loops.
+    std::vector<std::pair<uint32_t, size_t>> incoming(ranges.begin(), ranges.end());
+    bool incomingSorted = true;
+    for (size_t i = 1U; i < incoming.size(); ++i) {
+        if (incoming[i].first < uint64_t{incoming[i - 1U].first} + incoming[i - 1U].second) {
+            incomingSorted = false;
+            break;
+        }
+    }
+    if (!incomingSorted) {
+        std::sort(incoming.begin(), incoming.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        size_t out = 0U;
+        for (const auto& r : incoming) {
+            if (out > 0U) {
+                auto& prev = incoming[out - 1U];
+                const uint64_t prevEnd = uint64_t{prev.first} + prev.second;
+                const uint64_t curEnd = uint64_t{r.first} + r.second;
+                if (r.first <= prevEnd) {
+                    if (curEnd > prevEnd) {
+                        prev.second = static_cast<size_t>(curEnd - prev.first);
+                    }
+                    continue;
+                }
+            }
+            incoming[out++] = r;
+        }
+        incoming.resize(out);
+    }
+
+    // Build merged sorted non-overlapping mDeferredWrites in a single pass.
+    std::vector<DeferredWrite> merged;
+    merged.reserve(mDeferredWrites.size() + incoming.size() + 2U);
+    size_t incIdx = 0U;
+    size_t oldIdx = 0U;
+    while (oldIdx < mDeferredWrites.size() || incIdx < incoming.size()) {
+        if (incIdx >= incoming.size()) {
+            merged.push_back(std::move(mDeferredWrites[oldIdx++]));
+            continue;
+        }
+        if (oldIdx >= mDeferredWrites.size()) {
+            const auto& r = incoming[incIdx++];
+            merged.push_back({r.first, r.second, owner});
+            continue;
+        }
+        auto& oldW = mDeferredWrites[oldIdx];
+        const uint64_t oldLow = oldW.Address;
+        const uint64_t oldHigh = oldLow + oldW.Size;
+        const uint64_t newLow = incoming[incIdx].first;
+        const uint64_t newHigh = newLow + incoming[incIdx].second;
+        if (oldHigh <= newLow) {
+            merged.push_back(std::move(oldW));
+            ++oldIdx;
+        } else if (newHigh <= oldLow) {
+            merged.push_back({incoming[incIdx].first, incoming[incIdx].second, owner});
+            ++incIdx;
+        } else {
+            // Overlap: emit any prefix of oldW strictly before newLow, emit
+            // incoming[incIdx] once all overlapping parts before it are cut,
+            // and trim or discard oldW.
+            if (oldLow < newLow) {
+                merged.push_back({static_cast<uint32_t>(oldLow),
+                                  static_cast<size_t>(newLow - oldLow), oldW.Reader});
+            }
+            if (oldHigh > newHigh) {
+                // oldW extends past newHigh: emit new range now, trim oldW to suffix.
+                merged.push_back({incoming[incIdx].first, incoming[incIdx].second, owner});
+                oldW.Address = static_cast<uint32_t>(newHigh);
+                oldW.Size = static_cast<size_t>(oldHigh - newHigh);
+                ++incIdx;
+            } else {
+                // oldW is completely covered through oldHigh; keep incIdx to
+                // also cut any subsequent oldW overlapping [oldHigh, newHigh).
+                ++oldIdx;
             }
         }
-        // A logical device write invalidates exclusives now, not at readback.
-        ++mRangeGeneration;
-        MarkRangeWritten(address, size, CurrentRangeGeneration());
+    }
+    mDeferredWrites = std::move(merged);
+
+    // Batch-update mDeferredPages and page traps in one pass, bumping
+    // mRangeGeneration once for the entire atomic device-write batch.
+    bool addedAnyPage = false;
+    ++mRangeGeneration;
+    const uint64_t batchGen = CurrentRangeGeneration();
+    for (const auto& [address, size] : incoming) {
+        const size_t firstPage = address >> PageShift;
+        const size_t lastPage = (uint64_t{address} + size - 1U) >> PageShift;
+        auto it = std::lower_bound(mDeferredPages.begin(), mDeferredPages.end(), firstPage);
+        for (size_t page = firstPage; page <= lastPage; ++page) {
+            while (it != mDeferredPages.end() && *it < page) ++it;
+            if (it == mDeferredPages.end() || *it != page) {
+                mDeferredPages.push_back(page);
+                addedAnyPage = true;
+                it = mDeferredPages.end();
+            }
+            auto& group = mFastPageGroups[page / FastGroupPageCount];
+            if (group) {
+                auto& entry = group[page & FastGroupPageMask];
+                if (entry.Read != nullptr || entry.Write != nullptr || entry.Bytes != nullptr) {
+                    entry.Read = nullptr;
+                    SetFlatRead(page, nullptr);
+                    entry.Write = nullptr;
+                    entry.Bytes = nullptr;
+                }
+            }
+        }
+        MarkRangeWritten(address, size, batchGen);
+    }
+    if (addedAnyPage) {
+        std::sort(mDeferredPages.begin(), mDeferredPages.end());
+        mDeferredPages.erase(std::unique(mDeferredPages.begin(), mDeferredPages.end()),
+                             mDeferredPages.end());
     }
     return true;
 }
@@ -1422,9 +1518,6 @@ bool NativeA32Memory::ResolveDeferredRead(uint32_t address, size_t size) const {
     // DeferWrites adds a range's pages, a discard only shrinks or splits
     // ranges, and the pages are cleared only when no write is left). A
     // read that touches none of those pages overlaps no deferred write.
-    // After a screen wipe the leftovers of its copies stay listed for the
-    // whole level (about 150 pieces in World 1-1), and every read of the
-    // PICA frontend used to compare itself with each of them.
     {
         const size_t firstPage = address >> PageShift;
         const size_t lastPage = static_cast<size_t>((end - 1U) >> PageShift);
@@ -1433,11 +1526,12 @@ bool NativeA32Memory::ResolveDeferredRead(uint32_t address, size_t size) const {
     }
     try {
         for (;;) {
-            const auto found = std::find_if(mDeferredWrites.begin(), mDeferredWrites.end(),
-                [&](const auto& write) {
-                    return write.Address < end && uint64_t{write.Address} + write.Size > address;
+            const auto found = std::lower_bound(
+                mDeferredWrites.begin(), mDeferredWrites.end(), address,
+                [](const DeferredWrite& write, uint32_t target) {
+                    return uint64_t{write.Address} + write.Size <= target;
                 });
-            if (found == mDeferredWrites.end()) return true;
+            if (found == mDeferredWrites.end() || found->Address >= end) return true;
             const uint32_t low = std::max(address, found->Address);
             const size_t count = static_cast<size_t>(
                 std::min(end, uint64_t{found->Address} + found->Size) - low);

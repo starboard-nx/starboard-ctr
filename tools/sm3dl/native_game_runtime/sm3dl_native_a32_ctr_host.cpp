@@ -1304,7 +1304,12 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcDispatch(
 #if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
     // GX worker: what it has finished reaches the guest at its next system
     // call (the interrupt thread then runs before this call's thread goes on).
-    if (mConfig.PicaAsync != nullptr && mConfig.PicaAsync->FinishedPending()) {
+    // While the worker is actively executing subsequent queued jobs, only pull
+    // finished results on wait/yield SVCs so opportunistic mid-frame delivery
+    // of a deferred TextureCopy cannot stall Core 0 on WaitIdle().
+    if (mConfig.PicaAsync != nullptr && mConfig.PicaAsync->FinishedPending() &&
+        (!mConfig.PicaAsync->Busy() || immediate == 0x0AU ||
+         immediate == 0x22U || immediate == 0x24U || immediate == 0x25U)) {
         DeliverFinishedPicaJobs(memory);
     }
 #endif

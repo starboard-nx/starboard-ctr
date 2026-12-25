@@ -1982,6 +1982,121 @@ int main() {
                 "cross-region command buffer words must match exactly");
     }
 
+    // Multi-span (50-span strided tiled) raw copy producer, copy-base cache
+    // reuse + gap mutation detection, InvalidateRawCopyRange, and
+    // SetNextRawCopyPreObserved.
+    {
+        Sm3dlNativeGame::NativeA32Memory copyMem;
+        std::string mapError;
+        constexpr uint32_t kRtGuest = 0x1F000000U;
+        constexpr uint32_t kDstGuest = 0x1F100000U;
+        constexpr uint32_t kRtPhys = 0x18000000U;
+        constexpr uint32_t kDstPhys = 0x18100000U;
+        constexpr uint32_t kVtxGuest = 0x14000000U;
+        constexpr uint32_t kVtxPhys = 0x20000000U;
+        Require(copyMem.MapRegion({"vram", kRtGuest, 0x00300000U, true, false, {}}, &mapError) &&
+                    copyMem.MapRegion({"vtx", kVtxGuest, 0x10000U, true, false, {}}, &mapError),
+                "map multi-span copy test regions");
+        const std::array<uint8_t, 48> triVerts{};
+        Require(copyMem.WriteBytes(kVtxGuest, triVerts), "seed triangle vertices");
+
+        Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView copyView(
+            copyMem, {{kRtPhys, kRtGuest, 0x00300000U}, {kVtxPhys, kVtxGuest, 0x10000U}});
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue copyQ(copyView, true);
+        copyQ.SetGpuRawTextureCopies(true);
+        uint32_t observeCalls = 0U;
+        copyMem.SetWriteObserver([&](uint32_t addr, size_t sz) { copyQ.NotifyGuestWrite(addr, sz); });
+        copyQ.BindGuestWriteObservation([&](uint32_t addr, size_t sz) {
+            ++observeCalls;
+            return copyMem.ObserveWrites(addr, sz);
+        });
+
+        auto makeCopyDraw = [&](uint32_t colorPhys, bool sampleDst) {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket p{};
+            p.Registers[0x11DU] = colorPhys >> 3U;
+            p.Registers[0x11CU] = (colorPhys + 0x80000U) >> 3U;
+            p.Registers[0x11EU] = (399U << 12U) | 240U;
+            p.Registers[0x117U] = 0U; // RGBA8
+            p.Registers[0x200U] = kVtxPhys >> 3U;
+            p.Registers[0x201U] = 0x00000003U;
+            p.Registers[0x202U] = 0x00000000U;
+            p.Registers[0x203U] = 0x0U;
+            p.Registers[0x204U] = 0x0U;
+            p.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            p.Registers[0x228U] = 3U;
+            if (sampleDst) {
+                p.Registers[0x080U] = 1U;
+                p.Registers[0x082U] = (256U << 16U) | 512U;
+                p.Registers[0x085U] = kDstPhys >> 3U;
+                p.Registers[0x08EU] = 0U; // RGBA8 (256x512x4 = 524288 bytes)
+            }
+            return p;
+        };
+
+        std::string err;
+        // 1. Seed render target ownership at kRtPhys.
+        Require(copyQ.SubmitDrawPacket(makeCopyDraw(kRtPhys, false), &err), err);
+        (void)copyQ.TakePendingDraws();
+
+        // 2. Submit 50-span strided raw TextureCopy (240x400 RGBA8 -> 256x512 with 512B gap per tile-row).
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransfer rawCopy{};
+        rawCopy.InputAddress = kRtGuest;
+        rawCopy.OutputAddress = kDstGuest;
+        rawCopy.InputSize = 0U;
+        rawCopy.OutputSize = (32U << 16U) | 480U; // gap=32*16=512B, width=480*16=7680B
+        rawCopy.Flags = 8U;
+        rawCopy.TextureCopyBytes = 240U * 400U * 4U;
+        bool deferred = false;
+        Require(copyQ.SubmitDisplayTransfer(rawCopy, &deferred, &err) && deferred,
+                "50-span raw TextureCopy must defer to GPU");
+        Require(observeCalls == 50U, "un-preobserved 50-span copy should observe all 50 spans");
+
+        // 3. Two draws sampling kDstPhys should reuse the exact cached SharedBytes base buffer.
+        Require(copyQ.SubmitDrawPacket(makeCopyDraw(kRtPhys, true), &err), err);
+        Require(copyQ.SubmitDrawPacket(makeCopyDraw(kRtPhys, true), &err), err);
+        const auto sampledDraws = copyQ.TakePendingDraws();
+        Require(sampledDraws.size() == 2U, "two sampling draws queued");
+        const auto findTex = [](const Sm3dlNativeGame::Sm3dlPicaDrawSubmission& s)
+            -> const Sm3dlNativeGame::Sm3dlPicaResourceSnapshot* {
+            for (const auto& r : s.Resources) {
+                if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture) return &r;
+            }
+            return nullptr;
+        };
+        const auto* t0 = findTex(sampledDraws[0]);
+        const auto* t1 = findTex(sampledDraws[1]);
+        Require(t0 != nullptr && t1 != nullptr &&
+                    t0->CopyReferences.size() == 50U && t1->CopyReferences.size() == 50U,
+                "both sampling draws should carry all 50 sorted copy references");
+        Require(t0->SharedBytes != nullptr && t0->SharedBytes == t1->SharedBytes,
+                "second draw sampling unchanged 50-span copy must reuse cached SharedBytes base");
+
+        // 4. Mutate a byte inside the first 512-byte gap (offset 7680) and verify cache rebuilds.
+        Require(copyMem.Write8(kDstGuest + 7680U, 0x5AU), "write gap byte");
+        Require(copyQ.SubmitDrawPacket(makeCopyDraw(kRtPhys, true), &err), err);
+        const auto afterGapEdit = copyQ.TakePendingDraws();
+        const auto* t2 = afterGapEdit.size() == 1U ? findTex(afterGapEdit[0]) : nullptr;
+        Require(t2 != nullptr && t2->SharedBytes != nullptr &&
+                    t2->SharedBytes != t0->SharedBytes &&
+                    (*t2->SharedBytes)[7680U] == 0x5AU,
+                "mutating a CPU-owned gap byte must invalidate and rebuild cached copy base");
+
+        // 5. SetNextRawCopyPreObserved(true) skips redundant ObserveWrites calls.
+        const uint32_t observeBefore = observeCalls;
+        copyQ.SetNextRawCopyPreObserved(true);
+        Require(copyQ.SubmitDisplayTransfer(rawCopy, &deferred, &err) && deferred,
+                "pre-observed 50-span raw TextureCopy must defer");
+        Require(observeCalls == observeBefore,
+                "SetNextRawCopyPreObserved(true) must skip ObserveWrites during SubmitDisplayTransfer");
+
+        // 6. InvalidateRawCopyRange removes producer references for the invalidated destination.
+        copyQ.InvalidateRawCopyRange(kDstPhys, 512U * 1024U);
+        std::vector<Fast::Renderer3ds::PicaTextureCopyReference> liveRefs;
+        copyQ.CollectLiveCopyReferences(liveRefs);
+        Require(liveRefs.empty(), "InvalidateRawCopyRange must drop invalidated raw copy producer");
+        copyMem.SetWriteObserver({});
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

@@ -216,8 +216,21 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             const auto inPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
             const auto outPhys = mMemory.TranslateGuest(transfer.OutputAddress, 1U);
             if (inPhys.has_value() && *inPhys == mInterleavedRightEyeColorPhys) {
+                uint64_t dstExtent = transfer.TextureCopyBytes;
+                const uint32_t outW = transfer.OutputSize & 0xFFFFU;
+                const uint32_t outGap = transfer.OutputSize >> 16U;
+                if (outW > 0U && outGap > 0U) {
+                    const uint64_t rowBytes = uint64_t{outW} * 16U;
+                    const uint64_t strideBytes = uint64_t{outW + outGap} * 16U;
+                    const uint64_t rows = (uint64_t{transfer.TextureCopyBytes} + rowBytes - 1U) / rowBytes;
+                    if (rows > 0U) {
+                        dstExtent = std::max(dstExtent, (rows - 1U) * strideBytes + rowBytes);
+                    }
+                }
                 if (outPhys.has_value()) {
-                    AddTaintedRightEyeRange(*outPhys, transfer.TextureCopyBytes);
+                    const uint32_t clamped = dstExtent > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(dstExtent);
+                    AddTaintedRightEyeRange(*outPhys, clamped);
+                    mQueue.InvalidateRawCopyRange(*outPhys, clamped);
                 }
                 return finishSuppressedTransfer();
             }
@@ -243,7 +256,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         outHeight > 0U && outHeight <= static_cast<uint32_t>(kCtrLowerScreenWidth);
     if (dontSwizzle && scaling > 0U &&
         mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
-        mInterleavedRightEyeColorPhys != 0U) {
+        (mInterleavedRightEyeColorPhys != 0U || mTaintedRightEyeRangeCount > 0U)) {
         const uint32_t inW = transfer.InputSize & 0xFFFFU;
         const uint32_t inH = transfer.InputSize >> 16U;
         const uint32_t fmt = (transfer.Flags >> 8U) & 7U;
@@ -256,6 +269,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             OverlapsTaintedRightEye(*inPhys, inBytes)) {
             if (outPhys.has_value() && outBytes > 0U) {
                 AddTaintedRightEyeRange(*outPhys, outBytes);
+                mQueue.InvalidateRawCopyRange(*outPhys, outBytes);
             }
             return finishSuppressedTransfer();
         }

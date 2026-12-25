@@ -297,6 +297,28 @@ private:
   std::vector<DeadUpperFill> mDeadUpperFills;
   std::vector<DeadUpperTransfer> mDeadUpperTransfers;
   DeadUpperSkipPlan mDeadUpperSkip;
+  static constexpr size_t kDeadUpperSkippedRingSize = 256U;
+  std::array<uint64_t, kDeadUpperSkippedRingSize> mDeadUpperSkippedCompletions{};
+  size_t mDeadUpperSkippedCount = 0U;
+  size_t mDeadUpperSkippedNext = 0U;
+  void RecordDeadUpperSkippedCompletion(uint64_t cid) noexcept {
+    if (cid == 0U) return;
+    for (size_t i = 0U; i < mDeadUpperSkippedCount; ++i) {
+      if (mDeadUpperSkippedCompletions[i] == cid) return;
+    }
+    mDeadUpperSkippedCompletions[mDeadUpperSkippedNext] = cid;
+    mDeadUpperSkippedNext = (mDeadUpperSkippedNext + 1U) % kDeadUpperSkippedRingSize;
+    if (mDeadUpperSkippedCount < kDeadUpperSkippedRingSize) {
+      ++mDeadUpperSkippedCount;
+    }
+  }
+  [[nodiscard]] bool WasDeadUpperSkippedCompletion(uint64_t cid) const noexcept {
+    if (cid == 0U) return false;
+    for (size_t i = 0U; i < mDeadUpperSkippedCount; ++i) {
+      if (mDeadUpperSkippedCompletions[i] == cid) return true;
+    }
+    return false;
+  }
   BottomSkipMenuGate mBottomSkipMenuGate;
   std::array<std::atomic<uint64_t>, static_cast<size_t>(BottomSkipReason::Count)>
       mBottomSkipSamples{};

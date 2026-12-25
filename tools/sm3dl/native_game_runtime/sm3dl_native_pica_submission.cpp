@@ -34,17 +34,21 @@ namespace {
 
 using RuntimeProfileClock = std::chrono::steady_clock;
 thread_local const Sm3dlNativePicaSubmissionQueue* gBatchLockedQueue = nullptr;
+thread_local const Sm3dlNativePicaSubmissionQueue* gHeldQueueLock = nullptr;
 
 class BatchAwareQueueLock {
   public:
     BatchAwareQueueLock(const Sm3dlNativePicaSubmissionQueue* self,
                         std::mutex& mutex)
-        : mMutex(gBatchLockedQueue == self ? nullptr : &mutex) {
+        : mMutex((gBatchLockedQueue == self || gHeldQueueLock == self) ? nullptr : &mutex),
+          mPrevHeld(gHeldQueueLock) {
         if (mMutex != nullptr) {
             mMutex->lock();
         }
+        gHeldQueueLock = self;
     }
     ~BatchAwareQueueLock() {
+        gHeldQueueLock = mPrevHeld;
         if (mMutex != nullptr) {
             mMutex->unlock();
         }
@@ -54,6 +58,7 @@ class BatchAwareQueueLock {
 
   private:
     std::mutex* mMutex = nullptr;
+    const Sm3dlNativePicaSubmissionQueue* mPrevHeld = nullptr;
 };
 constexpr size_t kGeometrySnapshotCacheLimit = 12288U;
 constexpr size_t kMaximumTextureSnapshotCacheEntries = 65536U;
@@ -566,13 +571,36 @@ void Sm3dlNativePicaSubmissionQueue::SetTexturePayloadTransform(
     mTextureSnapshotL1.clear();
 }
 
+void Sm3dlNativePicaSubmissionQueue::PublishCountersLocked() noexcept {
+    mAtomicCounters.Draws.store(mCounters.Draws, std::memory_order_relaxed);
+#if defined(__SWITCH__)
+    mAtomicCounters.NanosecondsOrTicks.store(mCountersTicks, std::memory_order_relaxed);
+#else
+    mAtomicCounters.NanosecondsOrTicks.store(mCounters.Nanoseconds, std::memory_order_relaxed);
+#endif
+    mAtomicCounters.CopiedBytes.store(mCounters.CopiedBytes, std::memory_order_relaxed);
+    mAtomicCounters.HashedBytes.store(mCounters.HashedBytes, std::memory_order_relaxed);
+    mAtomicCounters.IndexRangeReuses.store(mCounters.IndexRangeReuses, std::memory_order_relaxed);
+}
+
+bool Sm3dlNativePicaSubmissionQueue::IsLockedByCurrentThread() const noexcept {
+    return gBatchLockedQueue == this || gHeldQueueLock == this;
+}
+
 Sm3dlNativePicaSubmissionQueue::CaptureCounters
 Sm3dlNativePicaSubmissionQueue::Counters() const noexcept {
-    BatchAwareQueueLock guard(this, mQueueMutex);
-    CaptureCounters counters = mCounters;
+    CaptureCounters counters;
+    counters.Draws = mAtomicCounters.Draws.load(std::memory_order_relaxed);
 #if defined(__SWITCH__)
-    counters.Nanoseconds = armTicksToNs(mCountersTicks);
+    counters.Nanoseconds =
+        armTicksToNs(mAtomicCounters.NanosecondsOrTicks.load(std::memory_order_relaxed));
+#else
+    counters.Nanoseconds =
+        mAtomicCounters.NanosecondsOrTicks.load(std::memory_order_relaxed);
 #endif
+    counters.CopiedBytes = mAtomicCounters.CopiedBytes.load(std::memory_order_relaxed);
+    counters.HashedBytes = mAtomicCounters.HashedBytes.load(std::memory_order_relaxed);
+    counters.IndexRangeReuses = mAtomicCounters.IndexRangeReuses.load(std::memory_order_relaxed);
     return counters;
 }
 
@@ -1307,6 +1335,7 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
         Queue->mCounters.Nanoseconds += RuntimeProfileElapsedNanoseconds(Start);
 #endif
         Queue->mTimingCaptureActive = false;
+        Queue->PublishCountersLocked();
       }
     }
   } captureTimer(this);
@@ -1773,7 +1802,7 @@ void Sm3dlNativePicaSubmissionQueue::NotifyGuestWrite(uint32_t guestAddress,
     if (byteCount == 0U || !mHasRawCopyProducers.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     if (mRawCopyProducers.empty()) {
         return;
     }
@@ -1814,7 +1843,7 @@ void Sm3dlNativePicaSubmissionQueue::CollectLiveCopyReferences(
     if (!mHasRawCopyProducers.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     // Newest producer first, the same order a snapshot resolves them in.
     for (auto producer = mRawCopyProducers.rbegin();
          producer != mRawCopyProducers.rend(); ++producer) {
@@ -1845,6 +1874,8 @@ void Sm3dlNativePicaSubmissionQueue::ResetSnapshotObservation() {
     mVertexSpanCacheBytes = 0U;
     mDynamicVertexBases.clear();
     mSeenStaticVertexBounds.clear();
+    mCopyBaseCache.clear();
+    mCopyBaseCacheBytes = 0U;
     mGlobalCertProbe.Reset();
 }
 
@@ -1866,6 +1897,120 @@ std::optional<uint64_t> Sm3dlNativePicaSubmissionQueue::SnapshotWriteGeneration(
     return mMemory.RangeWriteGeneration(address, byteCount);
 }
 
+
+void Sm3dlNativePicaSubmissionQueue::NormalizeSortedOwnedSpans(
+    std::vector<RawCopySpan>& spans, uint32_t& minAddress, uint64_t& maxEnd) {
+    if (spans.empty()) {
+        minAddress = std::numeric_limits<uint32_t>::max();
+        maxEnd = 0U;
+        return;
+    }
+    bool sorted = true;
+    for (size_t i = 1U; i < spans.size(); ++i) {
+        const uint64_t prevEnd =
+            uint64_t{spans[i - 1U].Address} + spans[i - 1U].ByteCount;
+        if (spans[i].Address < prevEnd) {
+            sorted = false;
+            break;
+        }
+    }
+    if (!sorted) {
+        std::sort(spans.begin(), spans.end(),
+                  [](const RawCopySpan& a, const RawCopySpan& b) {
+                      return a.Address < b.Address;
+                  });
+        size_t out = 0U;
+        for (const auto& span : spans) {
+            if (span.ByteCount == 0U) continue;
+            if (out == 0U) {
+                spans[out++] = span;
+                continue;
+            }
+            auto& prev = spans[out - 1U];
+            const uint64_t prevEnd = uint64_t{prev.Address} + prev.ByteCount;
+            const uint64_t curEnd = uint64_t{span.Address} + span.ByteCount;
+            if (span.Address <= prevEnd) {
+                if (curEnd > prevEnd) {
+                    prev.ByteCount = static_cast<uint32_t>(curEnd - prev.Address);
+                }
+            } else {
+                spans[out++] = span;
+            }
+        }
+        spans.resize(out);
+    }
+    if (spans.empty()) {
+        minAddress = std::numeric_limits<uint32_t>::max();
+        maxEnd = 0U;
+        return;
+    }
+    minAddress = spans.front().Address;
+    maxEnd = uint64_t{spans.back().Address} + spans.back().ByteCount;
+}
+
+void Sm3dlNativePicaSubmissionQueue::SubtractSortedOwnedSpans(
+    std::vector<RawCopySpan>& spans, std::span<const RawCopySpan> removed,
+    uint32_t& minAddress, uint64_t& maxEnd) {
+    if (spans.empty() || removed.empty()) {
+        return;
+    }
+    mSpanSubtractScratch.clear();
+    mSpanSubtractScratch.reserve(spans.size() + 2U);
+    size_t rIdx = 0U;
+    for (const auto& span : spans) {
+        uint64_t curLow = span.Address;
+        const uint64_t spanHigh = curLow + span.ByteCount;
+        while (rIdx < removed.size() &&
+               uint64_t{removed[rIdx].Address} + removed[rIdx].ByteCount <= curLow) {
+            ++rIdx;
+        }
+        size_t scan = rIdx;
+        while (scan < removed.size() && curLow < spanHigh) {
+            const uint64_t remLow = removed[scan].Address;
+            const uint64_t remHigh = remLow + removed[scan].ByteCount;
+            if (remLow >= spanHigh) {
+                break;
+            }
+            if (remLow > curLow) {
+                mSpanSubtractScratch.push_back(
+                    {static_cast<uint32_t>(curLow),
+                     static_cast<uint32_t>(remLow - curLow)});
+            }
+            curLow = std::max(curLow, remHigh);
+            ++scan;
+        }
+        if (curLow < spanHigh) {
+            mSpanSubtractScratch.push_back(
+                {static_cast<uint32_t>(curLow),
+                 static_cast<uint32_t>(spanHigh - curLow)});
+        }
+    }
+    spans.swap(mSpanSubtractScratch);
+    if (spans.empty()) {
+        minAddress = std::numeric_limits<uint32_t>::max();
+        maxEnd = 0U;
+    } else {
+        minAddress = spans.front().Address;
+        maxEnd = uint64_t{spans.back().Address} + spans.back().ByteCount;
+    }
+}
+
+std::shared_ptr<const std::vector<uint8_t>>
+Sm3dlNativePicaSubmissionQueue::GetZeroCopyBaseBuffer(size_t byteCount) {
+    for (const auto& existing : mZeroCopyBaseCache) {
+        if (existing != nullptr && existing->size() == byteCount) {
+            return existing;
+        }
+    }
+    auto fresh = std::make_shared<std::vector<uint8_t>>(byteCount, 0U);
+    if (byteCount <= (4U << 20U)) {
+        if (mZeroCopyBaseCache.size() >= 8U) {
+            mZeroCopyBaseCache.erase(mZeroCopyBaseCache.begin());
+        }
+        mZeroCopyBaseCache.push_back(fresh);
+    }
+    return fresh;
+}
 
 void Sm3dlNativePicaSubmissionQueue::SubtractOwnedSpan(
     std::vector<RawCopySpan>& spans, uint32_t address, size_t byteCount) {
@@ -1897,10 +2042,44 @@ void Sm3dlNativePicaSubmissionQueue::SubtractOwnedSpan(
     spans = std::move(kept);
 }
 
+void Sm3dlNativePicaSubmissionQueue::InvalidateRawCopyRange(
+    uint32_t physicalAddress, size_t byteCount) {
+    if (byteCount == 0U || !mHasRawCopyProducers.load(std::memory_order_acquire)) {
+        return;
+    }
+    BatchAwareQueueLock guard(this, mQueueMutex);
+    if (mRawCopyProducers.empty()) {
+        return;
+    }
+    InvalidateRawCopyOwnership(physicalAddress, byteCount);
+}
+
 void Sm3dlNativePicaSubmissionQueue::InvalidateRawCopyOwnership(
     uint32_t physicalAddress, size_t byteCount) {
+    if (byteCount == 0U || mRawCopyProducers.empty()) {
+        return;
+    }
+    const uint64_t remLow = physicalAddress;
+    const uint64_t remHigh = remLow + byteCount;
+    if (remHigh <= mRawCopyMinPhys || remLow >= mRawCopyMaxPhysEnd) {
+        return;
+    }
+    const RawCopySpan removedSpan{
+        physicalAddress,
+        static_cast<uint32_t>(std::min<size_t>(
+            byteCount, std::numeric_limits<uint32_t>::max()))};
+    const std::array<RawCopySpan, 1> removedArr{removedSpan};
+    bool anyChanged = false;
     for (auto& producer : mRawCopyProducers) {
-        SubtractOwnedSpan(producer.Owned, physicalAddress, byteCount);
+        if (producer.MaxEnd <= remLow || producer.MinAddress >= remHigh) {
+            continue;
+        }
+        SubtractSortedOwnedSpans(producer.Owned, removedArr,
+                                 producer.MinAddress, producer.MaxEnd);
+        anyChanged = true;
+    }
+    if (!anyChanged) {
+        return;
     }
     std::erase_if(mRawCopyProducers, [](const RawCopyProducer& producer) {
         return producer.Owned.empty();
@@ -1914,19 +2093,19 @@ void Sm3dlNativePicaSubmissionQueue::RefreshRawCopySpanCache() {
     mRawCopyFlatSpans.clear();
     uint32_t minPhys = std::numeric_limits<uint32_t>::max();
     uint64_t maxPhysEnd = 0U;
-    for (const auto& producer : mRawCopyProducers) {
-        for (const auto& span : producer.Owned) {
-            if (span.ByteCount == 0U) {
-                continue;
-            }
-            mRawCopyFlatSpans.push_back(span);
-            if (span.Address < minPhys) {
-                minPhys = span.Address;
-            }
-            const uint64_t end = uint64_t{span.Address} + span.ByteCount;
-            if (end > maxPhysEnd) {
-                maxPhysEnd = end;
-            }
+    for (auto& producer : mRawCopyProducers) {
+        if (producer.Owned.empty()) {
+            producer.MinAddress = std::numeric_limits<uint32_t>::max();
+            producer.MaxEnd = 0U;
+            continue;
+        }
+        NormalizeSortedOwnedSpans(producer.Owned, producer.MinAddress,
+                                  producer.MaxEnd);
+        if (producer.MinAddress < minPhys) {
+            minPhys = producer.MinAddress;
+        }
+        if (producer.MaxEnd > maxPhysEnd) {
+            maxPhysEnd = producer.MaxEnd;
         }
     }
     mRawCopyMinPhys = minPhys;
@@ -1935,7 +2114,7 @@ void Sm3dlNativePicaSubmissionQueue::RefreshRawCopySpanCache() {
 
 bool Sm3dlNativePicaSubmissionQueue::OverlapsAnyRawCopyProducer(
     uint32_t physicalAddress, size_t byteCount) const noexcept {
-    if (mRawCopyFlatSpans.empty() || byteCount == 0U) {
+    if (mRawCopyProducers.empty() || byteCount == 0U) {
         return false;
     }
     const uint64_t low = physicalAddress;
@@ -1943,11 +2122,28 @@ bool Sm3dlNativePicaSubmissionQueue::OverlapsAnyRawCopyProducer(
     if (high <= mRawCopyMinPhys || low >= mRawCopyMaxPhysEnd) {
         return false;
     }
-    for (const auto& span : mRawCopyFlatSpans) {
-        const uint64_t spanLow = span.Address;
-        const uint64_t spanHigh = spanLow + span.ByteCount;
-        if (low < spanHigh && spanLow < high) {
-            return true;
+    for (const auto& producer : mRawCopyProducers) {
+        if (high <= producer.MinAddress || low >= producer.MaxEnd) {
+            continue;
+        }
+        const auto& owned = producer.Owned;
+        if (owned.size() <= 4U) {
+            for (const auto& span : owned) {
+                const uint64_t spanLow = span.Address;
+                const uint64_t spanHigh = spanLow + span.ByteCount;
+                if (low < spanHigh && spanLow < high) {
+                    return true;
+                }
+            }
+        } else {
+            const auto it = std::lower_bound(
+                owned.begin(), owned.end(), low,
+                [](const RawCopySpan& span, uint64_t targetLow) {
+                    return uint64_t{span.Address} + span.ByteCount <= targetLow;
+                });
+            if (it != owned.end() && uint64_t{it->Address} < high) {
+                return true;
+            }
         }
     }
     return false;
@@ -1974,11 +2170,13 @@ bool Sm3dlNativePicaSubmissionQueue::RegisterRawCopyProducer(
     RawCopyProducer producer;
     producer.CompletionId = completionId;
     producer.AfterDrawSubmissionId = afterDrawSubmissionId;
+    producer.Owned.reserve(destinations.size());
+    const bool skipObserve = mNextRawCopyPreObserved;
     for (const auto& span : destinations) {
         if (span.ByteCount == 0U) {
             continue;
         }
-        if (!ObservePhysicalWriteSpan(span.Address, span.ByteCount)) {
+        if (!skipObserve && !ObservePhysicalWriteSpan(span.Address, span.ByteCount)) {
             SetError(error,
                      "raw PICA texture copy destination cannot be observed: an "
                      "escaped writable pointer overlaps it");
@@ -1990,11 +2188,16 @@ bool Sm3dlNativePicaSubmissionQueue::RegisterRawCopyProducer(
         SetError(error, "raw PICA texture copy owns no destination bytes");
         return false;
     }
-    // The newest copy takes its bytes back from every older producer.
+    NormalizeSortedOwnedSpans(producer.Owned, producer.MinAddress, producer.MaxEnd);
+    // The newest copy takes its bytes back from every older producer in a
+    // single O(N + M) pass, preserving the disjoint sorted-span invariant.
     for (auto& existing : mRawCopyProducers) {
-        for (const auto& span : producer.Owned) {
-            SubtractOwnedSpan(existing.Owned, span.Address, span.ByteCount);
+        if (existing.MaxEnd <= producer.MinAddress ||
+            existing.MinAddress >= producer.MaxEnd) {
+            continue;
         }
+        SubtractSortedOwnedSpans(existing.Owned, producer.Owned,
+                                 existing.MinAddress, existing.MaxEnd);
     }
     std::erase_if(mRawCopyProducers, [](const RawCopyProducer& existing) {
         return existing.Owned.empty();
@@ -2010,41 +2213,51 @@ void Sm3dlNativePicaSubmissionQueue::CollectCopyReferences(
     std::vector<Fast::Renderer3ds::PicaTextureCopyReference>& out) const {
     out.clear();
     if (mRawCopyProducers.empty() || byteCount == 0U ||
-        byteCount > std::numeric_limits<uint32_t>::max() ||
-        !OverlapsAnyRawCopyProducer(physicalAddress, byteCount)) {
+        byteCount > std::numeric_limits<uint32_t>::max()) {
         return;
     }
-    const uint32_t textureLow = physicalAddress;
-    const uint32_t textureHigh =
-        static_cast<uint32_t>(physicalAddress + byteCount);
-    std::vector<RawCopySpan> claimed;
+    const uint64_t textureLow = physicalAddress;
+    const uint64_t textureHigh = textureLow + byteCount;
+    if (textureHigh <= mRawCopyMinPhys || textureLow >= mRawCopyMaxPhysEnd) {
+        return;
+    }
+    // Every producer's Owned list is sorted and pairwise disjoint against all
+    // other producers (maintained by RegisterRawCopyProducer and
+    // InvalidateRawCopyOwnership), so each overlapping slice belongs to at most
+    // one producer with zero inner-loop subtraction or heap allocations.
     uint64_t claimedBytes = 0U;
-    // Newest producer first: the latest copy owns every byte it still holds.
     for (auto producer = mRawCopyProducers.rbegin();
          producer != mRawCopyProducers.rend(); ++producer) {
-        if (producer->AfterDrawSubmissionId >= drawSubmissionId) {
+        if (producer->AfterDrawSubmissionId >= drawSubmissionId ||
+            producer->MaxEnd <= textureLow ||
+            producer->MinAddress >= textureHigh) {
             continue;
         }
-        for (const auto& span : producer->Owned) {
-            const uint32_t low = std::max(span.Address, textureLow);
-            const uint32_t high = std::min(
-                static_cast<uint32_t>(span.Address + span.ByteCount),
-                textureHigh);
-            if (low >= high) {
+        const auto& owned = producer->Owned;
+        auto it = owned.size() <= 4U
+                      ? owned.begin()
+                      : std::lower_bound(
+                            owned.begin(), owned.end(), textureLow,
+                            [](const RawCopySpan& span, uint64_t targetLow) {
+                                return uint64_t{span.Address} + span.ByteCount <=
+                                       targetLow;
+                            });
+        for (; it != owned.end(); ++it) {
+            const uint64_t spanLow = it->Address;
+            if (spanLow >= textureHigh) {
+                break;
+            }
+            const uint64_t spanHigh = spanLow + it->ByteCount;
+            if (spanHigh <= textureLow) {
                 continue;
             }
-            std::vector<RawCopySpan> remaining{{low,
-                                                static_cast<uint32_t>(high - low)}};
-            for (const auto& taken : claimed) {
-                SubtractOwnedSpan(remaining, taken.Address, taken.ByteCount);
-            }
-            for (const auto& piece : remaining) {
-                out.push_back({producer->CompletionId,
-                               producer->AfterDrawSubmissionId,
-                               piece.Address, piece.ByteCount});
-                claimed.push_back(piece);
-                claimedBytes += piece.ByteCount;
-            }
+            const uint32_t low = static_cast<uint32_t>(std::max(spanLow, textureLow));
+            const uint32_t high = static_cast<uint32_t>(std::min(spanHigh, textureHigh));
+            const uint32_t len = high - low;
+            out.push_back({producer->CompletionId,
+                           producer->AfterDrawSubmissionId,
+                           low, len});
+            claimedBytes += len;
         }
         if (claimedBytes >= byteCount) {
             break;
@@ -2208,30 +2421,178 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
             // Never read/hash a promised GPU write to build its own sampler.
             // Keep only CPU-owned gaps in an immutable base; referenced slots
             // are deliberately absent content, replaced by the GPU derivation.
-            std::sort(resource.CopyReferences.begin(), resource.CopyReferences.end(),
-                [](const auto& a, const auto& b) { return a.PhysicalAddress < b.PhysicalAddress; });
-            auto base = std::make_shared<std::vector<uint8_t>>(*byteCount, 0U);
-            uint64_t next = resource.PhysicalAddress;
-            const uint64_t end = next + *byteCount;
-            const auto copyGap = [&](uint64_t high) {
-                if (next >= high) return true;
-                return mMemory.Read(static_cast<uint32_t>(next),
-                    std::span<uint8_t>(*base).subspan(
-                        static_cast<size_t>(next - resource.PhysicalAddress),
-                        static_cast<size_t>(high - next)));
-            };
-            for (const auto& reference : resource.CopyReferences) {
-                if (!copyGap(reference.PhysicalAddress)) {
-                    SetError(error, "PICA copied texture has an unmapped CPU-owned gap");
-                    return false;
+            bool refsSorted = true;
+            for (size_t i = 1U; i < resource.CopyReferences.size(); ++i) {
+                if (resource.CopyReferences[i].PhysicalAddress <
+                    resource.CopyReferences[i - 1U].PhysicalAddress) {
+                    refsSorted = false;
+                    break;
                 }
-                next = uint64_t{reference.PhysicalAddress} + reference.ByteCount;
             }
-            if (!copyGap(end)) {
-                SetError(error, "PICA copied texture has an unmapped CPU-owned tail");
-                return false;
+            if (!refsSorted) {
+                std::sort(resource.CopyReferences.begin(), resource.CopyReferences.end(),
+                    [](const auto& a, const auto& b) { return a.PhysicalAddress < b.PhysicalAddress; });
             }
-            resource.SharedBytes = std::move(base);
+            uint64_t coveredBytes = 0U;
+            uint64_t layoutHash = 1469598103934665603ULL;
+            for (const auto& reference : resource.CopyReferences) {
+                coveredBytes += reference.ByteCount;
+                layoutHash ^= (uint64_t{reference.PhysicalAddress} << 32U) | reference.ByteCount;
+                layoutHash *= 1099511628211ULL;
+            }
+            if (coveredBytes >= *byteCount) {
+                resource.SharedBytes = GetZeroCopyBaseBuffer(*byteCount);
+            } else {
+                const CopyBaseCacheKey baseKey{resource.PhysicalAddress, *byteCount, layoutHash};
+                CopyBaseCacheEntry* baseEntry = nullptr;
+                for (auto& entry : mCopyBaseCache) {
+                    if (entry.Key == baseKey) {
+                        baseEntry = &entry;
+                        break;
+                    }
+                }
+                const uint64_t certBefore = drawGlobalCert;
+                bool reuseBase = false;
+                uint32_t baseGuestAddr = 0U;
+                bool hasBaseGuestAddr = false;
+                std::optional<uint64_t> baseWriteGen;
+                if (baseEntry != nullptr && baseEntry->Bytes != nullptr) {
+                    if (certBefore != 0U && baseEntry->LastVerifiedGlobalCert == certBefore) {
+                        reuseBase = true;
+                    } else if (mMemory.HasNativeMemory() && !mMemory.HasPhysicalAliases()) {
+                        if (baseEntry->HasCachedGuestAddress) {
+                            baseGuestAddr = baseEntry->CachedGuestAddress;
+                            hasBaseGuestAddr = true;
+                        } else if (mMemory.TranslateSingleGuest(resource.PhysicalAddress, *byteCount, baseGuestAddr)) {
+                            baseEntry->CachedGuestAddress = baseGuestAddr;
+                            baseEntry->HasCachedGuestAddress = true;
+                            hasBaseGuestAddr = true;
+                        }
+                        if (hasBaseGuestAddr) {
+                            baseWriteGen = mMemory.RangeWriteGenerationGuest(baseGuestAddr, *byteCount);
+                            if (baseWriteGen.has_value() && baseEntry->SourceWriteGeneration == *baseWriteGen) {
+                                reuseBase = true;
+                                if (certBefore != 0U) {
+                                    certStamps.Add(&baseEntry->LastVerifiedGlobalCert);
+                                }
+                            } else {
+                                // DeferWrites on raw-copy spans can bump the shared page
+                                // generation without modifying the CPU-owned padding gaps;
+                                // compare only the gaps via zero-copy ViewGuest.
+                                bool allGapsMatch = true;
+                                uint64_t next = resource.PhysicalAddress;
+                                const uint64_t end = next + *byteCount;
+                                const auto checkGap = [&](uint64_t high) -> bool {
+                                    if (next >= high) return true;
+                                    const size_t offset = static_cast<size_t>(next - resource.PhysicalAddress);
+                                    const size_t len = static_cast<size_t>(high - next);
+                                    const auto view = mMemory.ViewGuest(baseGuestAddr + static_cast<uint32_t>(offset), len);
+                                    if (view.size() != len) return false;
+                                    return std::memcmp(baseEntry->Bytes->data() + offset, view.data(), len) == 0;
+                                };
+                                for (const auto& reference : resource.CopyReferences) {
+                                    if (!checkGap(reference.PhysicalAddress)) {
+                                        allGapsMatch = false;
+                                        break;
+                                    }
+                                    next = uint64_t{reference.PhysicalAddress} + reference.ByteCount;
+                                }
+                                if (allGapsMatch && !checkGap(end)) {
+                                    allGapsMatch = false;
+                                }
+                                if (allGapsMatch) {
+                                    reuseBase = true;
+                                    baseEntry->SourceWriteGeneration = baseWriteGen.value_or(0U);
+                                    if (certBefore != 0U && baseWriteGen.has_value()) {
+                                        certStamps.Add(&baseEntry->LastVerifiedGlobalCert);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (reuseBase) {
+                    baseEntry->LastUsedSequence = ++mCopyBaseCacheSequence;
+                    resource.SharedBytes = baseEntry->Bytes;
+                } else {
+                    auto base = std::make_shared<std::vector<uint8_t>>(*byteCount, 0U);
+                    if (!hasBaseGuestAddr && mMemory.HasNativeMemory() && !mMemory.HasPhysicalAliases()) {
+                        if (mMemory.TranslateSingleGuest(resource.PhysicalAddress, *byteCount, baseGuestAddr)) {
+                            hasBaseGuestAddr = true;
+                        }
+                    }
+                    uint64_t next = resource.PhysicalAddress;
+                    const uint64_t end = next + *byteCount;
+                    const auto copyGap = [&](uint64_t high) {
+                        if (next >= high) return true;
+                        const size_t offset = static_cast<size_t>(next - resource.PhysicalAddress);
+                        const size_t len = static_cast<size_t>(high - next);
+                        if (hasBaseGuestAddr) {
+                            const auto view = mMemory.ViewGuest(baseGuestAddr + static_cast<uint32_t>(offset), len);
+                            if (view.size() == len) {
+                                std::memcpy(base->data() + offset, view.data(), len);
+                                return true;
+                            }
+                        }
+                        return mMemory.Read(static_cast<uint32_t>(next),
+                            std::span<uint8_t>(*base).subspan(offset, len));
+                    };
+                    for (const auto& reference : resource.CopyReferences) {
+                        if (!copyGap(reference.PhysicalAddress)) {
+                            SetError(error, "PICA copied texture has an unmapped CPU-owned gap");
+                            return false;
+                        }
+                        next = uint64_t{reference.PhysicalAddress} + reference.ByteCount;
+                    }
+                    if (!copyGap(end)) {
+                        SetError(error, "PICA copied texture has an unmapped CPU-owned tail");
+                        return false;
+                    }
+                    if (mMemory.HasNativeMemory() && *byteCount <= (4U << 20U)) {
+                        if (!baseWriteGen.has_value() && hasBaseGuestAddr) {
+                            baseWriteGen = mMemory.RangeWriteGenerationGuest(baseGuestAddr, *byteCount);
+                        }
+                        if (baseEntry != nullptr) {
+                            baseEntry->Bytes = base;
+                            baseEntry->SourceWriteGeneration = baseWriteGen.value_or(0U);
+                            baseEntry->LastVerifiedGlobalCert = 0U;
+                            baseEntry->LastUsedSequence = ++mCopyBaseCacheSequence;
+                            if (hasBaseGuestAddr) {
+                                baseEntry->CachedGuestAddress = baseGuestAddr;
+                                baseEntry->HasCachedGuestAddress = true;
+                            }
+                        } else {
+                            constexpr size_t kMaxCopyBaseEntries = 16U;
+                            constexpr size_t kMaxCopyBaseBytes = 16U << 20U;
+                            while ((mCopyBaseCache.size() >= kMaxCopyBaseEntries ||
+                                    mCopyBaseCacheBytes + *byteCount > kMaxCopyBaseBytes) &&
+                                   !mCopyBaseCache.empty()) {
+                                auto oldest = std::min_element(
+                                    mCopyBaseCache.begin(), mCopyBaseCache.end(),
+                                    [](const CopyBaseCacheEntry& a, const CopyBaseCacheEntry& b) {
+                                        return a.LastUsedSequence < b.LastUsedSequence;
+                                    });
+                                mCopyBaseCacheBytes -= oldest->Bytes != nullptr ? oldest->Bytes->size() : 0U;
+                                mCopyBaseCache.erase(oldest);
+                            }
+                            CopyBaseCacheEntry fresh{};
+                            fresh.Key = baseKey;
+                            fresh.Bytes = base;
+                            fresh.SourceWriteGeneration = baseWriteGen.value_or(0U);
+                            fresh.LastUsedSequence = ++mCopyBaseCacheSequence;
+                            fresh.CachedGuestAddress = baseGuestAddr;
+                            fresh.HasCachedGuestAddress = hasBaseGuestAddr;
+                            mCopyBaseCacheBytes += *byteCount;
+                            mCopyBaseCache.push_back(std::move(fresh));
+                            baseEntry = &mCopyBaseCache.back();
+                        }
+                        if (certBefore != 0U && baseWriteGen.has_value()) {
+                            certStamps.Add(&baseEntry->LastVerifiedGlobalCert);
+                        }
+                    }
+                    resource.SharedBytes = std::move(base);
+                }
+            }
             if (mRuntimeProfilingEnabled) {
                 mRuntimeProfile.TextureCopyReferences += resource.CopyReferences.size();
                 for (const auto& reference : resource.CopyReferences)
@@ -2524,6 +2885,7 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacket(
 #else
     mCounters.Nanoseconds += RuntimeProfileElapsedNanoseconds(countersStart);
 #endif
+    PublishCountersLocked();
     return submitted;
 }
 
@@ -2583,6 +2945,7 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacketSource(
 #else
     mCounters.Nanoseconds += RuntimeProfileElapsedNanoseconds(countersStart);
 #endif
+    PublishCountersLocked();
     return submitted;
 }
 
@@ -3247,6 +3610,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
     mNextDisplayTransferSilent = false;
     const uint32_t inputPhysicalOverride = mNextDisplayTransferInputPhysical;
     mNextDisplayTransferInputPhysical = 0U;
+    struct PreObservedResetGuard {
+        bool& Flag;
+        ~PreObservedResetGuard() noexcept { Flag = false; }
+    } preObservedReset{mNextRawCopyPreObserved};
     const std::optional<uint32_t> inputPhysical =
         inputPhysicalOverride != 0U
             ? std::optional<uint32_t>(inputPhysicalOverride)

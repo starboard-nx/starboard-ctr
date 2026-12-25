@@ -1053,8 +1053,11 @@ void NativeA32WindowSession::PresentVisualFrame(
             // step's), and the in-between frame that follows keeps it.
             // If FlushNativeDependencies already drew this frame's prefix into
             // presentationRenderTargetNamespace, keep the same scale for its suffix.
-            const bool splitDependencyPrefixInPresentation =
+            const bool dependencyPrefixInPresentation =
                 skipNativeReplay && !visualInterpolationEnabled &&
+                lastDependencyFlushNamespace == presentationRenderTargetNamespace;
+            const bool splitDependencyPrefixInPresentation =
+                dependencyPrefixInPresentation &&
                 currentVisualFrame->DependencyExecutedThroughDraw.has_value();
             if (!splitDependencyPrefixInPresentation) {
               Fast::PicaGlDynamicScale::gState.Requested =
@@ -1092,7 +1095,7 @@ void NativeA32WindowSession::PresentVisualFrame(
             }
             if (!visualInterpolationEnabled) {
               if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
-                      *currentVisualFrame, sample, skipNativeReplay)) {
+                      *currentVisualFrame, sample, dependencyPrefixInPresentation)) {
                 const auto temporalSample =
                     Fast::Sm3dl::BuildNativeFrameTemporalSample(
                         frameCompositionPolicy,
@@ -1744,9 +1747,12 @@ void NativeA32WindowSession::PresentVisualFrame(
                         false, nativeTemporal,
                         kNativeDependencyRenderTargetNamespace);
                   }
+                  const bool drainedPrefixInPresentation =
+                      skipNativeReplay && !visualInterpolationEnabled &&
+                      lastDependencyFlushNamespace == presentationRenderTargetNamespace;
                   if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
                           *drainedCompletedFrame, sample,
-                          skipNativeReplay && !visualInterpolationEnabled)) {
+                          drainedPrefixInPresentation)) {
                     const auto visualTemporal =
                         Fast::Sm3dl::BuildNativeFrameTemporalSample(
                             frameCompositionPolicy,
@@ -2324,9 +2330,15 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
                     }
                     // If the guest CPU actually reads back a deferred raw copy
                     // while async GX is active, synchronize pending GX work first.
+                    // Never wait on the GX worker from inside a queue-locked GX
+                    // callback itself.
+                    const bool fromQueueLockedThread =
+                        submissionQueueStorage.has_value() &&
+                        submissionQueueStorage->IsLockedByCurrentThread();
                     if (hostServicesStorage.has_value() &&
                         processStorage.has_value() &&
-                        !renderStream.InCommand()) {
+                        !renderStream.InCommand() &&
+                        !fromQueueLockedThread) {
                       hostServicesStorage->SynchronizePicaAsync(
                           processStorage->Memory());
                     }
@@ -2335,6 +2347,11 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
                     if (!physical) {
                       return false;
                     }
+                    // Snapshot guest copy references on the calling thread before
+                    // dispatching onto the render thread so the render thread never
+                    // acquires the submission queue mutex (avoids AB-BA deadlock when
+                    // a GX worker thread triggers a lazy readback).
+                    auto preCollectedGuestRefs = CollectGuestCopyReferences();
                     auto &renderApi = *apiPointer;
                     const auto executeAndRead = [&]() -> bool {
                       Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazySample;
@@ -2357,7 +2374,7 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
                                 })) {
                           return false;
                         }
-                        guestCopyReferences = CollectGuestCopyReferences();
+                        guestCopyReferences = std::move(preCollectedGuestRefs);
                         PinGpuCopyResources(lazySample);
                         if (!picaPresentationScheduler.Execute(
                                 renderApi, lazySample, dependencyNamespace,
@@ -2402,6 +2419,7 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
   // Synchronous: raw copies read and write guest memory and signal PPF
   // while the guest waits.
   bool flushed = false;
+  auto preCollectedGuestRefs = CollectGuestCopyReferences();
   renderStream.Run([&] {
     // Without an acquired image the flush waits; PPF arrives later, as it
     // may on hardware.
@@ -2420,7 +2438,7 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
             })) {
       throw std::runtime_error(renderError);
     }
-    guestCopyReferences = CollectGuestCopyReferences();
+    guestCopyReferences = std::move(preCollectedGuestRefs);
     PinGpuCopyResources(dependencySampleScratch);
     const uint64_t dependencyNamespace =
         (skipNativeReplay && !visualInterpolationEnabled)
@@ -2432,6 +2450,7 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
             false, &renderError)) {
       throw std::runtime_error("native PICA dependency flush failed: " + renderError);
     }
+    lastDependencyFlushNamespace = dependencyNamespace;
     flushed = true;
   });
   return flushed;

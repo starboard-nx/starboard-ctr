@@ -912,6 +912,88 @@ void TestCopyDisplayTransferPlan() {
     Require(!PlanCopyDisplayTransfer(view, plan, &error), "unaligned output was planned");
 }
 
+void TestSortedCopyReferenceIdentityAndMultiSpanFastPath() {
+    gSection = "sorted_copy_ref_identity_and_multispan";
+    PicaDisplayTransferView xfer{};
+    xfer.RenderTargetNamespace = 2U;
+    xfer.CompletionId = 700U;
+    xfer.AfterDrawSubmissionId = 1200U;
+    xfer.InputPhysicalAddress = 0x1808CA00U;
+    xfer.OutputPhysicalAddress = 0x18148200U;
+    xfer.OutputWidth = 480U; // 7680 B per tile-row (240x8x4)
+    xfer.OutputHeight = 32U; // 512 B gap per tile-row
+    xfer.TextureCopyBytes = 240U * 400U * 4U;
+    std::vector<PicaRawCopySpan> spans;
+    uint64_t inEnd = 0U, outEnd = 0U;
+    Require(WalkRawCopySpans(xfer, spans, inEnd, outEnd) && spans.size() == 50U,
+            "50-span RGBA8 240x400 -> 256x512 walk");
+
+    CopySurfaceMeta meta{};
+    meta.Identity = 99U;
+    meta.Namespace = 2U;
+    meta.CompletionId = 700U;
+    meta.AfterDrawSubmissionId = 1200U;
+    meta.DestinationAddress = xfer.OutputPhysicalAddress;
+    meta.SourceAddress = xfer.InputPhysicalAddress;
+    meta.SourceWidth = 240U;
+    meta.SourceHeight = 400U;
+    meta.SourceFormat = 0U;
+    meta.ImageWidth = 1080U;
+    meta.ImageHeight = 1920U;
+    meta.Spans = spans;
+
+    std::vector<PicaTextureCopyReference> sortedRefs;
+    sortedRefs.reserve(spans.size());
+    for (const auto& s : spans) {
+        sortedRefs.push_back({700U, 1200U, s.DestinationAddress, s.ByteCount});
+    }
+    std::vector<PicaTextureCopyReference> reversedRefs(sortedRefs.rbegin(), sortedRefs.rend());
+
+    PicaTextureView sortedView{};
+    sortedView.PhysicalAddress = xfer.OutputPhysicalAddress;
+    sortedView.Width = 256U;
+    sortedView.Height = 512U;
+    sortedView.NativeFormat = 0U;
+    sortedView.CopyReferences = sortedRefs;
+
+    PicaTextureView reversedView = sortedView;
+    reversedView.CopyReferences = reversedRefs;
+
+    const uint64_t idSorted = ComputeCopyReferenceIdentity(sortedView, 2U);
+    const uint64_t idReversed = ComputeCopyReferenceIdentity(reversedView, 2U);
+    Require(idSorted == idReversed && idSorted != 0U,
+            "zero-alloc sorted ComputeCopyReferenceIdentity must match unsorted sort path identically");
+
+    uint32_t surfaceLookups = 0U;
+    CopyConsumerResolution res;
+    std::string err;
+    Require(ResolveCopyConsumer(
+                sortedView, 2U, 1U,
+                [&](const ProducerKey&) {
+                    ++surfaceLookups;
+                    return &meta;
+                },
+                res, &err),
+            ("50-span ResolveCopyConsumer fast path failed: " + err).c_str());
+    Require(surfaceLookups == 1U, "same-producer 50-span consumer should cache surface lookup to 1 call");
+    Require(res.ReferenceIdentity == idSorted && !res.DirectBind &&
+                res.Groups.size() == 1U && res.Groups[0].Regions.size() == 1U &&
+                res.Groups[0].Regions[0].Width == 240U && res.Groups[0].Regions[0].Height == 400U,
+            "50-span fast path must coalesce into exact 240x400 region");
+
+    // Overlapping unsorted producer spans must still fail closed.
+    CopySurfaceMeta overlapMeta = meta;
+    overlapMeta.Spans = {spans[0], spans[0]};
+    PicaTextureView singleRefView = sortedView;
+    singleRefView.CopyReferences = std::span<const PicaTextureCopyReference>(sortedRefs.data(), 1U);
+    CopyConsumerResolution badRes;
+    std::string badErr;
+    Require(!ResolveCopyConsumer(
+                singleRefView, 2U, 1U, [&](const ProducerKey&) { return &overlapMeta; }, badRes, &badErr) &&
+                badErr.find("overlaps multiple producer spans") != std::string::npos,
+            "overlapping producer spans must still be rejected");
+}
+
 } // namespace
 
 int main() {
@@ -923,6 +1005,7 @@ int main() {
     TestPinAndRetireRules();
     TestMaterializedSpanReadback();
     TestCopyDisplayTransferPlan();
+    TestSortedCopyReferenceIdentityAndMultiSpanFastPath();
     std::puts("sm3dl_pica_raw_texture_copy_tests: ok");
     return 0;
 }

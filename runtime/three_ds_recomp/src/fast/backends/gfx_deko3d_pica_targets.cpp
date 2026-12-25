@@ -1266,7 +1266,8 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     const DkImageRect dstRect = {0U, 0U, 0U, stored.Meta.ImageWidth, stored.Meta.ImageHeight, 1U};
     dkCmdBufBlitImage(cmd, &sourceTarget.ColorView, &srcRect, &stored.View, &dstRect,
                       DkBlitFlag_FlipY | DkBlitFlag_FilterNearest, 0);
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    dkCmdBufBarrier(cmd, DkBarrier_Full,
+                    DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
 
     // If the raw TextureCopy writes into an existing compatible render target,
     // update that GPU attachment in-place from the immutable snapshot so
@@ -1487,7 +1488,8 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F,
                                 PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat) ? 0.0F : 1.0F);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         const auto& group = resolution.Groups.front();
         const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
         const uint32_t blitFlags = plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
@@ -1547,13 +1549,14 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
             }
         }
     } else {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         const DkImageRect srcRect = {0U, 0U, 0U, sourceImageWidth, sourceImageHeight, 1U};
         const DkImageRect dstRect = {0U, 0U, 0U, imageWidth, imageHeight, 1U};
         dkCmdBufBlitImage(cmd, sourceView, &srcRect, &stored.View, &dstRect,
                           plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
     }
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    dkCmdBufBarrier(cmd, DkBarrier_Full,
+                    DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
     mDevice->Checkpoint("copytransfer", imageWidth, imageHeight);
 
     RegisterCopyProducer({transfer.RenderTargetNamespace, transfer.CompletionId, transfer.AfterDrawSubmissionId},
@@ -1655,6 +1658,22 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
 DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
                                             bool* targetRebound, bool* unprocessed3d) {
     const uint32_t mipLevels = Sm3dl::PicaTextureMipCount(texture.Width, texture.Height, texture.MaxMipLevel);
+    if (mipLevels == 1U && !texture.CopyReferences.empty() && !mDerivedCopies.empty()) {
+        const uint64_t refId = PicaRawCopy::ComputeCopyReferenceIdentity(texture, renderTargetNamespace);
+        if (const auto cached = mDerivedCopies.find(refId); cached != mDerivedCopies.end()) {
+            cached->second.LastUsedFrame = mFrame;
+            for (const uint64_t producerId : cached->second.ProducerIdentities) {
+                if (const auto hit = mCopySurfaces.find(producerId); hit != mCopySurfaces.end()) {
+                    hit->second.Meta.LastUsedFrame = mFrame;
+                }
+            }
+            if (unprocessed3d != nullptr) {
+                *unprocessed3d = cached->second.Unprocessed3d;
+            }
+            const uint32_t samplerSlot = mResources->SamplerSlot(MakePicaSamplerKey(texture, 1U));
+            return dkMakeTextureHandle(cached->second.ImageSlot, samplerSlot);
+        }
+    }
     PicaRawCopy::CopyConsumerResolution resolution;
     std::string resolveError;
     const auto findSurface = [&](const PicaRawCopy::ProducerKey& key) -> const PicaRawCopy::CopySurfaceMeta* {
@@ -1669,8 +1688,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
         }
         return 0U;
     }
+    const bool carriesUnprocessed3d = PicaRawCopy::CopyResolutionCarriesUnprocessed3d(resolution, mCopySurfaces);
     if (unprocessed3d != nullptr) {
-        *unprocessed3d = PicaRawCopy::CopyResolutionCarriesUnprocessed3d(resolution, mCopySurfaces);
+        *unprocessed3d = carriesUnprocessed3d;
     }
 
     const uint32_t samplerSlot = mResources->SamplerSlot(MakePicaSamplerKey(texture, 1U));
@@ -1710,6 +1730,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
     local.Allocation = alloc;
     local.ImageSlot = slot;
     local.LastUsedFrame = mFrame;
+    local.Unprocessed3d = carriesUnprocessed3d;
     local.ProducerIdentities.reserve(resolution.Groups.size());
     for (const auto& group : resolution.Groups) {
         local.ProducerIdentities.push_back(group.SurfaceIdentity);
@@ -1726,7 +1747,28 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
         const auto encoded = Sm3dl::PicaTextureEncodedMipSize(texture.NativeFormat, texture.Width, texture.Height);
         if (encoded.has_value() && *encoded <= texture.NativeBytes.size()) {
             const auto baseBytes = texture.NativeBytes.first(*encoded);
-            const bool anyNonZero = std::any_of(baseBytes.begin(), baseBytes.end(), [](uint8_t b) { return b != 0U; });
+            bool anyNonZero = false;
+            {
+                const uint8_t* ptr = baseBytes.data();
+                size_t rem = baseBytes.size();
+                while (rem >= 8U) {
+                    uint64_t word = 0U;
+                    std::memcpy(&word, ptr, 8U);
+                    if (word != 0U) {
+                        anyNonZero = true;
+                        break;
+                    }
+                    ptr += 8U;
+                    rem -= 8U;
+                }
+                while (!anyNonZero && rem > 0U) {
+                    if (*ptr++ != 0U) {
+                        anyNonZero = true;
+                        break;
+                    }
+                    --rem;
+                }
+            }
             if (anyNonZero) {
                 std::vector<uint8_t> rgba8;
                 if (::Sm3dl::Renderer::DecodePicaTextureRgba8(texture.NativeFormat, texture.Width, texture.Height,
@@ -1778,6 +1820,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             const DkScissor scissor = {0U, 0U, resolution.ImageWidth, resolution.ImageHeight};
             dkCmdBufSetScissors(cmd, 0, &scissor, 1);
             dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, carriesAlpha ? 0.0F : 1.0F);
+            dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
         }
     }
 
@@ -1830,7 +1873,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
         (hasValidUnion && unionMaxY < resolution.ImageHeight)
             ? std::min<uint32_t>(padTexelsY, resolution.ImageHeight - unionMaxY)
             : 0U;
-    dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     for (const auto& group : resolution.Groups) {
         const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
         for (const auto& region : group.Regions) {
@@ -1895,7 +1938,8 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             }
         }
     }
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    dkCmdBufBarrier(cmd, DkBarrier_Full,
+                    DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
     mDevice->Checkpoint("derivedcopy", resolution.ImageWidth, resolution.ImageHeight);
     ++mStats.RawCopiesDerived;
     return dkMakeTextureHandle(stored.ImageSlot, samplerSlot);

@@ -447,6 +447,9 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         mQueue.BeginCommandListBatch();
     }
     void EndCommandListBatch() override { mQueue.EndCommandListBatch(); }
+    void SetNextRawCopyPreObserved(bool preObserved) noexcept override {
+        mQueue.SetNextRawCopyPreObserved(preObserved);
+    }
 
   private:
     friend struct CtrSingleScreenMeasureTestHook;

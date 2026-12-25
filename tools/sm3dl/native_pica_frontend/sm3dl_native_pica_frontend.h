@@ -1567,6 +1567,12 @@ class Sm3dlPicaPacketSink {
     // coalesce per-target bookkeeping across consecutive draws in one list.
     virtual void BeginCommandListBatch() {}
     virtual void EndCommandListBatch() {}
+    // Marks the next raw-copy transfer as already having its guest destination
+    // ranges observed on the guest thread (so an async GX worker need not
+    // mutate guest memory write-observation tables).
+    virtual void SetNextRawCopyPreObserved(bool preObserved) noexcept {
+        (void)preObserved;
+    }
 };
 
 // Reads a PICA command buffer by its PHYSICAL address (CMDBUF_ADDRn * 8) for
@@ -1585,6 +1591,11 @@ class Sm3dlNativePicaFrontend {
     explicit Sm3dlNativePicaFrontend(
         Sm3dlPicaPacketSink* packetSink = nullptr);
     void SetPacketSink(Sm3dlPicaPacketSink* packetSink);
+    void SetNextRawCopyPreObserved(bool preObserved) noexcept {
+        if (mPacketSink != nullptr) {
+            mPacketSink->SetNextRawCopyPreObserved(preObserved);
+        }
+    }
     void SetDiagnosticHistoryEnabled(bool enabled);
     [[nodiscard]] bool DiagnosticHistoryEnabled() const noexcept {
         return mDiagnosticHistoryEnabled;

@@ -527,13 +527,6 @@ template <typename ProducerMap, typename SurfaceMap>
 
 [[nodiscard]] inline uint64_t ComputeCopyReferenceIdentity(const Renderer3ds::PicaTextureView& texture,
                                                            uint64_t renderTargetNamespace) {
-    std::vector<std::array<uint64_t, 4>> entries;
-    entries.reserve(texture.CopyReferences.size());
-    for (const auto& reference : texture.CopyReferences) {
-        entries.push_back({reference.CompletionId, reference.AfterDrawSubmissionId, reference.PhysicalAddress,
-                           reference.ByteCount});
-    }
-    std::sort(entries.begin(), entries.end());
     uint64_t hash = 1469598103934665603ULL;
     const auto mix = [&hash](uint64_t value) {
         for (uint32_t byte = 0U; byte < 8U; ++byte) {
@@ -546,9 +539,35 @@ template <typename ProducerMap, typename SurfaceMap>
     mix(texture.Width);
     mix(texture.Height);
     mix(texture.NativeFormat);
-    for (const auto& entry : entries) {
-        for (const uint64_t value : entry) {
-            mix(value);
+    bool alreadySorted = true;
+    for (size_t i = 1U; i < texture.CopyReferences.size(); ++i) {
+        const auto& prev = texture.CopyReferences[i - 1U];
+        const auto& cur = texture.CopyReferences[i];
+        if (std::tie(cur.CompletionId, cur.AfterDrawSubmissionId, cur.PhysicalAddress, cur.ByteCount) <
+            std::tie(prev.CompletionId, prev.AfterDrawSubmissionId, prev.PhysicalAddress, prev.ByteCount)) {
+            alreadySorted = false;
+            break;
+        }
+    }
+    if (alreadySorted) {
+        for (const auto& reference : texture.CopyReferences) {
+            mix(reference.CompletionId);
+            mix(reference.AfterDrawSubmissionId);
+            mix(reference.PhysicalAddress);
+            mix(reference.ByteCount);
+        }
+    } else {
+        std::vector<std::array<uint64_t, 4>> entries;
+        entries.reserve(texture.CopyReferences.size());
+        for (const auto& reference : texture.CopyReferences) {
+            entries.push_back({reference.CompletionId, reference.AfterDrawSubmissionId, reference.PhysicalAddress,
+                               reference.ByteCount});
+        }
+        std::sort(entries.begin(), entries.end());
+        for (const auto& entry : entries) {
+            for (const uint64_t value : entry) {
+                mix(value);
+            }
         }
     }
     return hash == 0U ? 1U : hash;
@@ -669,52 +688,120 @@ inline bool ResolveCopyConsumer(const Renderer3ds::PicaTextureView& texture, uin
 
     std::vector<std::vector<Renderer3ds::PicaRawCopySpan>> groupedSpans;
     std::vector<const CopySurfaceMeta*> groupedSurfaces;
+    std::vector<bool> groupedSpansStrictlySorted;
+    std::vector<size_t> groupedNextSpanHint;
+    uint64_t cachedCompletionId = 0U;
+    uint64_t cachedAfterDrawId = 0U;
+    const CopySurfaceMeta* cachedCandidate = nullptr;
+    size_t cachedGroupIndex = 0U;
+    bool hasCachedProducer = false;
     for (const auto& reference : texture.CopyReferences) {
         if (reference.ByteCount == 0U || reference.PhysicalAddress < texture.PhysicalAddress ||
             uint64_t{reference.PhysicalAddress} + reference.ByteCount >
                 uint64_t{texture.PhysicalAddress} + *encodedBytes) {
             return fail("copy reference lies outside the sampled texture");
         }
-        const CopySurfaceMeta* candidate =
-            findSurface(ProducerKey{renderTargetNamespace, reference.CompletionId, reference.AfterDrawSubmissionId});
-        if (candidate == nullptr) {
-            return fail("copy producer version is not registered in this namespace");
-        }
-        if (candidate->ImageWidth == 0U || candidate->ImageHeight == 0U || candidate->SourceWidth == 0U ||
-            candidate->SourceHeight == 0U) {
-            return fail("copy producer surface has no captured image");
-        }
-        if (!FramebufferFormatMatchesTextureFormat(candidate->SourceFormat, texture.NativeFormat)) {
-            return fail("copied texture format differs from its source target");
+        const CopySurfaceMeta* candidate = nullptr;
+        size_t groupIndex = 0U;
+        if (hasCachedProducer && reference.CompletionId == cachedCompletionId &&
+            reference.AfterDrawSubmissionId == cachedAfterDrawId) {
+            candidate = cachedCandidate;
+            groupIndex = cachedGroupIndex;
+        } else {
+            candidate =
+                findSurface(ProducerKey{renderTargetNamespace, reference.CompletionId, reference.AfterDrawSubmissionId});
+            if (candidate == nullptr) {
+                return fail("copy producer version is not registered in this namespace");
+            }
+            if (candidate->ImageWidth == 0U || candidate->ImageHeight == 0U || candidate->SourceWidth == 0U ||
+                candidate->SourceHeight == 0U) {
+                return fail("copy producer surface has no captured image");
+            }
+            if (!FramebufferFormatMatchesTextureFormat(candidate->SourceFormat, texture.NativeFormat)) {
+                return fail("copied texture format differs from its source target");
+            }
+            const auto existing = std::find(groupedSurfaces.begin(), groupedSurfaces.end(), candidate);
+            if (existing == groupedSurfaces.end()) {
+                groupIndex = out.Groups.size();
+                out.Groups.push_back({candidate->Identity, {}});
+                groupedSpans.emplace_back();
+                if (groupIndex == 0U) {
+                    groupedSpans.back().reserve(texture.CopyReferences.size());
+                }
+                groupedSurfaces.push_back(candidate);
+                bool strictlySorted = true;
+                for (size_t i = 1U; i < candidate->Spans.size(); ++i) {
+                    const uint64_t prevEnd =
+                        uint64_t{candidate->Spans[i - 1U].DestinationAddress} + candidate->Spans[i - 1U].ByteCount;
+                    if (candidate->Spans[i].DestinationAddress < prevEnd) {
+                        strictlySorted = false;
+                        break;
+                    }
+                }
+                groupedSpansStrictlySorted.push_back(strictlySorted);
+                groupedNextSpanHint.push_back(0U);
+            } else {
+                groupIndex = static_cast<size_t>(std::distance(groupedSurfaces.begin(), existing));
+            }
+            cachedCompletionId = reference.CompletionId;
+            cachedAfterDrawId = reference.AfterDrawSubmissionId;
+            cachedCandidate = candidate;
+            cachedGroupIndex = groupIndex;
+            hasCachedProducer = true;
         }
         Renderer3ds::PicaRawCopySpan mapped{};
         bool matchedSpan = false;
-        for (const auto& span : candidate->Spans) {
-            if (reference.PhysicalAddress < span.DestinationAddress ||
-                uint64_t{reference.PhysicalAddress} + reference.ByteCount >
-                    uint64_t{span.DestinationAddress} + span.ByteCount) {
-                continue;
+        const uint64_t refEnd = uint64_t{reference.PhysicalAddress} + reference.ByteCount;
+        if (groupedSpansStrictlySorted[groupIndex] && !candidate->Spans.empty()) {
+            const auto& spans = candidate->Spans;
+            size_t hint = groupedNextSpanHint[groupIndex];
+            const auto matchesAt = [&](size_t idx) noexcept -> bool {
+                const auto& span = spans[idx];
+                return reference.PhysicalAddress >= span.DestinationAddress &&
+                       refEnd <= uint64_t{span.DestinationAddress} + span.ByteCount;
+            };
+            size_t matchedIdx = spans.size();
+            if (hint < spans.size() && matchesAt(hint)) {
+                matchedIdx = hint;
+            } else {
+                const auto it = std::lower_bound(
+                    spans.begin(), spans.end(), reference.PhysicalAddress,
+                    [](const Renderer3ds::PicaRawCopySpan& span, uint32_t addr) {
+                        return uint64_t{span.DestinationAddress} + span.ByteCount <= addr;
+                    });
+                if (it != spans.end()) {
+                    const size_t idx = static_cast<size_t>(it - spans.begin());
+                    if (matchesAt(idx)) {
+                        matchedIdx = idx;
+                    }
+                }
             }
-            if (matchedSpan) {
-                return fail("copy reference overlaps multiple producer spans");
+            if (matchedIdx < spans.size()) {
+                const auto& span = spans[matchedIdx];
+                mapped.SourceAddress = span.SourceAddress + (reference.PhysicalAddress - span.DestinationAddress);
+                mapped.DestinationAddress = reference.PhysicalAddress;
+                mapped.ByteCount = reference.ByteCount;
+                matchedSpan = true;
+                groupedNextSpanHint[groupIndex] =
+                    (refEnd == uint64_t{span.DestinationAddress} + span.ByteCount) ? (matchedIdx + 1U) : matchedIdx;
             }
-            mapped.SourceAddress = span.SourceAddress + (reference.PhysicalAddress - span.DestinationAddress);
-            mapped.DestinationAddress = reference.PhysicalAddress;
-            mapped.ByteCount = reference.ByteCount;
-            matchedSpan = true;
+        } else {
+            for (const auto& span : candidate->Spans) {
+                if (reference.PhysicalAddress < span.DestinationAddress ||
+                    refEnd > uint64_t{span.DestinationAddress} + span.ByteCount) {
+                    continue;
+                }
+                if (matchedSpan) {
+                    return fail("copy reference overlaps multiple producer spans");
+                }
+                mapped.SourceAddress = span.SourceAddress + (reference.PhysicalAddress - span.DestinationAddress);
+                mapped.DestinationAddress = reference.PhysicalAddress;
+                mapped.ByteCount = reference.ByteCount;
+                matchedSpan = true;
+            }
         }
         if (!matchedSpan) {
             return fail("copy reference does not lie in a producer span");
-        }
-        const auto existing = std::find(groupedSurfaces.begin(), groupedSurfaces.end(), candidate);
-        size_t groupIndex = 0U;
-        if (existing == groupedSurfaces.end()) {
-            groupIndex = out.Groups.size();
-            out.Groups.push_back({candidate->Identity, {}});
-            groupedSpans.emplace_back();
-            groupedSurfaces.push_back(candidate);
-        } else {
-            groupIndex = static_cast<size_t>(std::distance(groupedSurfaces.begin(), existing));
         }
         groupedSpans[groupIndex].push_back(mapped);
     }
@@ -729,8 +816,10 @@ inline bool ResolveCopyConsumer(const Renderer3ds::PicaTextureView& texture, uin
                                                        producer.SourceHeight, bpp, producer.SourceFormat};
         const Renderer3ds::PicaTiledCopySurface destination{texture.PhysicalAddress, texture.Width, texture.Height,
                                                             bpp, producer.SourceFormat};
-        std::sort(groupedSpans[index].begin(), groupedSpans[index].end(),
-                  [](const auto& a, const auto& b) { return a.DestinationAddress < b.DestinationAddress; });
+        const auto byDest = [](const auto& a, const auto& b) { return a.DestinationAddress < b.DestinationAddress; };
+        if (!std::is_sorted(groupedSpans[index].begin(), groupedSpans[index].end(), byDest)) {
+            std::sort(groupedSpans[index].begin(), groupedSpans[index].end(), byDest);
+        }
         std::vector<Renderer3ds::PicaTextureCopyRegion> regions;
         std::string planError;
         if (!Renderer3ds::BuildPicaTiledTextureCopyRegions(groupedSpans[index], source, destination, regions,

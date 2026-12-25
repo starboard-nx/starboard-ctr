@@ -2404,6 +2404,66 @@ void TestHotRegionsAndSinglePassRangeGenerations() {
     Expect(movedGen.has_value() && *movedGen != 0U, "moved memory range generation valid");
 }
 
+void TestMultiRangeDeferredWritesMergeAndDiscard() {
+    Sm3dlNativeGame::NativeA32Memory memory;
+    std::string error;
+    constexpr uint32_t kBase = 0x1F100000U;
+    constexpr uint32_t kStride = 8192U;
+    constexpr uint32_t kSpanLen = 7680U; // 512-byte gap between 50 strided spans
+    Expect(memory.MapRegion({"vram", kBase, 0x00100000U, true, false, {}}, &error),
+           error.c_str());
+
+    // Build 50 strided ranges in reverse order to exercise sorting + merge.
+    std::vector<std::pair<uint32_t, size_t>> ranges;
+    ranges.reserve(50U);
+    for (int i = 49; i >= 0; --i) {
+        ranges.emplace_back(kBase + static_cast<uint32_t>(i) * kStride, kSpanLen);
+    }
+    uint32_t reader1Calls = 0U;
+    Expect(memory.DeferWrites(
+               ranges,
+               [&](uint32_t, std::span<uint8_t> out) {
+                   ++reader1Calls;
+                   std::fill(out.begin(), out.end(), 0x11U);
+                   return true;
+               }),
+           "register first 50-span deferred write batch");
+
+    // Reading inside a 512-byte gap (even though it shares a 4 KiB page with
+    // deferred spans!) must NOT invoke the deferred reader.
+    std::array<uint8_t, 64> gapBuf{};
+    Expect(memory.ReadBytes(kBase + kSpanLen + 16U, gapBuf) && reader1Calls == 0U,
+           "gap-only read must not trigger deferred reader");
+
+    // Overwrite all 50 ranges with a second reader in ascending order.
+    uint32_t reader2Calls = 0U;
+    std::reverse(ranges.begin(), ranges.end());
+    Expect(memory.DeferWrites(
+               ranges,
+               [&](uint32_t, std::span<uint8_t> out) {
+                   ++reader2Calls;
+                   std::fill(out.begin(), out.end(), 0x22U);
+                   return true;
+               }),
+           "overwrite 50-span deferred write batch with second reader");
+
+    // Overwrite middle of span 10 with a CPU write: splits span 10 cleanly.
+    Expect(memory.Write32(kBase + 10U * kStride + 1024U, 0xAABBCCDDU),
+           "middle write into deferred span");
+    uint32_t middleWord = 0U;
+    Expect(memory.Read32(kBase + 10U * kStride + 1024U, &middleWord) &&
+               middleWord == 0xAABBCCDDU && reader1Calls == 0U && reader2Calls == 0U,
+           "overwritten middle subrange must not invoke deferred readers");
+
+    // Reading left and right halves of span 10 invokes reader2 (not reader1).
+    uint8_t leftByte = 0U;
+    uint8_t rightByte = 0U;
+    Expect(memory.Read8(kBase + 10U * kStride + 16U, &leftByte) && leftByte == 0x22U &&
+               memory.Read8(kBase + 10U * kStride + 2048U, &rightByte) && rightByte == 0x22U &&
+               reader1Calls == 0U && reader2Calls == 2U,
+           "split deferred span halves must resolve via latest reader");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2413,6 +2473,7 @@ int main(int argc, char** argv) {
             TestMemoryFastBlockEquivalence();
             TestMemoryRangeGenerations();
             TestHotRegionsAndSinglePassRangeGenerations();
+            TestMultiRangeDeferredWritesMergeAndDiscard();
             TestMemoryFlatReadTable();
             TestMemoryTranslatorOffsets();
             std::cout << "sm3dl_native_a32_process_tests: memory ok\n";
@@ -2427,6 +2488,7 @@ int main(int argc, char** argv) {
         TestMemoryFastBlockEquivalence();
         TestMemoryRangeGenerations();
         TestHotRegionsAndSinglePassRangeGenerations();
+        TestMultiRangeDeferredWritesMergeAndDiscard();
         TestMemoryFlatReadTable();
         TestMemoryTranslatorOffsets();
 #if defined(SM3DL_NATIVE_A32_AOT_TESTS)

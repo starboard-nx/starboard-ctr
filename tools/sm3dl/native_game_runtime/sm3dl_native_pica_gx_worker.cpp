@@ -185,6 +185,18 @@ void NativePicaGxWorker::Loop() {
         // thrown without the worker (DeliverFinishedPicaJobs), instead of
         // the process ending on this thread.
         try {
+            struct PreObservedResetGuard {
+                Sm3dlNativePicaFrontend& Frontend;
+                bool Active = false;
+                ~PreObservedResetGuard() noexcept {
+                    if (Active) {
+                        Frontend.SetNextRawCopyPreObserved(false);
+                    }
+                }
+            } preObservedGuard{mFrontend, job.RawCopyObserved};
+            if (job.RawCopyObserved) {
+                mFrontend.SetNextRawCopyPreObserved(true);
+            }
             std::string compositionError;
             if (job.HasCompositionSpans &&
                 !mFrontend.SetNextCommandListCompositionSpans(
