@@ -235,12 +235,23 @@ void ResetRenderHeadroomTiming() noexcept {
   const bool autoModalExitedMidFrame =
       tabs.AutoModalOpenedOverlay && !autoModalRuleActive &&
       !tabs.IsCenteredModalOpen();
+  const uint32_t emptyLowerStreak =
+      widescreenFilter.has_value() ? widescreenFilter->EmptyLowerTransferStreak() : 0U;
+  const bool splitBootOverlay =
+      out.BootPhase &&
+      (titleProfile.OverlayBootLayout.Anchor == Sm3dl::Renderer::UiOverlayAnchor::SplitLeft ||
+       titleProfile.OverlayBootLayout.Anchor == Sm3dl::Renderer::UiOverlayAnchor::SplitRight);
+  // Keep side-by-side boot overlays mounted across brief sub-panel swaps
+  // (matching the 20-frame boot-exit guard in window_frame.cpp) so the upper
+  // screen never pops to full-screen for a few frames mid-transition.
+  const uint32_t bootEmptyFadeThreshold = splitBootOverlay ? 20U : 2U;
   const bool autoOrBootEmptyFade =
       widescreenFilter.has_value() &&
       widescreenFilter->SawNonEmptyLowerTransfer() &&
-      widescreenFilter->EmptyLowerTransferStreak() >= 2U &&
-      ((out.BootPhase && !tabs.IsCenteredModalOpen()) ||
-       (tabs.AutoModalOpenedOverlay && tabs.ActiveTab == 0U));
+      ((out.BootPhase && !tabs.IsCenteredModalOpen() &&
+        emptyLowerStreak >= bootEmptyFadeThreshold) ||
+       (tabs.AutoModalOpenedOverlay && tabs.ActiveTab == 0U &&
+        emptyLowerStreak >= 2U));
   out.ModalOpen =
       titleProfile.BottomScreenPictureInPicture &&
       bottomScreenVisible &&
