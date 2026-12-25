@@ -305,7 +305,10 @@ AsyncSavestateManager& GlobalAsyncSavestate() noexcept {
     return manager;
 }
 
-constexpr size_t kDefaultMaxAutoSavestateStagingBytes = size_t{96U} << 20U;
+// Covers 64 MiB O3DS, 96 MiB O3DS Mode 2, and 124 MiB New 3DS titles plus
+// VRAM, DSP RAM, and thread stacks (~105-145 MiB writable regions), while
+// kDefaultSwitchAutoSaveMinHeadroomBytes still enforces >= 96 MiB free RAM.
+constexpr size_t kDefaultMaxAutoSavestateStagingBytes = size_t{192U} << 20U;
 constexpr uint64_t kDefaultSwitchAutoSaveMinHeadroomBytes = uint64_t{96U} << 20U;
 constexpr std::array<uint8_t, 4> kSavestateThumbMagic{'S', 'T', 'T', 'H'};
 constexpr uint16_t kSavestateThumbVersion = 1U;

@@ -279,7 +279,7 @@ enum class AutoSavestateStatus : uint8_t {
 };
 
 struct AutoSavestateOptions {
-    // Upper cap on reusable raw staging buffer bytes (0 = default 96 MiB).
+    // Upper cap on reusable raw staging buffer bytes (0 = default 192 MiB).
     size_t MaxStagingBytes = 0U;
     // Minimum free RAM headroom required on Switch before allocating/growing
     // the staging buffer (0 = default 96 MiB).
