@@ -567,6 +567,145 @@ constexpr void ObservePicaAddressStability(PicaAddressStability& state, uint64_t
            frame >= state.FirstSeenFrame + kPicaWorldUpscaleMinStableFrames;
 }
 
+// Dynamic high-churn texture-pack miss quarantine.
+// Large guest VRAM atlases (e.g. NSMB2's animated 1024x1024 ETC1A4 tileset)
+// rewrite the same physical address with changing texels dozens of times per
+// second. When a texture pack happens to hold even one static file with the
+// same (width, height, format), the O(1) shape filter cannot reject it and
+// every upload would otherwise force a full CPU decode + 4 MiB legacy hash.
+// After >= kPicaPackQuarantineMissThreshold consecutive pack misses with
+// changing content hashes inside kPicaPackQuarantineWindowFrames, quarantine
+// that (PhysicalAddress, Width, Height, NativeFormat) key until Reset() (scene
+// transition / pack reload) or a periodic kPicaPackQuarantineReprobeFrames
+// safety probe.
+inline constexpr uint32_t kPicaPackQuarantineMinTexels = 256U * 256U;
+inline constexpr uint32_t kPicaPackQuarantineMissThreshold = 6U;
+inline constexpr uint64_t kPicaPackQuarantineWindowFrames = 60U;
+inline constexpr uint64_t kPicaPackQuarantineReprobeFrames = 300U;
+inline constexpr size_t kPicaPackQuarantineCapacity = 64U;
+
+struct PicaPackQuarantineKey {
+    uint32_t PhysicalAddress = 0U;
+    uint16_t Width = 0U;
+    uint16_t Height = 0U;
+    uint8_t NativeFormat = 0U;
+
+    bool operator==(const PicaPackQuarantineKey&) const noexcept = default;
+};
+
+struct PicaPackQuarantineEntry {
+    PicaPackQuarantineKey Key{};
+    uint64_t LastContentHash = 0U;
+    uint64_t WindowStartFrame = 0U;
+    uint64_t LastMissFrame = 0U;
+    uint64_t LastProbeFrame = 0U;
+    uint32_t ConsecutiveMisses = 0U;
+    bool Quarantined = false;
+    bool Valid = false;
+};
+
+struct PicaPackMissQuarantine {
+    std::array<PicaPackQuarantineEntry, kPicaPackQuarantineCapacity> Entries{};
+
+    static constexpr bool Eligible(const PicaPackQuarantineKey& key) noexcept {
+        return key.PhysicalAddress != 0U &&
+               static_cast<uint32_t>(key.Width) * static_cast<uint32_t>(key.Height) >=
+                   kPicaPackQuarantineMinTexels;
+    }
+
+    constexpr void Reset() noexcept {
+        Entries.fill({});
+    }
+
+    [[nodiscard]] constexpr bool ShouldSkipPackLookup(const PicaPackQuarantineKey& key,
+                                                      uint64_t frame) const noexcept {
+        if (!Eligible(key)) {
+            return false;
+        }
+        for (const PicaPackQuarantineEntry& entry : Entries) {
+            if (entry.Valid && entry.Key == key) {
+                if (!entry.Quarantined) {
+                    return false;
+                }
+                return frame < entry.LastProbeFrame + kPicaPackQuarantineReprobeFrames;
+            }
+        }
+        return false;
+    }
+
+    constexpr void RecordHit(const PicaPackQuarantineKey& key) noexcept {
+        if (!Eligible(key)) {
+            return;
+        }
+        for (PicaPackQuarantineEntry& entry : Entries) {
+            if (entry.Valid && entry.Key == key) {
+                entry = {};
+                return;
+            }
+        }
+    }
+
+    constexpr void RecordMiss(const PicaPackQuarantineKey& key, uint64_t contentHash,
+                              uint64_t frame) noexcept {
+        if (!Eligible(key)) {
+            return;
+        }
+        size_t targetIdx = kPicaPackQuarantineCapacity;
+        size_t freeIdx = kPicaPackQuarantineCapacity;
+        size_t lruIdx = 0U;
+        uint64_t lruFrame = ~0ULL;
+        for (size_t i = 0U; i < kPicaPackQuarantineCapacity; ++i) {
+            const PicaPackQuarantineEntry& entry = Entries[i];
+            if (!entry.Valid) {
+                if (freeIdx == kPicaPackQuarantineCapacity) {
+                    freeIdx = i;
+                }
+                continue;
+            }
+            if (entry.Key == key) {
+                targetIdx = i;
+                break;
+            }
+            if (entry.LastMissFrame < lruFrame) {
+                lruFrame = entry.LastMissFrame;
+                lruIdx = i;
+            }
+        }
+        if (targetIdx == kPicaPackQuarantineCapacity) {
+            targetIdx = (freeIdx < kPicaPackQuarantineCapacity) ? freeIdx : lruIdx;
+            Entries[targetIdx] = PicaPackQuarantineEntry{
+                key, contentHash, frame, frame, frame, 1U, false, true,
+            };
+            return;
+        }
+        PicaPackQuarantineEntry& entry = Entries[targetIdx];
+        if (entry.Quarantined) {
+            entry.LastContentHash = contentHash;
+            entry.LastMissFrame = frame;
+            entry.LastProbeFrame = frame;
+            return;
+        }
+        if (entry.LastContentHash == contentHash) {
+            entry.LastMissFrame = frame;
+            return;
+        }
+        entry.LastContentHash = contentHash;
+        entry.LastMissFrame = frame;
+        if (frame <= entry.WindowStartFrame + kPicaPackQuarantineWindowFrames) {
+            if (entry.ConsecutiveMisses < 0xFFFFFFFFU) {
+                ++entry.ConsecutiveMisses;
+            }
+            if (entry.ConsecutiveMisses >= kPicaPackQuarantineMissThreshold) {
+                entry.Quarantined = true;
+                entry.LastProbeFrame = frame;
+            }
+        } else {
+            entry.WindowStartFrame = frame;
+            entry.ConsecutiveMisses = 1U;
+        }
+    }
+};
+
 enum class PicaTextureUse : uint8_t {
     Color,       // RGBA8 image from the decoded mips
     Shadow2D,    // integer Shadow2D image: not in the first version (fallback)

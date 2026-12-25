@@ -6042,6 +6042,88 @@ int main() {
         (void)host.AdvanceHidToCurrentTick(memory, NativeA32HidState{});
     }
 
+    // Switch L-stick vertical menu direction filter:
+    // - slightly off-vertical Down (~30 deg) must emit PURE kHidCircleDown (no Right/Left)
+    // - Schmitt-trigger release hysteresis holds between 32 and 60
+    // - mechanical spring snap-back (+85 after releasing from -150) must NOT emit kHidCircleUp
+    // - rapid same-direction Down-Down taps have zero suppression latency
+    // - deliberate Up after the ~85 ms snap-back window asserts cleanly
+    // - true 45-deg diagonals still assert both directions
+    {
+        constexpr uint32_t kCircleRight = 1U << 28U;
+        constexpr uint32_t kCircleLeft = 1U << 29U;
+        constexpr uint32_t kCircleUp = 1U << 30U;
+        constexpr uint32_t kCircleDown = 1U << 31U;
+        constexpr uint64_t kFrameTicks = 268111856ULL / 60ULL; // ~16.67 ms
+
+        const auto stepStick = [&](int16_t cpX, int16_t cpY, uint64_t dtTicks) -> uint32_t {
+            host.AdvanceSystemTicks(dtTicks);
+            NativeA32HidState st{};
+            st.CirclePadX = cpX;
+            st.CirclePadY = cpY;
+            const auto upd = host.AdvanceHidToCurrentTick(memory, st);
+            Require(upd.Status == NativeA32CtrHidUpdateStatus::Updated,
+                    "stick filter HID step failed");
+            uint32_t cur = UINT32_MAX;
+            Require(memory.Read32(0x1000201CU, &cur),
+                    "stick filter could not read HID current state");
+            return cur;
+        };
+
+        // 1. Slightly off-vertical Down push (x=+82, y=-140 -> 30.4 deg off vertical)
+        //    must emit PURE kHidCircleDown without kHidCircleRight so games like
+        //    NSMB2 ButtonGroup::update do not swallow Down on a null Right neighbor.
+        Require(stepStick(82, -140, kFrameTicks) == kCircleDown,
+                "slightly off-vertical Down push must not assert kHidCircleRight");
+        Require(host.HidRuntimeProfile().LastCirclePadX == 82 &&
+                    host.HidRuntimeProfile().LastCirclePadY == -140,
+                "analog CirclePadX/Y must remain unfiltered");
+
+        // 2. Schmitt-trigger release hysteresis: easing to -45 (between 32 and 60)
+        //    holds kHidCircleDown; releasing to -20 (< 32) clears it; light tremor
+        //    to -45 (< 60) does not re-assert.
+        Require(stepStick(0, -45, kFrameTicks) == kCircleDown,
+                "hysteresis must keep kHidCircleDown asserted at y=-45");
+        Require(stepStick(0, -20, kFrameTicks) == 0U,
+                "kHidCircleDown must release once |y| drops below 32");
+        Require(stepStick(0, -45, kFrameTicks) == 0U,
+                "kHidCircleDown must not re-assert until |y| reaches 60");
+
+        // 3. Mechanical spring snap-back suppression: full Down (-150 -> arms
+        //    +Y suppression for ~85 ms), release through center (0), then spring
+        //    rebound to +85 and +70 across next 2 frames must NOT trigger kHidCircleUp.
+        Require(stepStick(0, -150, kFrameTicks) == kCircleDown,
+                "full Down push must assert kHidCircleDown");
+        Require(stepStick(0, 0, kFrameTicks) == 0U,
+                "releasing stick to center must clear kHidCircleDown");
+        Require(stepStick(0, 85, kFrameTicks) == 0U,
+                "Switch spring snap-back to +85 must not bounce focus Up");
+        Require(stepStick(0, 70, kFrameTicks) == 0U,
+                "continued snap-back oscillation at +70 must stay suppressed");
+
+        // 4. Rapid same-direction Down tap during the +Y suppression window
+        //    must assert immediately with zero delay.
+        Require(stepStick(0, -145, kFrameTicks) == kCircleDown,
+                "same-direction Down tap must never be delayed by opposite suppression");
+        Require(stepStick(0, 0, kFrameTicks) == 0U,
+                "second Down release must clear kHidCircleDown");
+
+        // 5. Intentional Up push after ~100 ms (past the ~85 ms snap-back window)
+        //    must assert kHidCircleUp cleanly.
+        Require(stepStick(0, 120, kFrameTicks * 6U) == kCircleUp,
+                "intentional Up push after snap-back window must assert kHidCircleUp");
+
+        // 6. True 45-deg diagonal still asserts both directions (Left + Up, Right + Down).
+        Require(stepStick(-120, 120, kFrameTicks) == (kCircleLeft | kCircleUp),
+                "45-deg Up-Left diagonal must assert Left | Up");
+        Require(stepStick(120, -120, kFrameTicks * 6U) == (kCircleRight | kCircleDown),
+                "45-deg Down-Right diagonal must assert Right | Down");
+
+        // Return HID ring cleanly to 0 before subsequent tests.
+        Require(stepStick(0, 0, kFrameTicks * 6U) == 0U,
+                "stick filter cleanup must return HID state to 0");
+    }
+
     Require(memory.Write32(0x1FF82080, 0x00110000),
             "cannot write HID:EnableAccelerometer request");
     state.r[0] = hidSession;

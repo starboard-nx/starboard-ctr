@@ -599,6 +599,8 @@ void PicaResources::Shutdown() noexcept {
     mTextures.clear();
     mAddressVersions.clear();
     mAddressStability.clear();
+    mPackMissQuarantine.Reset();
+    mLastSceneTransitionSync = false;
     for (auto& [key, lut] : mLuts) {
         Destroy(lut);
     }
@@ -1394,6 +1396,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mFrameTexturePackActive = packActive;
     if (packActive != mLastTexturePackActive) {
         mLastTexturePackActive = packActive;
+        mPackMissQuarantine.Reset();
         InvalidateTextureL1();
         if (packActive) {
             EnsureTexturePackConfigured();
@@ -1422,9 +1425,15 @@ void PicaResources::BeginFrame(uint64_t frame) {
             static_cast<unsigned long long>(frame));
     }
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const bool sceneTransitionSync = packRuntime.SceneTransitionSync();
+    if (sceneTransitionSync && !mLastSceneTransitionSync) {
+        mPackMissQuarantine.Reset();
+    }
+    mLastSceneTransitionSync = sceneTransitionSync;
     const uint8_t downscaleShift = TexturePackDownscaleShift();
     if (packActive && downscaleShift != mLastTexturePackDownscaleShift) {
         mLastTexturePackDownscaleShift = downscaleShift;
+        mPackMissQuarantine.Reset();
         packRuntime.SetDownscaleShift(downscaleShift);
         if (packRuntime.IsIndexReady() && mLastTexturePackGeneration != 0U) {
             mLastTexturePackGeneration = packRuntime.PackGeneration();
@@ -1442,6 +1451,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
     if (packActive && packRuntime.IsIndexReady()) {
         const uint64_t packGen = packRuntime.PackGeneration();
         if (mLastTexturePackGeneration != 0U && packGen != mLastTexturePackGeneration) {
+            mPackMissQuarantine.Reset();
             InvalidateTextureL1();
             // Keep existing replacement GPU images bound while the newly selected
             // pack resolves/decodes asynchronously so switching from Pack A to
@@ -1794,6 +1804,23 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         return dkMakeTextureHandle(entry.ImageSlot, samplerSlot);
     };
+    const PicaPackQuarantineKey packQuarantineKey{
+        view.PhysicalAddress, static_cast<uint16_t>(view.Width), static_cast<uint16_t>(view.Height),
+        view.NativeFormat,
+    };
+    const auto recordPackOutcome = [&](const ::Sm3dl::Renderer::AzaharTextureResolveResult& res) noexcept {
+        if (mDumpTextures) {
+            return;
+        }
+        if (res.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Missing ||
+            res.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Failed) {
+            mPackMissQuarantine.RecordMiss(packQuarantineKey, contentHash, mFrame);
+        } else if (res.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready ||
+                   res.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
+                   res.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Unchanged) {
+            mPackMissQuarantine.RecordHit(packQuarantineKey);
+        }
+    };
     auto tryResolvePendingPack = [&](Texture& entry) -> DkResHandle {
         if (!packActive || !entry.PackPending) {
             return 0U;
@@ -1808,9 +1835,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return 0U;
             }
             if (!packRuntime.HasIndexedTextures() ||
-                (!mDumpTextures && !packRuntime.MayHaveAnyTexture(static_cast<uint16_t>(view.Width),
-                                                                  static_cast<uint16_t>(view.Height),
-                                                                  view.NativeFormat))) {
+                (!mDumpTextures &&
+                 (!packRuntime.MayHaveAnyTexture(static_cast<uint16_t>(view.Width),
+                                                 static_cast<uint16_t>(view.Height),
+                                                 view.NativeFormat) ||
+                  mPackMissQuarantine.ShouldSkipPackLookup(packQuarantineKey, mFrame)))) {
                 entry.PackNeedsResolve = false;
                 entry.PackPending = false;
                 return 0U;
@@ -1890,6 +1919,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             entry.PackNeedsResolve = false;
             entry.PackHash = resolved.NativeHash;
+            recordPackOutcome(resolved);
             TraceTexturePackResolve(view, is2dUi, resolved);
             if (resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Unchanged) {
                 // Packs were toggled or reordered and this texture still comes
@@ -2191,9 +2221,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             packChecked = true;
             packNeedsResolve = true;
         } else if (!packRuntime.HasIndexedTextures() ||
-                   (!mDumpTextures && !packRuntime.MayHaveAnyTexture(static_cast<uint16_t>(view.Width),
-                                                                     static_cast<uint16_t>(view.Height),
-                                                                     view.NativeFormat))) {
+                   (!mDumpTextures &&
+                    (!packRuntime.MayHaveAnyTexture(static_cast<uint16_t>(view.Width),
+                                                    static_cast<uint16_t>(view.Height),
+                                                    view.NativeFormat) ||
+                     mPackMissQuarantine.ShouldSkipPackLookup(packQuarantineKey, mFrame)))) {
             pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Missing;
             packChecked = true;
         } else if (packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures() && !mDumpTextures) {
@@ -2231,6 +2263,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                             .count());
                 }
                 packChecked = true;
+                if (!packLegacyDeferred) {
+                    recordPackOutcome(pack);
+                }
                 TraceTexturePackResolve(view, is2dUi, pack);
                 if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                     const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
@@ -2311,6 +2346,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             std::span<const uint8_t>(decoded->Mips[0]), pack);
         if (retried.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Missing) {
             pack = retried;
+            recordPackOutcome(pack);
             TraceTexturePackResolve(view, is2dUi, pack);
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
@@ -2320,6 +2356,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     return handle;
                 }
             }
+        } else {
+            recordPackOutcome(pack);
         }
     }
     if (packActive && !packChecked && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
@@ -2354,6 +2392,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                         std::chrono::steady_clock::now() - waitStart)
                         .count());
             }
+            recordPackOutcome(pack);
             TraceTexturePackResolve(view, is2dUi, pack);
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending && !pack.NativeHashAvailable) {
                 packNeedsResolve = true;

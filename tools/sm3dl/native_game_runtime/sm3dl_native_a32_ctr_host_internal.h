@@ -595,38 +595,124 @@ constexpr uint32_t kNdmSuspendDaemonsRequest = 0x00060040U;
 constexpr uint32_t kNdmResumeDaemonsRequest = 0x00070040U;
 constexpr uint32_t kNdmOverrideDefaultDaemonsRequest = 0x00140040U;
 
-uint32_t ApplyStickDirections(uint32_t buttons, int16_t x, int16_t y,
-                              uint32_t rightBit, uint32_t leftBit,
-                              uint32_t upBit, uint32_t downBit) {
-    constexpr int32_t kDirectionThresholdSquared = 40 * 40;
-    constexpr float kTan30 = 0.577350269F;
-    constexpr float kTan60 = 1.0F / kTan30;
+// Synthesized digital stick direction flags (kHidCircleUp/Down/Left/Right and
+// kIrRstCStickUp/Down/Left/Right). Analog gameplay reads raw CirclePadX/Y
+// directly; 3DS menus read these digital flags.
+// - Schmitt-trigger hysteresis (60/156 = 38.5% assert, 32/156 = 20.5% release)
+//   eliminates deadzone-edge chatter.
+// - Opposite-direction snap-back suppression (~85 ms after > 75% deflection)
+//   prevents Switch Joy-Con / Pro Controller spring rebound from triggering
+//   the opposite direction when releasing the stick in vertical menus.
+// - Minor-axis diagonal gating (>= 70% of major axis to assert, >= 55% to hold)
+//   keeps slightly off-vertical menu flicks purely vertical while preserving
+//   intentional 8-way diagonals.
+constexpr int32_t kStickDirAssertThreshold = 60;
+constexpr int32_t kStickDirReleaseThreshold = 32;
+constexpr int32_t kStickDirSnapBackArmThreshold = 117;
+constexpr int32_t kStickDirDiagonalAssertPercent = 70;
+constexpr int32_t kStickDirDiagonalReleasePercent = 55;
+constexpr uint64_t kStickDirSnapBackSuppressTicks =
+    (kCtrArm11TicksPerSecond * 85ULL) / 1000ULL;
+
+inline uint32_t ApplyStickDirections(uint32_t buttons, int16_t x, int16_t y,
+                                     uint32_t rightBit, uint32_t leftBit,
+                                     uint32_t upBit, uint32_t downBit,
+                                     CtrStickDirectionFilterState& filterState,
+                                     uint64_t sampleTick) noexcept {
+    const auto updateSnapBack = [&](CtrStickDirectionAxisState& axis,
+                                    int32_t value) noexcept {
+        if (axis.SuppressPosActive &&
+            (sampleTick >= axis.SuppressPosUntilTick ||
+             sampleTick < axis.SuppressPosArmedTick)) {
+            axis.SuppressPosActive = false;
+        }
+        if (axis.SuppressNegActive &&
+            (sampleTick >= axis.SuppressNegUntilTick ||
+             sampleTick < axis.SuppressNegArmedTick)) {
+            axis.SuppressNegActive = false;
+        }
+        const uint64_t untilTick =
+            sampleTick > std::numeric_limits<uint64_t>::max() -
+                             kStickDirSnapBackSuppressTicks
+                ? std::numeric_limits<uint64_t>::max()
+                : sampleTick + kStickDirSnapBackSuppressTicks;
+        if (value <= -kStickDirSnapBackArmThreshold && !axis.SuppressNegActive) {
+            axis.SuppressPosActive = true;
+            axis.SuppressPosArmedTick = sampleTick;
+            axis.SuppressPosUntilTick = untilTick;
+        } else if (value >= kStickDirSnapBackArmThreshold &&
+                   !axis.SuppressPosActive) {
+            axis.SuppressNegActive = true;
+            axis.SuppressNegArmedTick = sampleTick;
+            axis.SuppressNegUntilTick = untilTick;
+        }
+    };
+
     const int32_t x32 = x;
     const int32_t y32 = y;
-    if (x32 * x32 + y32 * y32 <= kDirectionThresholdSquared) {
-        return buttons;
+    const int32_t absX = std::abs(x32);
+    const int32_t absY = std::abs(y32);
+    updateSnapBack(filterState.X, x32);
+    updateSnapBack(filterState.Y, y32);
+
+    const auto evaluateAxis = [&](CtrStickDirectionAxisState& axis,
+                                  int32_t value, int32_t absVal,
+                                  int32_t absOther) noexcept -> int8_t {
+        const int8_t sign =
+            value > 0 ? int8_t{1} : (value < 0 ? int8_t{-1} : int8_t{0});
+        const bool suppressed =
+            (sign > 0 && axis.SuppressPosActive) ||
+            (sign < 0 && axis.SuppressNegActive);
+        const bool isMinor = absOther > absVal;
+
+        if (axis.ActiveSign != 0 && sign == axis.ActiveSign) {
+            const bool withinReleaseMag = absVal >= kStickDirReleaseThreshold;
+            const bool withinReleaseDiag =
+                !isMinor ||
+                (absVal * 100 >= kStickDirDiagonalReleasePercent * absOther);
+            return (withinReleaseMag && withinReleaseDiag) ? axis.ActiveSign
+                                                           : int8_t{0};
+        }
+        if (sign == 0 || suppressed || absVal < kStickDirAssertThreshold) {
+            return 0;
+        }
+        if (isMinor &&
+            absVal * 100 < kStickDirDiagonalAssertPercent * absOther) {
+            return 0;
+        }
+        return sign;
+    };
+
+    filterState.X.ActiveSign = evaluateAxis(filterState.X, x32, absX, absY);
+    filterState.Y.ActiveSign = evaluateAxis(filterState.Y, y32, absY, absX);
+
+    if (filterState.X.ActiveSign > 0) {
+        buttons |= rightBit;
+    } else if (filterState.X.ActiveSign < 0) {
+        buttons |= leftBit;
     }
-    const float slope =
-        x == 0 ? std::numeric_limits<float>::infinity()
-               : std::abs(static_cast<float>(y) / static_cast<float>(x));
-    if (x != 0 && slope < kTan60) {
-        buttons |= x > 0 ? rightBit : leftBit;
-    }
-    if (x == 0 || slope > kTan30) {
-        buttons |= y > 0 ? upBit : downBit;
+    if (filterState.Y.ActiveSign > 0) {
+        buttons |= upBit;
+    } else if (filterState.Y.ActiveSign < 0) {
+        buttons |= downBit;
     }
     return buttons;
 }
 
-uint32_t ApplyCirclePadDirections(uint32_t buttons, int16_t x, int16_t y) {
+inline uint32_t ApplyCirclePadDirections(
+    uint32_t buttons, int16_t x, int16_t y,
+    CtrStickDirectionFilterState& filterState, uint64_t sampleTick) noexcept {
     return ApplyStickDirections(buttons, x, y, kHidCircleRight, kHidCircleLeft,
-                                kHidCircleUp, kHidCircleDown);
+                                kHidCircleUp, kHidCircleDown, filterState,
+                                sampleTick);
 }
 
-uint32_t ApplyCStickDirections(uint32_t buttons, int16_t x, int16_t y) {
+inline uint32_t ApplyCStickDirections(
+    uint32_t buttons, int16_t x, int16_t y,
+    CtrStickDirectionFilterState& filterState, uint64_t sampleTick) noexcept {
     return ApplyStickDirections(buttons, x, y, kIrRstCStickRight,
                                 kIrRstCStickLeft, kIrRstCStickUp,
-                                kIrRstCStickDown);
+                                kIrRstCStickDown, filterState, sampleTick);
 }
 
 int16_t QuantizeHidSensor(float value, float scale) {

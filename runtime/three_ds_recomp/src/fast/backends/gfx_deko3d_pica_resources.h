@@ -695,6 +695,8 @@ class PicaResources {
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::unordered_map<PicaTextureAddressKey, std::vector<PicaImageKey>, PicaTextureAddressKeyHash> mAddressVersions;
     std::unordered_map<PicaTextureAddressKey, PicaAddressStability, PicaTextureAddressKeyHash> mAddressStability;
+    PicaPackMissQuarantine mPackMissQuarantine{};
+    bool mLastSceneTransitionSync = false;
     std::unordered_map<uint64_t, Texture> mLuts;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};
     std::array<LutL1Set, kLutL1Sets> mLutL1{};

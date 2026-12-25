@@ -409,6 +409,21 @@ struct CtrMemoryRange {
 struct CtrRomFsWarmJob;
 class CtrRomFsWarmWorker;
 
+struct CtrStickDirectionAxisState {
+    int8_t ActiveSign = 0; // -1, 0, or +1
+    bool SuppressPosActive = false;
+    uint64_t SuppressPosArmedTick = 0U;
+    uint64_t SuppressPosUntilTick = 0U;
+    bool SuppressNegActive = false;
+    uint64_t SuppressNegArmedTick = 0U;
+    uint64_t SuppressNegUntilTick = 0U;
+};
+
+struct CtrStickDirectionFilterState {
+    CtrStickDirectionAxisState X{};
+    CtrStickDirectionAxisState Y{};
+};
+
 class NativeA32CtrHostServices final : public NativeA32HostServices {
   public:
     static constexpr uint64_t DspAudioFrameTicks = 160ULL * 4096ULL * 2ULL;
@@ -1039,6 +1054,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     uint32_t mNextHidAccelerometerIndex = 0;
     uint32_t mNextHidGyroscopeIndex = 0;
     uint32_t mNextIrRstIndex = 0;
+    CtrStickDirectionFilterState mCirclePadDirectionState{};
+    CtrStickDirectionFilterState mCStickDirectionState{};
     uint32_t mIrRstUpdatePeriodMs = 10U;
     uint32_t mIrUserRecvMaxPackets = 0;
     uint32_t mIrUserRecvMaxDataSize = 0;

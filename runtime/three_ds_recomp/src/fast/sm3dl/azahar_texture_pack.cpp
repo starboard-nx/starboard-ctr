@@ -445,39 +445,165 @@ std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
     return updated;
 }
 
-std::vector<uint8_t> MakeLegacyHashBytes(const AzaharTextureRequest& request) {
+uint64_t ComputeLegacyTextureHash(const AzaharTextureRequest& request) {
     if (request.Width == 0U || request.Height == 0U || request.NativeFormat > 13U) {
         throw std::runtime_error("legacy Azahar hash received invalid texture metadata");
     }
 
     if (request.NativeFormat >= 5U) {
-        const size_t expected = static_cast<size_t>(request.Width) * request.Height * 4U;
-        if (request.NativeRgba8.size() != expected) {
+        const size_t rowBytes = static_cast<size_t>(request.Width) * 4U;
+        const size_t totalSize = rowBytes * static_cast<size_t>(request.Height);
+        if (request.NativeRgba8.size() != totalSize) {
             throw std::runtime_error("legacy Azahar hash requires decoded RGBA8 bytes");
         }
-        std::vector<uint8_t> decoded(request.NativeRgba8.begin(), request.NativeRgba8.end());
-        // Azahar's legacy path hashes its OpenGL-oriented detiled buffer.
-        FlipRows(decoded, request.Width, request.Height, 4U);
-        return decoded;
+        const uint8_t* const src = request.NativeRgba8.data();
+        const uint32_t height = request.Height;
+
+        // Azahar's legacy path hashes its OpenGL-oriented (bottom-up) detiled buffer.
+        if (totalSize <= 64U) {
+            std::array<uint8_t, 64> small{};
+            for (uint32_t dstRow = 0U; dstRow < height; ++dstRow) {
+                const uint32_t srcRow = height - 1U - dstRow;
+                std::memcpy(small.data() + static_cast<size_t>(dstRow) * rowBytes,
+                            src + static_cast<size_t>(srcRow) * rowBytes, rowBytes);
+            }
+            return ::Fast::Renderer::ContentHash64(std::span<const uint8_t>(small.data(), totalSize));
+        }
+
+        // Fast zero-alloc, zero-copy path when each row is 64-byte aligned
+        // (every width divisible by 16, including 16..1024).
+        if ((rowBytes & 63U) == 0U) {
+            ::Fast::Renderer::ContentHashDetail::CityHash64BlockState state{};
+            const char* const tail64 = reinterpret_cast<const char*>(src + rowBytes - 64U);
+            state.Init(totalSize, tail64);
+            const size_t blocksPerRow = rowBytes / 64U;
+            for (uint32_t srcRow = height; srcRow-- > 0U && state.Remaining != 0U;) {
+                const char* rowPtr = reinterpret_cast<const char*>(src + static_cast<size_t>(srcRow) * rowBytes);
+                for (size_t b = 0U; b < blocksPerRow && state.Remaining != 0U; ++b) {
+                    state.UpdateBlock64(rowPtr + b * 64U);
+                }
+            }
+            return state.Finalize();
+        }
+
+        const auto copyFlippedRange = [&](size_t startOffset, uint8_t* dst, size_t count) noexcept {
+            size_t copied = 0U;
+            while (copied < count) {
+                const size_t pos = startOffset + copied;
+                const size_t dstRow = pos / rowBytes;
+                const size_t col = pos % rowBytes;
+                const size_t srcRow = static_cast<size_t>(height) - 1U - dstRow;
+                const size_t chunk = std::min(count - copied, rowBytes - col);
+                std::memcpy(dst + copied, src + srcRow * rowBytes + col, chunk);
+                copied += chunk;
+            }
+        };
+        std::array<uint8_t, 64> tail{};
+        copyFlippedRange(totalSize - 64U, tail.data(), 64U);
+        ::Fast::Renderer::ContentHashDetail::CityHash64BlockState state{};
+        state.Init(totalSize, reinterpret_cast<const char*>(tail.data()));
+        std::array<uint8_t, 64> blk{};
+        for (size_t pos = 0U; state.Remaining != 0U; pos += 64U) {
+            copyFlippedRange(pos, blk.data(), 64U);
+            state.UpdateBlock64(reinterpret_cast<const char*>(blk.data()));
+        }
+        return state.Finalize();
     }
 
     constexpr std::array<uint8_t, 5> bytesPerPixel{ 4U, 3U, 2U, 2U, 2U };
     const uint32_t pixelBytes = bytesPerPixel[request.NativeFormat];
-    const uint32_t alignedWidth = AlignedTextureDimension(request.Width);
-    std::vector<uint8_t> output(static_cast<size_t>(request.Width) * request.Height * pixelBytes);
-    for (uint32_t y = 0; y < request.Height; ++y) {
-        for (uint32_t x = 0; x < request.Width; ++x) {
-            const uint32_t tile = (y / 8U) * (alignedWidth / 8U) + (x / 8U);
-            const size_t source = static_cast<size_t>(tile * 64U + Morton8(x % 8U, y % 8U)) * pixelBytes;
-            const size_t destination = (static_cast<size_t>(request.Height - y - 1U) * request.Width + x) * pixelBytes;
-            if (source + pixelBytes > request.NativeBytes.size()) {
-                throw std::runtime_error("legacy Azahar hash source is truncated");
-            }
-            std::copy_n(request.NativeBytes.begin() + static_cast<std::ptrdiff_t>(source), pixelBytes,
-                        output.begin() + static_cast<std::ptrdiff_t>(destination));
+    const uint32_t width = request.Width;
+    const uint32_t height = request.Height;
+    const uint32_t alignedWidth = AlignedTextureDimension(width);
+    const uint32_t tilesX = alignedWidth / 8U;
+    // Morton8(x%8, y%8) and tile index are both strictly monotonic in x and y,
+    // so the global maximum source offset is always at (width - 1, height - 1).
+    const uint32_t maxTile = ((height - 1U) / 8U) * tilesX + ((width - 1U) / 8U);
+    const size_t maxSource =
+        static_cast<size_t>(maxTile * 64U + Morton8((width - 1U) % 8U, (height - 1U) % 8U)) * pixelBytes;
+    if (maxSource + pixelBytes > request.NativeBytes.size()) {
+        throw std::runtime_error("legacy Azahar hash source is truncated");
+    }
+
+    const size_t rowBytes = static_cast<size_t>(width) * pixelBytes;
+    const size_t totalSize = rowBytes * static_cast<size_t>(height);
+    const uint8_t* const nativeSrc = request.NativeBytes.data();
+
+    const auto detileRow = [&](uint32_t srcY, uint8_t* dstRowBuf) noexcept {
+        const uint32_t tileRow = (srcY / 8U) * tilesX;
+        const uint32_t fineY = srcY & 7U;
+        for (uint32_t x = 0U; x < width; ++x) {
+            const uint32_t tile = tileRow + (x / 8U);
+            const size_t source = static_cast<size_t>(tile * 64U + Morton8(x & 7U, fineY)) * pixelBytes;
+            std::memcpy(dstRowBuf + static_cast<size_t>(x) * pixelBytes, nativeSrc + source, pixelBytes);
+        }
+    };
+
+    if (totalSize <= 64U) {
+        std::array<uint8_t, 64> small{};
+        for (uint32_t dstRow = 0U; dstRow < height; ++dstRow) {
+            detileRow(height - 1U - dstRow, small.data() + static_cast<size_t>(dstRow) * rowBytes);
+        }
+        return ::Fast::Renderer::ContentHash64(std::span<const uint8_t>(small.data(), totalSize));
+    }
+
+    // Reuse a tiny single-row thread_local scratch (<= 4 KiB for 1024px RGBA8)
+    // instead of allocating a multi-megabyte full-frame copy per hash call.
+    thread_local std::vector<uint8_t> rowScratch;
+    if (rowScratch.size() < rowBytes) {
+        rowScratch.resize(rowBytes);
+    }
+
+    std::array<uint8_t, 64> tail{};
+    {
+        size_t need = 64U;
+        uint32_t srcRow = 0U;
+        while (need > 0U && srcRow < height) {
+            detileRow(srcRow, rowScratch.data());
+            const size_t take = std::min(need, rowBytes);
+            need -= take;
+            std::memcpy(tail.data() + need, rowScratch.data() + (rowBytes - take), take);
+            ++srcRow;
         }
     }
-    return output;
+
+    ::Fast::Renderer::ContentHashDetail::CityHash64BlockState state{};
+    state.Init(totalSize, reinterpret_cast<const char*>(tail.data()));
+
+    if ((rowBytes & 63U) == 0U) {
+        const size_t blocksPerRow = rowBytes / 64U;
+        for (uint32_t srcRow = height; srcRow-- > 0U && state.Remaining != 0U;) {
+            detileRow(srcRow, rowScratch.data());
+            const char* rowPtr = reinterpret_cast<const char*>(rowScratch.data());
+            for (size_t b = 0U; b < blocksPerRow && state.Remaining != 0U; ++b) {
+                state.UpdateBlock64(rowPtr + b * 64U);
+            }
+        }
+        return state.Finalize();
+    }
+
+    std::array<uint8_t, 64> carry{};
+    size_t carryLen = 0U;
+    for (uint32_t srcRow = height; srcRow-- > 0U && state.Remaining != 0U;) {
+        detileRow(srcRow, rowScratch.data());
+        size_t offset = 0U;
+        while (offset < rowBytes && state.Remaining != 0U) {
+            if (carryLen == 0U && rowBytes - offset >= 64U) {
+                state.UpdateBlock64(reinterpret_cast<const char*>(rowScratch.data() + offset));
+                offset += 64U;
+            } else {
+                const size_t take = std::min(64U - carryLen, rowBytes - offset);
+                std::memcpy(carry.data() + carryLen, rowScratch.data() + offset, take);
+                carryLen += take;
+                offset += take;
+                if (carryLen == 64U) {
+                    state.UpdateBlock64(reinterpret_cast<const char*>(carry.data()));
+                    carryLen = 0U;
+                }
+            }
+        }
+    }
+    return state.Finalize();
 }
 
 std::string Hex16(uint64_t value) {
@@ -3247,8 +3373,7 @@ uint64_t ComputeAzaharTextureHash(const AzaharTextureRequest& request, bool useN
         if (useNewHash) {
             return AzaharCityHash64(request.NativeBytes);
         }
-        const auto legacy = MakeLegacyHashBytes(request);
-        return AzaharCityHash64(legacy);
+        return ComputeLegacyTextureHash(request);
     } catch (const std::exception& exception) {
         if (error != nullptr) {
             *error = exception.what();
@@ -3517,6 +3642,9 @@ class AzaharTexturePackRuntime::Impl {
         std::scoped_lock lock(mMutex);
         mBootPrewarmSeeds = std::move(entries);
         RebuildBootPrewarmHashSetLocked();
+        if (mConfigured && mConfiguration.LoadCustomTextures && mIndexReady && mBootPrewarmQueued) {
+            EnqueueLateBootPrewarmSeedsLocked();
+        }
     }
 
     bool IsBootPrewarmHash(uint64_t hash) const noexcept {
@@ -4585,25 +4713,7 @@ class AzaharTexturePackRuntime::Impl {
                     // learned UI entries ahead of non-UI seeds so 64 non-UI seeds
                     // can never crowd out learned Title/File Select/HUD sheets.
                     const auto findIndexedTexture = [&](const BootPrewarmEntry& e) -> const IndexedTexture* {
-                        if (e.Hash == 0U) {
-                            return nullptr;
-                        }
-                        if (e.UseNewHash) {
-                            if (const auto it = mModernIndex.find(e.Hash); it != mModernIndex.end()) {
-                                return &it->second;
-                            }
-                            if (mHasAutoHashTextures) {
-                                if (const auto it2 = mLegacyIndex.find(e.Hash);
-                                    it2 != mLegacyIndex.end() && it2->second.AcceptsModernHash) {
-                                    return &it2->second;
-                                }
-                            }
-                            return nullptr;
-                        }
-                        if (const auto it = mLegacyIndex.find(e.Hash); it != mLegacyIndex.end()) {
-                            return &it->second;
-                        }
-                        return nullptr;
+                        return FindIndexedBootPrewarmTextureLocked(e);
                     };
                     struct QueuedPrewarmItem {
                         BootPrewarmEntry Entry;
@@ -5291,6 +5401,129 @@ class AzaharTexturePackRuntime::Impl {
             job.IsProactivePrewarm = true;
             mProactivePrewarmJobs.push_back(std::move(job));
         }
+    }
+
+    const IndexedTexture* FindIndexedBootPrewarmTextureLocked(const BootPrewarmEntry& e) const noexcept {
+        if (e.Hash == 0U) {
+            return nullptr;
+        }
+        if (e.UseNewHash) {
+            if (const auto it = mModernIndex.find(e.Hash); it != mModernIndex.end()) {
+                return &it->second;
+            }
+            if (mHasAutoHashTextures) {
+                if (const auto it2 = mLegacyIndex.find(e.Hash);
+                    it2 != mLegacyIndex.end() && it2->second.AcceptsModernHash) {
+                    return &it2->second;
+                }
+            }
+            return nullptr;
+        }
+        if (const auto it = mLegacyIndex.find(e.Hash); it != mLegacyIndex.end()) {
+            return &it->second;
+        }
+        return nullptr;
+    }
+
+    void EnqueueLateBootPrewarmSeedsLocked() {
+        if (!mConfigured || !mConfiguration.LoadCustomTextures || !mIndexReady || !mBootPrewarmQueued ||
+            mBootPrewarmSeeds.empty()) {
+            return;
+        }
+        struct LatePrewarmItem {
+            BootPrewarmEntry Entry;
+            const IndexedTexture* FoundTex = nullptr;
+            bool Blocking = false;
+        };
+        const uint32_t existingBlocking = mBootPrewarmBlockingTotal.load(std::memory_order_acquire);
+        const size_t remainingBlockingSlots =
+            existingBlocking < kMaxBlockingBootPrewarmEntries
+                ? (kMaxBlockingBootPrewarmEntries - existingBlocking)
+                : 0U;
+        std::vector<LatePrewarmItem> blockingItems;
+        std::vector<LatePrewarmItem> backgroundItems;
+        blockingItems.reserve(std::min(mBootPrewarmSeeds.size(), remainingBlockingSlots));
+        backgroundItems.reserve(mBootPrewarmSeeds.size());
+        std::unordered_set<uint64_t> seenHashes;
+        auto addSeed = [&](const BootPrewarmEntry& e, bool allowBlocking) {
+            if (e.Hash == 0U || mReplacementCache.contains(e.Hash) ||
+                mPendingLoadGenerations.contains(e.Hash) || mFailedLoadHashes.contains(e.Hash)) {
+                return;
+            }
+            const IndexedTexture* foundTex = FindIndexedBootPrewarmTextureLocked(e);
+            if (foundTex == nullptr || !seenHashes.insert(e.Hash).second) {
+                return;
+            }
+            if (allowBlocking && blockingItems.size() < remainingBlockingSlots) {
+                blockingItems.push_back({e, foundTex, true});
+            } else {
+                backgroundItems.push_back({e, foundTex, false});
+            }
+        };
+        for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
+            if (e.UiTexture && e.Blocking) {
+                addSeed(e, true);
+            }
+        }
+        for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
+            if (!e.UiTexture && e.Blocking) {
+                addSeed(e, true);
+            }
+        }
+        for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
+            if (!e.Blocking) {
+                addSeed(e, false);
+            }
+        }
+        if (blockingItems.empty() && backgroundItems.empty()) {
+            return;
+        }
+        auto makeJob = [&](const LatePrewarmItem& item) -> LoadJob {
+            const BootPrewarmEntry& e = item.Entry;
+            const IndexedTexture& tex = *item.FoundTex;
+            const uint64_t srcId = ReplacementSourceId(
+                tex.Path, tex.FlipPngFiles, e.UseNewHash, mConfiguration.GenerateMipmaps,
+                mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch,
+                e.UiTexture, mConfiguration.MaxWorldDimension);
+            mPendingLoadGenerations.emplace(e.Hash, PendingLoadInfo{mGeneration, e.UseNewHash});
+            LoadJob job;
+            job.Hash = e.Hash;
+            job.Generation = mGeneration;
+            job.GenerateMipmaps = mConfiguration.GenerateMipmaps;
+            job.CompactFormats = mConfiguration.CompactFormats;
+            job.UseNewHash = e.UseNewHash;
+            job.DownscaleShift = mConfiguration.DownscaleShift;
+            job.MaxWorldDimension = mConfiguration.MaxWorldDimension;
+            job.NativeWidth = e.Width != 0U ? e.Width : tex.NativeWidth;
+            job.NativeHeight = e.Height != 0U ? e.Height : tex.NativeHeight;
+            job.NativeFormat = e.NativeFormat != 0xFFU ? e.NativeFormat : tex.NativeFormat;
+            job.UiTexture = e.UiTexture;
+            job.SourceId = srcId;
+            job.Texture = tex;
+            job.Texture.UseNewHash = e.UseNewHash;
+            job.IsBootPrewarm = true;
+            job.IsBootPrewarmBlocking = item.Blocking;
+            return job;
+        };
+        uint32_t queuedPrewarm = 0U;
+        uint32_t queuedBlocking = 0U;
+        for (auto it = blockingItems.rbegin(); it != blockingItems.rend(); ++it) {
+            mLoadJobs.push_front(makeJob(*it));
+            ++mPendingLoads;
+            ++queuedPrewarm;
+            ++queuedBlocking;
+        }
+        for (const LatePrewarmItem& item : backgroundItems) {
+            mLoadJobs.push_back(makeJob(item));
+            ++mPendingLoads;
+            ++queuedPrewarm;
+        }
+        mBootPrewarmTotal.fetch_add(queuedPrewarm, std::memory_order_acq_rel);
+        if (queuedBlocking > 0U) {
+            mBootPrewarmBlockingTotal.fetch_add(queuedBlocking, std::memory_order_acq_rel);
+        }
+        SyncPendingLoadsLocked();
+        mWorkAvailable.notify_all();
     }
 
     void RebuildBootPrewarmHashSetLocked() {

@@ -665,7 +665,8 @@ bool NativeA32CtrHostServices::WriteHidSample(NativeA32Memory& memory,
     }
     const uint32_t buttons = ApplyCirclePadDirections(
         state.Buttons & ThreeDsRecomp::Input::kStandardHidButtonMask,
-        state.CirclePadX, state.CirclePadY);
+        state.CirclePadX, state.CirclePadY, mCirclePadDirectionState,
+        sampleTick);
     const uint32_t changed = buttons ^ previousButtons;
     const uint32_t additions = changed & buttons;
     const uint32_t removals = changed & previousButtons;
@@ -848,7 +849,8 @@ bool NativeA32CtrHostServices::WriteIrRstSample(
         extraState.Buttons & ThreeDsRecomp::Input::kExtraHidButtonMask;
     if (!mIrRstRawCStick) {
         buttons = ApplyCStickDirections(buttons, extraState.CStickX,
-                                        extraState.CStickY);
+                                        extraState.CStickY,
+                                        mCStickDirectionState, sampleTick);
     }
     const uint32_t changed = buttons ^ previousButtons;
     const uint32_t additions = changed & buttons;

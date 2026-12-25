@@ -3214,7 +3214,8 @@ TEST_F(Sm3dlAzaharTexturePackTest, ShapeFilterSkipsHashingForAbsentShapesInLegac
     ASSERT_NE(customMatched.Replacement, nullptr);
 }
 
-TEST_F(AzaharTexturePackTests, Switch1080pTextureLimitsAndConfigParsing) {
+TEST_F(Sm3dlAzaharTexturePackTest, Switch1080pTextureLimitsAndConfigParsing) {
+    using namespace Sm3dl::Renderer;
     EXPECT_EQ(ParseAzaharTextureMaxDimension(""), 0U);
     EXPECT_EQ(ParseAzaharTextureMaxDimension("0"), 0U);
     EXPECT_EQ(ParseAzaharTextureMaxDimension(" auto \n"), 0U);
@@ -3256,7 +3257,7 @@ TEST_F(AzaharTexturePackTests, Switch1080pTextureLimitsAndConfigParsing) {
     EXPECT_EQ(world512.MaxBytes, 1ULL << 20);
 }
 
-TEST_F(AzaharTexturePackTests, ProactiveUiAndSmallTexturePredecodeRespectsBudget) {
+TEST_F(Sm3dlAzaharTexturePackTest, ProactiveUiAndSmallTexturePredecodeRespectsBudget) {
     using namespace Sm3dl::Renderer;
 
     EXPECT_TRUE(IsProactiveUiTexturePath("UI/file_select_card.png"));
@@ -3352,7 +3353,7 @@ TEST_F(AzaharTexturePackTests, ProactiveUiAndSmallTexturePredecodeRespectsBudget
     EXPECT_LE(capped.ProactivePrewarmResidentBytes(), 64U * 64U * 4U);
 }
 
-TEST_F(AzaharTexturePackTests, BootPrewarmSeedUiFlagMergeUnionAndUpgradeKeepsCachedHd) {
+TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSeedUiFlagMergeUnionAndUpgradeKeepsCachedHd) {
     using namespace Sm3dl::Renderer;
 
     const auto loadDir = Root / "flat_title_pack";
@@ -3481,4 +3482,216 @@ TEST_F(AzaharTexturePackTests, BootPrewarmSeedUiFlagMergeUnionAndUpgradeKeepsCac
         }
         EXPECT_TRUE(sawUpgradedUi);
     }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, StreamingLegacyHashMatchesReferenceFlippedBuffer) {
+    using namespace Sm3dl::Renderer;
+    // Reference implementation matching the original heap-allocated
+    // MakeLegacyHashBytes (Morton8 detile + bottom-up flip for fmt 0..4,
+    // bottom-up RGBA8 row flip for fmt 5..13).
+    const auto morton8 = [](uint32_t x, uint32_t y) noexcept -> uint32_t {
+        return ((x & 1U) << 0U) | ((y & 1U) << 1U) | ((x & 2U) << 1U) |
+               ((y & 2U) << 2U) | ((x & 4U) << 2U) | ((y & 4U) << 3U);
+    };
+    const auto alignedDim = [](uint32_t v) noexcept -> uint32_t {
+        return std::max<uint32_t>(8U, (v + 7U) & ~7U);
+    };
+    const auto referenceLegacyHash = [&](const AzaharTextureRequest& req) -> uint64_t {
+        if (req.NativeFormat >= 5U) {
+            const size_t rowBytes = static_cast<size_t>(req.Width) * 4U;
+            std::vector<uint8_t> flipped(rowBytes * req.Height);
+            for (uint32_t y = 0U; y < req.Height; ++y) {
+                const uint32_t srcY = req.Height - 1U - y;
+                std::memcpy(flipped.data() + static_cast<size_t>(y) * rowBytes,
+                            req.NativeRgba8.data() + static_cast<size_t>(srcY) * rowBytes,
+                            rowBytes);
+            }
+            return AzaharCityHash64(flipped);
+        }
+        constexpr std::array<uint8_t, 5> bppTable{4U, 3U, 2U, 2U, 2U};
+        const uint32_t bpp = bppTable[req.NativeFormat];
+        const uint32_t alignedW = alignedDim(req.Width);
+        std::vector<uint8_t> detiled(static_cast<size_t>(req.Width) * req.Height * bpp);
+        for (uint32_t y = 0U; y < req.Height; ++y) {
+            for (uint32_t x = 0U; x < req.Width; ++x) {
+                const uint32_t tile = (y / 8U) * (alignedW / 8U) + (x / 8U);
+                const size_t src = static_cast<size_t>(tile * 64U + morton8(x % 8U, y % 8U)) * bpp;
+                const size_t dst =
+                    (static_cast<size_t>(req.Height - 1U - y) * req.Width + x) * bpp;
+                std::memcpy(detiled.data() + dst, req.NativeBytes.data() + src, bpp);
+            }
+        }
+        return AzaharCityHash64(detiled);
+    };
+
+    const auto fillPattern = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> data(n);
+        uint32_t x = seed | 1U;
+        for (size_t i = 0U; i < n; ++i) {
+            x = x * 1664525U + 1013904223U;
+            data[i] = static_cast<uint8_t>(x >> 24U);
+        }
+        return data;
+    };
+
+    // Exercise formats 0..4 (Morton detile) and 5, 12, 13 (RGBA8 flip) across
+    // <=64B, odd/unaligned row widths, and 64B-aligned sizes up to 1024x1024.
+    struct Case {
+        uint16_t Width;
+        uint16_t Height;
+        uint8_t Format;
+    };
+    const std::vector<Case> cases = {
+        {2U, 2U, 0U},     {4U, 4U, 0U},     {7U, 5U, 0U},     {8U, 8U, 0U},
+        {13U, 11U, 0U},   {16U, 16U, 0U},   {32U, 24U, 0U},   {64U, 64U, 0U},
+        {3U, 3U, 1U},     {8U, 4U, 1U},     {16U, 16U, 1U},   {24U, 17U, 1U},
+        {4U, 4U, 2U},     {8U, 8U, 2U},     {12U, 9U, 3U},    {32U, 16U, 4U},
+        {2U, 2U, 5U},     {4U, 4U, 12U},    {7U, 5U, 13U},    {8U, 8U, 13U},
+        {13U, 11U, 13U},  {16U, 16U, 13U},  {64U, 32U, 12U},  {256U, 128U, 13U},
+        {1024U, 1024U, 13U},
+    };
+    for (size_t idx = 0U; idx < cases.size(); ++idx) {
+        const auto& tc = cases[idx];
+        std::vector<uint8_t> nativeBytes;
+        std::vector<uint8_t> rgba8;
+        if (tc.Format >= 5U) {
+            nativeBytes = fillPattern(64U, static_cast<uint32_t>(idx + 1U));
+            rgba8 = fillPattern(static_cast<size_t>(tc.Width) * tc.Height * 4U,
+                                static_cast<uint32_t>(idx * 37U + 9U));
+        } else {
+            constexpr std::array<uint8_t, 5> bppTable{4U, 3U, 2U, 2U, 2U};
+            const size_t tiledBytes =
+                static_cast<size_t>(alignedDim(tc.Width)) * alignedDim(tc.Height) * bppTable[tc.Format];
+            nativeBytes = fillPattern(tiledBytes, static_cast<uint32_t>(idx * 53U + 5U));
+        }
+        AzaharTextureRequest req{};
+        req.Width = tc.Width;
+        req.Height = tc.Height;
+        req.NativeFormat = tc.Format;
+        req.NativeBytes = nativeBytes;
+        req.NativeRgba8 = rgba8;
+        std::string err;
+        const uint64_t got = ComputeAzaharTextureHash(req, /*useNewHash=*/false, &err);
+        EXPECT_TRUE(err.empty()) << "case " << idx << ": " << err;
+        EXPECT_EQ(got, referenceLegacyHash(req))
+            << "mismatch on " << tc.Width << "x" << tc.Height << " fmt=" << int{tc.Format};
+    }
+
+    // Truncated native buffer must still report the exact truncation error.
+    const std::vector<uint8_t> truncated(16U, 0x5AU);
+    AzaharTextureRequest badReq{};
+    badReq.Width = 16U;
+    badReq.Height = 16U;
+    badReq.NativeFormat = 0U;
+    badReq.NativeBytes = truncated;
+    std::string badErr;
+    EXPECT_EQ(ComputeAzaharTextureHash(badReq, /*useNewHash=*/false, &badErr), 0U);
+    EXPECT_NE(badErr.find("truncated"), std::string::npos);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, SetBootPrewarmSeedsAfterRebuildEnqueuesAndDecodes) {
+    using namespace Sm3dl::Renderer;
+    const auto loadDir = Root / "late_seeds_pack";
+    std::filesystem::create_directories(loadDir);
+    {
+        std::ofstream packJson(loadDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Late Seeds Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    const std::vector<uint8_t> slide1Native(32U * 32U * 4U, 0x21U);
+    const std::vector<uint8_t> slide2Native(32U * 32U * 4U, 0x42U);
+    const std::vector<uint8_t> bgNative(32U * 32U * 4U, 0x63U);
+    const std::vector<uint8_t> cachedNative(32U * 32U * 4U, 0x84U);
+    const uint64_t slide1Hash = AzaharCityHash64(slide1Native);
+    const uint64_t slide2Hash = AzaharCityHash64(slide2Native);
+    const uint64_t bgHash = AzaharCityHash64(bgNative);
+    const uint64_t cachedHash = AzaharCityHash64(cachedNative);
+    const std::vector<uint8_t> hdPixels(64U * 64U * 4U, 210U);
+
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(32U, 32U, slide1Hash, 0U, 0U), 64U, 64U, hdPixels);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(32U, 32U, slide2Hash, 0U, 0U), 64U, 64U, hdPixels);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(32U, 32U, bgHash, 0U, 0U), 64U, 64U, hdPixels);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(32U, 32U, cachedHash, 0U, 0U), 64U, 64U, hdPixels);
+
+    // 1. Configure and finish Rebuild() BEFORE SetBootPrewarmSeeds() is called
+    //    (mirrors Deko3dBeginEarlyTexturePackInit finishing before title hooks).
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    rt.WaitForPendingLoads();
+    ASSERT_TRUE(rt.IsIndexReady());
+
+    uint32_t prewarmDone = 99U;
+    uint32_t prewarmTotal = 99U;
+    EXPECT_FALSE(rt.BootPrewarmProgress(prewarmDone, prewarmTotal));
+    EXPECT_EQ(prewarmTotal, 0U);
+    EXPECT_EQ(prewarmDone, 0U);
+
+    // Pre-populate cachedHash in mReplacementCache so we verify it is NOT re-queued.
+    const auto preRes = rt.ResolveAndMaybeDump({
+        .Width = 32U,
+        .Height = 32U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = cachedNative,
+        .UiTexture = true,
+    });
+    ASSERT_NE(preRes, nullptr);
+
+    // 2. Register seeds AFTER Rebuild() has already completed and set mBootPrewarmQueued.
+    rt.SetBootPrewarmSeeds({{
+        AzaharBootPrewarmSeed{slide1Hash, true, 32U, 32U, 0U, true, true},
+        AzaharBootPrewarmSeed{slide2Hash, true, 32U, 32U, 0U, true, true},
+        AzaharBootPrewarmSeed{bgHash, true, 32U, 32U, 0U, false, false},
+        AzaharBootPrewarmSeed{cachedHash, true, 32U, 32U, 0U, true, true},
+        AzaharBootPrewarmSeed{0xDEADBEEFCAFEBABEULL, true, 32U, 32U, 0U, true, true},
+    }});
+    rt.WaitForPendingLoads();
+
+    // Only the 2 newly matched blocking seeds (slide1, slide2) should be counted
+    // in blocking total; cachedHash, bgHash (non-blocking), and unmatched are excluded.
+    EXPECT_FALSE(rt.BootPrewarmProgress(prewarmDone, prewarmTotal));
+    EXPECT_EQ(prewarmTotal, 2U);
+    EXPECT_EQ(prewarmDone, 2U);
+
+    // All three newly matched seeds (blocking UI + non-blocking) must resolve
+    // immediately from cache at SyncWaitMs=0 with matching UiTexture flags.
+    const auto s1 = rt.ResolveOrQueue({
+        .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = slide1Native, .UiTexture = true, .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(s1.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(s1.Replacement, nullptr);
+    EXPECT_TRUE(s1.Replacement->UiTexture);
+
+    const auto s2 = rt.ResolveOrQueue({
+        .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = slide2Native, .UiTexture = true, .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(s2.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(s2.Replacement, nullptr);
+    EXPECT_TRUE(s2.Replacement->UiTexture);
+
+    const auto bg = rt.ResolveOrQueue({
+        .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = bgNative, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(bg.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(bg.Replacement, nullptr);
+
+    // 3. Re-registering the same seeds must not re-queue cached entries or bump totals.
+    rt.SetBootPrewarmSeeds({{
+        AzaharBootPrewarmSeed{slide1Hash, true, 32U, 32U, 0U, true, true},
+        AzaharBootPrewarmSeed{slide2Hash, true, 32U, 32U, 0U, true, true},
+    }});
+    rt.WaitForPendingLoads();
+    EXPECT_FALSE(rt.BootPrewarmProgress(prewarmDone, prewarmTotal));
+    EXPECT_EQ(prewarmTotal, 2U);
+    EXPECT_EQ(prewarmDone, 2U);
 }

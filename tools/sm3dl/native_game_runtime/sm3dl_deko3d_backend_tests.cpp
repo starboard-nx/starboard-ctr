@@ -2821,6 +2821,64 @@ void TestIs2dUiOrArtworkDrawPlan() {
     Require(!IsPicaAddressDynamic(dynAddr, 300U) &&
                 IsPicaAddressStableForWorldUpscale(dynAddr, 0xCCCCULL, 300U),
             "previously dynamic address recovers once static across full cooldown window");
+
+    // Dynamic high-churn texture-pack miss quarantine (e.g. NSMB2's animated
+    // 1024x1024 ETC1A4 level tileset atlas).
+    PicaPackMissQuarantine quarantine{};
+    const PicaPackQuarantineKey atlasKey{0x18100000U, 1024U, 1024U, 13U};
+    const PicaPackQuarantineKey staticKey{0x18200000U, 1024U, 1024U, 13U};
+    const PicaPackQuarantineKey smallKey{0x18300000U, 128U, 128U, 13U};
+
+    // First 5 changing misses within 60 frames stay below threshold.
+    for (uint32_t i = 0U; i < 5U; ++i) {
+      quarantine.RecordMiss(atlasKey, 0x1000ULL + i, 10U + i * 2U);
+      Require(!quarantine.ShouldSkipPackLookup(atlasKey, 10U + i * 2U),
+              "atlas must not quarantine before 6 consecutive changing misses");
+    }
+    // 6th changing miss within 60 frames quarantines the key.
+    quarantine.RecordMiss(atlasKey, 0x1005ULL, 20U);
+    Require(quarantine.ShouldSkipPackLookup(atlasKey, 20U) &&
+                quarantine.ShouldSkipPackLookup(atlasKey, 319U),
+            "6th changing miss within 60 frames quarantines high-churn atlas");
+    // Static texture at a different address (or repeated unchanged hash) stays unquarantined.
+    for (uint32_t i = 0U; i < 12U; ++i) {
+      quarantine.RecordMiss(staticKey, 0x9999ULL, 10U + i);
+      Require(!quarantine.ShouldSkipPackLookup(staticKey, 10U + i),
+              "unchanged static hash must never trigger high-churn quarantine");
+    }
+    // Small textures (< 256x256) are never quarantined.
+    for (uint32_t i = 0U; i < 12U; ++i) {
+      quarantine.RecordMiss(smallKey, 0x2000ULL + i, 10U + i);
+      Require(!quarantine.ShouldSkipPackLookup(smallKey, 10U + i),
+              "small textures below 256x256 must not be quarantined");
+    }
+    // Slow misses (> 60 frames apart) reset the window and do not quarantine.
+    const PicaPackQuarantineKey slowKey{0x18400000U, 512U, 512U, 13U};
+    for (uint32_t i = 0U; i < 10U; ++i) {
+      quarantine.RecordMiss(slowKey, 0x3000ULL + i, 100U + static_cast<uint64_t>(i) * 70U);
+      Require(!quarantine.ShouldSkipPackLookup(slowKey, 100U + static_cast<uint64_t>(i) * 70U),
+              "slow misses spaced beyond 60 frames must not quarantine");
+    }
+    // Periodic safety re-probe after 300 frames: allows one probe; miss extends quarantine.
+    Require(!quarantine.ShouldSkipPackLookup(atlasKey, 320U),
+            "quarantined atlas allows periodic re-probe after 300 frames");
+    quarantine.RecordMiss(atlasKey, 0x1006ULL, 320U);
+    Require(quarantine.ShouldSkipPackLookup(atlasKey, 321U) &&
+                quarantine.ShouldSkipPackLookup(atlasKey, 619U),
+            "failed re-probe extends quarantine for another 300 frames");
+    // A pack hit immediately clears quarantine.
+    quarantine.RecordHit(atlasKey);
+    Require(!quarantine.ShouldSkipPackLookup(atlasKey, 322U),
+            "pack hit clears quarantine immediately");
+    // Re-quarantine and verify Reset() clears everything (scene change / pack reload).
+    for (uint32_t i = 0U; i < 6U; ++i) {
+      quarantine.RecordMiss(atlasKey, 0x4000ULL + i, 700U + i);
+    }
+    Require(quarantine.ShouldSkipPackLookup(atlasKey, 706U),
+            "re-quarantine works cleanly after earlier hit");
+    quarantine.Reset();
+    Require(!quarantine.ShouldSkipPackLookup(atlasKey, 707U),
+            "Reset clears all quarantined addresses for new scenes or pack reloads");
   }
 }
 

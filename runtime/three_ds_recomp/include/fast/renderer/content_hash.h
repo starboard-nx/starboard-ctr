@@ -167,6 +167,53 @@ inline uint64_t CityHash64(const char* bytes, size_t size) noexcept {
     return HashLength16(HashLength16(weakFirst.first, weakSecond.first) + ShiftMix(second) * kCityHash1 + third,
                         HashLength16(weakFirst.second, weakSecond.second) + first);
 }
+
+// Incremental 64-byte-block CityHash64 state for virtual/strided buffers > 64
+// bytes. Produces the exact bit-identical digest as CityHash64 without
+// allocating or copying a contiguous temporary buffer.
+struct CityHash64BlockState {
+    uint64_t First = 0U;
+    uint64_t Second = 0U;
+    uint64_t Third = 0U;
+    std::pair<uint64_t, uint64_t> WeakFirst{};
+    std::pair<uint64_t, uint64_t> WeakSecond{};
+    size_t Remaining = 0U;
+    bool FirstBlockSeen = false;
+
+    void Init(size_t totalSize, const char* tail64) noexcept {
+        First = Fetch64(tail64 + 24U);
+        Second = Fetch64(tail64 + 48U) + Fetch64(tail64 + 8U);
+        Third = HashLength16(Fetch64(tail64 + 16U) + totalSize, Fetch64(tail64 + 40U));
+        WeakFirst = WeakHashLength32WithSeeds(tail64, totalSize, Third);
+        WeakSecond = WeakHashLength32WithSeeds(tail64 + 32U, Second + kCityHash1, First);
+        Remaining = (totalSize - 1U) & ~static_cast<size_t>(63U);
+        FirstBlockSeen = false;
+    }
+
+    void UpdateBlock64(const char* blk) noexcept {
+        if (Remaining == 0U) {
+            return;
+        }
+        if (!FirstBlockSeen) {
+            First = First * kCityHash1 + Fetch64(blk);
+            FirstBlockSeen = true;
+        }
+        First = RotateRight(First + Second + WeakFirst.first + Fetch64(blk + 8U), 37) * kCityHash1;
+        Second = RotateRight(Second + WeakFirst.second + Fetch64(blk + 48U), 42) * kCityHash1;
+        First ^= WeakSecond.second;
+        Second += WeakFirst.first + Fetch64(blk + 40U);
+        Third = RotateRight(Third + WeakSecond.first, 33) * kCityHash1;
+        WeakFirst = WeakHashLength32WithSeeds(blk, WeakFirst.second * kCityHash1, First + WeakSecond.first);
+        WeakSecond = WeakHashLength32WithSeeds(blk + 32U, Third + WeakSecond.second, Second + Fetch64(blk + 16U));
+        std::swap(Third, First);
+        Remaining -= 64U;
+    }
+
+    [[nodiscard]] uint64_t Finalize() const noexcept {
+        return HashLength16(HashLength16(WeakFirst.first, WeakSecond.first) + ShiftMix(Second) * kCityHash1 + Third,
+                            HashLength16(WeakFirst.second, WeakSecond.second) + First);
+    }
+};
 } // namespace ContentHashDetail
 
 // Runtime content versions only. Persistent shader/asset identities keep their
