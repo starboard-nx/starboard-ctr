@@ -469,6 +469,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool UpperSolidBlackoutActive() const noexcept {
         return mUpperSolidBlackoutActive.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] float UpperFadeAlpha() const noexcept {
+        return mUpperFadeAlpha.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] bool HasWithheldUpperTransfer() const noexcept {
         return mWithheldUpperOutputRange.load(std::memory_order_acquire) != 0U;
     }
@@ -1327,9 +1330,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperFullscreenFadeCoverSeenThisPass = false;
     bool mUpperOpaqueFullscreenFadeSeenThisPass = false;
     bool mUpperSolidBlackoutSeenThisPass = false;
+    float mUpperFadeAlphaThisPass = 0.0F;
     std::atomic<bool> mUpperFullscreenFadeActive{false};
     std::atomic<bool> mUpperOpaqueFullscreenFadeActive{false};
     std::atomic<bool> mUpperSolidBlackoutActive{false};
+    std::atomic<float> mUpperFadeAlpha{0.0F};
     bool mUpperPauseMenuSeenThisPass = false;
     bool mUpperCenterModalSeenThisPass = false;
     bool mUpperBandDialogSeenThisPass = false;

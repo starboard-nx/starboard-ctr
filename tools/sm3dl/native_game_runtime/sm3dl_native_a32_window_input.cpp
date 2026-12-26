@@ -1229,6 +1229,122 @@ struct SwitchCoopNpadSlotReader {
   rawButtonsOut = conn ? MapSwitchNpadButtonsToCoopRawButtons(buttons, style, horiz) : 0U;
   return conn;
 }
+
+// Read-only latest-sample peek of a Switch Npad slot (No1..No8) for Settings
+// menu shortcut detection and navigation. Never touches any co-op FIFO cursor,
+// so Player 2's 200 Hz gameplay button edges stay intact.
+[[nodiscard]] bool PeekSwitchNpadMenuButtons(
+    uint32_t deviceId, bool crossShoulders,
+    Sm3dlNativeGame::SettingsMenu::Buttons &out,
+    int &stickDirX, int &stickDirY) noexcept {
+  out = {};
+  if (deviceId > 7U) {
+    stickDirX = 0;
+    stickDirY = 0;
+    return false;
+  }
+  const auto npadId = static_cast<HidNpadIdType>(HidNpadIdType_No1 + deviceId);
+  const auto style = DetectSwitchNpadStyleKind(npadId);
+  if (style == Sm3dlNativeGame::SwitchNpadStyleKind::None) {
+    stickDirX = 0;
+    stickDirY = 0;
+    return false;
+  }
+  constexpr u32 kConnectedMask = static_cast<u32>(HidNpadAttribute_IsConnected);
+  constexpr u32 kJoyDualConnectedMask =
+      static_cast<u32>(HidNpadAttribute_IsConnected) |
+      static_cast<u32>(HidNpadAttribute_IsLeftConnected) |
+      static_cast<u32>(HidNpadAttribute_IsRightConnected);
+  const bool horiz = SwitchHorizonHorizontalHold();
+  u64 buttons = 0U;
+  s32 lx = 0, ly = 0, rx = 0, ry = 0;
+  bool conn = false;
+  if (style == Sm3dlNativeGame::SwitchNpadStyleKind::FullKey) {
+    HidNpadFullKeyState st{};
+    conn = hidGetNpadStatesFullKey(npadId, &st, 1U) > 0U &&
+           (st.attributes & kConnectedMask) != 0U;
+    buttons = st.buttons;
+    lx = st.analog_stick_l.x;
+    ly = st.analog_stick_l.y;
+    rx = st.analog_stick_r.x;
+    ry = st.analog_stick_r.y;
+  } else if (style == Sm3dlNativeGame::SwitchNpadStyleKind::JoyDual) {
+    HidNpadJoyDualState st{};
+    conn = hidGetNpadStatesJoyDual(npadId, &st, 1U) > 0U &&
+           (st.attributes & kJoyDualConnectedMask) != 0U;
+    buttons = st.buttons;
+    lx = st.analog_stick_l.x;
+    ly = st.analog_stick_l.y;
+    rx = st.analog_stick_r.x;
+    ry = st.analog_stick_r.y;
+  } else if (style == Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft) {
+    HidNpadJoyLeftState st{};
+    conn = hidGetNpadStatesJoyLeft(npadId, &st, 1U) > 0U &&
+           (st.attributes & kConnectedMask) != 0U;
+    buttons = st.buttons;
+    lx = st.analog_stick_l.x;
+    ly = st.analog_stick_l.y;
+  } else if (style == Sm3dlNativeGame::SwitchNpadStyleKind::JoyRight) {
+    HidNpadJoyRightState st{};
+    conn = hidGetNpadStatesJoyRight(npadId, &st, 1U) > 0U &&
+           (st.attributes & kConnectedMask) != 0U;
+    buttons = st.buttons;
+    rx = st.analog_stick_r.x;
+    ry = st.analog_stick_r.y;
+  }
+  if (!conn) {
+    stickDirX = 0;
+    stickDirY = 0;
+    return false;
+  }
+  const uint32_t mask = Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(
+      buttons, style, crossShoulders, horiz);
+  const auto sticks = Sm3dlNativeGame::MapSwitchNpadStyleSticks(
+      lx, ly, rx, ry, style, horiz);
+  const auto bitHeld = [mask](int bit) noexcept {
+    return (mask & (uint32_t{1U} << static_cast<unsigned>(bit))) != 0U;
+  };
+  using B = Sm3dlNativeGame::ControllerTapLatch;
+  out.L3 = bitHeld(SDL_CONTROLLER_BUTTON_LEFTSTICK);
+  out.R3 = bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+  out.Up = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_UP);
+  out.Down = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+  out.Left = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+  out.Right = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+  out.A = bitHeld(SDL_CONTROLLER_BUTTON_A);
+  out.B = bitHeld(SDL_CONTROLLER_BUTTON_B);
+  out.X = bitHeld(SDL_CONTROLLER_BUTTON_X);
+  out.Y = bitHeld(SDL_CONTROLLER_BUTTON_Y);
+  if (crossShoulders) {
+    out.L = bitHeld(B::kLeftTrigger);
+    out.R = bitHeld(B::kRightTrigger);
+    out.ZL = bitHeld(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+    out.ZR = bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+  } else {
+    out.L = bitHeld(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+    out.R = bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    out.ZL = bitHeld(B::kLeftTrigger);
+    out.ZR = bitHeld(B::kRightTrigger);
+  }
+  out.Plus = bitHeld(SDL_CONTROLLER_BUTTON_START);
+  out.Minus = bitHeld(SDL_CONTROLLER_BUTTON_BACK);
+  const int engage = 32767 / 2;
+  const int release = 32767 * 3 / 10;
+  const auto updateAxis = [engage, release](int axis, int &dir) noexcept {
+    if (axis <= -engage) dir = -1;
+    else if (axis >= engage) dir = 1;
+    else if (std::abs(axis) < release) dir = 0;
+    else if ((dir < 0) != (axis < 0)) dir = 0;
+  };
+  // Horizon Npad LeftY is +up, while SDL_CONTROLLER_AXIS_LEFTY is -up.
+  updateAxis(-static_cast<int>(sticks.LeftY), stickDirY);
+  updateAxis(static_cast<int>(sticks.LeftX), stickDirX);
+  out.Up = out.Up || stickDirY < 0;
+  out.Down = out.Down || stickDirY > 0;
+  out.Left = out.Left || stickDirX < 0;
+  out.Right = out.Right || stickDirX > 0;
+  return true;
+}
 #endif
 
 // ---- Extra controller ports (starboard_coop_input.h) ----
@@ -1252,6 +1368,16 @@ struct CoopExtraPortsState {
   std::array<uint32_t, StarboardCtr::kCoopMaxExtraPorts + 1U> LastDelivered{};
   std::array<uint32_t, StarboardCtr::kCoopMaxExtraPorts + 1U> TapLatched{};
   std::array<bool, StarboardCtr::kCoopMaxExtraPorts + 1U> SeatSideways{};
+  std::array<uint32_t, 8U> SecondaryShortcutDevices{};
+  size_t SecondaryShortcutDeviceCount = 0U;
+  [[nodiscard]] bool IsDeviceHoldingSettingsShortcut(uint32_t deviceId) const noexcept {
+    for (size_t i = 0U; i < SecondaryShortcutDeviceCount; ++i) {
+      if (SecondaryShortcutDevices[i] == deviceId) {
+        return true;
+      }
+    }
+    return false;
+  }
 #if defined(__SWITCH__)
   std::array<SwitchCoopNpadSlotReader, StarboardCtr::kCoopMaxExtraPorts + 1U>
       SwitchFifo{};
@@ -1652,7 +1778,9 @@ void PollCoopExtraPorts(Ship::ConnectedPhysicalDeviceManager *devices,
     bool sideways = false;
     uint32_t fifoRisingHid = 0U;
     uint32_t fifoFallingHid = 0U;
-    if (seat.Connected && !seat.Swallow && !hostGuiVisible) {
+    if (seat.Connected && !seat.Swallow && !hostGuiVisible &&
+        !(Sm3dlNativeGame::SettingsMenuRuntime::MenuShortcutUsesLRStartSelect() &&
+          state.IsDeviceHoldingSettingsShortcut(seat.DeviceId))) {
 #if defined(__SWITCH__)
       const auto sw = state.SwitchFifo[port].SampleDevice(seat.DeviceId);
       if (sw.Connected && sw.Edges.HasSamples) {
@@ -1690,21 +1818,70 @@ void PollCoopExtraPorts(Ship::ConnectedPhysicalDeviceManager *devices,
   }
 }
 
-void MergeJoinedCoopMenuButtons(Sm3dlNativeGame::SettingsMenu::Buttons &menuButtons,
-                                int16_t triggerThreshold) noexcept {
-  const uint32_t wanted = StarboardCtr::CoopExtraPorts();
-  if (wanted == 0U) {
-    return;
-  }
+// Polls every connected secondary controller (e.g. Player 2 / pad1 on Switch
+// Npad No2..No8 or non-primary desktop SDL gamepads) so Player 2 can toggle
+// the Settings menu with the configured shortcut (default L3 + R3) and
+// navigate/close it even before joining a co-op seat or on menus/world maps,
+// without stealing Player 1 gameplay inputs, consuming P2's 200 Hz FIFO edges,
+// or allowing cross-controller half-chords (e.g. P1 L3 + P2 R3).
+void MergeSecondarySettingsMenuInputs(
+    Sm3dlNativeGame::SettingsMenu::Buttons &menuButtons,
+    Ship::ConnectedPhysicalDeviceManager *devices,
+    int32_t primaryInstanceToSkip,
+    int16_t triggerThreshold) noexcept {
   auto &state = CoopExtraPorts();
+  state.SecondaryShortcutDeviceCount = 0U;
+  const auto combo = Sm3dlNativeGame::SettingsMenuRuntime::ActiveShortcutCombo();
+  const bool acceptsNav = Sm3dlNativeGame::SettingsMenuRuntime::AcceptsNavigationInput();
+  const bool holdsInput = Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput();
+  const uint32_t wanted = StarboardCtr::CoopExtraPorts();
+  const auto isBlockedByCoopSeat = [&](uint32_t deviceId) noexcept -> bool {
+    for (uint32_t port = 1U; port <= wanted; ++port) {
+      const auto seat = state.Seats.SeatAt(port);
+      if (seat.Connected && seat.DeviceId == deviceId) {
+        if (StarboardCtr::IsCoopPortScripted(port) || seat.Swallow) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  const auto noteShortcutDevice = [&](uint32_t deviceId) noexcept {
+    if (state.SecondaryShortcutDeviceCount < state.SecondaryShortcutDevices.size()) {
+      state.SecondaryShortcutDevices[state.SecondaryShortcutDeviceCount++] = deviceId;
+    }
+  };
 #if defined(__SWITCH__)
   const bool crossShoulders =
       Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders();
+  static std::array<int, 8U> stickDirX{};
+  static std::array<int, 8U> stickDirY{};
+  for (uint32_t slot = 0U; slot < 8U; ++slot) {
+    if (primaryInstanceToSkip >= 0 && static_cast<int32_t>(slot) == primaryInstanceToSkip) {
+      stickDirX[slot] = 0;
+      stickDirY[slot] = 0;
+      continue;
+    }
+    if (isBlockedByCoopSeat(slot)) {
+      stickDirX[slot] = 0;
+      stickDirY[slot] = 0;
+      continue;
+    }
+    Sm3dlNativeGame::SettingsMenu::Buttons sec{};
+    if (!PeekSwitchNpadMenuButtons(slot, crossShoulders, sec, stickDirX[slot], stickDirY[slot])) {
+      continue;
+    }
+    if (Sm3dlNativeGame::SettingsMenu::MergeSecondaryMenuButtons(
+            menuButtons, sec, combo, acceptsNav, holdsInput)) {
+      noteShortcutDevice(slot);
+    }
+  }
 #else
-  constexpr bool crossShoulders = false;
-#endif
-  static std::array<int, StarboardCtr::kCoopMaxExtraPorts + 1U> stickDirY{};
-  static std::array<int, StarboardCtr::kCoopMaxExtraPorts + 1U> stickDirX{};
+  if (devices == nullptr) {
+    return;
+  }
+  static std::array<int, 16U> stickDirX{};
+  static std::array<int, 16U> stickDirY{};
   const int engage = 32767 / 2;
   const int release = 32767 * 3 / 10;
   const auto updateAxis = [engage, release](int axis, int &dir) noexcept {
@@ -1713,106 +1890,54 @@ void MergeJoinedCoopMenuButtons(Sm3dlNativeGame::SettingsMenu::Buttons &menuButt
     else if (std::abs(axis) < release) dir = 0;
     else if ((dir < 0) != (axis < 0)) dir = 0;
   };
-  for (uint32_t port = 1U; port <= wanted; ++port) {
-    if (StarboardCtr::IsCoopPortScripted(port)) {
+  size_t idx = 0U;
+  for (const auto &[id, pad] : devices->GetAllConnectedSDLGamepads()) {
+    if (id < 0 || (primaryInstanceToSkip >= 0 && id == primaryInstanceToSkip)) {
       continue;
     }
-    const auto seat = state.Seats.SeatAt(port);
-    if (!seat.Joined || !seat.Connected || seat.Swallow) {
-      stickDirY[port] = 0;
-      stickDirX[port] = 0;
+    if (pad == nullptr || SDL_GameControllerGetAttached(pad) != SDL_TRUE) {
       continue;
     }
-#if defined(__SWITCH__)
-    {
-      const auto sw = state.SwitchFifo[port].SampleDevice(seat.DeviceId);
-      if (!sw.Connected || !sw.Edges.HasSamples) {
-        continue;
-      }
-      const uint32_t mask = sw.Edges.LatestButtons;
-      const auto bitHeld = [mask](int bit) noexcept {
-        return (mask & (uint32_t{1U} << static_cast<unsigned>(bit))) != 0U;
-      };
-      using B = Sm3dlNativeGame::ControllerTapLatch;
-      menuButtons.L3 = menuButtons.L3 || bitHeld(SDL_CONTROLLER_BUTTON_LEFTSTICK);
-      menuButtons.R3 = menuButtons.R3 || bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
-      menuButtons.Up = menuButtons.Up || bitHeld(SDL_CONTROLLER_BUTTON_DPAD_UP);
-      menuButtons.Down = menuButtons.Down || bitHeld(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
-      menuButtons.Left = menuButtons.Left || bitHeld(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
-      menuButtons.Right = menuButtons.Right || bitHeld(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-      menuButtons.A = menuButtons.A || bitHeld(SDL_CONTROLLER_BUTTON_A);
-      menuButtons.B = menuButtons.B || bitHeld(SDL_CONTROLLER_BUTTON_B);
-      menuButtons.X = menuButtons.X || bitHeld(SDL_CONTROLLER_BUTTON_X);
-      menuButtons.Y = menuButtons.Y || bitHeld(SDL_CONTROLLER_BUTTON_Y);
-      if (crossShoulders) {
-        menuButtons.L = menuButtons.L || bitHeld(B::kLeftTrigger);
-        menuButtons.R = menuButtons.R || bitHeld(B::kRightTrigger);
-        menuButtons.ZL = menuButtons.ZL || bitHeld(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-        menuButtons.ZR = menuButtons.ZR || bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-      } else {
-        menuButtons.L = menuButtons.L || bitHeld(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-        menuButtons.R = menuButtons.R || bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-        menuButtons.ZL = menuButtons.ZL || bitHeld(B::kLeftTrigger);
-        menuButtons.ZR = menuButtons.ZR || bitHeld(B::kRightTrigger);
-      }
-      menuButtons.Plus = menuButtons.Plus || bitHeld(SDL_CONTROLLER_BUTTON_START);
-      menuButtons.Minus = menuButtons.Minus || bitHeld(SDL_CONTROLLER_BUTTON_BACK);
-      // Horizon Npad LeftY is +up, while SDL_CONTROLLER_AXIS_LEFTY is -up.
-      updateAxis(-static_cast<int>(sw.Sticks.LeftY), stickDirY[port]);
-      updateAxis(static_cast<int>(sw.Sticks.LeftX), stickDirX[port]);
-      menuButtons.Up = menuButtons.Up || stickDirY[port] < 0;
-      menuButtons.Down = menuButtons.Down || stickDirY[port] > 0;
-      menuButtons.Left = menuButtons.Left || stickDirX[port] < 0;
-      menuButtons.Right = menuButtons.Right || stickDirX[port] > 0;
+    const uint32_t deviceId = static_cast<uint32_t>(id);
+    if (isBlockedByCoopSeat(deviceId)) {
       continue;
     }
-#endif
-    SDL_GameController *pad = nullptr;
-    for (const auto &[id, p] : state.Pads) {
-      if (static_cast<uint32_t>(id) == seat.DeviceId && p != nullptr &&
-          SDL_GameControllerGetAttached(p) == SDL_TRUE) {
-        pad = p;
-        break;
-      }
-    }
-    if (pad == nullptr) {
-      continue;
-    }
+    const size_t stickSlot = idx < stickDirX.size() ? idx : (stickDirX.size() - 1U);
+    ++idx;
     const auto held = [pad](SDL_GameControllerButton b) noexcept {
       return SDL_GameControllerGetButton(pad, b) != 0;
     };
     const bool lt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > triggerThreshold;
     const bool rt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > triggerThreshold;
-    menuButtons.L3 = menuButtons.L3 || held(SDL_CONTROLLER_BUTTON_LEFTSTICK);
-    menuButtons.R3 = menuButtons.R3 || held(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
-    menuButtons.Up = menuButtons.Up || held(SDL_CONTROLLER_BUTTON_DPAD_UP);
-    menuButtons.Down = menuButtons.Down || held(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
-    menuButtons.Left = menuButtons.Left || held(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
-    menuButtons.Right = menuButtons.Right || held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-    menuButtons.A = menuButtons.A || held(SDL_CONTROLLER_BUTTON_A);
-    menuButtons.B = menuButtons.B || held(SDL_CONTROLLER_BUTTON_B);
-    menuButtons.X = menuButtons.X || held(SDL_CONTROLLER_BUTTON_X);
-    menuButtons.Y = menuButtons.Y || held(SDL_CONTROLLER_BUTTON_Y);
-    if (crossShoulders) {
-      menuButtons.L = menuButtons.L || lt;
-      menuButtons.R = menuButtons.R || rt;
-      menuButtons.ZL = menuButtons.ZL || held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-      menuButtons.ZR = menuButtons.ZR || held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-    } else {
-      menuButtons.L = menuButtons.L || held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-      menuButtons.R = menuButtons.R || held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-      menuButtons.ZL = menuButtons.ZL || lt;
-      menuButtons.ZR = menuButtons.ZR || rt;
+    Sm3dlNativeGame::SettingsMenu::Buttons sec{};
+    sec.L3 = held(SDL_CONTROLLER_BUTTON_LEFTSTICK);
+    sec.R3 = held(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+    sec.Up = held(SDL_CONTROLLER_BUTTON_DPAD_UP);
+    sec.Down = held(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    sec.Left = held(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    sec.Right = held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+    sec.A = held(SDL_CONTROLLER_BUTTON_A);
+    sec.B = held(SDL_CONTROLLER_BUTTON_B);
+    sec.X = held(SDL_CONTROLLER_BUTTON_X);
+    sec.Y = held(SDL_CONTROLLER_BUTTON_Y);
+    sec.L = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+    sec.R = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    sec.ZL = lt;
+    sec.ZR = rt;
+    sec.Plus = held(SDL_CONTROLLER_BUTTON_START);
+    sec.Minus = held(SDL_CONTROLLER_BUTTON_BACK);
+    updateAxis(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY), stickDirY[stickSlot]);
+    updateAxis(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX), stickDirX[stickSlot]);
+    sec.Up = sec.Up || stickDirY[stickSlot] < 0;
+    sec.Down = sec.Down || stickDirY[stickSlot] > 0;
+    sec.Left = sec.Left || stickDirX[stickSlot] < 0;
+    sec.Right = sec.Right || stickDirX[stickSlot] > 0;
+    if (Sm3dlNativeGame::SettingsMenu::MergeSecondaryMenuButtons(
+            menuButtons, sec, combo, acceptsNav, holdsInput)) {
+      noteShortcutDevice(deviceId);
     }
-    menuButtons.Plus = menuButtons.Plus || held(SDL_CONTROLLER_BUTTON_START);
-    menuButtons.Minus = menuButtons.Minus || held(SDL_CONTROLLER_BUTTON_BACK);
-    updateAxis(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY), stickDirY[port]);
-    updateAxis(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX), stickDirX[port]);
-    menuButtons.Up = menuButtons.Up || stickDirY[port] < 0;
-    menuButtons.Down = menuButtons.Down || stickDirY[port] > 0;
-    menuButtons.Left = menuButtons.Left || stickDirX[port] < 0;
-    menuButtons.Right = menuButtons.Right || stickDirX[port] > 0;
   }
+#endif
 }
 
 void RefreshLiveCoopExtraPorts(const NativeControlPollingState &pollingState) noexcept {
@@ -2073,7 +2198,10 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.Left = menuButtons.Left || stickDirectionX < 0;
       menuButtons.Right = menuButtons.Right || stickDirectionX > 0;
     }
-    MergeJoinedCoopMenuButtons(menuButtons, triggerThreshold);
+    const Sm3dlNativeGame::SettingsMenu::Buttons p1MenuButtons = menuButtons;
+    MergeSecondarySettingsMenuInputs(
+        menuButtons, devices.get(), padAttached ? selectedInstanceId : -1,
+        triggerThreshold);
 #if !defined(__SWITCH__)
     menuButtons.Key = window.IsKeyDown(Ship::KbScancode::LUS_KB_F3);
     if (Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
@@ -2096,6 +2224,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     if (Sm3dlNativeGame::SettingsMenuRuntime::RestartRequested()) {
       window.Close();
     }
+    menuButtons = p1MenuButtons;
   }
   // Suppress menu-shortcut combo buttons from guest input starting on frame 0
   // (before the hold threshold opens Settings) so L+R+Plus / L+R+Minus /

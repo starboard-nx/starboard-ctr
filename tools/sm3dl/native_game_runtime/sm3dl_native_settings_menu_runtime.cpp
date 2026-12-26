@@ -5004,6 +5004,14 @@ bool IsOpen() {
     return state.Initialised && state.TheMenu.Open();
 }
 
+bool AcceptsNavigationInput() {
+    const State& state = Get();
+    return (state.Initialised &&
+            (state.TheMenu.Open() || state.TexPackOpen ||
+             state.CopyQuickModalOpen || state.AutoSaveCustomModal.Open())) ||
+           state.MiiPickerOpen;
+}
+
 bool HoldsInput() {
     const State& state = Get();
     return (state.Initialised &&
@@ -5157,6 +5165,7 @@ int AutoSaveIntervalMinutes() noexcept {
 int AutoSaveMaxKeep() noexcept { return Get().AutoSaveMaxKeep; }
 bool AutoSaveToastOn() noexcept { return Get().AutoSaveToast; }
 const char* MenuShortcutLabel() { return ShortcutComboLabel(Get().TheMenu.ActiveShortcutCombo()); }
+SettingsMenu::ShortcutCombo ActiveShortcutCombo() { return Get().TheMenu.ActiveShortcutCombo(); }
 bool IsShortcutComboHeld(const SettingsMenu::Buttons& buttons) {
     return Get().TheMenu.IsComboHeld(buttons);
 }

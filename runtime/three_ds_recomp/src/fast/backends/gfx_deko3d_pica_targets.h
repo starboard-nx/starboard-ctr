@@ -297,6 +297,12 @@ class PicaTargets {
         }
     }
     [[nodiscard]] bool ColorAddressShared(uint64_t targetNamespace, uint32_t colorAddress) const noexcept;
+    [[nodiscard]] bool HasExactColorKey(const PicaColorTargetKey& key) const noexcept {
+        if (mLastTargetValid && mLastTargetKey == key) {
+            return true;
+        }
+        return mTargets.find(key) != mTargets.end();
+    }
 
     struct PicaRawCopyTargets {
         const PicaColorTargetKey* SourceKey = nullptr;

@@ -475,7 +475,11 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
     }
     // 2D engine blits require DkBarrier_Full (DkBarrier_Fragments only orders
     // 3D ROP, not 2D engine copies) plus L2/image invalidation before TEX reads.
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    // Flush descriptor cache in the same barrier when GetDisplay allocated a new slot.
+    const uint32_t postBarrierFlags =
+        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
+        (mResources.TakeDescriptorWritten() ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, postBarrierFlags);
     display->LastCopy = {target.Id, target.Version, snap.Plan.SourceY, snap.Plan.SourceWidth, snap.Plan.SourceHeight,
                          snap.Plan.Linear};
     display->LastCompletionId = snap.CompletionId;
@@ -485,6 +489,18 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
     display->FxaaApplied = target.FxaaAppliedSinceClear;
     ++mCounters.PicaTransfers;
     mDevice.Checkpoint("transfer.cow", snap.Plan.SourceWidth, snap.Plan.SourceHeight);
+}
+
+void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshotsAtAddress(uint64_t targetNamespace, uint32_t colorAddress) {
+    if (colorAddress == 0U) {
+        return;
+    }
+    mTargets.ForEach([&](const PicaColorTargetKey& key, PicaTarget& target) {
+        if (key.Namespace == targetNamespace && key.ColorAddress == colorAddress &&
+            target.PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(target);
+        }
+    });
 }
 
 void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
@@ -787,6 +803,11 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
 
     const PicaColorTargetKey colorKey = MakePicaColorTargetKey(draw);
     const PicaDepthTargetKey depthKey = MakePicaDepthTargetKey(draw);
+    if (!draw.DepthOnly && draw.ColorWriteMask != 0U &&
+        mTargets.MayHaveColorAddress(colorKey.ColorAddress) &&
+        !mTargets.HasExactColorKey(colorKey)) [[unlikely]] {
+        PreservePicaDirectSnapshotsAtAddress(colorKey.Namespace, colorKey.ColorAddress);
+    }
     bool colorCreated = false;
     PicaTarget* target = mTargets.Get(colorKey, &colorCreated);
     if (colorCreated) {
@@ -1224,8 +1245,14 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         return false;
     }
 
-    if (merger.ColorMask != 0U && target.PendingDirectSnapshot.has_value()) [[unlikely]] {
+    if (Deko3d::ShouldPreserveDirectSnapshotOnDraw(draw.DepthOnly, merger.ColorMask,
+                                                   target.PendingDirectSnapshot.has_value())) [[unlikely]] {
         PreservePicaDirectSnapshot(target);
+    }
+    if (!draw.DepthOnly && merger.ColorMask != 0U &&
+        mTargets.ColorAddressShared(draw.RenderTargetNamespace, draw.FramebufferColorPhysicalAddress)) [[unlikely]] {
+        PreservePicaDirectSnapshotsAtAddress(draw.RenderTargetNamespace,
+                                             draw.FramebufferColorPhysicalAddress);
     }
     if (needFxaaClass && merger.ColorMask != 0U) {
         const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);

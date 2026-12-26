@@ -86,9 +86,15 @@ struct DynamicResolutionConfig {
   // when average GPU ms looks under budget because guest + peak GPU > 16.7 ms).
   // Step down once TailLateDownCount GPU-bound late tails occur within
   // TailLateWindowSteps, and hold up-steps for TailLateHoldUpSteps after any miss.
+  // TailLateGpuFloorFraction (> 0): minimum total pairMs (incl. HiddenGpuMs) as
+  // a fraction of budget required for a tailLate signal to count as GPU overload
+  // (0 falls back to GpuBoundFraction). Prevents healthy 60 FPS pipelined frames
+  // (e.g. 10.67 ms GPU on NSMB2 World Map) from resetting TailLateHoldUpSteps
+  // and permanently trapping DRS at MinScale (2.50x).
   uint32_t TailLateWindowSteps = 150U;
   uint32_t TailLateDownCount = 2U;
   uint32_t TailLateHoldUpSteps = 180U;
+  double TailLateGpuFloorFraction = 0.0;
   // Pin at MinScale inside the MaxScale allocation ("fixed=3" in config), for
   // deterministic sub-rectangle / direct-scanout verification on fast GPUs.
   bool PinMinScale = false;
@@ -291,10 +297,15 @@ public:
       ++mStats.Steps;
       return false;
     }
+    const double totalPairMs = pairMs + std::max(0.0, mConfig.HiddenGpuMs);
     const bool gpuBound = pairMs >= mConfig.GpuBoundFraction * mBudgetMs;
     const bool shedOver = governorShedding && gpuBound;
-    const bool tailLateOver = tailLate && gpuBound;
-    pairMs += std::max(0.0, mConfig.HiddenGpuMs);
+    const bool tailLateGpuEligible =
+        mConfig.TailLateGpuFloorFraction > 0.0
+            ? (totalPairMs >= mConfig.TailLateGpuFloorFraction * mBudgetMs)
+            : gpuBound;
+    const bool tailLateOver = tailLate && tailLateGpuEligible;
+    pairMs = totalPairMs;
     ++mStats.Steps;
     if (mLastWasUp && mSinceUp < mConfig.BounceWindow &&
         ++mSinceUp >= mConfig.BounceWindow) {

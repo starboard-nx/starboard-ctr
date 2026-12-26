@@ -1131,6 +1131,26 @@ constexpr uint64_t kSharedOutputMultiScreenExpiryFrames = 30U;
            (currentFrame - lastSharedFrame) <= kSharedOutputMultiScreenExpiryFrames;
 }
 
+// Preserve a target's pending copy-on-write direct snapshot before any draw
+// that writes colour pixels into it (opaque or blended); depth-only prepass
+// draws and colour-mask-zero stencil/depth draws leave colour untouched.
+[[nodiscard]] constexpr bool ShouldPreserveDirectSnapshotOnDraw(
+    bool depthOnly, uint8_t colorMask, bool targetHasPendingSnapshot) noexcept {
+    return !depthOnly && colorMask != 0U && targetHasPendingSnapshot;
+}
+
+// When two PICA colour targets alias the same (namespace, physical address)
+// with different formats or dimensions, writing colour to one advances its
+// WriteSerial above the other (which can affect FindColor selection). Preserve
+// any pending direct snapshot on sibling targets at that address first.
+[[nodiscard]] constexpr bool ShouldPreserveSiblingDirectSnapshotOnDraw(
+    bool depthOnly, uint8_t colorMask, uint64_t drawNamespace, uint32_t drawColorAddress,
+    uint64_t siblingNamespace, uint32_t siblingColorAddress, bool siblingHasPendingSnapshot) noexcept {
+    return !depthOnly && colorMask != 0U && drawColorAddress != 0U &&
+           drawNamespace == siblingNamespace && drawColorAddress == siblingColorAddress &&
+           siblingHasPendingSnapshot;
+}
+
 struct PicaScanoutUvParams {
     float Flip = 0.0F;
     float Reserved = 0.0F;

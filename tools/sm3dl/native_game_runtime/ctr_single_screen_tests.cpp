@@ -10308,28 +10308,65 @@ int main() {
             const auto opaqueAlpha = makeUpperFullQuad(true, 230U); // ~0.90 alpha
             const auto opaqueSolid = makeUpperFullQuad(false, 255U);
 
-            // 1) Semi-transparent dim quad (alpha=0.35): HUD fade active, opaque transition fade FALSE.
+            // 1) Semi-transparent dim quad (alpha=0.35): HUD fade active, opaque transition fade FALSE,
+            //    and UpperFadeAlpha publishes ~0.35 for SingleScreen==false Title/overlay fades.
             Require(wf.SubmitDrawPacket(upperDraw, &err), err);
             Require(wf.SubmitDrawPacket(semiDim, &err), err);
             Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
             Require(wf.UpperFullscreenFadeActive() && !wf.UpperOpaqueFullscreenFadeActive(),
                     "semi-transparent upper dim quad must keep HUD suppression without triggering opaque transition fade");
+            Require(std::fabs(wf.UpperFadeAlpha() - (90.0F / 255.0F)) < 0.02F,
+                    "UpperFadeAlpha must track intermediate semi-transparent fade alpha (~0.35)");
             Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
 
-            // 2) Opaque alpha-blended blackout (alpha=0.90 >= 0.85): opaque transition fade TRUE.
+            // 2) Opaque alpha-blended blackout (alpha=0.90 >= 0.85): opaque transition fade TRUE,
+            //    UpperFadeAlpha tracks ~0.90.
             Require(wf.SubmitDrawPacket(upperDraw, &err), err);
             Require(wf.SubmitDrawPacket(opaqueAlpha, &err), err);
             Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
             Require(wf.UpperFullscreenFadeActive() && wf.UpperOpaqueFullscreenFadeActive(),
                     "opaque alpha-blended fullscreen fade (>= 0.85) must activate UpperOpaqueFullscreenFadeActive");
+            Require(std::fabs(wf.UpperFadeAlpha() - (230.0F / 255.0F)) < 0.02F,
+                    "UpperFadeAlpha must track fade-out alpha (~0.90)");
             Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
 
-            // 3) Non-blended opaque post-3D cover: opaque transition fade TRUE.
+            // 3) Non-blended opaque post-3D cover: opaque transition fade TRUE and UpperFadeAlpha == 1.0.
             Require(wf.SubmitDrawPacket(upperDraw, &err), err);
             Require(wf.SubmitDrawPacket(opaqueSolid, &err), err);
             Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
             Require(wf.UpperFullscreenFadeActive() && wf.UpperOpaqueFullscreenFadeActive(),
                     "non-blended opaque fullscreen cover must activate UpperOpaqueFullscreenFadeActive");
+            Require(std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                    "non-blended opaque post-3D cover must publish UpperFadeAlpha == 1.0");
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+
+            // 4) Smooth fade-in (1.0 -> 0.5 -> 0.0) using an 8x8 tiny solid fade texture
+            //    (NW4C MyBase.bclim style) and steady gameplay (0.0).
+            auto makeTinyTexFade = [&](uint8_t alphaByte) {
+                auto p = makeUpperFullQuad(true, alphaByte);
+                p.Registers[0x080U] = 0x01U;               // tex0 enabled
+                p.Registers[0x082U] = (8U << 16U) | 8U;    // 8x8 solid fade texture
+                return p;
+            };
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDrawPacket(makeTinyTexFade(255U), &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            Require(std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.01F,
+                    "8x8 tiny-texture fade-in start must publish UpperFadeAlpha == 1.0");
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDrawPacket(makeTinyTexFade(128U), &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            Require(std::fabs(wf.UpperFadeAlpha() - (128.0F / 255.0F)) < 0.02F,
+                    "8x8 tiny-texture fade-in mid must publish UpperFadeAlpha ~0.50");
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+
+            // Steady gameplay with no fade quad: UpperFadeAlpha returns to 0.0.
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            Require(wf.UpperFadeAlpha() == 0.0F,
+                    "steady gameplay frame without fade quad must publish UpperFadeAlpha == 0.0");
             Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
         }
 

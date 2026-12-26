@@ -4217,6 +4217,132 @@ int main() {
         fs::remove_all(tmpDir, ec);
     }
 
+    // Player 2 (secondary controller / pad1) Settings menu shortcut & navigation:
+    // P2 pressing L3 + R3 (or alternate combos) opens, navigates, and closes
+    // Settings cleanly; cross-controller half-chords (P1 L3 + P2 R3) are
+    // rejected; P2 stray gameplay buttons never leak when closed.
+    {
+        using namespace Sm3dlNativeGame::SettingsMenu;
+        Row r1{"widescreen", "Widescreen", "widescreen", Applies::Now,
+               {{"Off", std::string("0"), 0}, {"On", std::nullopt, 0}}, 1, 1};
+        r1.Category = "Display";
+        Row r2{"hud_overlay", "HUD overlay", "hud_overlay", Applies::Now,
+               {{"Off", std::string("0"), 0}, {"On", std::nullopt, 0}}, 1, 1};
+        r2.Category = "Controls";
+        Menu menu({r1, r2});
+        menu.SetShortcutCombo(ShortcutCombo::L3R3);
+
+        auto stepWithPads = [&](const Buttons& p1, const Buttons& p2, double dt) {
+            Buttons combined = p1;
+            const bool p2Combo = MergeSecondaryMenuButtons(
+                combined, p2, menu.ActiveShortcutCombo(), menu.Open(), menu.HoldsInput());
+            (void)p2Combo;
+            return menu.Update(combined, dt);
+        };
+
+        // 1) Cross-controller half-chord (P1 L3 + P2 R3) must NEVER open Settings.
+        Buttons p1Half{};
+        p1Half.L3 = true;
+        Buttons p2Half{};
+        p2Half.R3 = true;
+        p2Half.A = true;
+        p2Half.L = true;
+        for (int i = 0; i < 40; ++i) {
+            (void)stepWithPads(p1Half, p2Half, 0.02);
+        }
+        Require(!menu.Open(), "p2 shortcut: cross-controller half-chord (P1 L3 + P2 R3) must not open Settings");
+
+        // 2) P2 stray L3 + L (quick-savestate buttons) must NOT merge into P1 when closed.
+        Buttons dstClosed{};
+        Buttons p2Stray{};
+        p2Stray.L3 = true;
+        p2Stray.L = true;
+        p2Stray.A = true;
+        Require(!MergeSecondaryMenuButtons(dstClosed, p2Stray, ShortcutCombo::L3R3, false, false),
+                "p2 shortcut: stray L3+L is not L3+R3 combo");
+        Require(!dstClosed.L3 && !dstClosed.L && !dstClosed.A,
+                "p2 shortcut: stray P2 buttons must not leak into menuButtons while closed");
+
+        // 3) P2 alone holding L3 + R3 for 0.5s opens Settings while P1 stays idle.
+        Buttons idle{};
+        Buttons p2Open{};
+        p2Open.L3 = true;
+        p2Open.R3 = true;
+        Require(MergeSecondaryMenuButtons(dstClosed, p2Open, ShortcutCombo::L3R3, false, false) &&
+                    dstClosed.L3 && dstClosed.R3,
+                "p2 shortcut: complete L3+R3 on P2 merges combo buttons cleanly");
+        for (int i = 0; i < 30; ++i) {
+            (void)stepWithPads(idle, p2Open, 0.02);
+        }
+        Require(menu.Open(), "p2 shortcut: P2 holding L3+R3 for 0.5s opens Settings");
+        // Release L3+R3.
+        (void)stepWithPads(idle, idle, 0.02);
+        Require(menu.Open(), "p2 shortcut: Settings stays open after P2 releases L3+R3");
+
+        // 4) While open, P2 can navigate from Categories -> Settings and toggle a row.
+        Buttons p2Enter{};
+        p2Enter.A = true;
+        (void)stepWithPads(idle, p2Enter, 0.02);
+        (void)stepWithPads(idle, idle, 0.02);
+        Buttons p2Right{};
+        p2Right.Right = true;
+        const auto change = stepWithPads(idle, p2Right, 0.02);
+        Require(change.has_value() && change->RowIndex == 0U && change->Value == 0,
+                "p2 shortcut: P2 navigates and toggles settings row while open");
+        (void)stepWithPads(idle, idle, 0.02);
+
+        // 5) P2 holding L3 + R3 closes Settings and enters release-wait until P2 releases.
+        for (int i = 0; i < 30; ++i) {
+            (void)stepWithPads(idle, p2Open, 0.02);
+        }
+        Require(!menu.Open() && menu.HoldsInput(),
+                "p2 shortcut: P2 holding L3+R3 closes Settings and holds input until release");
+        // P2 releases L3 one frame before R3: release-wait stays active until R3 is also up.
+        Buttons p2PartialRelease{};
+        p2PartialRelease.R3 = true;
+        (void)stepWithPads(idle, p2PartialRelease, 0.02);
+        Require(menu.HoldsInput(),
+                "p2 shortcut: release-wait holds while P2 still holds one combo button");
+        (void)stepWithPads(idle, idle, 0.02);
+        Require(!menu.HoldsInput(),
+                "p2 shortcut: release-wait clears once P2 releases all combo buttons");
+
+        // 6) P1 holding L3 + R3 still opens and closes Settings identically.
+        Buttons p1Open{};
+        p1Open.L3 = true;
+        p1Open.R3 = true;
+        for (int i = 0; i < 30; ++i) {
+            (void)stepWithPads(p1Open, idle, 0.02);
+        }
+        Require(menu.Open(), "p1 shortcut: P1 L3+R3 still opens Settings");
+        (void)stepWithPads(idle, idle, 0.02);
+        for (int i = 0; i < 30; ++i) {
+            (void)stepWithPads(p1Open, idle, 0.02);
+        }
+        Require(!menu.Open(), "p1 shortcut: P1 L3+R3 closes Settings");
+        (void)stepWithPads(idle, idle, 0.02);
+
+        // 7) Alternate combo (ZL + ZR + Minus): P2 triggers it, cross-pad half-chord rejected.
+        menu.SetShortcutCombo(ShortcutCombo::ZlZrMinus);
+        Buttons p1ZlZr{};
+        p1ZlZr.ZL = true;
+        p1ZlZr.ZR = true;
+        Buttons p2Minus{};
+        p2Minus.Minus = true;
+        for (int i = 0; i < 30; ++i) {
+            (void)stepWithPads(p1ZlZr, p2Minus, 0.02);
+        }
+        Require(!menu.Open(), "p2 shortcut: cross-controller ZL+ZR + Minus half-chord rejected");
+        Buttons p2Alt{};
+        p2Alt.ZL = true;
+        p2Alt.ZR = true;
+        p2Alt.Minus = true;
+        for (int i = 0; i < 30; ++i) {
+            (void)stepWithPads(idle, p2Alt, 0.02);
+        }
+        Require(menu.Open(), "p2 shortcut: P2 complete ZL+ZR+Minus opens Settings");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -780,6 +780,102 @@ struct AutoSaveCustomModalState {
 
 enum class FocusPane : uint8_t { Categories, Settings };
 
+[[nodiscard]] constexpr bool IsShortcutComboHeldFor(const Buttons& buttons,
+                                                    ShortcutCombo combo) noexcept {
+    switch (combo) {
+    case ShortcutCombo::L3R3:      return buttons.L3 && buttons.R3;
+    case ShortcutCombo::LRPlus:    return buttons.L && buttons.R && buttons.Plus;
+    case ShortcutCombo::LRMinus:   return buttons.L && buttons.R && buttons.Minus;
+    case ShortcutCombo::ZlZrMinus: return buttons.ZL && buttons.ZR && buttons.Minus;
+    }
+    return buttons.L3 && buttons.R3;
+}
+
+[[nodiscard]] constexpr bool AnyShortcutComboButtonHeldFor(const Buttons& buttons,
+                                                           ShortcutCombo combo) noexcept {
+    switch (combo) {
+    case ShortcutCombo::L3R3:      return buttons.L3 || buttons.R3;
+    case ShortcutCombo::LRPlus:    return buttons.L || buttons.R || buttons.Plus;
+    case ShortcutCombo::LRMinus:   return buttons.L || buttons.R || buttons.Minus;
+    case ShortcutCombo::ZlZrMinus: return buttons.ZL || buttons.ZR || buttons.Minus;
+    }
+    return buttons.L3 || buttons.R3;
+}
+
+// Merges a secondary controller's buttons (e.g. Player 2 / pad1) into the
+// combined Settings menu input without allowing cross-controller half-chords
+// (e.g. P1 L3 + P2 R3) or leaking stray P2 gameplay buttons when the menu is
+// closed. Returns true iff `secondary` itself holds the complete active combo.
+inline bool MergeSecondaryMenuButtons(Buttons& dst, const Buttons& secondary,
+                                      ShortcutCombo combo, bool acceptsNavigation,
+                                      bool menuHoldsInput) noexcept {
+    const bool secondaryCombo = IsShortcutComboHeldFor(secondary, combo);
+    const auto applyCombo = [&](bool includePartial) noexcept {
+        switch (combo) {
+        case ShortcutCombo::L3R3:
+            if (secondaryCombo || (includePartial && secondary.L3)) dst.L3 = true;
+            if (secondaryCombo || (includePartial && secondary.R3)) dst.R3 = true;
+            break;
+        case ShortcutCombo::LRPlus:
+            if (secondaryCombo || (includePartial && secondary.L)) dst.L = true;
+            if (secondaryCombo || (includePartial && secondary.R)) dst.R = true;
+            if (secondaryCombo || (includePartial && secondary.Plus)) dst.Plus = true;
+            break;
+        case ShortcutCombo::LRMinus:
+            if (secondaryCombo || (includePartial && secondary.L)) dst.L = true;
+            if (secondaryCombo || (includePartial && secondary.R)) dst.R = true;
+            if (secondaryCombo || (includePartial && secondary.Minus)) dst.Minus = true;
+            break;
+        case ShortcutCombo::ZlZrMinus:
+            if (secondaryCombo || (includePartial && secondary.ZL)) dst.ZL = true;
+            if (secondaryCombo || (includePartial && secondary.ZR)) dst.ZR = true;
+            if (secondaryCombo || (includePartial && secondary.Minus)) dst.Minus = true;
+            break;
+        }
+    };
+    if (acceptsNavigation) {
+        dst.Up = dst.Up || secondary.Up;
+        dst.Down = dst.Down || secondary.Down;
+        dst.Left = dst.Left || secondary.Left;
+        dst.Right = dst.Right || secondary.Right;
+        dst.A = dst.A || secondary.A;
+        dst.B = dst.B || secondary.B;
+        dst.X = dst.X || secondary.X;
+        dst.Y = dst.Y || secondary.Y;
+        const bool isLRPlus = combo == ShortcutCombo::LRPlus;
+        const bool isLRMinus = combo == ShortcutCombo::LRMinus;
+        const bool isZlZrMinus = combo == ShortcutCombo::ZlZrMinus;
+        if (secondaryCombo || (!isLRPlus && !isLRMinus)) {
+            dst.L = dst.L || secondary.L;
+            dst.R = dst.R || secondary.R;
+        }
+        if (secondaryCombo || !isZlZrMinus) {
+            dst.ZL = dst.ZL || secondary.ZL;
+            dst.ZR = dst.ZR || secondary.ZR;
+        }
+        if (secondaryCombo || !isLRPlus) {
+            dst.Plus = dst.Plus || secondary.Plus;
+        }
+        if (secondaryCombo || (!isLRMinus && !isZlZrMinus)) {
+            dst.Minus = dst.Minus || secondary.Minus;
+        }
+        applyCombo(false);
+        return secondaryCombo;
+    }
+    if (menuHoldsInput) {
+        dst.A = dst.A || secondary.A;
+        dst.B = dst.B || secondary.B;
+        dst.X = dst.X || secondary.X;
+        dst.Y = dst.Y || secondary.Y;
+        applyCombo(true);
+        return secondaryCombo;
+    }
+    if (secondaryCombo) {
+        applyCombo(false);
+    }
+    return secondaryCombo;
+}
+
 struct Change {
     size_t RowIndex = 0;
     int Value = 0;
@@ -813,22 +909,10 @@ class Menu {
         return ShortcutComboUsesLRStartSelect(mShortcutCombo);
     }
     [[nodiscard]] bool IsComboHeld(const Buttons& buttons) const noexcept {
-        switch (mShortcutCombo) {
-        case ShortcutCombo::L3R3:      return buttons.L3 && buttons.R3;
-        case ShortcutCombo::LRPlus:    return buttons.L && buttons.R && buttons.Plus;
-        case ShortcutCombo::LRMinus:   return buttons.L && buttons.R && buttons.Minus;
-        case ShortcutCombo::ZlZrMinus: return buttons.ZL && buttons.ZR && buttons.Minus;
-        }
-        return buttons.L3 && buttons.R3;
+        return IsShortcutComboHeldFor(buttons, mShortcutCombo);
     }
     [[nodiscard]] bool AnyComboButtonHeld(const Buttons& buttons) const noexcept {
-        switch (mShortcutCombo) {
-        case ShortcutCombo::L3R3:      return buttons.L3 || buttons.R3;
-        case ShortcutCombo::LRPlus:    return buttons.L || buttons.R || buttons.Plus;
-        case ShortcutCombo::LRMinus:   return buttons.L || buttons.R || buttons.Minus;
-        case ShortcutCombo::ZlZrMinus: return buttons.ZL || buttons.ZR || buttons.Minus;
-        }
-        return buttons.L3 || buttons.R3;
+        return AnyShortcutComboButtonHeldFor(buttons, mShortcutCombo);
     }
 
     // One sample of the buttons; `seconds` since the previous sample.

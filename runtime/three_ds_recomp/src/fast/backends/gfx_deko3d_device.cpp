@@ -2182,40 +2182,13 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const uint64_t ns = GpuTicksToNs(t[3] - t[0]);
     gPerfGpuNs.fetch_add(ns, std::memory_order_relaxed);
     StoreMax(gPerfGpuMaxNs, ns);
-    bool tailLate = false;
-    if (split && t[1] >= t[0] && t[3] >= t[1] && t[3] >= t[2]) {
-        // When SubmitTail() ran before the pacer wait, t[2] is submitted while
-        // the scene may still be running so t[2] - t[1] is naturally near zero;
-        // TailFence polled right before dkQueuePresentImage signals completion,
-        // unless the GPU finished the scene early and sat on dkQueueAcquireImage's
-        // async display-release wait (gpuAcquireWaitNs >= 1.5 ms, normal tail).
-        const uint64_t effectiveT2Early = t[2] >= t[1] ? t[2] : t[1];
-        const uint64_t gpuAcquireWaitNs = GpuTicksToNs(effectiveT2Early - t[1]);
-        const uint64_t earlyTailNs = GpuTicksToNs(t[3] - effectiveT2Early);
-        const uint64_t sceneBusyNs = GpuTicksToNs(t[1] - t[0]);
-        const uint64_t totalBusyNs = sceneBusyNs + earlyTailNs;
-        const bool late = slot.TailFenceArmed
-                              ? Deko3dIsEarlyTailLate(slot.TailFinishedBeforeSwap,
-                                                      gpuAcquireWaitNs, earlyTailNs,
-                                                      totalBusyNs)
-                              : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
-        tailLate = late;
-        if (late) {
-            gPerfLateSceneFrames.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (slot.Tag.Set) {
-            SwapGap& gap = gPerfSwapGap[slot.Tag.Kind == 1U ? 0U : 1U];
-            gap.Frames.fetch_add(1, std::memory_order_relaxed);
-            gap.Late.fetch_add(late ? 1U : 0U, std::memory_order_relaxed);
-            gap.GapNs.fetch_add(t[2] > t[1] ? GpuTicksToNs(t[2] - t[1]) : 0U, std::memory_order_relaxed);
-        }
-    }
     if (!split || t[1] < t[0] || t[3] < t[1] || t[3] < t[2]) {
         return;
     }
     // With early SubmitTail(), pipeline-top t[2] can be read before bottom-of-pipe
     // t[1] retires; clamp t[2] to t[1] so tail time is never dropped or double-counted.
     const uint64_t effectiveT2 = t[2] >= t[1] ? t[2] : t[1];
+    const uint64_t gpuAcquireWaitNs = GpuTicksToNs(effectiveT2 - t[1]);
     const uint64_t tail = GpuTicksToNs(t[3] - effectiveT2);
     // The scene starts when the previous frame's work ends, if it was queued
     // behind it (NativeGpuFrameBusyTicks on GL).
@@ -2230,6 +2203,25 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         std::memcpy(&marks[i].At, reports + (4U + i) * kTimestampBytes + 8U, sizeof(marks[i].At));
     }
     const GpuSceneSplit parts = SplitGpuScene(start, t[1], std::span<const GpuSceneMark>(marks.data(), markCount));
+    // Classify early-tail lateness from this frame's actual GPU busy work
+    // (parts.Busy() + tail, excluding queue overlap behind the previous frame
+    // and idle gaps between submitted parts) so healthy ~10-11 ms pipelined
+    // 60 FPS frames never trip TailLate and trap DRS at MinScale.
+    const uint64_t actualBusyNs = GpuTicksToNs(parts.Busy()) + tail;
+    const bool tailLate = slot.TailFenceArmed
+                              ? Deko3dIsEarlyTailLate(slot.TailFinishedBeforeSwap,
+                                                      gpuAcquireWaitNs, tail,
+                                                      actualBusyNs)
+                              : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
+    if (tailLate) {
+        gPerfLateSceneFrames.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (slot.Tag.Set) {
+        SwapGap& gap = gPerfSwapGap[slot.Tag.Kind == 1U ? 0U : 1U];
+        gap.Frames.fetch_add(1, std::memory_order_relaxed);
+        gap.Late.fetch_add(tailLate ? 1U : 0U, std::memory_order_relaxed);
+        gap.GapNs.fetch_add(t[2] > t[1] ? GpuTicksToNs(t[2] - t[1]) : 0U, std::memory_order_relaxed);
+    }
     for (uint32_t kind = 0; kind < kGpuMarkKinds; ++kind) {
         if (kind != kGpuMarkIdle && parts.Ticks[kind] != 0U) {
             gPerfMarkNs[kind].fetch_add(GpuTicksToNs(parts.Ticks[kind]), std::memory_order_relaxed);
@@ -2242,7 +2234,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const uint64_t sceneAll = GpuTicksToNs(t[1] - t[0]);
     const uint64_t scene = sceneAll > idle ? sceneAll - idle : 0U;
     gPerfSceneNs.fetch_add(scene, std::memory_order_relaxed);
-    gPerfWaitNs.fetch_add(GpuTicksToNs(effectiveT2 - t[1]), std::memory_order_relaxed);
+    gPerfWaitNs.fetch_add(gpuAcquireWaitNs, std::memory_order_relaxed);
     gPerfTailNs.fetch_add(tail, std::memory_order_relaxed);
     gPerfSplitFrames.fetch_add(1, std::memory_order_relaxed);
     StoreMax(gPerfBusyMaxNs, scene + tail);
@@ -2251,7 +2243,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         frame.Kind = slot.Tag.Kind;
         frame.Variant = slot.Tag.Variant;
         frame.TailLate = tailLate;
-        frame.Milliseconds = static_cast<double>(GpuTicksToNs(parts.Busy()) + tail) / 1.0e6;
+        frame.Milliseconds = static_cast<double>(actualBusyNs) / 1.0e6;
         frame.CpuMilliseconds = slot.Tag.CpuMilliseconds;
         gGpuFrames[(gGpuFrameHead + gGpuFrameCount) % kGpuFrameRing] = frame;
         if (gGpuFrameCount < kGpuFrameRing) {

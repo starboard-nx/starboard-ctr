@@ -2072,7 +2072,9 @@ bool NativeA32WindowSession::RunFrame() {
     overlayInput.UpperFadeAlpha =
         singleScreenComposerStorage.has_value()
             ? singleScreenComposerStorage->UpperFadeAlpha()
-            : 0.0F;
+            : (widescreenFilterStorage.has_value()
+                   ? widescreenFilterStorage->UpperFadeAlpha()
+                   : 0.0F);
     if (singleScreenComposerStorage.has_value()) {
       const auto livesSlot = singleScreenComposerStorage->PublishedLivesPrimaryIconSlot();
       overlayInput.LivesIconValid = livesSlot.Valid;

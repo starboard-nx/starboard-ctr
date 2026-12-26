@@ -232,6 +232,147 @@ class FrameGlitchDetectorTests(unittest.TestCase):
         res_mixed = cfg.detect_glitches_from_luma_frames(mixed_frames)
         self.assertEqual(res_mixed["motion_freeze_count"], 0, res_mixed["motion_freezes"])
 
+    def _make_bottom_screen_popup(self, width: int = 320, height: int = 180) -> Image.Image:
+        """Simulate a rogue 3DS bottom-screen / dialog box on dark background."""
+        img = Image.new("RGB", (width, height), (8, 8, 12))
+        draw = ImageDraw.Draw(img)
+        # Centered bright 4:3 lower-screen dialog card with header bar and buttons.
+        x0, y0, x1, y1 = width // 4, height // 6, (3 * width) // 4, (5 * height) // 6
+        draw.rectangle([x0, y0, x1, y1], fill=(228, 224, 212), outline=(40, 40, 48), width=3)
+        draw.rectangle([x0 + 6, y0 + 6, x1 - 6, y0 + 26], fill=(55, 110, 210))
+        draw.rectangle([x0 + 24, y1 - 32, x0 + 72, y1 - 12], fill=(200, 70, 60))
+        draw.rectangle([x1 - 72, y1 - 32, x1 - 24, y1 - 12], fill=(60, 165, 80))
+        return img
+
+    def test_catches_cold_boot_1_and_2_frame_bottom_screen_popup_across_transition(self) -> None:
+        black = Image.new("RGB", (320, 180), (0, 0, 0))
+        white_logo = Image.new("RGB", (320, 180), (248, 248, 250))
+        ImageDraw.Draw(white_logo).rectangle([110, 70, 210, 110], fill=(210, 40, 40))
+        popup = self._make_bottom_screen_popup(320, 180)
+
+        # 1-frame rogue bottom-screen popup between cold-boot black and white logo.
+        seq1 = [black, black, black, popup, white_logo, white_logo, white_logo]
+        frames1 = [cfg.make_luma_frame(i, f"boot1_{i:03d}.png", im) for i, im in enumerate(seq1)]
+        res1 = cfg.detect_glitches_from_luma_frames(frames1)
+        self.assertGreater(res1["glitch_count"], 0, "missed 1-frame cold-boot bottom-screen popup")
+        self.assertTrue(
+            any(ev["start_index"] == 3 and ev["length"] == 1 for ev in res1["anomalies"]),
+            f"expected 1-frame glitch at index 3, got {res1['anomalies']}",
+        )
+
+        # 2-frame rogue bottom-screen popup between cold-boot black and white logo.
+        seq2 = [black, black, black, popup, popup, white_logo, white_logo, white_logo]
+        frames2 = [cfg.make_luma_frame(i, f"boot2_{i:03d}.png", im) for i, im in enumerate(seq2)]
+        res2 = cfg.detect_glitches_from_luma_frames(frames2)
+        self.assertGreater(res2["glitch_count"], 0, "missed 2-frame cold-boot bottom-screen popup")
+        self.assertTrue(
+            any(ev["start_index"] == 3 and ev["end_index"] == 4 and ev["length"] == 2 for ev in res2["anomalies"]),
+            f"expected 2-frame glitch at 3..4, got {res2['anomalies']}",
+        )
+
+        # 1-frame rogue bottom-screen clobber during an active pipe fade-out (NSMB2 c6_002112 f=125).
+        course = _draw_hud_and_prop(_make_textured_scene(320, 180, pan_x=0))
+        fade_seq = []
+        for step in range(10):
+            alpha = step / 9.0
+            if step == 5:
+                fade_seq.append(popup)
+            else:
+                fade_seq.append(Image.blend(course, black, alpha))
+        frames_pipe = [cfg.make_luma_frame(i, f"pipe_{i:03d}.png", im) for i, im in enumerate(fade_seq)]
+        res_pipe = cfg.detect_glitches_from_luma_frames(frames_pipe)
+        self.assertGreater(res_pipe["glitch_count"], 0, "missed 1-frame raw bottom-screen clobber mid-fade")
+        self.assertTrue(
+            any(ev["start_index"] == 5 and ev["length"] == 1 for ev in res_pipe["anomalies"]),
+            f"expected 1-frame glitch at fade index 5, got {res_pipe['anomalies']}",
+        )
+
+    def test_clean_fades_crossfades_wipes_and_hard_cuts_have_zero_false_positives(self) -> None:
+        black = Image.new("RGB", (320, 180), (0, 0, 0))
+        white = Image.new("RGB", (320, 180), (255, 255, 255))
+        scene_a = _draw_hud_and_prop(_make_textured_scene(320, 180, pan_x=0))
+        scene_b = _draw_hud_and_prop(_make_textured_scene(320, 180, pan_x=42), show_prop=False)
+
+        # 1) Clean fade black -> white (held 4 frames) -> scene_a (including non-linear gamma curve).
+        fade_imgs = [black, black]
+        for s in range(1, 10):
+            t = (s / 10.0) ** 1.6
+            fade_imgs.append(Image.blend(black, white, t))
+        fade_imgs.extend([white, white, white, white])
+        for s in range(1, 10):
+            fade_imgs.append(Image.blend(white, scene_a, s / 10.0))
+        fade_imgs.extend([scene_a, scene_a])
+        res_fade = cfg.detect_glitches_from_luma_frames(
+            [cfg.make_luma_frame(i, f"fade_{i:03d}.png", im) for i, im in enumerate(fade_imgs)]
+        )
+        self.assertEqual(res_fade["glitch_count"], 0, f"fade false positive: {res_fade['anomalies']}")
+
+        # 2) Clean crossfade + hard cut.
+        cross_imgs = [scene_a, scene_a]
+        for s in range(1, 8):
+            cross_imgs.append(Image.blend(scene_a, scene_b, s / 8.0))
+        cross_imgs.extend([scene_b, scene_b, scene_b, black, black, black, black, white, white, white])
+        res_cross = cfg.detect_glitches_from_luma_frames(
+            [cfg.make_luma_frame(i, f"cross_{i:03d}.png", im) for i, im in enumerate(cross_imgs)]
+        )
+        self.assertEqual(res_cross["glitch_count"], 0, f"crossfade/cut false positive: {res_cross['anomalies']}")
+
+        # 3) Clean circular iris wipe closing to black over 12 frames.
+        iris_imgs = [scene_a, scene_a]
+        for s in range(1, 13):
+            radius = int(200 * (1.0 - s / 12.0))
+            mask = Image.new("L", (320, 180), 0)
+            if radius > 0:
+                ImageDraw.Draw(mask).ellipse(
+                    [160 - radius, 90 - radius, 160 + radius, 90 + radius], fill=255
+                )
+            iris_imgs.append(Image.composite(scene_a, black, mask))
+        iris_imgs.extend([black, black])
+        res_iris = cfg.detect_glitches_from_luma_frames(
+            [cfg.make_luma_frame(i, f"iris_{i:03d}.png", im) for i, im in enumerate(iris_imgs)]
+        )
+        self.assertEqual(res_iris["glitch_count"], 0, f"iris wipe false positive: {res_iris['anomalies']}")
+
+        # 4) Clean horizontal wipe over 10 frames and fast scrolling pan (16 px/frame).
+        wipe_imgs = [scene_a, scene_a]
+        for s in range(1, 10):
+            cut_x = int(320 * s / 10)
+            frame_img = scene_a.copy()
+            frame_img.paste(scene_b.crop((0, 0, cut_x, 180)), (0, 0))
+            wipe_imgs.append(frame_img)
+        wipe_imgs.extend([scene_b, scene_b])
+        res_wipe = cfg.detect_glitches_from_luma_frames(
+            [cfg.make_luma_frame(i, f"wipe_{i:03d}.png", im) for i, im in enumerate(wipe_imgs)]
+        )
+        self.assertEqual(res_wipe["glitch_count"], 0, f"horizontal wipe false positive: {res_wipe['anomalies']}")
+
+        fast_pan_imgs = [
+            _draw_hud_and_prop(_make_textured_scene(1280, 720, pan_x=i * 14))
+            for i in range(20)
+        ]
+        res_fast_pan = cfg.detect_glitches_from_luma_frames(
+            [cfg.make_luma_frame(i, f"fpan_{i:03d}.png", im) for i, im in enumerate(fast_pan_imgs)]
+        )
+        self.assertEqual(res_fast_pan["glitch_count"], 0, f"fast pan false positive: {res_fast_pan['anomalies']}")
+        self.assertEqual(len(res_fast_pan["overlay_spikes"]), 0)
+
+    def test_catches_localized_1_frame_cold_boot_popup_on_dark_fade(self) -> None:
+        # Dark screen gradually warming up (luma 0 -> 10 -> 20...) with a 1-frame
+        # small localized UI dialog box popping up in the lower half at frame 4.
+        frames = []
+        for i in range(10):
+            v = min(60, i * 6)
+            img = Image.new("RGB", (320, 180), (v, v, v))
+            if i == 4:
+                ImageDraw.Draw(img).rectangle([110, 110, 210, 160], fill=(220, 220, 220))
+            frames.append(cfg.make_luma_frame(i, f"dark_{i:03d}.png", img))
+        res = cfg.detect_glitches_from_luma_frames(frames)
+        self.assertGreater(res["glitch_count"], 0, "missed localized 1-frame popup during dark fade-in")
+        self.assertTrue(
+            any(ev["start_index"] == 4 and ev["length"] == 1 for ev in res["anomalies"]),
+            f"expected 1-frame glitch at index 4, got {res['anomalies']}",
+        )
+
 
 class TelemetryAndNroGateTests(unittest.TestCase):
     def test_telemetry_gate_passes_clean_and_catches_regressions(self) -> None:

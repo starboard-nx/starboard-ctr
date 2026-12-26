@@ -1715,6 +1715,32 @@ void TestTransferAndScanout() {
   Require(!IsMultiScreenOutputTarget(false, 100U, 100U) &&
               !IsMultiScreenOutputTarget(true, 99U, 100U),
           "multi-screen target requires a latch and monotonic frame stamps");
+  // Copy-on-write direct snapshot preservation on color-writing draws (same target
+  // and aliased sibling targets sharing the same VRAM address, e.g. NSMB2 pipe
+  // transition where lower screen draws an opaque quad over shared 0x180b8000
+  // with no MemoryFill after upper DisplayTransfer armed PendingDirectSnapshot).
+  Require(ShouldPreserveDirectSnapshotOnDraw(false, 0xFU, true),
+          "opaque color-writing draw preserves pending direct snapshot");
+  Require(ShouldPreserveDirectSnapshotOnDraw(false, 0x7U, true),
+          "partial RGB color-writing draw preserves pending direct snapshot");
+  Require(!ShouldPreserveDirectSnapshotOnDraw(true, 0xFU, true),
+          "depth-only prepass draw does not flush pending direct snapshot");
+  Require(!ShouldPreserveDirectSnapshotOnDraw(false, 0x0U, true),
+          "color-mask-zero stencil/depth draw does not flush pending direct snapshot");
+  Require(!ShouldPreserveDirectSnapshotOnDraw(false, 0xFU, false),
+          "draw without pending direct snapshot is a no-op");
+  Require(ShouldPreserveSiblingDirectSnapshotOnDraw(false, 0xFU, 1U, 0x180b8000U, 1U, 0x180b8000U, true),
+          "color-writing draw on aliased VRAM address preserves sibling pending direct snapshot");
+  Require(!ShouldPreserveSiblingDirectSnapshotOnDraw(true, 0xFU, 1U, 0x180b8000U, 1U, 0x180b8000U, true),
+          "depth-only draw does not flush sibling pending direct snapshot");
+  Require(!ShouldPreserveSiblingDirectSnapshotOnDraw(false, 0x0U, 1U, 0x180b8000U, 1U, 0x180b8000U, true),
+          "color-mask-zero draw does not flush sibling pending direct snapshot");
+  Require(!ShouldPreserveSiblingDirectSnapshotOnDraw(false, 0xFU, 1U, 0x180b8000U, 2U, 0x180b8000U, true),
+          "sibling target in a different namespace is unaffected");
+  Require(!ShouldPreserveSiblingDirectSnapshotOnDraw(false, 0xFU, 1U, 0x180b8000U, 1U, 0x18100000U, true),
+          "sibling target at a different VRAM address is unaffected");
+  Require(!ShouldPreserveSiblingDirectSnapshotOnDraw(false, 0xFU, 1U, 0U, 1U, 0U, true),
+          "zero physical address never triggers sibling preservation");
   transfer.Flags = 0;
   transfer.OutputWidth = 240;
   plan = PlanPicaTransfer(transfer, 240, 400, 3.0F, 3.0F, 720, 1200);
@@ -2563,8 +2589,29 @@ void TestDeko3dLatencyDefaults() {
           "abnormally slow scanout tail (>= 8 ms) after display-release wait must still report late");
   Require(!Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 13'000'000ULL),
           "light frame (< 14.0 ms total GPU busy) with normal tail must not false-trigger gpu_late");
+  Require(!Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 10'670'000ULL),
+          "NSMB2 World Map 10.67 ms actual GPU busy frame must not trigger gpu_late");
   Require(Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 14'500'000ULL),
           "heavy frame (>= 14.0 ms total GPU busy) without display-release wait must report late");
+  // Pipelined GPU timestamps: when Frame N's t[0] lands before Frame N-1's
+  // end (overlap = 5 ms) and Frame N has 10.67 ms of actual GPU busy work,
+  // raw (t[1]-t[0]) + tail would exceed 15 ms, whereas SplitGpuScene(start, t[1])
+  // + tail yields 10.67 ms and stays below kEarlyTailLightFrameBusyCeilingNs.
+  {
+    const uint64_t ticksPerMs = 1'000'000ULL;
+    const uint64_t t0 = 100U * ticksPerMs;
+    const uint64_t prevEnd = 105U * ticksPerMs; // 5 ms overlap behind previous frame
+    const uint64_t t1 = 114'470'000ULL;         // 9.47 ms actual scene busy
+    const uint64_t tailNs = 1'200'000ULL;       // 1.20 ms scanout tail -> 10.67 ms total
+    const uint64_t start = prevEnd > t0 && prevEnd < t1 ? prevEnd : t0;
+    const GpuSceneSplit split = SplitGpuScene(start, t1, {});
+    const uint64_t actualBusyNs = split.Busy() + tailNs;
+    const uint64_t rawWithOverlapNs = (t1 - t0) + tailNs;
+    Require(rawWithOverlapNs > kEarlyTailLightFrameBusyCeilingNs &&
+                actualBusyNs == 10'670'000ULL &&
+                !Deko3dIsEarlyTailLate(false, 0ULL, tailNs, actualBusyNs),
+            "pipelined overlap behind previous frame must not inflate early-tail busy classification");
+  }
 
   Require(ResolveDeko3dAlphaZeroDrop(false, ""),
           "alpha zero drop must default on");

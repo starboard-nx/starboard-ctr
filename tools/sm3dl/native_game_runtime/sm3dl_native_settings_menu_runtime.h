@@ -85,6 +85,7 @@ void BeginGuiOverlayFrame() noexcept;
 bool Sample(SettingsMenu::Buttons buttons);
 void RequestOpen();
 [[nodiscard]] bool IsOpen();
+[[nodiscard]] bool AcceptsNavigationInput();
 [[nodiscard]] bool HoldsInput();
 // The game stands still while the menu is open (the owner's request of
 // 2026-12-01): the frame loop runs no game refresh and shows the last picture
@@ -184,6 +185,8 @@ bool SetTitleSetting(std::string_view key, int valueIndex);
 [[nodiscard]] bool AutoSaveToastOn() noexcept;
 // Human-readable label of the currently configured Settings menu shortcut combo.
 [[nodiscard]] const char* MenuShortcutLabel();
+// Currently configured Settings menu shortcut combo.
+[[nodiscard]] SettingsMenu::ShortcutCombo ActiveShortcutCombo();
 // True while every button of the configured Settings menu shortcut combo is held.
 [[nodiscard]] bool IsShortcutComboHeld(const SettingsMenu::Buttons& buttons);
 // True when the configured Settings menu shortcut uses L/R/ZL/ZR + Start/Select

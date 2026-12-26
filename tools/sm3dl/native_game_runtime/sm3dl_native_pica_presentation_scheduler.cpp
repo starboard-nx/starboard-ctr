@@ -1280,15 +1280,46 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (transfer.Transfer.TextureCopyBytes != 0U || transfer.InputPhysicalAddress == 0U) {
       return false;
     }
+    const auto formatBpp = [](uint32_t fmt) noexcept -> uint64_t {
+      return fmt == 0U ? 4U : (fmt == 1U ? 3U : (fmt <= 4U ? 2U : 4U));
+    };
     const uint32_t addr = transfer.InputPhysicalAddress;
+    const uint32_t inW = transfer.Transfer.InputSize & 0xFFFFU;
+    const uint32_t inH = transfer.Transfer.InputSize >> 16U;
+    const uint64_t xferBytes =
+        (inW != 0U && inH != 0U)
+            ? static_cast<uint64_t>(inW) * static_cast<uint64_t>(inH) *
+                  formatBpp((transfer.Transfer.Flags >> 8U) & 7U)
+            : 1U;
+    const uint64_t xferStart = addr;
+    const uint64_t xferEnd = xferStart + std::max<uint64_t>(xferBytes, 1U);
     for (size_t fi = nextFillIdx; fi < fills.size(); ++fi) {
-      if (fills[fi].StartPhysicalAddress <= addr && fills[fi].EndPhysicalAddress > addr) {
+      if ((mBottomSkip.Active && mBottomSkip.SkipFill[fi] != 0U) ||
+          (mDeadUpperSkip.Active && mDeadUpperSkip.SkipFill[fi] != 0U)) {
+        continue;
+      }
+      if (fills[fi].StartPhysicalAddress < xferEnd && fills[fi].EndPhysicalAddress > xferStart) {
         return true;
       }
     }
     for (size_t di = nextDrawPos; di < sample.Draws.size(); ++di) {
-      const auto& fb = sample.Draws[order[di]].BasePlan->State.Framebuffer;
-      if (fb.ColorPhysicalAddress == addr && fb.ColorWriteEnabled) {
+      const size_t drawIdx = order[di];
+      if (skipDraw(drawIdx)) {
+        continue;
+      }
+      const auto& plan = *sample.Draws[drawIdx].BasePlan;
+      const auto& fb = plan.State.Framebuffer;
+      if (fb.ColorPhysicalAddress == 0U || !fb.ColorWriteEnabled) {
+        continue;
+      }
+      const uint64_t fbStart = fb.ColorPhysicalAddress;
+      const uint64_t fbBytes =
+          (fb.Width != 0U && fb.Height != 0U)
+              ? static_cast<uint64_t>(fb.Width) * static_cast<uint64_t>(fb.Height) *
+                    formatBpp(fb.ColorFormat)
+              : 1U;
+      const uint64_t fbEnd = fbStart + std::max<uint64_t>(fbBytes, 1U);
+      if (fbStart < xferEnd && fbEnd > xferStart) {
         return true;
       }
     }

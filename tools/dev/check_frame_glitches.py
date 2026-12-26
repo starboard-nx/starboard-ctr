@@ -54,6 +54,9 @@ DEFAULT_FULL_RATIO = 0.35
 DEFAULT_FULL_THRESHOLD = 4.5
 DEFAULT_TILE_RATIO = 0.30
 DEFAULT_TILE_THRESHOLD = 8.0
+DEFAULT_OVERLAY_OVERSHOOT_THRESHOLD = 4.5
+DEFAULT_OVERLAY_TILE_OVERSHOOT_THRESHOLD = 10.0
+DEFAULT_OVERLAY_RESIDUAL_THRESHOLD = 12.0
 DEFAULT_BLACK_LUMA_MAX = 4.0
 DEFAULT_NONBLACK_LUMA_MIN = 15.0
 DEFAULT_FREEZE_EPS = 0.15
@@ -143,6 +146,61 @@ def _pair_metrics(
     return full_mad, tile_mads
 
 
+def _bracket_overshoot(
+    a: Image.Image,
+    x: Image.Image,
+    b: Image.Image,
+    tile_cols: int,
+    tile_rows: int,
+) -> tuple[float, bytes]:
+    """Per-pixel distance of `x` outside the interval [min(a, b), max(a, b)].
+
+    Identically 0 for every monotonic fade, crossfade, iris/linear wipe, and
+    hard cut; large whenever `x` spikes brighter or darker than both neighbors
+    (e.g. cold-boot bottom-screen popup, raw framebuffer clobber mid-fade, or
+    bright/dark flash during a transition).
+    """
+    hi = ImageChops.lighter(a, b)
+    lo = ImageChops.darker(a, b)
+    over = ImageChops.subtract(x, hi)
+    under = ImageChops.subtract(lo, x)
+    overshoot = ImageChops.add(over, under)
+    full_ov = float(ImageStat.Stat(overshoot).mean[0])
+    tile_ov = overshoot.resize((tile_cols, tile_rows), Image.Resampling.BOX).tobytes()
+    return full_ov, tile_ov
+
+
+_BLEND_ALPHAS = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
+
+
+def _transition_blend_residual(
+    a: Image.Image,
+    x: Image.Image,
+    b: Image.Image,
+    mean_a: float,
+    mean_x: float,
+    mean_b: float,
+) -> float:
+    """Minimum MAD between `x` and any uniform linear blend (1-alpha)*a + alpha*b.
+
+    Near 0 for uniform fades, crossfades, and hard cuts, but large when a
+    structured 1-to-2 frame UI/bottom-screen overlay pops up inside a black->white
+    or dark->bright boot transition where pixels lie numerically inside [min, max].
+    """
+    alphas = list(_BLEND_ALPHAS)
+    denom = mean_b - mean_a
+    if abs(denom) > 1.0:
+        est = max(0.0, min(1.0, (mean_x - mean_a) / denom))
+        alphas.append(est)
+    best = 255.0
+    for alpha in alphas:
+        blended = Image.blend(a, b, alpha)
+        mad = float(ImageStat.Stat(ImageChops.difference(x, blended)).mean[0])
+        if mad < best:
+            best = mad
+    return best
+
+
 def detect_glitches_from_luma_frames(
     frames: Sequence[LumaFrame],
     *,
@@ -152,6 +210,9 @@ def detect_glitches_from_luma_frames(
     full_threshold: float = DEFAULT_FULL_THRESHOLD,
     tile_ratio: float = DEFAULT_TILE_RATIO,
     tile_threshold: float = DEFAULT_TILE_THRESHOLD,
+    overlay_overshoot_threshold: float = DEFAULT_OVERLAY_OVERSHOOT_THRESHOLD,
+    overlay_tile_overshoot_threshold: float = DEFAULT_OVERLAY_TILE_OVERSHOOT_THRESHOLD,
+    overlay_residual_threshold: float = DEFAULT_OVERLAY_RESIDUAL_THRESHOLD,
     black_luma_max: float = DEFAULT_BLACK_LUMA_MAX,
     nonblack_luma_min: float = DEFAULT_NONBLACK_LUMA_MIN,
     max_burst: int = 3,
@@ -159,7 +220,7 @@ def detect_glitches_from_luma_frames(
     motion_thresh: float = DEFAULT_MOTION_THRESH,
     max_freeze_run: int = 3,
 ) -> dict[str, Any]:
-    """Detect 1-to-3 frame full-frame, tile-grid, black-flash, and mid-motion freeze glitches."""
+    """Detect 1-to-3 frame full-frame, tile-grid, black-flash, overlay/transition spike, and mid-motion freeze glitches."""
     n = len(frames)
     if n < 3:
         return {
@@ -169,6 +230,7 @@ def detect_glitches_from_luma_frames(
             "black_flashes": [],
             "full_frame_anomalies": [],
             "tile_anomalies": [],
+            "overlay_spikes": [],
             "motion_freezes": [],
             "anomalies": [],
         }
@@ -190,10 +252,12 @@ def detect_glitches_from_luma_frames(
     black_flashes: list[dict[str, Any]] = []
     full_anomalies: list[dict[str, Any]] = []
     tile_anomalies: list[dict[str, Any]] = []
+    overlay_spikes: list[dict[str, Any]] = []
 
     flagged_black: set[int] = set()
     flagged_full: set[int] = set()
     flagged_tile: set[int] = set()
+    flagged_overlay: set[int] = set()
 
     # 1. Isolated 1-2 frame near-black flashes.
     for k in (1, 2):
@@ -328,6 +392,171 @@ def detect_glitches_from_luma_frames(
                         ev["pts"] = round(frames[start].pts, 4)
                     tile_anomalies.append(ev)
 
+    # 2b. 1-to-2 frame isolated overlay / transition-clobber spike detector:
+    #     catches rogue UI/bottom-screen popups and framebuffer clobbers that
+    #     happen across a transition where before != after (e.g. cold-boot
+    #     black -> 1-2 frames bottom-screen dialog -> white logo, or pipe-fade
+    #     -> 1-frame raw bottom-screen -> darker fade), which trip neither
+    #     black_flash nor small-mad_skip triplet checks.
+    overlay_max_k = max(0, min(max_burst, 2))
+    already_flagged = flagged_black | flagged_full | flagged_tile
+    for k in range(1, overlay_max_k + 1):
+        for start in range(1, n - k):
+            before_idx = start - 1
+            end_idx = start + k - 1
+            after_idx = start + k
+            span = range(start, start + k)
+            if any(idx in already_flagged or idx in flagged_overlay for idx in span):
+                continue
+
+            mad_in, tiles_in = metrics(before_idx, start)
+            mad_out, tiles_out = metrics(end_idx, after_idx)
+            min_full_edge = min(mad_in, mad_out)
+            max_tile_edge = 0
+            if min_full_edge < full_threshold:
+                for t in range(num_tiles):
+                    te = tiles_in[t] if tiles_in[t] < tiles_out[t] else tiles_out[t]
+                    if te > max_tile_edge:
+                        max_tile_edge = te
+                if max_tile_edge < tile_threshold:
+                    continue
+
+            mad_skip, _ = metrics(before_idx, after_idx)
+            # Surrounding motion context (before_idx-1 -> before_idx and after_idx -> after_idx+1).
+            has_prev = before_idx > 0
+            has_next = after_idx + 1 < n
+            if has_prev and has_next:
+                prev_full, prev_tiles = metrics(before_idx - 1, before_idx)
+                next_full, next_tiles = metrics(after_idx, after_idx + 1)
+                ctx_full = max(prev_full, next_full)
+                ctx_tiles = bytes(max(prev_tiles[t], next_tiles[t]) for t in range(num_tiles))
+            elif has_prev:
+                ctx_full, ctx_tiles = metrics(before_idx - 1, before_idx)
+            elif has_next:
+                ctx_full, ctx_tiles = metrics(after_idx, after_idx + 1)
+            else:
+                ctx_full = 0.0
+                ctx_tiles = bytes(num_tiles)
+
+            img_a = frames[before_idx].image
+            img_b = frames[after_idx].image
+            mean_a = frames[before_idx].mean_luma
+            mean_b = frames[after_idx].mean_luma
+
+            # Check A: per-pixel bracket overshoot outside [min(A, B), max(A, B)].
+            min_ov_full = 255.0
+            tile_ov_list: list[bytes] = []
+            for mid in span:
+                ov_f, ov_t = _bracket_overshoot(img_a, frames[mid].image, img_b, tile_cols, tile_rows)
+                if ov_f < min_ov_full:
+                    min_ov_full = ov_f
+                tile_ov_list.append(ov_t)
+
+            full_ov_hit = (
+                min_full_edge >= full_threshold
+                and min_ov_full >= overlay_overshoot_threshold
+                and min_ov_full >= 1.5 * ctx_full + 2.0
+            )
+            tile_ov_best = -1
+            tile_ov_best_val = 0
+            tile_ov_count = 0
+            if not full_ov_hit:
+                for t in range(num_tiles):
+                    t_ov = min(ov_t[t] for ov_t in tile_ov_list)
+                    if t_ov < overlay_tile_overshoot_threshold:
+                        continue
+                    tc = t % tile_cols
+                    tr = t // tile_cols
+                    # Use the 3x3 tile neighborhood motion context so objects
+                    # panning cleanly across adjacent tiles never trigger.
+                    nb_ctx = ctx_tiles[t]
+                    for dr in (-1, 0, 1):
+                        nr = tr + dr
+                        if nr < 0 or nr >= tile_rows:
+                            continue
+                        row_off = nr * tile_cols
+                        for dc in (-1, 0, 1):
+                            nc = tc + dc
+                            if nc < 0 or nc >= tile_cols:
+                                continue
+                            v = ctx_tiles[row_off + nc]
+                            if v > nb_ctx:
+                                nb_ctx = v
+                    if t_ov < 2.0 * nb_ctx + 4.0 or t_ov < 1.5 * ctx_full + 4.0:
+                        continue
+                    tile_ov_count += 1
+                    if t_ov > tile_ov_best_val:
+                        tile_ov_best_val = t_ov
+                        tile_ov_best = t
+            tile_ov_hit = (
+                not full_ov_hit
+                and tile_ov_best >= 0
+                and (tile_ov_count >= 2 or tile_ov_best_val >= 18)
+            )
+
+            # Check B: cross-transition uniform linear-blend residual (catches
+            # structured UI/bottom-screen popups between dark and bright frames
+            # where pixel values stay inside [0, 255]).
+            blend_res_hit = False
+            min_blend_res = 0.0
+            if (
+                not full_ov_hit
+                and not tile_ov_hit
+                and mad_skip >= 20.0
+                and min_full_edge >= overlay_residual_threshold
+            ):
+                min_blend_res = 255.0
+                for mid in span:
+                    res_val = _transition_blend_residual(
+                        img_a,
+                        frames[mid].image,
+                        img_b,
+                        mean_a,
+                        frames[mid].mean_luma,
+                        mean_b,
+                    )
+                    if res_val < min_blend_res:
+                        min_blend_res = res_val
+                if (
+                    min_blend_res >= overlay_residual_threshold
+                    and min_blend_res >= 1.8 * ctx_full + 4.0
+                    and min_blend_res >= 0.35 * min_full_edge
+                ):
+                    blend_res_hit = True
+
+            if full_ov_hit or tile_ov_hit or blend_res_hit:
+                for idx in span:
+                    flagged_overlay.add(idx)
+                subtype = (
+                    "overshoot"
+                    if full_ov_hit
+                    else ("tile_overshoot" if tile_ov_hit else "transition_residual")
+                )
+                ev = {
+                    "kind": "overlay_spike",
+                    "subtype": subtype,
+                    "start_index": frames[start].index,
+                    "end_index": frames[end_idx].index,
+                    "length": k,
+                    "start_label": frames[start].label,
+                    "end_label": frames[end_idx].label,
+                    "mad_in": round(mad_in, 2),
+                    "mad_out": round(mad_out, 2),
+                    "mad_skip": round(mad_skip, 2),
+                    "context_mad": round(ctx_full, 2),
+                    "overshoot": round(min_ov_full, 2),
+                }
+                if tile_ov_hit:
+                    ev["tile_col"] = tile_ov_best % tile_cols
+                    ev["tile_row"] = tile_ov_best // tile_cols
+                    ev["spiking_tiles"] = tile_ov_count
+                    ev["tile_overshoot"] = tile_ov_best_val
+                if blend_res_hit:
+                    ev["blend_residual"] = round(min_blend_res, 2)
+                if frames[start].pts is not None:
+                    ev["pts"] = round(frames[start].pts, 4)
+                overlay_spikes.append(ev)
+
     # 3. Mid-motion freeze detector: catches isolated 1..max_freeze_run repeated/frozen
     #    frames (MAD(f-1, f) <= freeze_eps) immediately surrounded by active motion
     #    (MAD(start-2, start-1) >= motion_thresh AND MAD(end, end+1) >= motion_thresh).
@@ -370,7 +599,7 @@ def detect_glitches_from_luma_frames(
                 idx += 1
 
     all_anomalies = sorted(
-        black_flashes + full_anomalies + tile_anomalies,
+        black_flashes + full_anomalies + tile_anomalies + overlay_spikes,
         key=lambda e: (e["start_index"], e["kind"]),
     )
     return {
@@ -380,6 +609,7 @@ def detect_glitches_from_luma_frames(
         "black_flashes": black_flashes,
         "full_frame_anomalies": full_anomalies,
         "tile_anomalies": tile_anomalies,
+        "overlay_spikes": overlay_spikes,
         "motion_freezes": motion_freezes,
         "anomalies": all_anomalies,
     }
@@ -808,7 +1038,8 @@ def run_gate(
                 f"visual glitches={visual['glitch_count']} "
                 f"(black={len(visual['black_flashes'])}, "
                 f"full={len(visual['full_frame_anomalies'])}, "
-                f"tile={len(visual['tile_anomalies'])})"
+                f"tile={len(visual['tile_anomalies'])}, "
+                f"overlay={len(visual['overlay_spikes'])})"
             )
         if check_motion_freezes and visual["motion_freeze_count"] > max_motion_freezes:
             failures.append(
@@ -860,7 +1091,7 @@ def format_human_summary(report: dict[str, Any]) -> str:
         lines.append(
             f"visual: frames={vis['frame_count']} glitches={vis['glitch_count']} "
             f"(black={len(vis['black_flashes'])} full={len(vis['full_frame_anomalies'])} "
-            f"tile={len(vis['tile_anomalies'])}) "
+            f"tile={len(vis['tile_anomalies'])} overlay={len(vis.get('overlay_spikes', []))}) "
             f"motion_freezes={vis.get('motion_freeze_count', 0)}"
         )
         for ev in vis["anomalies"][:10]:
@@ -873,6 +1104,16 @@ def format_human_summary(report: dict[str, Any]) -> str:
                 lines.append(
                     f"  [FULL ] {ev['start_label']}..{ev['end_label']} (len={ev['length']}): "
                     f"in={ev['mad_in']} out={ev['mad_out']} skip={ev['mad_skip']} ratio={ev['ratio']}"
+                )
+            elif ev["kind"] == "overlay_spike":
+                detail = f"subtype={ev['subtype']} ov={ev['overshoot']}"
+                if "blend_residual" in ev:
+                    detail += f" res={ev['blend_residual']}"
+                if "tile_col" in ev:
+                    detail += f" tile=({ev['tile_col']},{ev['tile_row']}) n={ev['spiking_tiles']}"
+                lines.append(
+                    f"  [OVRLY] {ev['start_label']}..{ev['end_label']} (len={ev['length']}): "
+                    f"in={ev['mad_in']} out={ev['mad_out']} skip={ev['mad_skip']} ctx={ev['context_mad']} {detail}"
                 )
             else:
                 lines.append(

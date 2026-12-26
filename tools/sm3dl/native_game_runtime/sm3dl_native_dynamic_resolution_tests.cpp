@@ -537,6 +537,99 @@ void TestSampleSuppressionGuards() {
   CHECK(climbed && drs.Scale() > gameplayScale);
 }
 
+// Regression test for NSMB2 World Map permanent 2.50x DRS lockup:
+// On locked 60.0 FPS scenes with healthy ~10.67 ms GPU and 0 missed frames,
+// continuous early_tail_late signals must NOT trap DRS at MinScale (2.50x) or
+// block climb-back to 4.50x (docked) / 3.00x (handheld). Genuine GPU overload
+// (>= 13.0 ms with tailLate, >= 14.2 ms sustained, or emergency/severe spikes)
+// must still step down immediately to protect 60.0 FPS.
+void TestDeko3dNative60HzHealthyClimbBackAndOverload() {
+  const double budget60 = 1000.0 / 60.0;
+  auto makeDeko60Config = [](float maxScale, float minScale) {
+    DynamicResolutionConfig cfg;
+    cfg.MaxScale = maxScale;
+    cfg.MinScale = minScale;
+    cfg.HiddenGpuMs = 0.5;
+    cfg.GpuBoundFraction = 0.65;
+    cfg.DownFraction = 0.85;
+    cfg.UpFraction = 0.80;
+    cfg.DownAfter = 2U;
+    cfg.UpAfter = 60U;
+    cfg.SettleSteps = 5U;
+    cfg.DownSettleSteps = 3U;
+    cfg.EmergencyDownFraction = 0.94;
+    cfg.SevereDownFraction = 1.05;
+    cfg.TailLateImmediateAboveDown = true;
+    cfg.TailLateGpuFloorFraction = 0.78;
+    return cfg;
+  };
+
+  // 1) Docked 4.50x -> forced down to 2.50x by heavy storm -> returns to healthy
+  //    10.67 ms NSMB2 World Map frames (even if tailLate=true every frame):
+  //    must climb all the way back to 4.50x instead of locking at 2.50x!
+  {
+    DynamicResolutionController c;
+    c.Configure(makeDeko60Config(4.5F, 2.5F), budget60);
+    // Drive down to MinScale (2.50x) under real GPU overload.
+    for (int i = 0; i < 60; ++i) {
+      (void)c.ObservePair(16.5, false, true);
+    }
+    CHECK(Near(c.Scale(), 2.5));
+    // Now run healthy 60.0 FPS 10.67 ms frames (with persistent tailLate=true
+    // simulating pipelined early_tail_late): totalPairMs = 11.17 ms < 0.78 * 16.67 (13.00 ms).
+    for (int i = 0; i < 900; ++i) {
+      (void)c.ObservePair(10.67, false, true);
+    }
+    CHECK(Near(c.Scale(), 4.5));
+  }
+
+  // 2) Handheld 3.00x -> forced down to 2.00x -> climbs cleanly back to 3.00x
+  //    on healthy 10.5 ms frames with persistent tailLate=true.
+  {
+    DynamicResolutionController c;
+    c.Configure(makeDeko60Config(3.0F, 2.0F), budget60);
+    for (int i = 0; i < 40; ++i) {
+      (void)c.ObservePair(16.5, false, true);
+    }
+    CHECK(Near(c.Scale(), 2.0));
+    for (int i = 0; i < 600; ++i) {
+      (void)c.ObservePair(10.5, false, true);
+    }
+    CHECK(Near(c.Scale(), 3.0));
+  }
+
+  // 3) Genuine GPU overload near budget MUST still step down immediately:
+  //    a) 12.6 ms GPU (+ 0.5 = 13.1 >= 0.78 * 16.67 = 13.00 ms) with 2 late tails -> steps down.
+  {
+    DynamicResolutionController c;
+    c.Configure(makeDeko60Config(4.5F, 2.5F), budget60);
+    for (int i = 0; i < 10; ++i) {
+      (void)c.ObservePair(10.5, false, false);
+    }
+    CHECK(Near(c.Scale(), 4.5));
+    CHECK(!c.ObservePair(12.6, false, true)); // 1st late tail arms hold-up
+    CHECK(c.ObservePair(12.6, false, true));  // 2nd late tail steps down immediately
+    CHECK(Near(c.Scale(), 4.25));
+  }
+  //    b) 14.0 ms GPU (+ 0.5 = 14.5 >= DownFraction 14.17 ms) with 1 late tail -> drops on 1st frame.
+  {
+    DynamicResolutionController c;
+    c.Configure(makeDeko60Config(4.5F, 2.5F), budget60);
+    for (int i = 0; i < 10; ++i) {
+      (void)c.ObservePair(10.5, false, false);
+    }
+    CHECK(c.ObservePair(14.0, false, true));
+    CHECK(Near(c.Scale(), 4.25));
+  }
+  //    c) Severe 17.5 ms GPU spike (no tailLate) -> drops 2 steps immediately.
+  {
+    DynamicResolutionController c;
+    c.Configure(makeDeko60Config(4.5F, 2.5F), budget60);
+    CHECK(c.ObservePair(17.5, false, false));
+    CHECK(Near(c.Scale(), 4.0));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -547,6 +640,7 @@ int main() {
   TestNative60HzSporadicTailLate();
   TestFastAttackEmergencyAndSevereDrops();
   TestSampleSuppressionGuards();
+  TestDeko3dNative60HzHealthyClimbBackAndOverload();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();

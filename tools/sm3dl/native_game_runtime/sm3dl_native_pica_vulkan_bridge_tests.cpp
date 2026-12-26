@@ -112,6 +112,10 @@ class RecordingBackend final : public Sm3dl::Renderer::PicaRenderBackend {
             std::to_string(transfer.CompletionId));
         TransferCalled = true;
         Transfer = transfer;
+        if (!transfer.Present) {
+            SnapshotSharedColorByCompletion.push_back(
+                {transfer.CompletionId, transfer.SharedColorTarget});
+        }
         if (transfer.TextureCopyBytes != 0U && transfer.MaterializeGuest)
             ++GuestCopyCompletions;
         return true;
@@ -189,6 +193,7 @@ class RecordingBackend final : public Sm3dl::Renderer::PicaRenderBackend {
     bool PreparedAlphaTestEnabled = false;
     bool TransferCalled = false;
     Sm3dl::Renderer::PicaDisplayTransferView Transfer;
+    std::vector<std::pair<uint64_t, bool>> SnapshotSharedColorByCompletion;
     uint64_t GuestCopyCompletions = 0U;
     bool ClearCalled = false;
     uint64_t ClearNamespace = 0;
@@ -2074,6 +2079,64 @@ int main() {
                         skipScheduler.HasSnapshot(presentedTr, 11U),
                     "non-primary upper LCD transfer whose shared colour target is overwritten later in the "
                     "sample must execute in order (NSMB2 triple-buffered World Map)");
+        }
+
+        // 3f) Shared VRAM byte-range overlap without MemoryFill (NSMB2 pipe
+        //     transition with HUD composition disabled): an opaque lower draw
+        //     at a sub-offset inside the upper transfer's VRAM range must mark
+        //     the upper transfer SharedColorTarget=true so Deko3D arms CoW
+        //     snapshot preservation before the lower draw runs.
+        {
+            RecordingBackend overlapBackend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler overlapScheduler;
+            auto drawUpper = MakeDrawPlan(950U, 0x180b8000U);
+            drawUpper.State.Framebuffer.Width = 240U;
+            drawUpper.State.Framebuffer.Height = 400U;
+            drawUpper.State.Framebuffer.ColorFormat = 0U;
+            drawUpper.State.Framebuffer.ColorWriteEnabled = true;
+            auto drawLower = MakeDrawPlan(951U, 0x180b8000U + 0x1000U);
+            drawLower.State.Framebuffer.Width = 240U;
+            drawLower.State.Framebuffer.Height = 320U;
+            drawLower.State.Framebuffer.ColorFormat = 0U;
+            drawLower.State.Framebuffer.ColorWriteEnabled = true;
+            auto upperTr = topTr;
+            upperTr.CompletionId = 995U;
+            upperTr.AfterDrawSubmissionId = 950U;
+            upperTr.InputPhysicalAddress = 0x180b8000U;
+            upperTr.OutputPhysicalAddress = 0x18300000U;
+            upperTr.Transfer.InputSize = 240U | (400U << 16U);
+            upperTr.Transfer.OutputSize = 240U | (400U << 16U);
+            upperTr.Transfer.Flags = 0U;
+            auto lowerTr = bottomTransfer;
+            lowerTr.CompletionId = 996U;
+            lowerTr.AfterDrawSubmissionId = 951U;
+            lowerTr.InputPhysicalAddress = 0x180b8000U + 0x1000U;
+            lowerTr.OutputPhysicalAddress = 0x1835DC00U;
+            overlapScheduler.Capture(drawUpper);
+            overlapScheduler.Capture(upperTr);
+            overlapScheduler.Capture(drawLower);
+            overlapScheduler.Capture(lowerTr);
+            auto overlapFrame = overlapScheduler.FinishFrame(upperTr);
+            Require(overlapFrame.has_value(), "overlap frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample overlapSample;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*overlapFrame, overlapSample),
+                    "overlap sample missing");
+            overlapScheduler.SetBottomDisplayTransferNeeded(false);
+            overlapScheduler.BeginPresentation(950U);
+            Require(overlapScheduler.Execute(
+                        overlapBackend, overlapSample, 13U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            bool foundUpperShared = false;
+            for (const auto& [cid, shared] : overlapBackend.SnapshotSharedColorByCompletion) {
+                if (cid == 995U) {
+                    foundUpperShared = shared;
+                }
+            }
+            Require(foundUpperShared,
+                    "upper display transfer overlapped by a later lower draw (even at a sub-offset with no "
+                    "MemoryFill and lower display transfer skipped) must set SharedColorTarget=true");
         }
 
         // 4) A lower transfer reading a shared 240x400 color target that received only

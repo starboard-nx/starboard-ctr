@@ -247,6 +247,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void ApplyPicaDepthFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaDepthTargetKey& key,
                             Deko3d::PicaDepthTarget& depth);
     void PreservePicaDirectSnapshot(Deko3d::PicaTarget& target);
+    void PreservePicaDirectSnapshotsAtAddress(uint64_t targetNamespace, uint32_t colorAddress);
     void SnapshotDirectTargetsForReset();
     // Barriers before the next draw: uploads/descriptors/shader code.
     void FlushPicaInvalidations();

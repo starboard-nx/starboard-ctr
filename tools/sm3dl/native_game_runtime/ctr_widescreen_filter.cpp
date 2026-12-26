@@ -71,10 +71,13 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperDimScrimSeenThisPass = false;
     mUpperPostDialogDimScrimSeenThisPass = false;
     mUpperFullscreenFadeCoverSeenThisPass = false;
+    mUpperOpaqueFullscreenFadeSeenThisPass = false;
     mUpperSolidBlackoutSeenThisPass = false;
+    mUpperFadeAlphaThisPass = 0.0F;
     mUpperFullscreenFadeActive.store(false, std::memory_order_relaxed);
     mUpperOpaqueFullscreenFadeActive.store(false, std::memory_order_relaxed);
     mUpperSolidBlackoutActive.store(false, std::memory_order_relaxed);
+    mUpperFadeAlpha.store(0.0F, std::memory_order_relaxed);
     mUpperPauseMenuSeenThisPass = false;
     mUpperCenterModalSeenThisPass = false;
     mUpperBandDialogSeenThisPass = false;
@@ -421,6 +424,13 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 ? static_cast<uint8_t>(std::min<unsigned>(mUpperPauseDimStreak + 1U, 255U))
                 : 0U;
             mUpperBandDialogActive.store(mUpperBandDialogSeenThisPass, std::memory_order_relaxed);
+            const bool suppressFadeAlphaForUiScrim =
+                (mUpperPauseMenuSeenThisPass || mUpperBandDialogSeenThisPass) &&
+                !mUpperOpaqueFullscreenFadeSeenThisPass;
+            const float publishedUpperFadeAlpha =
+                suppressFadeAlphaForUiScrim ? 0.0F : std::clamp(mUpperFadeAlphaThisPass, 0.0F, 1.0F);
+            mUpperFadeAlpha.store(publishedUpperFadeAlpha, std::memory_order_relaxed);
+            mUpperFadeAlphaThisPass = 0.0F;
             mUpperBandDialogSeenThisPass = false;
             mUpperDialogTransformHeldLastPass = mUpperDialogTransformHeldThisPass;
             mUpperDialogTransformHeldThisPass = false;
@@ -518,6 +528,8 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperPostDialogDimScrimSeenThisPass = false;
         mUpperFullscreenFadeCoverSeenThisPass = false;
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
+        mUpperSolidBlackoutSeenThisPass = false;
+        mUpperFadeAlphaThisPass = 0.0F;
         mUpperPauseMenuSeenThisPass = false;
         mUpperCenterModalSeenThisPass = false;
         if (mCurrentUpper3dSceneSeen) {
@@ -1696,17 +1708,33 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         const uint32_t tex0Dim = registers[0x082U];
                         const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
                         const uint32_t tex0H = tex0Dim & 0x7FFU;
+                        const bool isTinyFadeTexture =
+                            texEnabled && tex0W > 0U && tex0W <= 16U && tex0H > 0U && tex0H <= 16U;
                         const bool isCaptureFadeQuad =
                             mLowerHudSuppressOnFullscreenFade &&
                             texEnabled &&
                             ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
                         const bool isOpaquePost3dFade =
                             mCurrentUpper3dSceneSeen && !texEnabled && ((registers[0x100U] & 0x100U) == 0U);
+                        const bool isAlphaFadeQuad =
+                            (!texEnabled || isTinyFadeTexture) &&
+                            !mUpperPauseMenuSeenThisPass &&
+                            !mUpperBandDialogSeenThisPass &&
+                            IsAlphaBlendedDimQuad(registers);
                         if (isCaptureFadeQuad || isOpaquePost3dFade) {
                             mUpperFullscreenFadeCoverSeenThisPass = true;
                             mUpperOpaqueFullscreenFadeSeenThisPass = true;
+                            mUpperFadeAlphaThisPass = 1.0F;
                             if (isOpaquePost3dFade) {
                                 mUpperSolidBlackoutSeenThisPass = true;
+                            }
+                        } else if (isAlphaFadeQuad) {
+                            const float fadeOpacity = std::clamp(
+                                EstimateDimOverlayOpacity(registers, shader, floatUniforms,
+                                                          defaultAttrs, indexed, pagedRegisters),
+                                0.0F, 1.0F);
+                            if (fadeOpacity > 0.001F) {
+                                mUpperFadeAlphaThisPass = std::max(mUpperFadeAlphaThisPass, fadeOpacity);
                             }
                         }
                     }
@@ -1910,6 +1938,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 const uint32_t tex0Dim = registers[0x082U];
                 const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
                 const uint32_t tex0H = tex0Dim & 0x7FFU;
+                const bool isTinyFadeTexture =
+                    texEnabled && tex0W > 0U && tex0W <= 16U && tex0H > 0U && tex0H <= 16U;
                 const bool isCaptureFadeQuad =
                     mLowerHudSuppressOnFullscreenFade &&
                     texEnabled &&
@@ -1922,6 +1952,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     !texEnabled && !mUpperPauseMenuSeenThisPass &&
                     !mUpperBandDialogSeenThisPass &&
                     IsAlphaBlendedDimQuad(registers);
+                const bool isAlphaFadeForAlphaPublish =
+                    isAlphaDimPost3dFade ||
+                    (isTinyFadeTexture && !mUpperPauseMenuSeenThisPass &&
+                     !mUpperBandDialogSeenThisPass && IsAlphaBlendedDimQuad(registers));
                 if (isCaptureFadeQuad || isNonBlendedOpaquePost3dFade || isAlphaDimPost3dFade) {
                     mUpperFullscreenFadeCoverSeenThisPass = true;
                 }
@@ -1931,10 +1965,17 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 // SceneTransitionSyncTracker's blocking wait.
                 constexpr float kUpperOpaqueFadeMinAlpha = 0.85F;
                 constexpr float kUpperSolidBlackoutMinAlpha = 0.99F;
-                const float fadeOpacity = isAlphaDimPost3dFade
-                                              ? EstimateDimOverlayOpacity(registers, shader, floatUniforms,
-                                                                          defaultAttrs, indexed, pagedRegisters)
+                const float fadeOpacity = isAlphaFadeForAlphaPublish
+                                              ? std::clamp(
+                                                    EstimateDimOverlayOpacity(registers, shader, floatUniforms,
+                                                                              defaultAttrs, indexed, pagedRegisters),
+                                                    0.0F, 1.0F)
                                               : 0.0F;
+                if (isCaptureFadeQuad || isNonBlendedOpaquePost3dFade) {
+                    mUpperFadeAlphaThisPass = 1.0F;
+                } else if (isAlphaFadeForAlphaPublish && fadeOpacity > 0.001F) {
+                    mUpperFadeAlphaThisPass = std::max(mUpperFadeAlphaThisPass, fadeOpacity);
+                }
                 if (isCaptureFadeQuad || isNonBlendedOpaquePost3dFade ||
                     (isAlphaDimPost3dFade && fadeOpacity >= kUpperOpaqueFadeMinAlpha)) {
                     mUpperOpaqueFullscreenFadeSeenThisPass = true;

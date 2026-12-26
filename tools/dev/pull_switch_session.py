@@ -628,7 +628,7 @@ def format_compact_report(
                 lines.append(
                     f"  {c['clip']}: frames={c.get('frame_count', 0)} glitches={c.get('glitch_count', 0)} "
                     f"(black={len(c.get('black_flashes', []))} full={len(c.get('full_frame_anomalies', []))} "
-                    f"tile={len(c.get('tile_anomalies', []))})"
+                    f"tile={len(c.get('tile_anomalies', []))} overlay={len(c.get('overlay_spikes', []))})"
                 )
     return "\n".join(lines[:25])
 
