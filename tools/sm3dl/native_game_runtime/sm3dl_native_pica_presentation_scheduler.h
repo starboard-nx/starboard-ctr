@@ -279,6 +279,7 @@ private:
       mCompositionDrawScratch;
   std::map<SnapshotTarget, uint64_t> mSnapshotCompletions;
   std::vector<SnapshotTarget> mUpperSnapshotTargets;
+  std::vector<SnapshotTarget> mLiveOnlyUpperSnapshotTargets;
   std::map<uint64_t, Sm3dlPicaDisplayTransferSubmission>
       mLatestNonPrimaryTransfers;
   bool mSkipBottomScreen = false;

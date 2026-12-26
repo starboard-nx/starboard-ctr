@@ -2325,6 +2325,357 @@ int main() {
                     "unlisted TopTransfer snapshotted ahead of overwriting lower pass must set SharedColorTarget=true");
         }
 
+        // 3i) Regression Test A: unlistedTopNeedsSnapshot on a 256x416 upper
+        //     buffer with 3D draws followed by small relocated upper HUD draws
+        //     (drawVpHeight = 22.0F, WidePlacement = 2, Domain = Ui) must NOT
+        //     flush before the HUD draws; it must flush strictly AFTER all
+        //     upper HUD draws and strictly BEFORE a raw 320-tall lower-screen
+        //     draw (drawVpHeight = 320.0F, WidePlacement = 0) sharing 0x180b8000.
+        {
+            RecordingBackend hudOrderBackend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler hudOrderScheduler;
+            hudOrderScheduler.SetBottomDisplayTransferNeeded(false);
+
+            auto makeUpper256 = [&](uint64_t subId, float vpHalfH, uint8_t widePlacement,
+                                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain domain,
+                                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer layer) {
+                auto d = MakeDrawPlan(subId, 0x180b8000U);
+                d.State.Framebuffer.Width = 256U;
+                d.State.Framebuffer.Height = 416U;
+                d.State.Framebuffer.ColorFormat = 0U;
+                d.State.Framebuffer.ColorWriteEnabled = true;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = vpHalfH;
+                d.State.Viewport.WidePlacement = widePlacement;
+                d.CompositionDomain = domain;
+                d.Composition.Layer = layer;
+                return d;
+            };
+
+            // Upper 3D world draw -> relocated 22px HUD draw (Coins/Timer) ->
+            // untagged small 22px HUD icon -> larger 300px UI overlay ->
+            // raw 320px lower-screen draw overwriting shared 256x416 VRAM.
+            auto draw3d = makeUpper256(1100U, 200.0F, 1U,
+                                       Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                                       Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld);
+            auto drawRelocHud = makeUpper256(1101U, 11.0F, 2U,
+                                             Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Ui,
+                                             Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Ui);
+            auto drawSmallIcon = makeUpper256(1102U, 11.0F, 0U,
+                                              Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Unknown,
+                                              Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Unknown);
+            auto drawUiPanel = makeUpper256(1103U, 150.0F, 2U,
+                                            Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Ui,
+                                            Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Ui);
+            auto drawRawLower = makeUpper256(1104U, 160.0F, 0U,
+                                             Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Unknown,
+                                             Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Unknown);
+
+            auto unlistedTop = topTr;
+            unlistedTop.CompletionId = 1110U;
+            unlistedTop.AfterDrawSubmissionId = 0U;
+            unlistedTop.InputPhysicalAddress = 0x180b8000U;
+            unlistedTop.OutputPhysicalAddress = 0x18300000U;
+            unlistedTop.Transfer.InputSize = 256U | (416U << 16U);
+            unlistedTop.Transfer.OutputSize = 240U | (400U << 16U);
+            unlistedTop.Transfer.Flags = 0U;
+
+            hudOrderScheduler.Capture(draw3d);
+            hudOrderScheduler.Capture(drawRelocHud);
+            hudOrderScheduler.Capture(drawSmallIcon);
+            hudOrderScheduler.Capture(drawUiPanel);
+            hudOrderScheduler.Capture(drawRawLower);
+            auto hudFrame = hudOrderScheduler.FinishFrame(unlistedTop);
+            Require(hudFrame.has_value(), "upper HUD order frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample hudSample;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*hudFrame, hudSample),
+                    "upper HUD order sample missing");
+            hudOrderScheduler.BeginPresentation(1100U);
+            Require(hudOrderScheduler.Execute(
+                        hudOrderBackend, hudSample, 16U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+
+            const auto pos3d = std::find(hudOrderBackend.Operations.begin(),
+                                         hudOrderBackend.Operations.end(), "draw:1100");
+            const auto posRelocHud = std::find(hudOrderBackend.Operations.begin(),
+                                               hudOrderBackend.Operations.end(), "draw:1101");
+            const auto posSmallIcon = std::find(hudOrderBackend.Operations.begin(),
+                                                hudOrderBackend.Operations.end(), "draw:1102");
+            const auto posUiPanel = std::find(hudOrderBackend.Operations.begin(),
+                                              hudOrderBackend.Operations.end(), "draw:1103");
+            const auto posTopSnap = std::find(hudOrderBackend.Operations.begin(),
+                                              hudOrderBackend.Operations.end(), "transfer:1110");
+            const auto posRawLower = std::find(hudOrderBackend.Operations.begin(),
+                                               hudOrderBackend.Operations.end(), "draw:1104");
+            Require(pos3d != hudOrderBackend.Operations.end() &&
+                        posRelocHud != hudOrderBackend.Operations.end() &&
+                        posSmallIcon != hudOrderBackend.Operations.end() &&
+                        posUiPanel != hudOrderBackend.Operations.end() &&
+                        posTopSnap != hudOrderBackend.Operations.end() &&
+                        posRawLower != hudOrderBackend.Operations.end() &&
+                        pos3d < posRelocHud && posRelocHud < posSmallIcon &&
+                        posSmallIcon < posUiPanel && posUiPanel < posTopSnap &&
+                        posTopSnap < posRawLower,
+                    "unlisted TopTransfer must NOT flush before relocated/small upper HUD draws, "
+                    "and MUST flush after HUD draws and before a raw 320px lower draw");
+
+            // Without any raw lower draw (wantCompose=true case where lower draws
+            // redirect to scratch), unlisted TopTransfer must wait until after all
+            // upper HUD draws at the end of the sample.
+            RecordingBackend hudNoLowerBackend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler hudNoLowerScheduler;
+            hudNoLowerScheduler.SetBottomDisplayTransferNeeded(false);
+            auto draw3dB = makeUpper256(1120U, 200.0F, 1U,
+                                        Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                                        Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld);
+            auto drawHudB = makeUpper256(1121U, 11.0F, 2U,
+                                         Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Ui,
+                                         Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Ui);
+            auto drawScratchLower = MakeDrawPlan(1122U, 0x18600000U);
+            drawScratchLower.State.Framebuffer.Width = 256U;
+            drawScratchLower.State.Framebuffer.Height = 320U;
+            drawScratchLower.State.Framebuffer.ColorWriteEnabled = true;
+            drawScratchLower.State.Viewport.HalfWidth = 120.0F;
+            drawScratchLower.State.Viewport.HalfHeight = 160.0F;
+            auto unlistedTopB = unlistedTop;
+            unlistedTopB.CompletionId = 1130U;
+            hudNoLowerScheduler.Capture(draw3dB);
+            hudNoLowerScheduler.Capture(drawHudB);
+            hudNoLowerScheduler.Capture(drawScratchLower);
+            auto hudFrameB = hudNoLowerScheduler.FinishFrame(unlistedTopB);
+            Require(hudFrameB.has_value(), "compose HUD order frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample hudSampleB;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*hudFrameB, hudSampleB),
+                    "compose HUD order sample missing");
+            hudNoLowerScheduler.BeginPresentation(1120U);
+            Require(hudNoLowerScheduler.Execute(
+                        hudNoLowerBackend, hudSampleB, 17U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            const auto posHudB = std::find(hudNoLowerBackend.Operations.begin(),
+                                           hudNoLowerBackend.Operations.end(), "draw:1121");
+            const auto posSnapB = std::find(hudNoLowerBackend.Operations.begin(),
+                                            hudNoLowerBackend.Operations.end(), "transfer:1130");
+            Require(posHudB != hudNoLowerBackend.Operations.end() &&
+                        posSnapB != hudNoLowerBackend.Operations.end() &&
+                        posHudB < posSnapB,
+                    "unlisted TopTransfer with scratch-redirected lower draws must snapshot AFTER all upper HUD draws");
+        }
+
+        // 3j) Regression Test B: Triple-buffered top LCD ring
+        //     (0x18034000, 0x18300000, 0x18000000) with GSP presenting 1 frame
+        //     behind PICA across wantCompose=false -> wantCompose=true ->
+        //     wantCompose=false. All 3 ring buffers must be snapshotted and
+        //     presented with HUD intact (zero skipped ring transfers, zero
+        //     unlistedTopNeedsSnapshot fallback while composed, and safe
+        //     pre-lower snapshot when returning to shared-VRAM lower draws).
+        {
+            RecordingBackend ringBackend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler ringScheduler;
+            ringScheduler.SetBottomDisplayTransferNeeded(false);
+
+            constexpr uint32_t kUpperColor = 0x180b8000U;
+            constexpr uint32_t kScratchLowerColor = 0x18600000U;
+            constexpr uint32_t kRingA = 0x18034000U;
+            constexpr uint32_t kRingB = 0x18300000U;
+            constexpr uint32_t kRingC = 0x18000000U;
+
+            auto makeUpperDraw = [&](uint64_t subId, float vpHalfH, uint8_t widePlacement,
+                                     Sm3dlNativeGame::Sm3dlPicaCompositionDomain domain,
+                                     Sm3dlNativeGame::Sm3dlPicaCompositionLayer layer) {
+                auto d = MakeDrawPlan(subId, kUpperColor);
+                d.State.Framebuffer.Width = 256U;
+                d.State.Framebuffer.Height = 416U;
+                d.State.Framebuffer.ColorFormat = 0U;
+                d.State.Framebuffer.ColorWriteEnabled = true;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = vpHalfH;
+                d.State.Viewport.WidePlacement = widePlacement;
+                d.CompositionDomain = domain;
+                d.Composition.Layer = layer;
+                return d;
+            };
+            auto makeSharedLowerDraw = [&](uint64_t subId) {
+                auto d = MakeDrawPlan(subId, kUpperColor);
+                d.State.Framebuffer.Width = 256U;
+                d.State.Framebuffer.Height = 416U;
+                d.State.Framebuffer.ColorFormat = 0U;
+                d.State.Framebuffer.ColorWriteEnabled = true;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 160.0F;
+                d.State.Viewport.WidePlacement = 0U;
+                return d;
+            };
+            auto makeScratchLowerDraw = [&](uint64_t subId) {
+                auto d = MakeDrawPlan(subId, kScratchLowerColor);
+                d.State.Framebuffer.Width = 256U;
+                d.State.Framebuffer.Height = 320U;
+                d.State.Framebuffer.ColorFormat = 0U;
+                d.State.Framebuffer.ColorWriteEnabled = true;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 160.0F;
+                d.State.Viewport.WidePlacement = 0U;
+                return d;
+            };
+            auto makeUpperXfer = [&](uint64_t cid, uint64_t afterSub, uint32_t outAddr,
+                                     uint32_t inAddr = 0U) {
+                auto t = topTr;
+                t.CompletionId = cid;
+                t.AfterDrawSubmissionId = afterSub;
+                t.InputPhysicalAddress = inAddr != 0U ? inAddr : kUpperColor;
+                t.OutputPhysicalAddress = outAddr;
+                t.Transfer.InputSize = 256U | (416U << 16U);
+                t.Transfer.OutputSize = 240U | (400U << 16U);
+                t.Transfer.Flags = 0U;
+                return t;
+            };
+
+            // Seed Frame 0 (wantCompose=false): presents Ring A (cid=1200) and
+            // captures Ring B (cid=1201) before shared-VRAM lower pass clobbers 0x180b8000.
+            const auto xferA0 = makeUpperXfer(1200U, 1199U, kRingA);
+            const auto xferB1 = makeUpperXfer(1201U, 1199U, kRingB);
+            ringScheduler.Capture(makeUpperDraw(1199U, 200.0F, 0U,
+                                                Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                                                Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld));
+            ringScheduler.Capture(xferA0);
+            ringScheduler.Capture(xferB1);
+            ringScheduler.Capture(makeSharedLowerDraw(1200U));
+            auto f0 = ringScheduler.FinishFrame(xferA0);
+            Require(f0.has_value(), "ring frame 0 missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s0;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f0, s0), "ring sample 0 missing");
+            ringScheduler.BeginPresentation(1200U);
+            Require(ringScheduler.Execute(
+                        ringBackend, s0, 18U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            Require(ringScheduler.HasSnapshot(xferA0, 18U) && ringScheduler.HasSnapshot(xferB1, 18U),
+                    "ring frame 0 must snapshot Ring A and Ring B");
+
+            // Frames 1..4 (wantCompose=true): lower draws redirect to scratch
+            // (transferColorOverwrittenLater == false) and withheld upper ring
+            // transfers release at sample end across C -> A -> B -> C while
+            // GSP presents 1 frame behind (B -> C -> A -> B). Also include a
+            // separate-buffer stereo right-eye transfer on Frame 1 to verify it
+            // stays skipped.
+            const std::array<uint32_t, 4> nextRingAddrs{kRingC, kRingA, kRingB, kRingC};
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission prevPresented = xferB1;
+            for (size_t step = 0U; step < nextRingAddrs.size(); ++step) {
+                ringBackend.Operations.clear();
+                const uint64_t baseSub = 1210U + step * 10U;
+                const uint64_t nextCid = 1210U + step;
+                const auto nextXfer = makeUpperXfer(nextCid, baseSub + 2U, nextRingAddrs[step]);
+                ringScheduler.Capture(makeUpperDraw(
+                    baseSub, 200.0F, 1U,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld));
+                ringScheduler.Capture(makeUpperDraw(
+                    baseSub + 1U, 11.0F, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Ui,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Ui));
+                ringScheduler.Capture(makeScratchLowerDraw(baseSub + 2U));
+                ringScheduler.Capture(nextXfer);
+                Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission rightEyeXfer{};
+                if (step == 0U) {
+                    rightEyeXfer = makeUpperXfer(1299U, baseSub + 2U, 0x18440000U, 0x18150000U);
+                    ringScheduler.Capture(rightEyeXfer);
+                }
+                auto frameStep = ringScheduler.FinishFrame(prevPresented);
+                Require(frameStep.has_value(), "ring compose frame missing");
+                Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sampleStep;
+                Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*frameStep, sampleStep),
+                        "ring compose sample missing");
+                ringScheduler.BeginPresentation(1210U + step);
+                Require(ringScheduler.Execute(
+                            ringBackend, sampleStep, 18U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                            true, &error),
+                        error);
+
+                // Every ring buffer transfer must execute AFTER all upper 3D + HUD draws,
+                // and prior TopTransfer must NOT be re-snapshotted via unlisted fallback.
+                Require(ringScheduler.HasSnapshot(nextXfer, 18U),
+                        "deferred triple-buffered upper ring transfer must NOT be skipped when wantCompose=true");
+                if (step == 0U) {
+                    Require(!ringScheduler.HasSnapshot(rightEyeXfer, 18U),
+                            "separate-buffer stereo right-eye upper transfer must remain skipped");
+                }
+                const auto posHud = std::find(ringBackend.Operations.begin(),
+                                              ringBackend.Operations.end(),
+                                              "draw:" + std::to_string(baseSub + 1U));
+                const auto posNextSnap = std::find(ringBackend.Operations.begin(),
+                                                   ringBackend.Operations.end(),
+                                                   "transfer:" + std::to_string(nextCid));
+                const auto posPrevResnap = std::find(ringBackend.Operations.begin(),
+                                                     ringBackend.Operations.end(),
+                                                     "transfer:" + std::to_string(prevPresented.CompletionId));
+                const auto posPrevPresent = std::find(ringBackend.Operations.begin(),
+                                                      ringBackend.Operations.end(),
+                                                      "present:" + std::to_string(prevPresented.CompletionId));
+                Require(posHud != ringBackend.Operations.end() &&
+                            posNextSnap != ringBackend.Operations.end() &&
+                            posHud < posNextSnap &&
+                            posPrevResnap == ringBackend.Operations.end() &&
+                            posPrevPresent != ringBackend.Operations.end(),
+                        "composed triple-buffered ring frame must snapshot next ring buffer after HUD and "
+                        "present prior ring buffer without unlisted fallback");
+                prevPresented = nextXfer;
+            }
+
+            // Frame 5 (transition back wantCompose=true -> wantCompose=false):
+            // prevPresented (Ring C, cid=1213) was live-only on Frame 4, so
+            // before Frame 5's shared-VRAM lower pass clobbers 0x180b8000, the
+            // scheduler must snapshot prevPresented strictly AFTER Frame 5's
+            // upper HUD draw and BEFORE the lower draw with SharedColorTarget=true.
+            ringBackend.Operations.clear();
+            ringBackend.SnapshotSharedColorByCompletion.clear();
+            const auto xferA5 = makeUpperXfer(1250U, 1261U, kRingA);
+            ringScheduler.Capture(makeUpperDraw(
+                1260U, 200.0F, 1U,
+                Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld));
+            ringScheduler.Capture(makeUpperDraw(
+                1261U, 11.0F, 2U,
+                Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Ui,
+                Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Ui));
+            ringScheduler.Capture(xferA5);
+            ringScheduler.Capture(makeSharedLowerDraw(1262U));
+            auto f5 = ringScheduler.FinishFrame(prevPresented);
+            Require(f5.has_value(), "ring compose->shared frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s5;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f5, s5), "ring compose->shared sample missing");
+            ringScheduler.BeginPresentation(1250U);
+            Require(ringScheduler.Execute(
+                        ringBackend, s5, 18U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            const auto posHud5 = std::find(ringBackend.Operations.begin(),
+                                           ringBackend.Operations.end(), "draw:1261");
+            const auto posPreLowerSnap5 = std::find(ringBackend.Operations.begin(),
+                                                    ringBackend.Operations.end(),
+                                                    "transfer:" + std::to_string(prevPresented.CompletionId));
+            const auto posLower5 = std::find(ringBackend.Operations.begin(),
+                                             ringBackend.Operations.end(), "draw:1262");
+            bool preLowerShared5 = false;
+            for (const auto& [cid, shared] : ringBackend.SnapshotSharedColorByCompletion) {
+                if (cid == prevPresented.CompletionId) {
+                    preLowerShared5 = shared;
+                }
+            }
+            Require(posHud5 != ringBackend.Operations.end() &&
+                        posPreLowerSnap5 != ringBackend.Operations.end() &&
+                        posLower5 != ringBackend.Operations.end() &&
+                        posHud5 < posPreLowerSnap5 && posPreLowerSnap5 < posLower5 &&
+                        preLowerShared5,
+                    "transitioning back from wantCompose=true to shared-VRAM lower pass must "
+                    "CoW-snapshot live-only TopTransfer after HUD and before lower draw");
+        }
+
         // 4) A lower transfer reading a shared 240x400 color target that received only
         //    primary upper-screen draws (no lower draws or clears) must NOT overwrite
         //    the lower display snapshot with the upper screen.

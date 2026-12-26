@@ -142,6 +142,7 @@ bool Sm3dlPicaPresentationScheduler::RestoreState(
   }
   mSnapshotCompletions = std::move(state.SnapshotCompletions);
   mUpperSnapshotTargets.clear();
+  mLiveOnlyUpperSnapshotTargets.clear();
   mLatestNonPrimaryTransfers.clear();
   mPresentationSerial.reset();
   mExecutedDrawsThisPresentation.clear();
@@ -1264,6 +1265,67 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       mUpperSnapshotTargets.erase(it);
     }
   };
+  const auto isLiveOnlyUpperSnapshotTarget = [&](const SnapshotTarget &target) noexcept -> bool {
+    return std::find(mLiveOnlyUpperSnapshotTargets.begin(),
+                     mLiveOnlyUpperSnapshotTargets.end(), target) !=
+           mLiveOnlyUpperSnapshotTargets.end();
+  };
+  const auto markLiveOnlyUpperSnapshotTarget = [&](const SnapshotTarget &target) {
+    if (!isLiveOnlyUpperSnapshotTarget(target)) {
+      mLiveOnlyUpperSnapshotTargets.push_back(target);
+    }
+  };
+  const auto unmarkLiveOnlyUpperSnapshotTarget = [&](const SnapshotTarget &target) {
+    const auto it = std::find(mLiveOnlyUpperSnapshotTargets.begin(),
+                              mLiveOnlyUpperSnapshotTargets.end(), target);
+    if (it != mLiveOnlyUpperSnapshotTargets.end()) {
+      mLiveOnlyUpperSnapshotTargets.erase(it);
+    }
+  };
+  const auto isUpperLcdTransferOf =
+      [](const Sm3dlPicaDisplayTransferSubmission &transfer) noexcept -> bool {
+    if (transfer.Transfer.TextureCopyBytes != 0U) {
+      return false;
+    }
+    const bool dontSwizzle = (transfer.Transfer.Flags & 0x20U) != 0U;
+    if (dontSwizzle) {
+      return false;
+    }
+    const uint32_t scaling = (transfer.Transfer.Flags >> 24U) & 3U;
+    if (scaling > 2U) {
+      return false;
+    }
+    const uint32_t hShift = scaling != 0U ? 1U : 0U;
+    const uint32_t vShift = scaling == 2U ? 1U : 0U;
+    const uint32_t outW = (transfer.Transfer.OutputSize & 0xFFFFU) >> hShift;
+    const uint32_t outH = (transfer.Transfer.OutputSize >> 16U) >> vShift;
+    return (outW == 240U || outW == 256U) && (outH == 400U || outH == 416U);
+  };
+  const bool topInTransfers = std::any_of(
+      transfers.begin(), transfers.end(),
+      [&](const Sm3dlPicaDisplayTransferSubmission &t) noexcept {
+        return SameTransfer(t, sample.TopTransfer);
+      });
+  if (presentation && sample.TopTransfer.OutputPhysicalAddress != 0U &&
+      sample.TopTransfer.Transfer.TextureCopyBytes == 0U) {
+    markUpperSnapshotTarget(MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace));
+  }
+  size_t primaryInputUpperLcdTransferCount = 0U;
+  if (presentation && !topInTransfers && sample.TopTransfer.InputPhysicalAddress != 0U) {
+    for (size_t i = 0U; i < transfers.size(); ++i) {
+      if ((mBottomSkip.Active && mBottomSkip.SkipTransfer[i] != 0U) ||
+          (mDeadUpperSkip.Active && mDeadUpperSkip.SkipTransfer[i] != 0U)) {
+        continue;
+      }
+      const auto &t = transfers[i];
+      if (isUpperLcdTransferOf(t) &&
+          !SameTransfer(t, sample.TopTransfer) &&
+          t.InputPhysicalAddress == sample.TopTransfer.InputPhysicalAddress &&
+          !TransferOutputRead(sample, t)) {
+        ++primaryInputUpperLcdTransferCount;
+      }
+    }
+  }
   // When no lower-screen overlay/modal/minimap is needed during presentation,
   // proactively purge stale lower-screen snapshots in this namespace even on
   // top-only frames with zero lower display transfers so stale gameplay lower
@@ -1454,23 +1516,33 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         !transferDontSwizzle && transferScaling <= 1U &&
         (transferOutWidth == 240U || transferOutWidth == 256U) &&
         transferOutHeight > 0U && transferOutHeight <= 320U;
-    const bool isUpperLcdTransfer =
-        transfer.Transfer.TextureCopyBytes == 0U &&
-        !transferDontSwizzle && transferScaling <= 2U &&
-        (transferOutWidth == 240U || transferOutWidth == 256U) &&
-        (transferOutHeight == 400U || transferOutHeight == 416U);
+    const bool isUpperLcdTransfer = isUpperLcdTransferOf(transfer);
+    const SnapshotTarget candidateTarget =
+        MakeSnapshotTarget(transfer, renderTargetNamespace);
+    // Preserve deferred primary upper-LCD ring transfers when GSP presents
+    // one frame behind PICA (!topInTransfers): when lower draws redirect to a
+    // scratch target and the withheld upper transfer releases at sample end,
+    // transferColorOverwrittenLater is false, yet GSP will flip to this ring
+    // buffer on the very next frame. Still skip auxiliary same-frame upper
+    // transfers (topInTransfers == true), separate-buffer stereo right-eye
+    // transfers (InputPhysicalAddress != sample.TopTransfer.InputPhysicalAddress),
+    // and unpresented secondary right-eye/capture transfers when another upper
+    // transfer shares the same color buffer.
+    const bool isDeferredPrimaryRingUpperTransfer =
+        !topInTransfers &&
+        transfer.InputPhysicalAddress != 0U &&
+        transfer.InputPhysicalAddress == sample.TopTransfer.InputPhysicalAddress &&
+        (isUpperSnapshotTarget(candidateTarget) ||
+         primaryInputUpperLcdTransferCount == 1U);
     if (presentation && isUpperLcdTransfer &&
         !SameTransfer(transfer, sample.TopTransfer) &&
         !TransferOutputRead(sample, transfer) &&
-        !transferColorOverwrittenLater(transfer, nextDrawPos, nextFillIdx)) {
+        !transferColorOverwrittenLater(transfer, nextDrawPos, nextFillIdx) &&
+        !isDeferredPrimaryRingUpperTransfer) {
       // Skip non-primary upper LCD transfers (e.g. auxiliary/other-buffer
-      // 240x400 transfers that are not presented and not read by any draw) so
-      // they never allocate unused full-screen DisplayImages or shadow direct
-      // 60 FPS scanout. Never skip one whose colour target is overwritten
-      // later in this sample (e.g. NSMB2's World Map: upper pass -> upper
-      // transfer into a triple-buffered LCD framebuffer that GSP presents one
-      // frame later -> lower pass into the same VRAM colour buffer): this
-      // in-order execution is the only point its picture can be snapshotted.
+      // 240x400 transfers that are not presented, not read by any draw, and
+      // not part of a deferred primary upper-LCD ring) so they never allocate
+      // unused full-screen DisplayImages or shadow direct 60 FPS scanout.
       return true;
     }
     if (presentation && mBottomDisplayHeld && mBottomDisplayTransferNeeded &&
@@ -1491,6 +1563,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       const SnapshotTarget topTarget = MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace);
       const SnapshotTarget lowerTarget = MakeSnapshotTarget(transfer, renderTargetNamespace);
       unmarkUpperSnapshotTarget(lowerTarget);
+      unmarkLiveOnlyUpperSnapshotTarget(lowerTarget);
       for (auto it = mSnapshotCompletions.begin(); it != mSnapshotCompletions.end();) {
         if (it->first.first == renderTargetNamespace && it->first != topTarget &&
             !isUpperSnapshotTarget(it->first)) {
@@ -1531,8 +1604,14 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     mSnapshotCompletions[executedTarget] = transfer.CompletionId;
     if (SameTransfer(transfer, sample.TopTransfer) || isUpperLcdTransfer) {
       markUpperSnapshotTarget(executedTarget);
+      if (sharedColorTarget) {
+        unmarkLiveOnlyUpperSnapshotTarget(executedTarget);
+      } else {
+        markLiveOnlyUpperSnapshotTarget(executedTarget);
+      }
     } else if (isLowerLcdTransfer) {
       unmarkUpperSnapshotTarget(executedTarget);
+      unmarkLiveOnlyUpperSnapshotTarget(executedTarget);
     }
     if (presentation && !SameTransfer(transfer, sample.TopTransfer) &&
         isLowerLcdTransfer) {
@@ -1581,19 +1660,35 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
   } releaseFrameStableUniforms{backend};
 
-  const bool topInTransfers = std::any_of(
-      transfers.begin(), transfers.end(),
-      [&](const Sm3dlPicaDisplayTransferSubmission &t) noexcept {
-        return SameTransfer(t, sample.TopTransfer);
-      });
   const bool topAlreadySnapshottedFromPriorFrame =
       presentation && !topInTransfers &&
       sample.TopTransfer.CompletionId != 0U &&
       HasSnapshot(sample.TopTransfer, renderTargetNamespace);
+  const bool topPriorSnapshotLiveOnly =
+      topAlreadySnapshottedFromPriorFrame &&
+      isLiveOnlyUpperSnapshotTarget(
+          MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace));
   const bool unlistedTopNeedsSnapshot =
       presentation && !topInTransfers && !topAlreadySnapshottedFromPriorFrame &&
       sample.TopTransfer.InputPhysicalAddress != 0U &&
       sample.TopTransfer.Transfer.TextureCopyBytes == 0U;
+  const bool topNeedsPreLowerSnapshot =
+      (unlistedTopNeedsSnapshot || topPriorSnapshotLiveOnly) &&
+      sample.TopTransfer.InputPhysicalAddress != 0U &&
+      sample.TopTransfer.Transfer.TextureCopyBytes == 0U;
+  const auto isLowerStyleDrawFor = [](const Sm3dlPicaVisualDrawView &view,
+                                      const Sm3dlPicaVulkanDrawPlan &plan) noexcept -> bool {
+    const auto &fb = plan.State.Framebuffer;
+    if (fb.Height > 0U && fb.Height <= 320U) {
+      return true;
+    }
+    const auto &vp = view.Viewport.has_value() ? *view.Viewport : plan.State.Viewport;
+    const float drawVpHeight = vp.HalfHeight * 2.0F;
+    return drawVpHeight >= 238.0F && drawVpHeight <= 322.0F &&
+           vp.WidePlacement == 0U &&
+           plan.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
+           plan.Composition.Layer != Sm3dlPicaCompositionLayer::Ui;
+  };
   const auto formatBppForTop = [](uint32_t fmt) noexcept -> uint64_t {
     return fmt == 0U ? 4U : (fmt == 1U ? 3U : (fmt <= 4U ? 2U : 4U));
   };
@@ -1647,7 +1742,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   }
 
   const auto flushUnlistedTopIfPending = [&](size_t nextDrawPos, size_t nextFillIdx) -> bool {
-    if (!unlistedTopNeedsSnapshot || topSnapshotExecuted) {
+    if (!topNeedsPreLowerSnapshot || topSnapshotExecuted) {
       return true;
     }
     return submitTransfer(sample.TopTransfer, nextDrawPos, nextFillIdx);
@@ -1709,7 +1804,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         const bool fillSkipped =
             (mBottomSkip.Active && mBottomSkip.SkipFill[fillIndex] != 0U) ||
             (mDeadUpperSkip.Active && mDeadUpperSkip.SkipFill[fillIndex] != 0U);
-        if (!fillSkipped && unlistedTopNeedsSnapshot && !topSnapshotExecuted &&
+        if (!fillSkipped && topNeedsPreLowerSnapshot && !topSnapshotExecuted &&
             topTargetWrittenByUpperDraw &&
             overlapsTopTransferVram(f.StartPhysicalAddress, f.EndPhysicalAddress)) {
           if (!flushUnlistedTopIfPending(nextDrawPos, fillIndex)) {
@@ -1772,7 +1867,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       mBottomSkipTracker.Skipped(renderTargetNamespace,
                                  draw.State.Framebuffer.ColorPhysicalAddress);
     } else {
-    if (unlistedTopNeedsSnapshot && !topSnapshotExecuted && topTargetWrittenByUpperDraw &&
+    if (topNeedsPreLowerSnapshot && !topSnapshotExecuted &&
+        (topTargetWrittenByUpperDraw || topPriorSnapshotLiveOnly) &&
         draw.State.Framebuffer.ColorWriteEnabled &&
         draw.State.Framebuffer.ColorPhysicalAddress != 0U) {
       const auto &fb = draw.State.Framebuffer;
@@ -1783,11 +1879,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
                     formatBppForTop(fb.ColorFormat)
               : 1U;
       const uint64_t fbEnd = fbStart + std::max<uint64_t>(fbBytes, 1U);
-      const float drawVpHeight = draw.State.Viewport.HalfHeight * 2.0F;
-      const bool isLowerStyleDraw =
-          (fb.Height > 0U && fb.Height <= 320U) ||
-          (drawVpHeight > 0.0F && drawVpHeight <= 322.0F);
-      if (isLowerStyleDraw && overlapsTopTransferVram(fbStart, fbEnd)) {
+      if (isLowerStyleDrawFor(drawView, draw) && overlapsTopTransferVram(fbStart, fbEnd)) {
         if (!flushUnlistedTopIfPending(position, fillIndex)) {
           return false;
         }
@@ -1824,7 +1916,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           (draw.State.Framebuffer.Height == 400U || draw.State.Framebuffer.Height == 416U) &&
           drawVpHeight > 322.0F;
       setColorTargetUpperOnly(draw.State.Framebuffer.ColorPhysicalAddress, upperOnlyDraw);
-      if (unlistedTopNeedsSnapshot && !topSnapshotExecuted) {
+      if (topNeedsPreLowerSnapshot && !topSnapshotExecuted) {
         const auto &fb = draw.State.Framebuffer;
         const uint64_t fbStart = fb.ColorPhysicalAddress;
         const uint64_t fbBytes =
@@ -1833,10 +1925,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
                       formatBppForTop(fb.ColorFormat)
                 : 1U;
         const uint64_t fbEnd = fbStart + std::max<uint64_t>(fbBytes, 1U);
-        const bool isLowerStyleDraw =
-            (fb.Height > 0U && fb.Height <= 320U) ||
-            (drawVpHeight > 0.0F && drawVpHeight <= 322.0F);
-        if (!isLowerStyleDraw && overlapsTopTransferVram(fbStart, fbEnd)) {
+        if (!isLowerStyleDrawFor(drawView, draw) && overlapsTopTransferVram(fbStart, fbEnd)) {
           topTargetWrittenByUpperDraw = true;
         }
       }
@@ -1984,6 +2073,7 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   mCompositionDrawScratch.clear();
   mSnapshotCompletions.clear();
   mUpperSnapshotTargets.clear();
+  mLiveOnlyUpperSnapshotTargets.clear();
   mLatestNonPrimaryTransfers.clear();
   mNonPrimarySnapshotsInvalidated = false;
   for (auto &slot : mFreshNonPrimaryOutputs) {
