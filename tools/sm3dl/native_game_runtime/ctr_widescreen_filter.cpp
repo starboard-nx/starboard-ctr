@@ -2523,10 +2523,15 @@ CtrWidescreenFilter::UpperHudMatch CtrWidescreenFilter::MatchUpperHudRegion(
             (upperProbeMask & r.ExcludeUpperProbeMask) != 0U) {
             continue;
         }
-        if (r.RequireLowerHudPresent &&
-            (mLowerHudSuppressed.load(std::memory_order_relaxed) ||
-             (mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U &&
-              lowerAbsentFrames > r.LowerHudGraceFrames))) {
+        const bool lowerHudSuppressed = mLowerHudSuppressed.load(std::memory_order_relaxed);
+        const bool lowerHudAbsent =
+            mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U &&
+            lowerAbsentFrames > r.LowerHudGraceFrames;
+        const bool lowerHudGateFailed =
+            r.RequireLowerHudPresent && (lowerHudSuppressed || lowerHudAbsent);
+        const bool allowHideWithHudDespiteLowerSuppressed =
+            lowerHudSuppressed && r.HideWithHud && (hideHud || modalHideHud);
+        if (lowerHudGateFailed && !allowHideWithHudDespiteLowerSuppressed) {
             continue;
         }
         const float padL = (r.OffscreenSlideMargin > 0.0F && left < 0.0F)
@@ -2554,6 +2559,9 @@ CtrWidescreenFilter::UpperHudMatch CtrWidescreenFilter::MatchUpperHudRegion(
             mUpperWideOverlaySeenThisPass || mUpperBottomDialogSeenThisPass || mUpperTopDialogSeenThisPass;
         if (hideHud && r.HideWithHud && !(r.SuppressDuringWideOverlay && wideOverlayActive)) {
             return {UpperHudMatchOutcome::Drop, &r, 0.0F, 0.0F, true};
+        }
+        if (lowerHudGateFailed) {
+            continue;
         }
         if (r.SuppressDuringWideOverlay && wideOverlayActive) {
             continue;

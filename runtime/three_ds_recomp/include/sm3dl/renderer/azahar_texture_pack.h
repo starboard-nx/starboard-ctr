@@ -467,6 +467,13 @@ void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelForm
     return highPriorityDecode ? 0x32 : 0x3B;
 }
 
+// Priority for the 3rd auxiliary decode worker on Switch (Core 1|2 only), which
+// overlaps microSD read stalls with zlib PNG decoding exclusively during boot
+// prewarm and black-curtain transition drains without competing with gameplay.
+[[nodiscard]] constexpr int ResolveSwitchTransitionDecodeWorkerPriority(bool drainActive) noexcept {
+    return drainActive ? 0x34 : 0x3B;
+}
+
 #if defined(__SWITCH__)
 inline constexpr uint64_t kAzaharProactivePrewarmBudgetBytes = 48ULL << 20;
 #else
@@ -510,6 +517,11 @@ class AzaharTexturePackRuntime final {
     void SetSceneTransitionSync(bool enabled, bool allowBlockingWait = false) noexcept;
     [[nodiscard]] bool SceneTransitionSync() const noexcept;
     [[nodiscard]] bool SceneTransitionBlockingWait() const noexcept;
+    // Hints that the presentation black-curtain drain is actively holding the
+    // reveal so the GPU upload budget expands to 8 ms/frame and the 3rd
+    // auxiliary Switch decode worker assists on-demand loads.
+    void SetTransitionCurtainDrainActive(bool active) noexcept;
+    [[nodiscard]] bool TransitionCurtainDrainActive() const noexcept;
     // Sets preferred priority order (highest priority first) and per-pack
     // enabled/disabled flags by pack ID (as returned by DiscoveredPacks()).
     // Unlisted packs default to enabled and follow alphabetically.
@@ -587,6 +599,7 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] uint64_t PackGeneration() const noexcept;
     [[nodiscard]] uint64_t LoadedTexturesCount() const noexcept;
     [[nodiscard]] bool HasPendingLoads() const noexcept;
+    [[nodiscard]] uint32_t PendingLoadsCount() const noexcept;
     [[nodiscard]] size_t ProactivePrewarmLoadedCount() const noexcept;
     [[nodiscard]] uint64_t ProactivePrewarmResidentBytes() const noexcept;
     void SetProactivePrewarmBudgetBytesForTest(uint64_t budgetBytes) noexcept;

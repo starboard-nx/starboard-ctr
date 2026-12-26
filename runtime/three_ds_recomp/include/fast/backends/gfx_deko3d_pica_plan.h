@@ -730,7 +730,99 @@ struct PicaPackMissQuarantine {
             entry.ConsecutiveMisses = 1U;
         }
     }
+
+    // Immediately quarantines a confirmed dynamic atlas key (e.g. after a
+    // single cold full-refresh pack miss on a large >= 1024x1024 unmipmapped
+    // atlas) so area/stage entries never burn 6 consecutive full-atlas passes.
+    constexpr void QuarantineImmediate(const PicaPackQuarantineKey& key, uint64_t contentHash,
+                                       uint64_t frame) noexcept {
+        if (!Eligible(key)) {
+            return;
+        }
+        size_t targetIdx = kPicaPackQuarantineCapacity;
+        size_t freeIdx = kPicaPackQuarantineCapacity;
+        size_t lruIdx = 0U;
+        uint64_t lruFrame = ~0ULL;
+        for (size_t i = 0U; i < kPicaPackQuarantineCapacity; ++i) {
+            const PicaPackQuarantineEntry& entry = Entries[i];
+            if (!entry.Valid) {
+                if (freeIdx == kPicaPackQuarantineCapacity) {
+                    freeIdx = i;
+                }
+                continue;
+            }
+            if (entry.Key == key) {
+                targetIdx = i;
+                break;
+            }
+            if (entry.LastMissFrame < lruFrame) {
+                lruFrame = entry.LastMissFrame;
+                lruIdx = i;
+            }
+        }
+        if (targetIdx == kPicaPackQuarantineCapacity) {
+            targetIdx = (freeIdx < kPicaPackQuarantineCapacity) ? freeIdx : lruIdx;
+        }
+        Entries[targetIdx] = PicaPackQuarantineEntry{
+            key, contentHash, frame, frame, frame, kPicaPackQuarantineMissThreshold, true, true,
+        };
+    }
 };
+
+// Pure pack-lookup gate for dirty-tile-eligible dynamic atlases.
+// Guarantees that:
+// 1) An already-active dirty-tile dynamic atlas is NEVER kicked out of
+//    TryResolveDirtyTileDynamicAtlas for a periodic 300-frame quarantine
+//    reprobe (avoiding back-to-back full-atlas GPU xBRZ stalls and LastRawValid
+//    wipes every 5 seconds).
+// 2) Sub-tile-ruled atlases enter dirty-tile directly on Frame 0 (per-cell HD
+//    pack compositing replaces sub-tiles inside the dynamic atlas).
+// 3) Large (>= 1024x1024) unmipmapped atlases or addresses already seen
+//    mutating enter dirty-tile immediately on Frame 0, probing a legacy pack
+//    at most ONCE on cold full refresh using the already-decoded RGBA8 staging
+//    buffer instead of burning 6 consecutive full-atlas misses on area entry.
+struct DirtyTilePackGateContext {
+    bool PackActive = false;
+    bool PackIndexReady = false;
+    bool PackHasIndexedTextures = false;
+    bool PackMayHaveAnyTexture = false;
+    bool PackModernOnly = false;
+    bool QuarantineSkipsLookup = false;
+    bool HasActiveDirtySlot = false;
+    bool HasSubTileRules = false;
+    bool IsLargeUnmipmappedAtlas = false;
+    bool AddrSeenMutating = false;
+};
+
+enum class DirtyTilePackGateDecision : uint8_t {
+    EnterDirtyTileDirect = 0,
+    ProbeModernThenDirtyTile = 1,
+    EnterDirtyTileWithColdProbe = 2,
+    FallbackStandardPackPath = 3,
+};
+
+[[nodiscard]] constexpr DirtyTilePackGateDecision PlanDirtyTileAtlasPackGate(
+    const DirtyTilePackGateContext& ctx) noexcept {
+    if (ctx.HasActiveDirtySlot) {
+        return DirtyTilePackGateDecision::EnterDirtyTileDirect;
+    }
+    if (!ctx.PackActive || ctx.HasSubTileRules) {
+        return DirtyTilePackGateDecision::EnterDirtyTileDirect;
+    }
+    if (!ctx.PackIndexReady) {
+        return DirtyTilePackGateDecision::FallbackStandardPackPath;
+    }
+    if (!ctx.PackHasIndexedTextures || !ctx.PackMayHaveAnyTexture || ctx.QuarantineSkipsLookup) {
+        return DirtyTilePackGateDecision::EnterDirtyTileDirect;
+    }
+    if (ctx.PackModernOnly) {
+        return DirtyTilePackGateDecision::ProbeModernThenDirtyTile;
+    }
+    if (ctx.IsLargeUnmipmappedAtlas || ctx.AddrSeenMutating) {
+        return DirtyTilePackGateDecision::EnterDirtyTileWithColdProbe;
+    }
+    return DirtyTilePackGateDecision::FallbackStandardPackPath;
+}
 
 enum class PicaTextureUse : uint8_t {
     Color,       // RGBA8 image from the decoded mips
@@ -2333,10 +2425,12 @@ constexpr uint32_t kNormalPackResolvesPerFrame = 16U;
 constexpr uint32_t kNormalModernPackResolvesPerFrame = 32U;
 constexpr uint32_t kUiMenuPackResolvesPerFrame = 24U;
 constexpr uint32_t kTransitionSyncPackResolvesPerFrame = 64U;
+constexpr uint32_t kTransitionCurtainDrainPackResolvesPerFrame = 128U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
 constexpr uint64_t kNormalReplacementBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 32ULL << 20;
 constexpr uint64_t kTransitionSyncPackBytesPerFrame = 24ULL << 20;
+constexpr uint64_t kTransitionCurtainDrainPackBytesPerFrame = 48ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live 3D world gameplay textures decode asynchronously without blocking (0 ms).
 // Mid-gameplay 2D UI draws cap synchronous waits to <= 2 ms so active 60 FPS
@@ -2362,6 +2456,7 @@ constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 6'000'000ULL;
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'500'000ULL;
 constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 32'000'000ULL;
 constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 4'000'000ULL;
+constexpr uint64_t kTransitionCurtainDrainPackUploadBudgetNs = 8'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
@@ -2481,6 +2576,170 @@ class SceneTransitionSyncTracker {
     uint32_t mBlockingWaitFramesUsed = 0U;
     bool mPrevBlockingSignal = false;
     bool mBlockingWaitActive = false;
+};
+
+// Smooth 60 FPS black-curtain hold for draining pending HD texture-pack decodes
+// and GPU replacement uploads across blackout scene/stage transitions without
+// blocking Core 0 or stuttering DSP audio.
+struct TransitionCurtainDrainSignals {
+    bool UpperBlackout = false;      // UpperFadeAlpha >= 0.92F or solid blackout cover
+    bool StageOrModeChanged = false; // StageChanged || ModeChanged
+    bool LoadingPhase = false;       // Boot preparation screen or savestate-load hold
+    bool PackActive = false;         // Active HD texture pack with indexed textures
+    uint32_t PendingPackLoads = 0U;  // Async pack decode jobs currently in flight
+    bool PendingGpuUploads = false;  // Decoded pack replacements still draining to GPU
+};
+
+struct TransitionCurtainDrainResult {
+    bool HoldBlackCurtain = false; // Cover swapchain with solid black curtain this frame
+    bool DrainBoostActive = false; // Boost GPU upload budget (8 ms/frame) & extra decode worker
+    float CurtainAlpha = 0.0F;     // 1.0 during solid hold; smoothly ramps to 0.0 on lift
+};
+
+class TransitionCurtainDrainState {
+  public:
+    static constexpr float kBlackoutFadeAlphaThreshold = 0.92F;
+    static constexpr uint32_t kDefaultMaxHoldFrames = 36U;  // 600 ms at 60 Hz
+    static constexpr uint32_t kExtendedMaxHoldFrames = 45U; // 750 ms when pending is actively draining
+    static constexpr uint32_t kLiftFadeFrames = 4U;         // 66 ms smooth reveal once drained
+    static constexpr uint32_t kBlackoutGraceFrames = 2U;    // allow frame 0 of new scene to enqueue loads
+    static constexpr uint32_t kCooldownFrames = 20U;
+
+    [[nodiscard]] constexpr TransitionCurtainDrainResult Observe(
+        const TransitionCurtainDrainSignals& sig) noexcept {
+        const bool anyPending = sig.PackActive && (sig.PendingPackLoads > 0U || sig.PendingGpuUploads);
+        if (!sig.PackActive || sig.LoadingPhase) {
+            Reset();
+            return {};
+        }
+
+        // 1) Guest upper screen is currently opaque black: arm transition tracking.
+        if (sig.UpperBlackout) {
+            mSawBlackout = true;
+            if (sig.StageOrModeChanged) {
+                mSawStageOrModeDuringBlackout = true;
+            }
+            if (mBlackoutFrames < 0xFFFFU) {
+                ++mBlackoutFrames;
+            }
+            mLiftRemaining = 0U;
+            mHolding = false;
+            mHeldFrames = 0U;
+            mPostBlackoutGrace = 0U;
+            mCooldown = 0U;
+            mLastPendingLoads = sig.PendingPackLoads;
+            mDrainingProgressFrames = 0U;
+            return {false, anyPending, 0.0F};
+        }
+
+        // 2) Smooth curtain reveal fade after releasing hold.
+        if (mLiftRemaining > 0U) {
+            --mLiftRemaining;
+            const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
+            return {false, false, alpha};
+        }
+
+        // 3) Active black-curtain hold: keep 60 Hz loop & audio running while
+        //    draining pending HD pack loads and GPU uploads.
+        if (mHolding) {
+            if (!anyPending) {
+                mHolding = false;
+                mSawBlackout = false;
+                mSawStageOrModeDuringBlackout = false;
+                mBlackoutFrames = 0U;
+                mPostBlackoutGrace = 0U;
+                mCooldown = kCooldownFrames;
+                mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
+                const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
+                return {false, false, alpha};
+            }
+            if (sig.PendingPackLoads < mLastPendingLoads) {
+                ++mDrainingProgressFrames;
+            }
+            mLastPendingLoads = sig.PendingPackLoads;
+            ++mHeldFrames;
+            const uint32_t cap =
+                (mDrainingProgressFrames >= 4U && sig.PendingPackLoads > 0U)
+                    ? kExtendedMaxHoldFrames
+                    : kDefaultMaxHoldFrames;
+            if (mHeldFrames >= cap) {
+                mHolding = false;
+                mSawBlackout = false;
+                mSawStageOrModeDuringBlackout = false;
+                mBlackoutFrames = 0U;
+                mPostBlackoutGrace = 0U;
+                mCooldown = kCooldownFrames;
+                mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
+                const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
+                return {false, false, alpha};
+            }
+            return {true, true, 1.0F};
+        }
+
+        // 4) Blackout just lifted: arm curtain ONLY after a real blackout
+        //    transition (>= 2 black frames or stage/mode switch during blackout).
+        if (mSawBlackout) {
+            const bool qualifiedBlackout = (mBlackoutFrames >= 2U) || mSawStageOrModeDuringBlackout;
+            if (qualifiedBlackout && mCooldown == 0U) {
+                if (anyPending) {
+                    mHolding = true;
+                    mHeldFrames = 1U;
+                    mLastPendingLoads = sig.PendingPackLoads;
+                    mDrainingProgressFrames = 0U;
+                    mPostBlackoutGrace = 0U;
+                    return {true, true, 1.0F};
+                }
+                if (mPostBlackoutGrace < kBlackoutGraceFrames) {
+                    ++mPostBlackoutGrace;
+                    if (mPostBlackoutGrace == 1U &&
+                        (mSawStageOrModeDuringBlackout || mBlackoutFrames >= 6U)) {
+                        // Keep frame 0 black for 1 frame so the new scene's
+                        // first PICA pass can enqueue its HD pack requests
+                        // before the player sees blurry native textures.
+                        return {true, true, 1.0F};
+                    }
+                    return {false, false, 0.0F};
+                }
+            }
+            mSawBlackout = false;
+            mSawStageOrModeDuringBlackout = false;
+            mBlackoutFrames = 0U;
+            mPostBlackoutGrace = 0U;
+        }
+
+        if (mCooldown > 0U) {
+            --mCooldown;
+        }
+        return {};
+    }
+
+    constexpr void Reset() noexcept {
+        mSawBlackout = false;
+        mSawStageOrModeDuringBlackout = false;
+        mHolding = false;
+        mBlackoutFrames = 0U;
+        mHeldFrames = 0U;
+        mPostBlackoutGrace = 0U;
+        mLiftRemaining = 0U;
+        mCooldown = 0U;
+        mLastPendingLoads = 0U;
+        mDrainingProgressFrames = 0U;
+    }
+
+    [[nodiscard]] constexpr bool Holding() const noexcept { return mHolding; }
+    [[nodiscard]] constexpr uint32_t HeldFrames() const noexcept { return mHeldFrames; }
+
+  private:
+    bool mSawBlackout = false;
+    bool mSawStageOrModeDuringBlackout = false;
+    bool mHolding = false;
+    uint32_t mBlackoutFrames = 0U;
+    uint32_t mHeldFrames = 0U;
+    uint32_t mPostBlackoutGrace = 0U;
+    uint32_t mLiftRemaining = 0U;
+    uint32_t mCooldown = 0U;
+    uint32_t mLastPendingLoads = 0U;
+    uint32_t mDrainingProgressFrames = 0U;
 };
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
@@ -2746,17 +3005,24 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
     return 0U;
 }
 
-// Target upscale factor for 2-Pass Isotropic ScaleForce:
+// Target upscale factor for GPU single-pass xBRZ Freescale:
 // - Textures <= 512x512 always upscale 4x (max 2048x2048 = 16 MiB).
-// - Larger dynamic atlases (> 512 on either axis, e.g. 1024x1024 tilesets)
-//   upscale 4x docked (4096x4096 = 64 MiB, fitting the 72 MiB dynamic pool with
-//   zero churn) and 2x handheld (2048x2048 = 16 MiB for 720p power/bandwidth).
+// - Dirty-tile-eligible dynamic atlases (e.g. 1024x1024 unmipmapped atlases
+//   using incremental dirty-tile updates + progressive band-sliced full
+//   refresh) use full 4x (4096x4096 = 64 MiB) in BOTH docked AND handheld
+//   because incremental dirty-tile updates shade ~0.3% of pixels (~0.4 ms
+//   even on 307 MHz handheld) and progressive bands eliminate area-entry spikes.
+// - Non-dirty-tile > 512 textures remain 4x docked / 2x handheld.
 [[nodiscard]] constexpr uint32_t ResolveGpuScaleForceFactor(uint32_t width, uint32_t height, bool docked,
-                                                            uint32_t configOverride = 0U) noexcept {
+                                                            uint32_t configOverride = 0U,
+                                                            bool dirtyTileEligible = false) noexcept {
     if (configOverride == 2U || configOverride == 4U) {
         return configOverride;
     }
     if (width <= kPicaScaleForceDynamicDimThreshold && height <= kPicaScaleForceDynamicDimThreshold) {
+        return 4U;
+    }
+    if (dirtyTileEligible) {
         return 4U;
     }
     return docked ? 4U : 2U;

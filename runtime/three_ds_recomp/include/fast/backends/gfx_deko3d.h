@@ -47,6 +47,14 @@ inline std::atomic<bool>& TexturePackDetectedFlag() noexcept {
     static std::atomic<bool> detected{false};
     return detected;
 }
+inline std::atomic<bool>& TexturePackActiveNowFlag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
+inline std::atomic<bool>& PendingReplacementUploadsFlag() noexcept {
+    static std::atomic<bool> pending{false};
+    return pending;
+}
 inline std::atomic<uint8_t>& TexturePackDownscaleShiftValue() noexcept {
     static std::atomic<uint8_t> shift{0U};
     return shift;
@@ -190,6 +198,22 @@ inline void SetTexturePackDetected(bool detected) noexcept {
 
 [[nodiscard]] inline bool HasInstalledTexturePack() noexcept {
     return detail::TexturePackDetectedFlag().load(std::memory_order_acquire);
+}
+
+inline void SetTexturePackActiveNow(bool active) noexcept {
+    detail::TexturePackActiveNowFlag().store(active, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool TexturePackActiveNow() noexcept {
+    return detail::TexturePackActiveNowFlag().load(std::memory_order_acquire);
+}
+
+inline void SetPendingReplacementUploads(bool pending) noexcept {
+    detail::PendingReplacementUploadsFlag().store(pending, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool HasPendingReplacementUploads() noexcept {
+    return detail::PendingReplacementUploadsFlag().load(std::memory_order_acquire);
 }
 
 // HD texture pack downscale shift (0 = Full, 1 = Half, 2 = Quarter).

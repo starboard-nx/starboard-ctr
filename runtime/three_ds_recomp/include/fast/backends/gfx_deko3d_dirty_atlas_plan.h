@@ -382,6 +382,121 @@ inline void PlanDirtyTileAtlasUpdate(uint8_t nativeFormat, uint32_t srcW, uint32
     }
 }
 
+// ---- Progressive band-sliced full-atlas refresh planner --------------------
+//
+// Full-atlas 4x xBRZ shading on a 1024x1024 -> 4096x4096 dynamic atlas shades
+// 16.78M pixels, which would exceed a 16.67 ms frame on 307 MHz handheld if run
+// in one shot on area/stage entry. Instead, Frame 0 seeds the full target via a
+// ~0.2 ms 2D linear blit (zero garbage/stale pixels anywhere) and shades Band 0
+// (~2.1M px handheld / ~4.2M px docked); Frames 1..N-1 advance one horizontal
+// strip per frame until all N bands complete cleanly in 4..8 frames (66..133 ms).
+
+inline constexpr uint64_t kProgressiveAtlasBandThresholdPixels = 2048ULL * 2048ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 4ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 2ULL * 1024ULL * 1024ULL;
+inline constexpr uint32_t kProgressiveAtlasMinBands = 2U;
+inline constexpr uint32_t kProgressiveAtlasMaxBands = 16U;
+
+[[nodiscard]] constexpr uint32_t ComputeProgressiveAtlasBandCount(uint32_t srcW, uint32_t srcH,
+                                                                  uint32_t scaleFactor,
+                                                                  bool docked) noexcept {
+    if (srcW == 0U || srcH < kDirtyAtlasTileSize * 2U || scaleFactor == 0U) {
+        return 1U;
+    }
+    const uint64_t dstPixels =
+        static_cast<uint64_t>(srcW) * scaleFactor * static_cast<uint64_t>(srcH) * scaleFactor;
+    if (dstPixels < kProgressiveAtlasBandThresholdPixels) {
+        return 1U;
+    }
+    const uint64_t targetBandPixels =
+        docked ? kProgressiveAtlasBandTargetPixelsDocked : kProgressiveAtlasBandTargetPixelsHandheld;
+    const uint64_t rawBands = (dstPixels + targetBandPixels - 1ULL) / targetBandPixels;
+    const uint32_t clamped = static_cast<uint32_t>(
+        std::clamp<uint64_t>(rawBands, kProgressiveAtlasMinBands, kProgressiveAtlasMaxBands));
+    const uint32_t maxTileBands = srcH / kDirtyAtlasTileSize;
+    return std::max<uint32_t>(1U, std::min<uint32_t>(clamped, maxTileBands));
+}
+
+struct ProgressiveAtlasBand {
+    uint32_t BandIndex = 0U;
+    uint32_t BandCount = 1U;
+    DirtyAtlasRect SrcRect{};
+    DirtyAtlasRect DstRect{};
+    bool NeedsSeedBlit = false; // true only on Band 0 of a multi-band progressive refresh
+
+    constexpr bool operator==(const ProgressiveAtlasBand&) const noexcept = default;
+};
+
+struct ProgressiveAtlasRefreshState {
+    uint32_t SrcWidth = 0U;
+    uint32_t SrcHeight = 0U;
+    uint32_t ScaleFactor = 0U;
+    uint32_t BandCount = 0U;
+    uint32_t NextBand = 0U;
+    uint64_t LastBandFrame = ~0ULL;
+
+    constexpr void Reset() noexcept {
+        SrcWidth = 0U;
+        SrcHeight = 0U;
+        ScaleFactor = 0U;
+        BandCount = 0U;
+        NextBand = 0U;
+        LastBandFrame = ~0ULL;
+    }
+
+    [[nodiscard]] constexpr bool Active() const noexcept {
+        return BandCount > 1U && NextBand < BandCount;
+    }
+
+    [[nodiscard]] constexpr bool CanAdvanceOnFrame(uint64_t frame) const noexcept {
+        return Active() && LastBandFrame != frame;
+    }
+
+    // Starts a full refresh and returns Band 0 (or the full atlas as a single
+    // 1-of-1 band with NeedsSeedBlit=false when below the threshold).
+    [[nodiscard]] constexpr ProgressiveAtlasBand Begin(uint32_t srcW, uint32_t srcH, uint32_t scaleFactor,
+                                                       bool docked, uint64_t frame) noexcept {
+        Reset();
+        const uint32_t bands = ComputeProgressiveAtlasBandCount(srcW, srcH, scaleFactor, docked);
+        if (bands <= 1U) {
+            return {0U, 1U, {0U, 0U, srcW, srcH}, {0U, 0U, srcW * scaleFactor, srcH * scaleFactor}, false};
+        }
+        SrcWidth = srcW;
+        SrcHeight = srcH;
+        ScaleFactor = scaleFactor;
+        BandCount = bands;
+        NextBand = 0U;
+        LastBandFrame = ~0ULL;
+        ProgressiveAtlasBand out{};
+        (void)AdvanceBand(frame, out);
+        return out;
+    }
+
+    // Advances to the next horizontal strip (at most once per host frame).
+    // Returns false when inactive or already advanced on `frame`.
+    [[nodiscard]] constexpr bool AdvanceBand(uint64_t frame, ProgressiveAtlasBand& outBand) noexcept {
+        outBand = {};
+        if (!CanAdvanceOnFrame(frame)) {
+            return false;
+        }
+        const uint32_t k = NextBand;
+        const uint32_t srcY0 = (SrcHeight * k) / BandCount;
+        const uint32_t srcY1 = (SrcHeight * (k + 1U)) / BandCount;
+        outBand.BandIndex = k;
+        outBand.BandCount = BandCount;
+        outBand.SrcRect = {0U, srcY0, SrcWidth, srcY1 - srcY0};
+        outBand.DstRect = {0U, srcY0 * ScaleFactor, SrcWidth * ScaleFactor, (srcY1 - srcY0) * ScaleFactor};
+        outBand.NeedsSeedBlit = (k == 0U);
+        ++NextBand;
+        LastBandFrame = frame;
+        if (NextBand >= BandCount) {
+            BandCount = 0U;
+            NextBand = 0U;
+        }
+        return true;
+    }
+};
+
 // ---- Title-agnostic sub-tile HD texture-pack compositing API --------------
 
 struct DynamicAtlasSubTileReplacement {

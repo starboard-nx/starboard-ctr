@@ -4293,7 +4293,12 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               ResolveGpuScaleForceFactor(1024U, 512U, true) == 4U &&
               ResolveGpuScaleForceFactor(1024U, 1024U, false) == 2U &&
               ResolveGpuScaleForceFactor(512U, 1024U, false) == 2U,
-          ">512 dynamic atlases resolve to 4x docked (4096x4096) and 2x handheld (2048x2048)");
+          "non-dirty-tile >512 textures resolve to 4x docked and 2x handheld");
+  Require(ResolveGpuScaleForceFactor(1024U, 1024U, true, 0U, /*dirtyTileEligible=*/true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 1024U, false, 0U, /*dirtyTileEligible=*/true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 512U, false, 0U, /*dirtyTileEligible=*/true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 1024U, false, 2U, /*dirtyTileEligible=*/true) == 2U,
+          "dirty-tile-eligible dynamic atlases resolve to full 4x (4096x4096) in both docked and handheld unless overridden");
   Require(ResolveGpuScaleForceFactor(1024U, 1024U, false, 4U) == 4U &&
               ResolveGpuScaleForceFactor(128U, 128U, true, 2U) == 2U,
           "explicit config/gpu_scaleforce_scale overrides automatic docked/handheld scale");
@@ -4748,6 +4753,300 @@ void TestDirtyTileAtlasPlannerAndSubTileRules() {
           "ComputeSubTileBlitPlan rejects destination rect exceeding target bounds");
 }
 
+void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
+  using namespace Fast::Deko3d;
+
+  // 1. Simulate 1,000 consecutive frames of a mutating 1024x1024 fmt=13 atlas
+  //    with a legacy pack that has MayHaveAnyTexture(1024, 1024, 13) == true.
+  //    Must enter dirty-tile cleanly on Frame 0 (zero 6-frame miss burn) and
+  //    NEVER fall out of dirty-tile or wipe LastRawValid across f=300,301,600,601,900,901!
+  {
+    const PicaPackQuarantineKey qKey{0x18100000U, 1024U, 1024U, 13U};
+    const PicaScaleForceDynamicKey dynKey{0x18100000U, 1024U, 1024U, 13U};
+    const uint8_t wrapClamp = PicaScaleForceWrapFlags(PicaWrap::ClampToEdge, PicaWrap::ClampToEdge);
+    constexpr uint64_t kAtlasBytes = 64ULL << 20;
+
+    for (const bool hasSubTileRules : {false, true}) {
+      PicaPackMissQuarantine quarantine{};
+      PicaScaleForceDynamicSlotPool pool(kPicaScaleForceDynamicBudgetBytes);
+      bool lastRawValid = false;
+      uint32_t coldProbesExecuted = 0U;
+      uint32_t fallbackFullPathCount = 0U;
+      uint32_t fullAtlasRefreshesAfterFrame0 = 0U;
+      uint32_t lastRawWipesAfterFrame0 = 0U;
+
+      for (uint64_t f = 0U; f <= 1000U; ++f) {
+        const uint64_t contentHash = 0xAA000000ULL + f;
+        const bool hasActiveDirtySlot =
+            pool.Slot(0U).Allocated && pool.Slot(0U).Key == dynKey && (lastRawValid || pool.Slot(0U).Rendered);
+
+        DirtyTilePackGateContext ctx{};
+        ctx.PackActive = true;
+        ctx.PackIndexReady = true;
+        ctx.PackHasIndexedTextures = true;
+        ctx.PackMayHaveAnyTexture = true;
+        ctx.PackModernOnly = false; // legacy pack present!
+        ctx.QuarantineSkipsLookup = quarantine.ShouldSkipPackLookup(qKey, f);
+        ctx.HasActiveDirtySlot = hasActiveDirtySlot;
+        ctx.HasSubTileRules = hasSubTileRules;
+        ctx.IsLargeUnmipmappedAtlas = true;
+        ctx.AddrSeenMutating = (f > 0U);
+
+        const DirtyTilePackGateDecision decision = PlanDirtyTileAtlasPackGate(ctx);
+        if (f == 0U) {
+          Require(decision == (hasSubTileRules ? DirtyTilePackGateDecision::EnterDirtyTileDirect
+                                               : DirtyTilePackGateDecision::EnterDirtyTileWithColdProbe),
+                  "Frame 0 of a large unmipmapped atlas enters dirty-tile immediately without 6-frame burn");
+          if (decision == DirtyTilePackGateDecision::EnterDirtyTileWithColdProbe) {
+            ++coldProbesExecuted;
+            quarantine.QuarantineImmediate(qKey, contentHash, f);
+          }
+          const auto slotDec = pool.Acquire(dynKey, contentHash, 0U, wrapClamp, f, 4096U, 4096U, kAtlasBytes);
+          Require(slotDec.Action == PicaScaleForceSlotAction::AllocateNew && slotDec.SlotIndex == 0U,
+                  "Frame 0 allocates dynamic 4096x4096 slot cleanly");
+          pool.CommitAllocation(0U, dynKey, contentHash, 0U, wrapClamp, f, 4096U, 4096U, kAtlasBytes);
+          lastRawValid = true;
+        } else {
+          // Specifically verify quarantine re-probe boundaries f=300, 600, 900.
+          if (decision == DirtyTilePackGateDecision::FallbackStandardPackPath) {
+            ++fallbackFullPathCount;
+            lastRawValid = false;
+            ++lastRawWipesAfterFrame0;
+            ++fullAtlasRefreshesAfterFrame0;
+            continue;
+          }
+          Require(decision == DirtyTilePackGateDecision::EnterDirtyTileDirect,
+                  "active dirty-tile dynamic atlas must NEVER leave dirty-tile across frames 1..1000 (incl. 300/600/900)");
+          const auto slotDec = pool.Acquire(dynKey, contentHash, 0U, wrapClamp, f, 4096U, 4096U, kAtlasBytes);
+          Require(slotDec.Action == PicaScaleForceSlotAction::ReuseInPlace && slotDec.SlotIndex == 0U && lastRawValid,
+                  "mutating frames 1..1000 reuse slot in place with intact LastRawValid");
+        }
+      }
+      Require(coldProbesExecuted == (hasSubTileRules ? 0U : 1U) && fallbackFullPathCount == 0U &&
+                  fullAtlasRefreshesAfterFrame0 == 0U && lastRawWipesAfterFrame0 == 0U,
+              "1000-frame dynamic atlas run performs at most 1 cold probe on Frame 0, zero fallbacks, zero wipes, and zero periodic full passes");
+    }
+  }
+
+  // 2. Progressive band-sliced full-atlas refresh: exact coverage, zero gaps,
+  //    zero out-of-bounds, sub-tile alignment per band, and return to NoOp.
+  {
+    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 4U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 8U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true) == 2U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 2U &&
+                ComputeProgressiveAtlasBandCount(256U, 256U, 4U, /*docked=*/false) == 1U,
+            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 4 docked / 8 handheld bands and skips <2048x2048");
+
+    for (const bool docked : {true, false}) {
+      constexpr uint32_t kSrcW = 1024U;
+      constexpr uint32_t kSrcH = 1024U;
+      constexpr uint32_t kScale = 4U;
+      constexpr uint32_t kDstW = kSrcW * kScale;
+      constexpr uint32_t kDstH = kSrcH * kScale;
+      const uint32_t expectedBands = docked ? 4U : 8U;
+
+      // Place one sub-tile cell in every band to verify per-band sub-tile matching.
+      constexpr uint8_t kFmt = 13U;
+      const size_t atlasBytes = DirtyTileBaseLevelBytes(kFmt, kSrcW, kSrcH);
+      std::vector<uint8_t> rawAtlas(atlasBytes, 0x33U);
+      std::vector<DynamicAtlasSubTileReplacement> rules;
+      const uint32_t bandSrcH = kSrcH / expectedBands;
+      for (uint32_t b = 0U; b < expectedBands; ++b) {
+        const uint16_t cy = static_cast<uint16_t>(b * bandSrcH + 8U);
+        const uint64_t h = HashSubTileRawBlocks(rawAtlas, kSrcW, kSrcH, kFmt, 16U, cy, 16U, 16U);
+        rules.push_back({kSrcW, kSrcH, kFmt, 16U, cy, 16U, 16U, h, 32U, 32U, kFmt, 0x5500ULL + b, 0U, 0U, 16U, 16U});
+      }
+      DynamicAtlasSubTileIndex subIdx;
+      subIdx.Build(rules);
+      std::vector<const DynamicAtlasSubTileReplacement*> matched;
+
+      ProgressiveAtlasRefreshState prog{};
+      const ProgressiveAtlasBand b0 = prog.Begin(kSrcW, kSrcH, kScale, docked, /*frame=*/100U);
+      Require(b0.BandIndex == 0U && b0.BandCount == expectedBands && b0.NeedsSeedBlit &&
+                  b0.SrcRect.X == 0U && b0.SrcRect.Y == 0U && b0.SrcRect.W == kSrcW &&
+                  b0.DstRect.X == 0U && b0.DstRect.Y == 0U && b0.DstRect.W == kDstW && prog.Active(),
+              "Band 0 requests 2D seed blit and keeps progressive state active");
+
+      // Multiple draws on the SAME frame (100) must NOT advance a second band!
+      ProgressiveAtlasBand dupBand{};
+      Require(!prog.AdvanceBand(100U, dupBand),
+              "multiple draws binding the atlas on the same frame advance at most one band");
+
+      uint32_t coveredSrcY = b0.SrcRect.Y + b0.SrcRect.H;
+      uint32_t coveredDstY = b0.DstRect.Y + b0.DstRect.H;
+      uint32_t totalMatchedCells = 0U;
+      const std::array<DirtyAtlasRect, 1U> b0Span{b0.SrcRect};
+      subIdx.MatchTouchedCells(kSrcW, kSrcH, kFmt, rawAtlas, b0Span, matched);
+      Require(matched.size() == 1U && matched[0]->CellY == 8U, "Band 0 matches exactly its own sub-tile cell");
+      totalMatchedCells += static_cast<uint32_t>(matched.size());
+
+      for (uint32_t k = 1U; k < expectedBands; ++k) {
+        ProgressiveAtlasBand bk{};
+        Require(prog.AdvanceBand(100U + k, bk), "subsequent frames advance the next horizontal band");
+        Require(bk.BandIndex == k && bk.BandCount == expectedBands && !bk.NeedsSeedBlit &&
+                    bk.SrcRect.X == 0U && bk.SrcRect.W == kSrcW && bk.SrcRect.Y == coveredSrcY &&
+                    bk.DstRect.X == 0U && bk.DstRect.W == kDstW && bk.DstRect.Y == coveredDstY &&
+                    bk.SrcRect.Y + bk.SrcRect.H <= kSrcH && bk.DstRect.Y + bk.DstRect.H <= kDstH,
+                "each progressive band is contiguous with zero gaps, zero overlap, and zero out-of-bounds");
+        coveredSrcY += bk.SrcRect.H;
+        coveredDstY += bk.DstRect.H;
+        const std::array<DirtyAtlasRect, 1U> bkSpan{bk.SrcRect};
+        subIdx.MatchTouchedCells(kSrcW, kSrcH, kFmt, rawAtlas, bkSpan, matched);
+        Require(matched.size() == 1U && matched[0]->CellY == static_cast<uint16_t>(k * bandSrcH + 8U),
+                "each progressive band composites only overlapping sub-tile cells");
+        totalMatchedCells += static_cast<uint32_t>(matched.size());
+      }
+      Require(!prog.Active() && coveredSrcY == kSrcH && coveredDstY == kDstH &&
+                  totalMatchedCells == expectedBands,
+              "progressive refresh finishes after N frames with 100% exact coverage and all sub-tiles composited");
+
+      // Steady state after all bands finish returns to 0.00 ms NoOp when dirtyTiles == 0.
+      ProgressiveAtlasBand extra{};
+      Require(!prog.AdvanceBand(200U, extra), "completed progressive refresh stays idle");
+      DirtyAtlasUpdatePlan steadyPlan;
+      PlanDirtyTileAtlasUpdate(kFmt, kSrcW, kSrcH, kScale, rawAtlas, rawAtlas, steadyPlan);
+      Require(steadyPlan.Mode == DirtyAtlasUpdateMode::NoOp && steadyPlan.DirtyTiles == 0U,
+              "steady-state atlas with 0 dirty tiles returns to 0.00 ms NoOp after progressive bands complete");
+    }
+
+    // Small target (< 2048x2048) runs single-shot with no seed blit.
+    ProgressiveAtlasRefreshState smallProg{};
+    const ProgressiveAtlasBand single = smallProg.Begin(256U, 256U, 4U, false, 10U);
+    Require(!smallProg.Active() && single.BandCount == 1U && !single.NeedsSeedBlit &&
+                single.DstRect == (DirtyAtlasRect{0U, 0U, 1024U, 1024U}),
+            "atlases below 2048x2048 execute single-shot without band slicing");
+  }
+}
+
+void TestTransitionCurtainDrainState() {
+  using namespace Fast::Deko3d;
+
+  Require(kTransitionCurtainDrainPackResolvesPerFrame == 128U &&
+              kTransitionCurtainDrainPackBytesPerFrame == (48ULL << 20) &&
+              kTransitionCurtainDrainPackUploadBudgetNs == 8'000'000ULL,
+          "black-curtain drain expands GPU replacement upload budget to 8 ms / 48 MiB / 128 resolves per 60 Hz frame");
+  SetTexturePackActiveNow(true);
+  SetPendingReplacementUploads(true);
+  Require(TexturePackActiveNow() && HasPendingReplacementUploads(),
+          "lock-free pack active & pending upload flags publish cleanly");
+  SetTexturePackActiveNow(false);
+  SetPendingReplacementUploads(false);
+  Require(!TexturePackActiveNow() && !HasPendingReplacementUploads(),
+          "lock-free pack active & pending upload flags clear cleanly");
+
+  TransitionCurtainDrainState state{};
+
+  // 1. Mid-gameplay pending loads WITHOUT a blackout transition must NEVER arm curtain!
+  for (uint32_t f = 0U; f < 30U; ++f) {
+    const auto r = state.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 25U,
+        .PendingGpuUploads = true,
+    });
+    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && r.CurtainAlpha == 0.0F && !state.Holding(),
+            "mid-gameplay pending pack loads without blackout transition must never trigger black curtain");
+  }
+
+  // 2. Real blackout transition -> holds cleanly until pending == 0, then lifts immediately!
+  for (uint32_t f = 0U; f < 4U; ++f) {
+    const auto r = state.Observe({
+        .UpperBlackout = true,
+        .StageOrModeChanged = (f == 1U),
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 10U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && r.DrainBoostActive && r.CurtainAlpha == 0.0F,
+            "during guest blackout, drain boost runs without layering an extra curtain");
+  }
+  for (uint32_t f = 0U; f < 10U; ++f) {
+    const auto r = state.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 10U - f,
+        .PendingGpuUploads = true,
+    });
+    Require(r.HoldBlackCurtain && r.DrainBoostActive && r.CurtainAlpha == 1.0F && state.Holding(),
+            "opening from blackout with pending pack loads holds solid black curtain at 60 Hz");
+  }
+  // Pending loads reach 0, but GPU uploads still draining for 1 frame -> stays black!
+  {
+    const auto r = state.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = true,
+    });
+    Require(r.HoldBlackCurtain && r.DrainBoostActive && r.CurtainAlpha == 1.0F && state.Holding(),
+            "curtain stays black while decoded pack replacements finish final GPU upload frame");
+  }
+  // Pending loads == 0 AND GPU uploads == false -> releases IMMEDIATELY!
+  {
+    const auto r = state.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && !state.Holding() && r.CurtainAlpha < 1.0F,
+            "curtain releases immediately on the exact frame pending reaches zero");
+  }
+  // Smooth reveal fade decays monotonically to 0.0.
+  float prevAlpha = 1.0F;
+  for (uint32_t f = 0U; f < TransitionCurtainDrainState::kLiftFadeFrames; ++f) {
+    const auto r = state.Observe({.PackActive = true});
+    Require(!r.HoldBlackCurtain && r.CurtainAlpha <= prevAlpha,
+            "curtain lift fades out smoothly without re-arming");
+    prevAlpha = r.CurtainAlpha;
+  }
+  Require(prevAlpha == 0.0F, "curtain lift completes cleanly at 0.0 alpha");
+
+  // 3. Hard cap guarantees zero deadlock even if a pack load stalls forever.
+  state.Reset();
+  for (uint32_t f = 0U; f < 3U; ++f) {
+    (void)state.Observe({.UpperBlackout = true, .PackActive = true, .PendingPackLoads = 5U});
+  }
+  uint32_t heldCount = 0U;
+  for (uint32_t f = 0U; f < 60U; ++f) {
+    const auto r = state.Observe({.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 5U});
+    if (r.HoldBlackCurtain) {
+      ++heldCount;
+    } else {
+      break;
+    }
+  }
+  Require(heldCount == TransitionCurtainDrainState::kDefaultMaxHoldFrames - 1U && !state.Holding(),
+          "stalled pack load hard-caps at kDefaultMaxHoldFrames (36 frames / 600 ms) with zero deadlock");
+
+  // 4. Actively draining large scene gets extended 45-frame (750 ms) cap, then hard-caps.
+  state.Reset();
+  for (uint32_t f = 0U; f < 3U; ++f) {
+    (void)state.Observe({.UpperBlackout = true, .PackActive = true, .PendingPackLoads = 100U});
+  }
+  uint32_t extendedHeld = 0U;
+  for (uint32_t f = 0U; f < 60U; ++f) {
+    const auto r = state.Observe({.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 100U - f});
+    if (r.HoldBlackCurtain) {
+      ++extendedHeld;
+    } else {
+      break;
+    }
+  }
+  Require(extendedHeld == TransitionCurtainDrainState::kExtendedMaxHoldFrames - 1U && !state.Holding(),
+          "actively draining burst caps cleanly at kExtendedMaxHoldFrames (45 frames / 750 ms)");
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
   TestDrsMipLodBiasAndFxaaPolicy();
@@ -4767,6 +5066,8 @@ int main() {
   TestDeko3dHwCompressionSyncAndSlabPolicy();
   TestGpuScaleForcePolicyAndDynamicPool();
   TestDirtyTileAtlasPlannerAndSubTileRules();
+  TestDirtyTileQuarantine1000FramesAndProgressiveBands();
+  TestTransitionCurtainDrainState();
   TestIs2dUiOrArtworkDrawPlan();
   TestCompiledDkshRamCache();
   TestCompactMipPlanAndLargeStagingPool();

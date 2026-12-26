@@ -300,15 +300,19 @@ class PicaTargets {
                             uint32_t allocWidth, uint32_t allocHeight);
     PicaDisplay* FindDisplay(uint64_t targetNamespace, uint32_t outputAddress) noexcept;
     void InvalidateNonPrimaryDisplays(uint64_t targetNamespace, uint32_t primaryOutputAddress) noexcept {
+        // Purge only lower-screen (height <= 320) non-primary snapshots so
+        // triple-buffered upper LCD outputs (height 400/416) remain intact
+        // across frames when lower-screen overlays are hidden.
         for (auto& [key, display] : mDisplays) {
-            if (key.first == targetNamespace && key.second != primaryOutputAddress) {
+            if (key.first == targetNamespace && key.second != primaryOutputAddress && display.Height <= 320U) {
                 display.LastCompletionId = 0U;
                 display.LastCopy = {};
             }
         }
         for (auto& [key, target] : mTargets) {
             if (key.Namespace == targetNamespace && target.PendingDirectSnapshot.has_value() &&
-                target.PendingDirectSnapshot->OutputAddress != primaryOutputAddress) {
+                target.PendingDirectSnapshot->OutputAddress != primaryOutputAddress &&
+                target.PendingDirectSnapshot->Plan.OutputHeight <= 320U) {
                 target.PendingDirectSnapshot.reset();
             }
         }

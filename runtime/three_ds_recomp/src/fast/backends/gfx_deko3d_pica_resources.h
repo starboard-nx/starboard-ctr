@@ -338,6 +338,7 @@ class PicaResources {
         uint32_t DstHeight = 0U;
         bool IsDynamicSlot = false;
         bool SkipUpscale = false;
+        bool SeedBlitFromDynamicSource = false;
         size_t DynamicSlotIndex = 0U;
         PicaScaleForceStaticKey StaticKey{};
         std::vector<DirtyAtlasRect> ScissorRects;
@@ -358,6 +359,7 @@ class PicaResources {
     }
     [[nodiscard]] bool BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
                                                         DkImageView& outView) const noexcept;
+    [[nodiscard]] bool BuildDynamicSourceView(size_t slotIndex, DkImageView& outView) const noexcept;
     [[nodiscard]] bool BuildSubTilePackView(const PendingSubTilePackKey& packKey,
                                             DkImageView& outView) const noexcept;
     void NoteSubTileBlitExecuted() noexcept { ++mStats.ScaleForceSubTileBlits; }
@@ -483,6 +485,7 @@ class PicaResources {
         uint64_t LastSubTilePackGeneration = 0U;
         bool PendingSubTilePackRetry = false;
         bool LastSubTileHadMatches = false;
+        ProgressiveAtlasRefreshState ProgressiveRefresh{};
     };
     static_assert(!std::is_copy_constructible_v<ScaleForceDynamicSource> &&
                   !std::is_move_constructible_v<ScaleForceDynamicSource>);
@@ -734,7 +737,8 @@ class PicaResources {
                              std::vector<PendingSubTileBlit>& outBlits, bool& outAnyPending, bool& outAnyMatched);
     void EvictScaleForceStatic();
     DkResHandle TryResolveDirtyTileDynamicAtlas(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
-                                                size_t l1Slot, const PicaTextureKey& l1Key);
+                                                size_t l1Slot, const PicaTextureKey& l1Key,
+                                                bool allowColdPackProbe = false);
     DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
                                         bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame);
@@ -881,6 +885,8 @@ class PicaResources {
     uint64_t mGeometryUploadBytesThisFrame = 0; // mandatory persistent geometry upload bytes this frame
     uint32_t mConsecutiveOptionalDeferFrames = 0;
     bool mOptionalUploadDeferredThisFrame = false;
+    bool mAnyPackPendingThisFrame = false;
+    bool mReplacementUploadDeferredThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::array<ScaleForceTarget, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSlots{};

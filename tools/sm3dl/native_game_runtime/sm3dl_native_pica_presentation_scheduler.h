@@ -278,6 +278,7 @@ private:
   std::vector<Sm3dl::Renderer::PicaCompositionDrawReference>
       mCompositionDrawScratch;
   std::map<SnapshotTarget, uint64_t> mSnapshotCompletions;
+  std::vector<SnapshotTarget> mUpperSnapshotTargets;
   std::map<uint64_t, Sm3dlPicaDisplayTransferSubmission>
       mLatestNonPrimaryTransfers;
   bool mSkipBottomScreen = false;

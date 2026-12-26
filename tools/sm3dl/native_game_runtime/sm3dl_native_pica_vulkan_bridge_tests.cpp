@@ -1072,6 +1072,7 @@ int main() {
     deferredScheduler.Capture(firstPlan);
     auto deferredCopy = copy;
     deferredCopy.CompletionId = 61U;
+    deferredCopy.OutputPhysicalAddress = 0x1F3E3300U;
     deferredCopy.AfterDrawSubmissionId = firstPlan.SubmissionId;
     deferredCopy.SignalInterrupt = true;
     deferredScheduler.Capture(deferredCopy);
@@ -2137,6 +2138,191 @@ int main() {
             Require(foundUpperShared,
                     "upper display transfer overlapped by a later lower draw (even at a sub-offset with no "
                     "MemoryFill and lower display transfer skipped) must set SharedColorTarget=true");
+        }
+
+        // 3g) Triple-buffered upper LCD snapshots across wantCompose true->false
+        //     with BottomDisplayTransferNeeded == false:
+        //     Frame 1 snapshots Upper A (primary) and Upper B (next upper LCD
+        //     buffer, overwritten later by a lower pass), followed by a skipped
+        //     lower LCD transfer. The skipped lower transfer must NOT purge Upper B's
+        //     snapshot completion. On Frame 2, when TopTransfer selects Upper B while
+        //     DisplayTransfers holds Upper C + a lower pass overwriting 0x180b8000,
+        //     the scheduler must NOT discard Upper B's prior snapshot and must NOT
+        //     re-snapshot 0x180b8000 into Upper B after the lower pass clobbered it.
+        {
+            RecordingBackend tbBackend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler tbScheduler;
+            tbScheduler.SetBottomDisplayTransferNeeded(false);
+
+            auto makeUpper = [&](uint64_t subId) {
+                auto d = MakeDrawPlan(subId, 0x180b8000U);
+                d.State.Framebuffer.Width = 240U;
+                d.State.Framebuffer.Height = 400U;
+                d.State.Framebuffer.ColorFormat = 0U;
+                d.State.Framebuffer.ColorWriteEnabled = true;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 200.0F;
+                return d;
+            };
+            auto makeLower = [&](uint64_t subId) {
+                auto d = MakeDrawPlan(subId, 0x180b8000U);
+                d.State.Framebuffer.Width = 240U;
+                d.State.Framebuffer.Height = 320U;
+                d.State.Framebuffer.ColorFormat = 0U;
+                d.State.Framebuffer.ColorWriteEnabled = true;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 160.0F;
+                return d;
+            };
+            auto makeUpperXfer = [&](uint64_t cid, uint64_t afterSub, uint32_t outAddr) {
+                auto t = topTr;
+                t.CompletionId = cid;
+                t.AfterDrawSubmissionId = afterSub;
+                t.InputPhysicalAddress = 0x180b8000U;
+                t.OutputPhysicalAddress = outAddr;
+                t.Transfer.InputSize = 240U | (400U << 16U);
+                t.Transfer.OutputSize = 240U | (400U << 16U);
+                t.Transfer.Flags = 0U;
+                return t;
+            };
+            auto makeLowerXfer = [&](uint64_t cid, uint64_t afterSub) {
+                auto t = bottomTransfer;
+                t.CompletionId = cid;
+                t.AfterDrawSubmissionId = afterSub;
+                t.InputPhysicalAddress = 0x180b8000U;
+                t.OutputPhysicalAddress = 0x18390000U;
+                return t;
+            };
+
+            // Frame 1: Upper A (0x18300000, presented), Upper B (0x1835DC00, next buffer),
+            // then lower pass overwriting 0x180b8000 + skipped lower transfer.
+            const auto f1UpperA = makeUpperXfer(1010U, 1001U, 0x18300000U);
+            const auto f1UpperB = makeUpperXfer(1011U, 1001U, 0x1835DC00U);
+            const auto f1LowerTr = makeLowerXfer(1012U, 1002U);
+            tbScheduler.Capture(makeUpper(1001U));
+            tbScheduler.Capture(f1UpperA);
+            tbScheduler.Capture(f1UpperB);
+            tbScheduler.Capture(makeLower(1002U));
+            tbScheduler.Capture(f1LowerTr);
+            auto f1 = tbScheduler.FinishFrame(f1UpperA);
+            Require(f1.has_value(), "triple-buffer frame 1 missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s1;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f1, s1), "triple-buffer sample 1 missing");
+            tbScheduler.BeginPresentation(1001U);
+            Require(tbScheduler.Execute(
+                        tbBackend, s1, 14U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            Require(tbScheduler.HasSnapshot(f1UpperA, 14U) && tbScheduler.HasSnapshot(f1UpperB, 14U),
+                    "skipped lower LCD transfer must NOT purge a triple-buffered upper LCD snapshot");
+
+            // Frame 2: TopTransfer is prior-frame f1UpperB (cid=1011, NOT in DisplayTransfers),
+            // while DisplayTransfers has f2UpperC (0x18300000, cid=1021) + lower draw overwriting 0x180b8000.
+            tbBackend.Operations.clear();
+            tbBackend.DiscardSupersededCalls = 0U;
+            const auto f2UpperC = makeUpperXfer(1021U, 1003U, 0x18300000U);
+            const auto f2LowerTr = makeLowerXfer(1022U, 1004U);
+            tbScheduler.Capture(makeUpper(1003U));
+            tbScheduler.Capture(f2UpperC);
+            tbScheduler.Capture(makeLower(1004U));
+            tbScheduler.Capture(f2LowerTr);
+            auto f2 = tbScheduler.FinishFrame(f1UpperB);
+            Require(f2.has_value(), "triple-buffer frame 2 missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s2;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f2, s2), "triple-buffer sample 2 missing");
+            tbScheduler.BeginPresentation(1002U);
+            Require(tbScheduler.Execute(
+                        tbBackend, s2, 14U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            Require(tbBackend.DiscardSupersededCalls == 0U,
+                    "must NOT discard primary CoW snapshot when TopTransfer is preserved from prior frame");
+            const bool reSnapshottedPriorTop =
+                std::find(tbBackend.Operations.begin(), tbBackend.Operations.end(), "transfer:1011") !=
+                tbBackend.Operations.end();
+            const bool presentedPriorTop =
+                std::find(tbBackend.Operations.begin(), tbBackend.Operations.end(), "present:1011") !=
+                tbBackend.Operations.end();
+            Require(!reSnapshottedPriorTop && presentedPriorTop,
+                    "already-snapshotted prior-frame TopTransfer must NEVER be overwritten after lower pass clobbers shared VRAM");
+        }
+
+        // 3h) Unlisted TopTransfer with no prior snapshot sharing VRAM with a
+        //     later lower fill + draw: scheduler must snapshot TopTransfer IN ORDER
+        //     BEFORE the lower fill/draw overwrites 0x180b8000, with SharedColorTarget=true.
+        {
+            RecordingBackend unlistedBackend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler unlistedScheduler;
+            unlistedScheduler.SetBottomDisplayTransferNeeded(false);
+
+            auto drawUpper = MakeDrawPlan(1050U, 0x180b8000U);
+            drawUpper.State.Framebuffer.Width = 240U;
+            drawUpper.State.Framebuffer.Height = 400U;
+            drawUpper.State.Framebuffer.ColorFormat = 0U;
+            drawUpper.State.Framebuffer.ColorWriteEnabled = true;
+            drawUpper.State.Viewport.HalfWidth = 120.0F;
+            drawUpper.State.Viewport.HalfHeight = 200.0F;
+
+            Sm3dlNativeGame::Sm3dlPicaMemoryFillSubmission lowerFill{};
+            lowerFill.CompletionId = 1055U;
+            lowerFill.BeforeDrawSubmissionId = 1051U;
+            lowerFill.StartPhysicalAddress = 0x180b8000U;
+            lowerFill.EndPhysicalAddress = 0x180b8000U + 240U * 320U * 4U;
+            lowerFill.Control = 1U;
+
+            auto drawLower = MakeDrawPlan(1051U, 0x180b8000U);
+            drawLower.State.Framebuffer.Width = 240U;
+            drawLower.State.Framebuffer.Height = 320U;
+            drawLower.State.Framebuffer.ColorFormat = 0U;
+            drawLower.State.Framebuffer.ColorWriteEnabled = true;
+            drawLower.State.Viewport.HalfWidth = 120.0F;
+            drawLower.State.Viewport.HalfHeight = 160.0F;
+
+            auto unlistedTop = topTr;
+            unlistedTop.CompletionId = 1060U;
+            unlistedTop.AfterDrawSubmissionId = 0U; // even with unset/stale submission ID!
+            unlistedTop.InputPhysicalAddress = 0x180b8000U;
+            unlistedTop.OutputPhysicalAddress = 0x18300000U;
+            unlistedTop.Transfer.InputSize = 240U | (400U << 16U);
+            unlistedTop.Transfer.OutputSize = 240U | (400U << 16U);
+            unlistedTop.Transfer.Flags = 0U;
+
+            unlistedScheduler.Capture(drawUpper);
+            unlistedScheduler.Capture(lowerFill);
+            unlistedScheduler.Capture(drawLower);
+            auto unlistedFrame = unlistedScheduler.FinishFrame(unlistedTop);
+            Require(unlistedFrame.has_value(), "unlisted top frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample unlistedSample;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*unlistedFrame, unlistedSample),
+                    "unlisted top sample missing");
+            unlistedScheduler.BeginPresentation(1050U);
+            Require(unlistedScheduler.Execute(
+                        unlistedBackend, unlistedSample, 15U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+
+            const auto posUpper = std::find(unlistedBackend.Operations.begin(), unlistedBackend.Operations.end(), "draw:1050");
+            const auto posTopSnap = std::find(unlistedBackend.Operations.begin(), unlistedBackend.Operations.end(), "transfer:1060");
+            const auto posFill = std::find(unlistedBackend.Operations.begin(), unlistedBackend.Operations.end(),
+                                           "fill:" + std::to_string(0x180b8000U));
+            const auto posLower = std::find(unlistedBackend.Operations.begin(), unlistedBackend.Operations.end(), "draw:1051");
+            Require(posUpper != unlistedBackend.Operations.end() &&
+                        posTopSnap != unlistedBackend.Operations.end() &&
+                        posFill != unlistedBackend.Operations.end() &&
+                        posLower != unlistedBackend.Operations.end() &&
+                        posUpper < posTopSnap && posTopSnap < posFill && posFill < posLower,
+                    "unlisted TopTransfer must snapshot strictly AFTER upper draw and BEFORE lower fill/draw clobber shared VRAM");
+            bool topSharedFlag = false;
+            for (const auto& [cid, shared] : unlistedBackend.SnapshotSharedColorByCompletion) {
+                if (cid == 1060U) {
+                    topSharedFlag = shared;
+                }
+            }
+            Require(topSharedFlag,
+                    "unlisted TopTransfer snapshotted ahead of overwriting lower pass must set SharedColorTarget=true");
         }
 
         // 4) A lower transfer reading a shared 240x400 color target that received only

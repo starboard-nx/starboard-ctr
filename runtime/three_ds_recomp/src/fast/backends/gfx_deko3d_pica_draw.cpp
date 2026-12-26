@@ -2728,6 +2728,17 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
         if (!mResources.BuildPendingScaleForceRenderView(job, dstView)) {
             continue;
         }
+        if (job.SeedBlitFromDynamicSource && job.IsDynamicSlot) {
+            DkImageView srcView{};
+            if (mResources.BuildDynamicSourceView(job.DynamicSlotIndex, srcView)) {
+                const DkImageRect srcRect = {0U, 0U, 0U, job.SrcWidth, job.SrcHeight, 1U};
+                const DkImageRect dstRect = {0U, 0U, 0U, job.DstWidth, job.DstHeight, 1U};
+                dkCmdBufBlitImage(cmd, &srcView, &srcRect, &dstView, &dstRect, DkBlitFlag_FilterLinear, 0U);
+                // Drain Subch 3 2D seed blit before Subch 0 3D ROP xBRZ band draw.
+                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+                mDevice.NoteRenderTargetWrite();
+            }
+        }
         if (!job.SkipUpscale) {
             const PicaScaleForcePassParams sfParams =
                 BuildPicaScaleForcePassParams(job.SrcWidth, job.SrcHeight, job.DstWidth, job.DstHeight, flip);

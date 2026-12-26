@@ -3445,6 +3445,7 @@ class AzaharTexturePackRuntime::Impl {
         mWorker = std::thread([this] { WorkerMain(); });
 #if defined(__SWITCH__)
         mDecodeWorker = std::thread([this] { DecodeWorkerMain(); });
+        mTransitionDecodeWorker = std::thread([this] { TransitionDecodeWorkerMain(); });
 #endif
     }
     ~Impl() {
@@ -3467,6 +3468,9 @@ class AzaharTexturePackRuntime::Impl {
         }
         mWorkAvailable.notify_all();
         mIdle.notify_all();
+        if (mTransitionDecodeWorker.joinable()) {
+            mTransitionDecodeWorker.join();
+        }
         if (mDecodeWorker.joinable()) {
             mDecodeWorker.join();
         }
@@ -4484,8 +4488,12 @@ class AzaharTexturePackRuntime::Impl {
         return mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
     }
     void SetSceneTransitionSync(bool enabled, bool allowBlockingWait) noexcept {
-        mSceneTransitionSyncAtomic.store(enabled, std::memory_order_release);
+        const bool prev = mSceneTransitionSyncAtomic.exchange(enabled, std::memory_order_acq_rel);
         mSceneTransitionBlockingWaitAtomic.store(enabled && allowBlockingWait, std::memory_order_release);
+        if (enabled && !prev) {
+            std::scoped_lock lock(mMutex);
+            mWorkAvailable.notify_all();
+        }
     }
     bool SceneTransitionSync() const noexcept {
         return mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
@@ -4493,8 +4501,21 @@ class AzaharTexturePackRuntime::Impl {
     bool SceneTransitionBlockingWait() const noexcept {
         return mSceneTransitionBlockingWaitAtomic.load(std::memory_order_acquire);
     }
+    void SetTransitionCurtainDrainActive(bool active) noexcept {
+        const bool prev = mTransitionCurtainDrainAtomic.exchange(active, std::memory_order_acq_rel);
+        if (active && !prev) {
+            std::scoped_lock lock(mMutex);
+            mWorkAvailable.notify_all();
+        }
+    }
+    bool TransitionCurtainDrainActive() const noexcept {
+        return mTransitionCurtainDrainAtomic.load(std::memory_order_acquire);
+    }
     bool HasPendingLoads() const noexcept {
         return mHasPendingLoadsAtomic.load(std::memory_order_acquire);
+    }
+    uint32_t PendingLoadsCount() const noexcept {
+        return mPendingLoadsCountAtomic.load(std::memory_order_acquire);
     }
     size_t ProactivePrewarmLoadedCount() const noexcept {
         return mProactivePrewarmLoadedCount.load(std::memory_order_acquire);
@@ -4583,6 +4604,9 @@ class AzaharTexturePackRuntime::Impl {
     }
     void SyncPendingLoadsLocked() noexcept {
         mHasPendingLoadsAtomic.store(mPendingLoads != 0U, std::memory_order_release);
+        mPendingLoadsCountAtomic.store(
+            static_cast<uint32_t>(std::min<size_t>(mPendingLoads, UINT32_MAX)),
+            std::memory_order_release);
     }
 
     void ReorderDiscoveredPacksLocked() {
@@ -5205,6 +5229,58 @@ class AzaharTexturePackRuntime::Impl {
             Load(load);
         }
     }
+    void TransitionDecodeWorkerMain() {
+        int currentPriority = ResolveSwitchTransitionDecodeWorkerPriority(false);
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, currentPriority);
+        // 3rd auxiliary decode worker restricted to cores 1|2 at priority 0x34
+        // (strictly below Audio 0x2B, Render 0x2C, GX 0x2D, Plan 0x2E, and
+        // primary pack decoders 0x32). Only drains on-demand mLoadJobs during
+        // boot prewarm or black-curtain / scene transition bursts so microSD
+        // read stalls overlap with PNG zlib inflation with zero gameplay cost.
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
+        auto assistActive = [&]() noexcept -> bool {
+            return mTransitionCurtainDrainAtomic.load(std::memory_order_acquire) ||
+                   mSceneTransitionSyncAtomic.load(std::memory_order_acquire) ||
+                   (mBootPrewarmBlockingTotal.load(std::memory_order_acquire) >
+                    mBootPrewarmBlockingDone.load(std::memory_order_acquire));
+        };
+        for (;;) {
+            LoadJob load;
+            {
+                std::unique_lock lock(mMutex);
+                mWorkAvailable.wait(lock, [&] {
+                    return mStopping ||
+                           (!mBuilding && !mRebuildRequested && !mLoadJobs.empty() && assistActive());
+                });
+                if (mStopping) {
+                    return;
+                }
+                if (mBuilding || mRebuildRequested || mLoadJobs.empty() || !assistActive()) {
+                    continue;
+                }
+                load = std::move(mLoadJobs.front());
+                mLoadJobs.pop_front();
+                if (!load.EditorImage && load.Generation != mGeneration) {
+                    if (load.IsBootPrewarm) {
+                        mBootPrewarmDone.fetch_add(1U, std::memory_order_acq_rel);
+                        if (load.IsBootPrewarmBlocking) {
+                            mBootPrewarmBlockingDone.fetch_add(1U, std::memory_order_acq_rel);
+                        }
+                    }
+                    --mPendingLoads;
+                    SyncPendingLoadsLocked();
+                    mIdle.notify_all();
+                    continue;
+                }
+            }
+            const int targetPriority = ResolveSwitchTransitionDecodeWorkerPriority(assistActive());
+            if (targetPriority != currentPriority) {
+                (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
+                currentPriority = targetPriority;
+            }
+            Load(load);
+        }
+    }
 #endif
     void WorkerMain() {
 #if defined(__SWITCH__)
@@ -5664,6 +5740,7 @@ class AzaharTexturePackRuntime::Impl {
     mutable std::condition_variable mWorkAvailable, mIdle;
     std::thread mWorker;
     std::thread mDecodeWorker;
+    std::thread mTransitionDecodeWorker;
     bool mStopping = false, mConfigured = false, mIndexReady = false;
     bool mRebuildRequested = false, mBuilding = false;
     std::atomic<bool> mConfiguredAtomic{false};
@@ -5688,9 +5765,11 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<uint64_t> mGenerationAtomic{1U};
     std::atomic<uint64_t> mLoadedTexturesAtomic{0U};
     std::atomic<bool> mHasPendingLoadsAtomic{false};
+    std::atomic<uint32_t> mPendingLoadsCountAtomic{0U};
     std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
     std::atomic<bool> mSceneTransitionSyncAtomic{false};
     std::atomic<bool> mSceneTransitionBlockingWaitAtomic{false};
+    std::atomic<bool> mTransitionCurtainDrainAtomic{false};
     mutable std::atomic<uint32_t> mSyncWaiters{0U};
     std::atomic<bool> mHasHashAliasesAtomic{false};
     std::atomic<bool> mHasBootPrewarmHashesAtomic{false};
@@ -5785,6 +5864,14 @@ bool AzaharTexturePackRuntime::SceneTransitionSync() const noexcept {
 
 bool AzaharTexturePackRuntime::SceneTransitionBlockingWait() const noexcept {
     return mImpl->SceneTransitionBlockingWait();
+}
+
+void AzaharTexturePackRuntime::SetTransitionCurtainDrainActive(bool active) noexcept {
+    mImpl->SetTransitionCurtainDrainActive(active);
+}
+
+bool AzaharTexturePackRuntime::TransitionCurtainDrainActive() const noexcept {
+    return mImpl->TransitionCurtainDrainActive();
 }
 
 void AzaharTexturePackRuntime::SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {
@@ -5911,6 +5998,10 @@ uint64_t AzaharTexturePackRuntime::LoadedTexturesCount() const noexcept {
 
 bool AzaharTexturePackRuntime::HasPendingLoads() const noexcept {
     return mImpl->HasPendingLoads();
+}
+
+uint32_t AzaharTexturePackRuntime::PendingLoadsCount() const noexcept {
+    return mImpl->PendingLoadsCount();
 }
 
 size_t AzaharTexturePackRuntime::ProactivePrewarmLoadedCount() const noexcept {

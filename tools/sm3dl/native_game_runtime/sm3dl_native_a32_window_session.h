@@ -829,6 +829,8 @@ private:
   // switches) to drain newly loaded 4K pack textures and shader compiles behind
   // transitions instead of flashing low-res assets or missing models.
   Fast::Deko3d::SceneTransitionSyncTracker sceneTransitionSyncTracker{};
+  Fast::Deko3d::TransitionCurtainDrainState transitionCurtainDrain{};
+  float lastFrameTransitionCurtainAlpha = 0.0F;
   uint64_t sceneTransitionPrevFsBytes = 0U;
   uint64_t sceneTransitionPrevFsCalls = 0U;
   std::string sceneTransitionPrevStage;

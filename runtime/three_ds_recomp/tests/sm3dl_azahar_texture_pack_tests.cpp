@@ -2113,6 +2113,15 @@ TEST_F(Sm3dlAzaharTexturePackTest, AlphaOnlyCompactToleratesFringeAndChromaJitte
     EXPECT_GT(ResolveSwitchTexturePackWorkerPriority(true), 0x2E);
     EXPECT_EQ(ResolveSwitchTexturePackWorkerPriority(true), 0x32);
     EXPECT_EQ(ResolveSwitchTexturePackWorkerPriority(false), 0x3B);
+    EXPECT_GT(ResolveSwitchTransitionDecodeWorkerPriority(true), ResolveSwitchTexturePackWorkerPriority(true));
+    EXPECT_EQ(ResolveSwitchTransitionDecodeWorkerPriority(true), 0x34);
+    EXPECT_EQ(ResolveSwitchTransitionDecodeWorkerPriority(false), 0x3B);
+    EXPECT_EQ(runtime.PendingLoadsCount(), 0U);
+    EXPECT_FALSE(runtime.TransitionCurtainDrainActive());
+    runtime.SetTransitionCurtainDrainActive(true);
+    EXPECT_TRUE(runtime.TransitionCurtainDrainActive());
+    runtime.SetTransitionCurtainDrainActive(false);
+    EXPECT_FALSE(runtime.TransitionCurtainDrainActive());
 }
 
 TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSyncWaitGatingAndManifestUnionPersistence) {

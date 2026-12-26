@@ -6783,6 +6783,57 @@ void TestCtrWidescreenFilter() {
         Require(guardFilter.Stats().RelocatedUpperHudDraws == 3U,
                 "RequireLowerHudPresent must stop matching once LowerHudGraceFrames expires");
 
+        // 4b. HideWithHud + RequireLowerHudPresent when mLowerHudSuppressed == true:
+        //     - With SetHideHud(true) AND SetLowerHudSuppressed(true) (e.g. Pause, wipes,
+        //       level-end while title overlay suppresses lower HUD), HideWithHud MUST still
+        //       drop matching upper HUD regions instead of leaving raw counters stranded.
+        //     - With SetHideHud(false) AND SetLowerHudSuppressed(true) (e.g. map/title),
+        //       RequireLowerHudPresent must still block relocation/suppression.
+        //     - With SetHideHud(true) AND SetLowerHudSuppressed(false) when lower HUD is
+        //       genuinely absent past grace frames (e.g. title screen), RequireLowerHudPresent
+        //       must NOT falsely drop non-gameplay elements.
+        {
+            CtrTitleProfile::UpperHudRegion hideReg = upperReg;
+            hideReg.HideWithHud = true;
+            hideReg.RequireLowerHudPresent = true;
+            guardFilter.SetUpperHudRegions(&hideReg, 1U);
+
+            // Case 1: genuinely absent lower HUD (not suppressed) + HideHud(true) -> keep!
+            guardFilter.SetLowerHudSuppressed(false);
+            guardFilter.SetHideHud(true);
+            const uint64_t hiddenBefore = guardFilter.Stats().HiddenUpperHudDraws;
+            Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 385.0F, 232.0F)),
+                    "absent-lower hide-hud draw");
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "absent-lower upper");
+            (void)queue.TakePendingBatch();
+            Require(guardFilter.Stats().HiddenUpperHudDraws == hiddenBefore,
+                    "RequireLowerHudPresent must NOT drop when lower HUD is genuinely absent (not suppressed)");
+
+            // Case 2: overlay suppresses lower HUD + HideHud(false) -> keep (no relocate)!
+            guardFilter.SetLowerHudSuppressed(true);
+            guardFilter.SetHideHud(false);
+            const uint64_t relocBefore = guardFilter.Stats().RelocatedUpperHudDraws;
+            Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 385.0F, 232.0F)),
+                    "suppressed-lower visible-hud draw");
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "suppressed-lower visible upper");
+            (void)queue.TakePendingBatch();
+            Require(guardFilter.Stats().RelocatedUpperHudDraws == relocBefore &&
+                        guardFilter.Stats().HiddenUpperHudDraws == hiddenBefore,
+                    "SetLowerHudSuppressed(true) without HideHud must neither relocate nor drop RequireLowerHudPresent");
+
+            // Case 3: overlay suppresses lower HUD + HideHud(true) -> DROP cleanly!
+            guardFilter.SetHideHud(true);
+            Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 385.0F, 232.0F)),
+                    "suppressed-lower hide-hud draw");
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "suppressed-lower hide upper");
+            (void)queue.TakePendingBatch();
+            Require(guardFilter.Stats().HiddenUpperHudDraws == hiddenBefore + 1U,
+                    "HideWithHud must drop matching upper HUD region even when mLowerHudSuppressed is true");
+
+            guardFilter.SetHideHud(false);
+            guardFilter.SetLowerHudSuppressed(false);
+        }
+
         // 5. UpperDrawProbe gates RequireUpperProbeMask vs ExcludeUpperProbeMask.
         CtrWidescreenFilter probeFilter(queue, mem, kWide);
         CtrTitleProfile::UpperDrawProbe coinProbe{};
