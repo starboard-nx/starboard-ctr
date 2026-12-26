@@ -71,6 +71,10 @@ inline std::atomic<bool>& GpuScaleForceDynamicDirtyActiveFlag() noexcept {
     static std::atomic<bool> active{false};
     return active;
 }
+inline std::atomic<uint8_t>& DefaultDeko3dMsaaModeValue() noexcept {
+    static std::atomic<uint8_t> mode{0U};
+    return mode;
+}
 struct DynamicAtlasSubTileState {
     std::mutex Mutex;
     std::atomic<uint64_t> Revision{0U};
@@ -254,6 +258,16 @@ inline void SetGpuScaleForceDynamicDirtyActive(bool active) noexcept {
 
 [[nodiscard]] inline bool GpuScaleForceDynamicDirtyActive() noexcept {
     return detail::GpuScaleForceDynamicDirtyActiveFlag().load(std::memory_order_acquire);
+}
+
+// Title opt-in default hardware MSAA mode on deko3d (0 = off, 1 = auto
+// [4x docked / 2x handheld], 2 = 2x, 4 = 4x). Overridden by config/deko3d_msaa.
+inline void SetDefaultDeko3dMsaaMode(uint8_t mode) noexcept {
+    detail::DefaultDeko3dMsaaModeValue().store(mode, std::memory_order_release);
+}
+
+[[nodiscard]] inline uint8_t DefaultDeko3dMsaaMode() noexcept {
+    return detail::DefaultDeko3dMsaaModeValue().load(std::memory_order_acquire);
 }
 
 // Registers (or replaces) title-agnostic sub-tile HD pack compositing rules

@@ -184,6 +184,8 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         mNextFillSerial = 0U;
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
+        mBoundTargetIsMsaa = false;
+        mBoundDepthIsMsaa = false;
         mResources.Shutdown();
         mResourcesFrame = ~0ULL;
         mShaders.Shutdown();
@@ -241,6 +243,16 @@ void GfxRenderingAPIDeko3d::OnResize() {
             Sm3dl::GlWidescreenEnabled() ? Sm3dl::GlWidescreenFactor(width, height) : 1.0F;
         mTargets.ReconfigureScale(newScale, widescreen, /*preserveDisplays=*/true);
         mTargets.SetDocked(docked);
+        {
+            const auto remaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo);
+            const bool depthSampling =
+                remaster.Grade &&
+                ((remaster.Ao && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F)) ||
+                 (mPostTuning.CasFarFade > 0.0F && mPostTuning.SharpenStrength > 0.0F &&
+                  mPostTuning.AoDepthMode <= 1U));
+            (void)mTargets.SetMsaaSamples(
+                Deko3d::ResolveDeko3dMsaaSamples(mMsaaConfigMode, docked, depthSampling));
+        }
         mResources.SetDocked(docked);
         mAllowMissingSourceAfterReset = true;
         mLastDirectPrimaryScanout = {};
@@ -251,6 +263,8 @@ void GfxRenderingAPIDeko3d::OnResize() {
         mNextFillSerial = 0U;
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
+        mBoundTargetIsMsaa = false;
+        mBoundDepthIsMsaa = false;
         mDrawState.Reset();
         mResourcesFrame = ~0ULL;
     }
@@ -304,9 +318,13 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
         mResources.BeginFrame(mResourcesFrame);
         mTargets.BeginFrame(mResourcesFrame);
+        (void)mTargets.SetMsaaSamples(
+            Deko3d::ResolveDeko3dMsaaSamples(mMsaaConfigMode, mLastDocked, FrameDepthSamplingNeeded()));
         mShaders.NotifyHostFrame(mResourcesFrame);
         if (!mResources.ToppedUpWarmSlabThisFrame()) {
-            const bool wantPost = mFrameFxaaActive || (mFrameGradeActive && mScanoutPostFragment != nullptr);
+            const bool wantPost =
+                (mFrameFxaaActive && mTargets.MsaaSamples() <= 1U) ||
+                (mFrameGradeActive && mScanoutPostFragment != nullptr);
             const bool wantBloom = mFrameGradeActive && mFrameBloomActive && mScanoutPostFragment != nullptr;
             const bool wantAo = mFrameGradeActive && mFrameAoActive && mPostTuning.Ao > 0.0F &&
                                 mScanoutPostFragment != nullptr && mScanoutAoFragment != nullptr;
@@ -327,6 +345,8 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         // A new command list: nothing is known to be bound.
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
+        mBoundTargetIsMsaa = false;
+        mBoundDepthIsMsaa = false;
         mDrawState.Reset();
     }
 }
@@ -341,6 +361,7 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
     const DkImageView& view = mDevice.AcquireWindow(GetWindowAcquireHook());
     mWindowBound = true;
     DkCmdBuf cmd = mDevice.Cmd();
+    BindMultisampleMode(1U);
     if (mBoundTarget != &mDevice) {
         const DkImageView* colors[] = {&view};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
@@ -351,6 +372,8 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
         mDrawState.ScissorValid = false;
         mBoundTarget = &mDevice;
         mBoundDepth = nullptr;
+        mBoundTargetIsMsaa = false;
+        mBoundDepthIsMsaa = false;
     }
     if (mDevice.WindowCompression()) {
         mDevice.NoteCompressedTargetWrite();
@@ -372,6 +395,13 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
 void GfxRenderingAPIDeko3d::EndFrame() {
     if (mDeviceReady) {
         mResources.PublishPendingReplacementUploads();
+        if (mDevice.FrameOpen()) {
+            mTargets.ForEach([&](const Deko3d::PicaColorTargetKey&, Deko3d::PicaTarget& target) {
+                if (target.MsaaColorDirty) [[unlikely]] {
+                    ResolvePicaTargetMsaaIfDirty(target, false);
+                }
+            });
+        }
     }
     // Called before the window backend's pacing (Interpreter::EndFrame).
     // config/deko3d_early_tail: the scanout and the overlay go to the GPU
@@ -409,6 +439,8 @@ void GfxRenderingAPIDeko3d::FinishRender() {
     mWindowBound = false;
     mBoundTarget = nullptr;
     mBoundDepth = nullptr;
+    mBoundTargetIsMsaa = false;
+    mBoundDepthIsMsaa = false;
     if (Deko3dPicaLogDue(mDevice.Frame())) {
         LogPicaProgramCounters("frame");
     }
@@ -1113,8 +1145,8 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCalls.CompletionsQueued),
                 static_cast<unsigned long long>(mCalls.CompletionsTaken));
     Deko3d::Log("pica (%s): draws issued=%llu skipped=%llu shadow_producers=%llu no_effect=%llu; transfers=%llu "
-                "repeated=%llu direct=%llu rejected=%llu raw_copies=%llu derived=%llu scanouts=%llu fills=%llu "
-                "depth_fills_repeated=%llu alpha_zero_drop_draws=%llu depth_only_draws=%llu clears=%llu; "
+                "repeated=%llu direct=%llu rejected=%llu raw_copies=%llu derived=%llu scanouts=%llu msaa_resolves=%llu "
+                "fills=%llu depth_fills_repeated=%llu alpha_zero_drop_draws=%llu depth_only_draws=%llu clears=%llu; "
                 "targets=%llu (%llu MiB) live=%zu (%llu MiB, peak %llu MiB) displays=%llu failures=%llu; "
                 "slabs image=%zu(s=%zu,l=%zu) geometry=%zu (%llu MiB) live_copies=%zu derived=%zu ret=%zu",
                 when, static_cast<unsigned long long>(mCounters.PicaDrawsIssued),
@@ -1128,6 +1160,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(targets.RawCopiesCaptured),
                 static_cast<unsigned long long>(targets.RawCopiesDerived),
                 static_cast<unsigned long long>(mCounters.PicaScanouts),
+                static_cast<unsigned long long>(targets.MsaaResolves),
                 static_cast<unsigned long long>(mCounters.PicaFills),
                 static_cast<unsigned long long>(mCounters.PicaDepthFillsRepeated),
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDrop),

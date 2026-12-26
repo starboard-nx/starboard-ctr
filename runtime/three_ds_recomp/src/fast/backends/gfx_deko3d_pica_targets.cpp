@@ -44,6 +44,29 @@ DkImageLayout MakeLayout(DkDevice device, DkImageFormat format, uint32_t flags, 
     return layout;
 }
 
+DkImageLayout MakeMsaaLayout(DkDevice device, DkImageFormat format, uint32_t flags, uint32_t width, uint32_t height,
+                             uint8_t samples) {
+    DkImageLayoutMaker maker;
+    dkImageLayoutMakerDefaults(&maker, device);
+    maker.type = DkImageType_2DMS;
+    maker.flags = flags;
+    maker.format = format;
+    maker.msMode = (samples == 4U) ? DkMsMode_4x : DkMsMode_2x;
+    maker.dimensions[0] = width;
+    maker.dimensions[1] = height;
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &maker);
+    return layout;
+}
+
+void BindTargetMsaaState(DkCmdBuf cmd, uint8_t samples) noexcept {
+    if (cmd == nullptr) {
+        return;
+    }
+    const DkMultisampleState ms = MakeDkMultisampleState(samples);
+    dkCmdBufBindMultisampleState(cmd, &ms);
+}
+
 // Lays images out one after the other in a block; false when it overflows.
 bool Place(std::initializer_list<ImagePlacement*> images, uint64_t& total) {
     uint64_t offset = 0U;
@@ -148,12 +171,7 @@ bool PicaTargets::SetNamespaceScale(uint64_t targetNamespace, float scale) {
     }
     for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
         if (it->first.Namespace == targetNamespace) {
-            if (it->second.Memory != nullptr) {
-                mRetired.push_back({{it->second.Memory, {}}, it->second.SampleSlot, mFrame});
-                it->second.Memory = nullptr;
-                it->second.SampleSlot = PicaResources::kMaxImages;
-            }
-            mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, it->second.Bytes);
+            (void)RetireDepthTarget(it->second);
             it = mDepthTargets.erase(it);
         } else {
             ++it;
@@ -208,10 +226,104 @@ void PicaTargets::SetDocked(bool docked) {
                 ++it;
             }
         }
+        if (mMsaaSamples > 1U) {
+            for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
+                if (IsPicaTargetMsaaEligible(it->first.Width, it->first.Height,
+                                             Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight)) {
+                    (void)RetireDepthTarget(it->second);
+                    it = mDepthTargets.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         RebuildColorAddressFilter();
         Log("targets: dock state %s -> fb compression %s (top-screen targets only)",
             mDocked ? "docked" : "handheld", mCompressionActive ? "on" : "off");
     }
+}
+
+bool PicaTargets::SetMsaaSamples(uint8_t samples) {
+    const uint8_t normalized = (samples == 4U || samples == 2U) ? samples : 1U;
+    if (normalized == mMsaaSamples) {
+        return false;
+    }
+    mMsaaSamples = normalized;
+    InvalidateTargetL1();
+    bool retiredAny = false;
+    for (auto it = mTargets.begin(); it != mTargets.end();) {
+        if (IsPicaTargetMsaaEligible(it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(),
+                                     kTopScreenPhysicalHeight, it->second.SecondaryLowerScreen) &&
+            it->second.MsaaSamples != mMsaaSamples) {
+            (void)RetireTarget(it->second);
+            it = mTargets.erase(it);
+            retiredAny = true;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
+        if (IsPicaTargetMsaaEligible(it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(),
+                                     kTopScreenPhysicalHeight) &&
+            it->second.MsaaSamples != mMsaaSamples) {
+            (void)RetireDepthTarget(it->second);
+            it = mDepthTargets.erase(it);
+            retiredAny = true;
+        } else {
+            ++it;
+        }
+    }
+    if (retiredAny) {
+        RebuildColorAddressFilter();
+    }
+    Log("targets: msaa %s (%s%s)",
+        mMsaaSamples == 4U ? "4x" : (mMsaaSamples == 2U ? "2x" : "off"),
+        mDocked ? "docked" : "handheld", retiredAny ? ", recreated top-screen targets" : "");
+    return true;
+}
+
+bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target) {
+    if (!target.MsaaColorDirty || target.MsaaSamples <= 1U ||
+        target.MsaaMemory == nullptr || target.Memory == nullptr || mDevice == nullptr) {
+        target.MsaaColorDirty = false;
+        return false;
+    }
+    DkCmdBuf cmd = mDevice->Cmd();
+    if (cmd == nullptr) {
+        return false;
+    }
+    // GPU-only Maxwell barrier: drain Subch 0 3D ROP writes to ColorMsaa before
+    // Subch 3 2D-engine hardware resolve, then drain Subch 3 resolve writes to
+    // 1x Color before subsequent 3D/TEX reads (never L2Cache on GPU-only paths).
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
+    dkCmdBufResolveImage(cmd, &target.ColorMsaaView, &target.ColorView);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
+    target.MsaaColorDirty = false;
+    ++mStats.MsaaResolves;
+    mDevice->Checkpoint("msaa.resolve", target.Alloc.Width, target.Alloc.Height);
+    return true;
+}
+
+void PicaTargets::ReleaseTargetMsaa(PicaTarget& target) {
+    if (target.MsaaMemory == nullptr && target.MsaaSamples <= 1U) {
+        target.MsaaActive = false;
+        target.MsaaColorDirty = false;
+        return;
+    }
+    (void)ResolveMsaaIfDirty(target);
+    if (target.MsaaMemory != nullptr) {
+        mRetired.push_back({{target.MsaaMemory, {}}, PicaResources::kMaxImages, mFrame});
+        target.MsaaMemory = nullptr;
+    }
+    mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, target.MsaaBytes);
+    target.MsaaBytes = 0U;
+    target.MsaaSamples = 1U;
+    target.MsaaActive = false;
+    target.MsaaColorDirty = false;
 }
 
 void PicaTargets::ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays) {
@@ -239,12 +351,20 @@ void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
         mResources->FreeImageSlot(target.FxaaAltSlot);
     }
     target.FxaaAltSlot = PicaResources::kMaxImages;
-    const uint64_t totalBytes = target.Bytes + target.FxaaAltBytes;
+    if (target.MsaaMemory != nullptr) {
+        dkMemBlockDestroy(target.MsaaMemory);
+        target.MsaaMemory = nullptr;
+    }
+    const uint64_t totalBytes = target.Bytes + target.FxaaAltBytes + target.MsaaBytes;
     mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, totalBytes);
     target.Bytes = 0U;
     target.FxaaAltBytes = 0U;
     target.FxaaAltWidth = 0U;
     target.FxaaAltHeight = 0U;
+    target.MsaaBytes = 0U;
+    target.MsaaSamples = 1U;
+    target.MsaaActive = false;
+    target.MsaaColorDirty = false;
 }
 
 uint64_t PicaTargets::RetireTarget(PicaTarget& target) {
@@ -258,12 +378,20 @@ uint64_t PicaTargets::RetireTarget(PicaTarget& target) {
         target.FxaaAltMemory = nullptr;
         target.FxaaAltSlot = PicaResources::kMaxImages;
     }
-    const uint64_t totalBytes = target.Bytes + target.FxaaAltBytes;
+    if (target.MsaaMemory != nullptr) {
+        mRetired.push_back({{target.MsaaMemory, {}}, PicaResources::kMaxImages, mFrame});
+        target.MsaaMemory = nullptr;
+    }
+    const uint64_t totalBytes = target.Bytes + target.FxaaAltBytes + target.MsaaBytes;
     mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, totalBytes);
     target.Bytes = 0U;
     target.FxaaAltBytes = 0U;
     target.FxaaAltWidth = 0U;
     target.FxaaAltHeight = 0U;
+    target.MsaaBytes = 0U;
+    target.MsaaSamples = 1U;
+    target.MsaaActive = false;
+    target.MsaaColorDirty = false;
     return totalBytes;
 }
 
@@ -276,6 +404,33 @@ void PicaTargets::DestroyDepthTarget(PicaDepthTarget& depth) noexcept {
         dkMemBlockDestroy(depth.Memory);
         depth.Memory = nullptr;
     }
+    if (depth.MsaaMemory != nullptr) {
+        dkMemBlockDestroy(depth.MsaaMemory);
+        depth.MsaaMemory = nullptr;
+    }
+    depth.Bytes = 0U;
+    depth.MsaaBytes = 0U;
+    depth.MsaaSamples = 1U;
+    depth.Pending1xClear = false;
+}
+
+uint64_t PicaTargets::RetireDepthTarget(PicaDepthTarget& depth) {
+    if (depth.Memory != nullptr || depth.SampleSlot < PicaResources::kMaxImages) {
+        mRetired.push_back({{depth.Memory, {}}, depth.SampleSlot, mFrame});
+        depth.Memory = nullptr;
+        depth.SampleSlot = PicaResources::kMaxImages;
+    }
+    if (depth.MsaaMemory != nullptr) {
+        mRetired.push_back({{depth.MsaaMemory, {}}, PicaResources::kMaxImages, mFrame});
+        depth.MsaaMemory = nullptr;
+    }
+    const uint64_t totalBytes = depth.Bytes + depth.MsaaBytes;
+    mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, totalBytes);
+    depth.Bytes = 0U;
+    depth.MsaaBytes = 0U;
+    depth.MsaaSamples = 1U;
+    depth.Pending1xClear = false;
+    return totalBytes;
 }
 
 uint32_t PicaTargets::EnsureDepthSampleSlot(PicaDepthTarget& depth) {
@@ -375,7 +530,7 @@ void PicaTargets::Reset(bool preserveDisplays) noexcept {
                     key.Height,
                     target.WriteSerial,
                     target.Memory != nullptr,
-                    target.Bytes + target.FxaaAltBytes,
+                    target.Bytes + target.FxaaAltBytes + target.MsaaBytes,
                     target.LastUsedFrame,
                 });
             }
@@ -399,7 +554,7 @@ void PicaTargets::Reset(bool preserveDisplays) noexcept {
             }
             auto& src = refs[i].FromLive ? mTargets : mCarriedRttTargets;
             if (auto it = src.find(refs[i].Key); it != src.end()) {
-                carriedBytes += it->second.Bytes + it->second.FxaaAltBytes;
+                carriedBytes += it->second.Bytes + it->second.FxaaAltBytes + it->second.MsaaBytes;
                 nextCarried.insert(src.extract(it));
             }
         }
@@ -555,6 +710,17 @@ void PicaTargets::BeginFrame(uint64_t frame) {
                 ++it;
             }
         }
+        if (mMsaaSamples > 1U) {
+            for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
+                if (IsPicaTargetMsaaEligible(it->first.Width, it->first.Height,
+                                             Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight)) {
+                    (void)RetireDepthTarget(it->second);
+                    it = mDepthTargets.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         RebuildColorAddressFilter();
         Log("targets: fb compression %s (top-screen targets made again)", mCompressionActive ? "on" : "off");
     }
@@ -594,13 +760,7 @@ void PicaTargets::EvictIdleTargets() {
         if (found == mDepthTargets.end()) {
             continue;
         }
-        if (found->second.Memory != nullptr) {
-            mRetired.push_back({{found->second.Memory, {}}, found->second.SampleSlot, mFrame});
-            found->second.Memory = nullptr;
-            found->second.SampleSlot = PicaResources::kMaxImages;
-        }
-        freedBytes += found->second.Bytes;
-        mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, found->second.Bytes);
+        freedBytes += RetireDepthTarget(found->second);
         mDepthTargets.erase(found);
         ++mStats.TargetsEvicted;
     }
@@ -678,6 +838,7 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     }
     // GL: a new target starts cleared (colour 0).
     DkCmdBuf cmd = mDevice->Cmd();
+    BindTargetMsaaState(cmd, 1U);
     const DkImageView* colors[] = {&stored.ColorView};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     const DkScissor scissor = {0, 0, stored.Extent.Width, stored.Extent.Height};
@@ -687,11 +848,60 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     if (stored.HwCompressed) {
         mDevice->NoteCompressedTargetWrite();
     }
+    const bool msaaEligible =
+        mMsaaSamples > 1U &&
+        IsPicaTargetMsaaEligible(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
+                                 kTopScreenPhysicalHeight);
+    if (msaaEligible) {
+        const uint32_t msaaFlags =
+            kDefaultRenderFlags | (useHwCompression ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
+        ImagePlacement msaaColor{MakeMsaaLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, msaaFlags,
+                                                stored.Alloc.Width, stored.Alloc.Height, mMsaaSamples)};
+        uint64_t msaaBytes = 0U;
+        if (Place({&msaaColor}, msaaBytes) &&
+            (stored.MsaaMemory = mDevice->MakeBlock(static_cast<uint32_t>(msaaBytes),
+                                                    DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                                    "render target msaa")) != nullptr) {
+            dkImageInitialize(&stored.ColorMsaa, &msaaColor.Layout, stored.MsaaMemory, msaaColor.Offset);
+            dkImageViewDefaults(&stored.ColorMsaaView, &stored.ColorMsaa);
+            stored.MsaaBytes = msaaBytes;
+            stored.MsaaSamples = mMsaaSamples;
+            stored.MsaaActive = true;
+            stored.MsaaColorDirty = false;
+            mStats.TargetBytes += msaaBytes;
+            mStats.LiveTargetBytes += msaaBytes;
+            mStats.PeakLiveTargetBytes = std::max(mStats.PeakLiveTargetBytes, mStats.LiveTargetBytes);
+            BindTargetMsaaState(cmd, stored.MsaaSamples);
+            const DkImageView* msaaColors[] = {&stored.ColorMsaaView};
+            dkCmdBufBindRenderTargets(cmd, msaaColors, 1, nullptr);
+            const DkScissor fullScissor = {0, 0, stored.Alloc.Width, stored.Alloc.Height};
+            dkCmdBufSetScissors(cmd, 0, &fullScissor, 1);
+            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+            dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+            BindTargetMsaaState(cmd, 1U);
+            mDevice->NoteRenderTargetWrite();
+            if (stored.HwCompressed) {
+                mDevice->NoteCompressedTargetWrite();
+            }
+        } else if (mStats.Failures++ < 10U) {
+            Log("targets: no memory for %ux%u %ux MSAA colour target, falling back to 1x",
+                stored.Alloc.Width, stored.Alloc.Height, static_cast<unsigned>(mMsaaSamples));
+        }
+    }
     BumpTargetWrite(stored);
     if (mStats.TargetsCreated <= 32U) {
-        Log("targets: colour %ux%u (native %ux%u, ns %llu, colour %08x%s), %llu KiB", stored.Extent.Width,
-            stored.Extent.Height, key.Width, key.Height, static_cast<unsigned long long>(key.Namespace),
-            key.ColorAddress, stored.Extent.Wide ? ", wide" : "", static_cast<unsigned long long>(bytes >> 10));
+        if (stored.MsaaSamples > 1U) {
+            Log("targets: colour %ux%u (native %ux%u, ns %llu, colour %08x%s, msaa %ux), %llu KiB (+%llu KiB msaa)",
+                stored.Extent.Width, stored.Extent.Height, key.Width, key.Height,
+                static_cast<unsigned long long>(key.Namespace), key.ColorAddress,
+                stored.Extent.Wide ? ", wide" : "", static_cast<unsigned>(stored.MsaaSamples),
+                static_cast<unsigned long long>(bytes >> 10),
+                static_cast<unsigned long long>(stored.MsaaBytes >> 10));
+        } else {
+            Log("targets: colour %ux%u (native %ux%u, ns %llu, colour %08x%s), %llu KiB", stored.Extent.Width,
+                stored.Extent.Height, key.Width, key.Height, static_cast<unsigned long long>(key.Namespace),
+                key.ColorAddress, stored.Extent.Wide ? ", wide" : "", static_cast<unsigned long long>(bytes >> 10));
+        }
     }
     mLastTargetKey = key;
     mLastTarget = &stored;
@@ -801,6 +1011,7 @@ bool PicaTargets::EnsureBloomSlot(size_t frameSlot, uint32_t width, uint32_t hei
     bloom.Width = width;
     bloom.Height = height;
     if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
+        BindTargetMsaaState(cmd, 1U);
         const DkScissor scissor = {0, 0, width, height};
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         for (size_t i = 0U; i < PicaBloomImages::kImageCount; ++i) {
@@ -871,6 +1082,7 @@ bool PicaTargets::EnsureBloomWideSlot(size_t frameSlot, uint32_t width, uint32_t
     bloom.WideWidth = width;
     bloom.WideHeight = height;
     if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
+        BindTargetMsaaState(cmd, 1U);
         const DkScissor scissor = {0, 0, width, height};
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         for (size_t i = 0U; i < PicaBloomImages::kWideImageCount; ++i) {
@@ -958,6 +1170,7 @@ bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
     mAo.Width = width;
     mAo.Height = height;
     if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
+        BindTargetMsaaState(cmd, 1U);
         const DkScissor scissor = {0, 0, width, height};
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         const DkImageView* colors[] = {&mAo.View};
@@ -1041,6 +1254,7 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
     mResources->WriteImageDescriptor(target.FxaaAltSlot, target.FxaaAltColor);
     if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        BindTargetMsaaState(cmd, 1U);
         const DkImageView* colors[] = {&target.FxaaAltView};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
         const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
@@ -1154,11 +1368,48 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
     dkImageViewDefaults(&stored.DepthView, &stored.DepthStencil);
     // GL: a new depth target starts cleared (depth 1, stencil 0).
     DkCmdBuf cmd = mDevice->Cmd();
+    BindTargetMsaaState(cmd, 1U);
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, &stored.DepthView);
     const DkScissor scissor = {0, 0, stored.Alloc.Width, stored.Alloc.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFF, 0);
     mDevice->NoteRenderTargetWrite();
+    const bool msaaEligible =
+        mMsaaSamples > 1U &&
+        IsPicaTargetMsaaEligible(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
+                                 kTopScreenPhysicalHeight);
+    if (msaaEligible) {
+        const bool useHwCompression = ResolveDeko3dSurfaceHwCompression(
+            mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+            Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
+        const uint32_t msaaDepthFlags =
+            DkImageFlags_UsageRender | (useHwCompression ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
+        ImagePlacement msaaDepth{MakeMsaaLayout(mDevice->Handle(), DkImageFormat_Z24S8, msaaDepthFlags,
+                                                stored.Alloc.Width, stored.Alloc.Height, mMsaaSamples)};
+        uint64_t msaaBytes = 0U;
+        if (Place({&msaaDepth}, msaaBytes) &&
+            (stored.MsaaMemory = mDevice->MakeBlock(static_cast<uint32_t>(msaaBytes),
+                                                    DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                                    "depth target msaa")) != nullptr) {
+            dkImageInitialize(&stored.DepthMsaa, &msaaDepth.Layout, stored.MsaaMemory, msaaDepth.Offset);
+            dkImageViewDefaults(&stored.DepthMsaaView, &stored.DepthMsaa);
+            stored.MsaaBytes = msaaBytes;
+            stored.MsaaSamples = mMsaaSamples;
+            mStats.TargetBytes += msaaBytes;
+            mStats.LiveTargetBytes += msaaBytes;
+            mStats.PeakLiveTargetBytes = std::max(mStats.PeakLiveTargetBytes, mStats.LiveTargetBytes);
+            BindTargetMsaaState(cmd, stored.MsaaSamples);
+            dkCmdBufBindRenderTargets(cmd, nullptr, 0, &stored.DepthMsaaView);
+            dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+            dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFF, 0);
+            dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+            BindTargetMsaaState(cmd, 1U);
+            mDevice->NoteRenderTargetWrite();
+        } else if (mStats.Failures++ < 10U) {
+            Log("targets: no memory for %ux%u %ux MSAA depth target, falling back to 1x",
+                stored.Alloc.Width, stored.Alloc.Height, static_cast<unsigned>(mMsaaSamples));
+        }
+    }
     stored.ActiveWidth = stored.Alloc.Width;
     stored.ActiveHeight = stored.Alloc.Height;
     stored.DepthClearValid = true;
@@ -1168,9 +1419,18 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
     stored.DepthClearWidth = stored.Alloc.Width;
     stored.DepthClearHeight = stored.Alloc.Height;
     if (mDepthTargets.size() <= 32U) {
-        Log("targets: depth %ux%u (native %ux%u, ns %llu, depth %08x%s), %llu KiB", stored.Alloc.Width,
-            stored.Alloc.Height, key.Width, key.Height, static_cast<unsigned long long>(key.Namespace),
-            key.DepthAddress, stored.Alloc.Wide ? ", wide" : "", static_cast<unsigned long long>(bytes >> 10));
+        if (stored.MsaaSamples > 1U) {
+            Log("targets: depth %ux%u (native %ux%u, ns %llu, depth %08x%s, msaa %ux), %llu KiB (+%llu KiB msaa)",
+                stored.Alloc.Width, stored.Alloc.Height, key.Width, key.Height,
+                static_cast<unsigned long long>(key.Namespace), key.DepthAddress,
+                stored.Alloc.Wide ? ", wide" : "", static_cast<unsigned>(stored.MsaaSamples),
+                static_cast<unsigned long long>(bytes >> 10),
+                static_cast<unsigned long long>(stored.MsaaBytes >> 10));
+        } else {
+            Log("targets: depth %ux%u (native %ux%u, ns %llu, depth %08x%s), %llu KiB", stored.Alloc.Width,
+                stored.Alloc.Height, key.Width, key.Height, static_cast<unsigned long long>(key.Namespace),
+                key.DepthAddress, stored.Alloc.Wide ? ", wide" : "", static_cast<unsigned long long>(bytes >> 10));
+        }
     }
     mLastDepthKey = key;
     mLastDepth = &stored;
@@ -1268,6 +1528,7 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
     // render targets on a DRS transition so Maxwell CBC tags cannot desync
     // against in-flight scanout/FXAA samples (128x128 tile blowouts on X1).
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    BindTargetMsaaState(cmd, 1U);
     const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     if (target.FxaaAltMemory != nullptr) {
@@ -1278,6 +1539,15 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
     const DkImageView* colors[] = {&target.ColorView};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
+    if (target.MsaaMemory != nullptr && target.MsaaSamples > 1U) {
+        BindTargetMsaaState(cmd, target.MsaaSamples);
+        const DkImageView* msaaColors[] = {&target.ColorMsaaView};
+        dkCmdBufBindRenderTargets(cmd, msaaColors, 1, nullptr);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
+        BindTargetMsaaState(cmd, 1U);
+        target.MsaaColorDirty = false;
+        target.MsaaActive = true;
+    }
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     mDevice->ClearRenderTargetDirty();
@@ -1345,6 +1615,7 @@ bool PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
     if (ShouldClearFxaaAltOnDrsChange(chosen, previous, target.FxaaAltMemory != nullptr)) {
         if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
             dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            BindTargetMsaaState(cmd, 1U);
             const DkImageView* altColors[] = {&target.FxaaAltView};
             dkCmdBufBindRenderTargets(cmd, altColors, 1, nullptr);
             const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
@@ -1383,6 +1654,7 @@ bool PicaTargets::ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget&
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     mDevice->ClearRenderTargetDirty();
     mDevice->ClearCompressedTargetDirty();
+    BindTargetMsaaState(cmd, 1U);
     const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     if (target.FxaaAltMemory != nullptr) {
@@ -1558,7 +1830,8 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
         return false;
     }
     const PicaColorTargetKey sourceKey = *targets.SourceKey;
-    const PicaTarget& sourceTarget = *targets.SourceTarget;
+    PicaTarget& sourceTarget = *targets.SourceTarget;
+    (void)ResolveMsaaIfDirty(sourceTarget);
     const DkImageLayout layout =
         MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, sourceTarget.Extent.Width,
                    sourceTarget.Extent.Height);
@@ -1658,6 +1931,8 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
         }
         dstTarget->LastUsedFrame = mFrame;
         dstTarget->FxaaAppliedSinceClear = false;
+        dstTarget->MsaaActive = false;
+        dstTarget->MsaaColorDirty = false;
         BumpTargetWrite(*dstTarget);
     }
     if (hasDestinationUpdates) {
@@ -1847,6 +2122,7 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
         if (targetRebound != nullptr) {
             *targetRebound = true;
         }
+        BindTargetMsaaState(cmd, 1U);
         const DkImageView* colors[] = {&stored.View};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
         const DkScissor scissor = {0U, 0U, imageWidth, imageHeight};
@@ -2197,6 +2473,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             if (targetRebound != nullptr) {
                 *targetRebound = true;
             }
+            BindTargetMsaaState(cmd, 1U);
             const DkImageView* colors[] = {&stored.View};
             dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
             const DkScissor scissor = {0U, 0U, resolution.ImageWidth, resolution.ImageHeight};
@@ -2543,6 +2820,7 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
                                          !PicaRawCopy::FramebufferFormatCarriesAlpha(bestKey->ColorFormat));
     }
     if (snapshot.TargetId != best->Id || snapshot.WriteSerial != best->WriteSerial) {
+        (void)ResolveMsaaIfDirty(*best);
         DkCmdBuf cmd = mDevice->Cmd();
         // 2D-engine dkCmdBufBlitImage runs on Subch 3 (FERMI_TWOD_A): drain
         // prior 3D ROP writes with GPU-only DkBarrier_Full + Image (never

@@ -3634,4 +3634,146 @@ class CompiledDkshRamCache {
     };
 }
 
+// ---- hardware MSAA planner (Tegra X1 GM20B) -------------------------------
+
+inline constexpr uint8_t kDeko3dMsaaModeOff = 0U;
+inline constexpr uint8_t kDeko3dMsaaModeAuto = 1U;
+inline constexpr uint8_t kDeko3dMsaaMode2x = 2U;
+inline constexpr uint8_t kDeko3dMsaaMode4x = 4U;
+
+[[nodiscard]] constexpr uint8_t SanitizeDeko3dMsaaMode(uint8_t mode) noexcept {
+    return (mode == kDeko3dMsaaModeAuto || mode == kDeko3dMsaaMode2x || mode == kDeko3dMsaaMode4x)
+               ? mode
+               : kDeko3dMsaaModeOff;
+}
+
+// Pure parser for config/deko3d_msaa:
+//   "0" / "off" / "false" / "none" -> 0 (off)
+//   "1" / "auto" / "on" / ""       -> 1 (auto: 4x docked, 2x handheld)
+//   "2" / "2x"                     -> 2 (2x)
+//   "4" / "4x"                     -> 4 (4x)
+// Missing file or unrecognized content falls back to sanitized titleDefaultMode.
+[[nodiscard]] constexpr uint8_t ParseDeko3dMsaaConfig(uint8_t titleDefaultMode,
+                                                      bool configPresent,
+                                                      std::string_view content) noexcept {
+    const uint8_t fallback = SanitizeDeko3dMsaaMode(titleDefaultMode);
+    if (!configPresent) {
+        return fallback;
+    }
+    const size_t newline = content.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        content = content.substr(0U, newline);
+    }
+    while (!content.empty() && (content.front() == ' ' || content.front() == '\t')) {
+        content.remove_prefix(1U);
+    }
+    while (!content.empty() && (content.back() == ' ' || content.back() == '\t')) {
+        content.remove_suffix(1U);
+    }
+    if (content.empty()) {
+        return kDeko3dMsaaModeAuto;
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (content.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = content[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (is("0") || is("off") || is("false") || is("none") || is("1x")) {
+        return kDeko3dMsaaModeOff;
+    }
+    if (is("1") || is("auto") || is("on")) {
+        return kDeko3dMsaaModeAuto;
+    }
+    if (is("2") || is("2x")) {
+        return kDeko3dMsaaMode2x;
+    }
+    if (is("4") || is("4x")) {
+        return kDeko3dMsaaMode4x;
+    }
+    return fallback;
+}
+
+// Resolves the active hardware MSAA sample count (0 = off / 1x, 2 = DkMsMode_2x,
+// 4 = DkMsMode_4x) for primary top-screen 3D render targets. Returns 0 when
+// disabled or when depth-sampling post effects (Depth AO / depth-attenuated CAS)
+// require a 1x sampled Z24S8 depth attachment.
+[[nodiscard]] constexpr uint8_t ResolveDeko3dMsaaSamples(uint8_t configMode,
+                                                         bool isDocked,
+                                                         bool depthSamplingNeeded) noexcept {
+    if (depthSamplingNeeded) {
+        return 0U;
+    }
+    switch (configMode) {
+    case kDeko3dMsaaModeAuto:
+        return isDocked ? 4U : 2U;
+    case kDeko3dMsaaMode2x:
+        return 2U;
+    case kDeko3dMsaaMode4x:
+        return 4U;
+    case kDeko3dMsaaModeOff:
+    default:
+        return 0U;
+    }
+}
+
+// Restricts hardware MSAA allocation strictly to primary full-size top-screen
+// render targets (Height > 320, Width >= 240). Offscreen RTTs, shadow maps,
+// lower-screen targets, and dynamic texture atlases stay 1x.
+[[nodiscard]] constexpr bool IsPicaTargetMsaaEligible(uint32_t width,
+                                                      uint32_t height,
+                                                      uint32_t topWidth = 240U,
+                                                      uint32_t topHeight = 400U,
+                                                      bool secondaryLowerScreen = false) noexcept {
+    if (secondaryLowerScreen || width < 240U || height <= 320U) {
+        return false;
+    }
+    if (width == topWidth && height == topHeight) {
+        return true;
+    }
+    return topWidth == 240U && topHeight == 400U &&
+           (width == 240U || width == 256U) && (height == 400U || height == 416U);
+}
+
+// Pure host-testable state machine for per-target MSAA write/resolve transitions.
+struct PicaTargetMsaaState {
+    uint8_t Samples = 1U;
+    bool Active = false;
+    bool ColorDirty = false;
+};
+
+[[nodiscard]] constexpr bool PicaTargetMsaaNeedsResolve(const PicaTargetMsaaState& state) noexcept {
+    return state.ColorDirty && state.Samples > 1U;
+}
+
+constexpr void PicaTargetMsaaNoteClearOrDraw(PicaTargetMsaaState& state, bool writesColor) noexcept {
+    if (state.Active && state.Samples > 1U && writesColor) {
+        state.ColorDirty = true;
+    }
+}
+
+// Consumes a pending MSAA color resolve. Returns true iff dkCmdBufResolveImage
+// must be emitted; clears ColorDirty and optionally exits MSAA mode so
+// subsequent post-processing and 2D HUD draws run at 1x on the resolved target.
+[[nodiscard]] constexpr bool PicaTargetMsaaConsumeResolve(PicaTargetMsaaState& state,
+                                                          bool exitMsaaAfterResolve) noexcept {
+    const bool resolve = PicaTargetMsaaNeedsResolve(state);
+    state.ColorDirty = false;
+    if (exitMsaaAfterResolve) {
+        state.Active = false;
+    }
+    return resolve;
+}
+
+constexpr void PicaTargetMsaaRearm(PicaTargetMsaaState& state) noexcept {
+    state.Active = state.Samples > 1U;
+}
+
 } // namespace Fast::Deko3d

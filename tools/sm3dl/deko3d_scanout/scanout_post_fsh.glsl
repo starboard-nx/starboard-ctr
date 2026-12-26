@@ -235,29 +235,46 @@ void main() {
         vec3 cW = texture(pica_scanout, vec2(max(baseUv.x - pica_clamp.z, pica_offset.z), baseUv.y)).rgb;
         vec3 cE = texture(pica_scanout, vec2(min(baseUv.x + pica_clamp.z, pica_clamp.x), baseUv.y)).rgb;
         bool edge = false;
-        float lumaMin = 0.0;
-        float lumaMax = 0.0;
+        float kMin = 0.0;
+        float kMax = 0.0;
+        vec3 edgeWeights = vec3(0.299, 0.587, 0.114);
         if (pica_post0.x != 0.0) {
             float lumaM = Luma(color);
             float lumaN = Luma(cN);
             float lumaS = Luma(cS);
             float lumaW = Luma(cW);
             float lumaE = Luma(cE);
-            lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
-            lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
-            edge = (lumaMax - lumaMin) >= max(0.0625, lumaMax * 0.125);
+            float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+            float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+            float lumaRange = lumaMax - lumaMin;
+            vec3 rgbMin = min(color, min(min(cN, cS), min(cW, cE)));
+            vec3 rgbMax = max(color, max(max(cN, cS), max(cW, cE)));
+            vec3 rgbSpan = rgbMax - rgbMin;
+            float chromaRange = max(rgbSpan.r, max(rgbSpan.g, rgbSpan.b));
+            float edgeRange = max(lumaRange, chromaRange * 0.65);
+            edge = edgeRange >= max(0.0625, lumaMax * 0.125);
+            if (chromaRange > lumaRange * 1.5) {
+                edgeWeights = (rgbSpan.r >= rgbSpan.g && rgbSpan.r >= rgbSpan.b)
+                                  ? vec3(1.0, 0.0, 0.0)
+                                  : ((rgbSpan.g >= rgbSpan.b) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+                kMin = dot(rgbMin, edgeWeights);
+                kMax = dot(rgbMax, edgeWeights);
+            } else {
+                kMin = lumaMin;
+                kMax = lumaMax;
+            }
         }
         if (edge) {
             vec2 uvNW = max(baseUv - pica_clamp.zw, pica_offset.zw);
             vec2 uvSE = min(baseUv + pica_clamp.zw, pica_clamp.xy);
-            float lumaNW = Luma(texture(pica_scanout, uvNW).rgb);
-            float lumaNE = Luma(texture(pica_scanout, vec2(uvSE.x, uvNW.y)).rgb);
-            float lumaSW = Luma(texture(pica_scanout, vec2(uvNW.x, uvSE.y)).rgb);
-            float lumaSE = Luma(texture(pica_scanout, uvSE).rgb);
+            float kNW = dot(texture(pica_scanout, uvNW).rgb, edgeWeights);
+            float kNE = dot(texture(pica_scanout, vec2(uvSE.x, uvNW.y)).rgb, edgeWeights);
+            float kSW = dot(texture(pica_scanout, vec2(uvNW.x, uvSE.y)).rgb, edgeWeights);
+            float kSE = dot(texture(pica_scanout, uvSE).rgb, edgeWeights);
             vec2 dir;
-            dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
-            dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
-            float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
+            dir.x = -((kNW + kNE) - (kSW + kSE));
+            dir.y =  ((kNW + kSW) - (kNE + kSE));
+            float dirReduce = max((kNW + kNE + kSW + kSE) * (0.25 * 0.125), 1.0 / 128.0);
             float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
             dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * pica_clamp.zw;
             vec3 rgbA = 0.5 * (
@@ -268,10 +285,10 @@ void main() {
                 SampleClamped(baseUv + dir * -0.5).rgb +
                 SampleClamped(baseUv + dir *  0.5).rgb
             );
-            float lumaB = Luma(rgbB);
-            float rangeMin = min(lumaMin, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
-            float rangeMax = max(lumaMax, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
-            color = (lumaB < rangeMin || lumaB > rangeMax) ? rgbA : rgbB;
+            float kB = dot(rgbB, edgeWeights);
+            float rangeMin = min(kMin, min(min(kNW, kNE), min(kSW, kSE)));
+            float rangeMax = max(kMax, max(max(kNW, kNE), max(kSW, kSE)));
+            color = (kB < rangeMin || kB > rangeMax) ? rgbA : rgbB;
         } else if (pica_post0.y > 0.0) {
             vec3 casDelta = CasRgb(color, cN, cS, cW, cE);
             if (pica_post9.z > 0.0) {

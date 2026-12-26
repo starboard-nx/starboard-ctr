@@ -29,6 +29,21 @@
 
 namespace Fast::Deko3d {
 
+[[nodiscard]] inline DkMultisampleState MakeDkMultisampleState(uint8_t samples) noexcept {
+    DkMultisampleState state{};
+    dkMultisampleStateDefaults(&state);
+    DkMsMode mode = DkMsMode_1x;
+    if (samples == 4U) {
+        mode = DkMsMode_4x;
+    } else if (samples == 2U) {
+        mode = DkMsMode_2x;
+    }
+    state.mode = mode;
+    state.rasterizerMode = mode;
+    dkMultisampleStateSetLocations(&state, nullptr, 0U);
+    return state;
+}
+
 struct PicaPendingDirectSnapshot {
     uint64_t TargetNamespace = 0;
     uint32_t OutputAddress = 0;
@@ -103,6 +118,15 @@ struct PicaTarget {
     // True iff Color (and FxaaAltColor, when allocated) uses DkImageFlags_HwCompression
     // in its own dedicated DkMemBlock (never shared mImageSlabs).
     bool HwCompressed = false;
+    // Dedicated hardware MSAA colour surface (2DMS, allocated only on eligible
+    // primary top-screen targets when hardware MSAA is enabled).
+    DkMemBlock MsaaMemory = nullptr;
+    DkImage ColorMsaa{};
+    DkImageView ColorMsaaView{};
+    uint64_t MsaaBytes = 0U;
+    uint8_t MsaaSamples = 1U;
+    bool MsaaActive = false;
+    bool MsaaColorDirty = false;
     // Exact color-fill deduplication state: cleared on any draw/copy/post write.
     bool ColorClearValid = false;
     std::array<float, 4> ColorClearRgba{0.0F, 0.0F, 0.0F, 0.0F};
@@ -110,15 +134,16 @@ struct PicaTarget {
     uint32_t ColorClearHeight = 0U;
 };
 
-// Re-arms a colour target's 3D-only post pass (FXAA / remaster grade). A
-// colour clear or fill does this, and so does the start of every device
-// frame: titles that never clear their top-screen target (covering it with
-// full-screen background layers every frame) otherwise got the pass on
-// their first frame only.
+// Re-arms a colour target's 3D-only post pass (FXAA / remaster grade) and
+// hardware MSAA active state. A colour clear or fill does this, and so does
+// the start of every device frame: titles that never clear their top-screen
+// target (covering it with full-screen background layers every frame)
+// otherwise got the pass on their first frame only.
 inline void RearmPicaTargetPostPass(PicaTarget& target) noexcept {
     target.Saw3dDrawSinceClear = false;
     target.FxaaAppliedSinceClear = false;
     target.PostArmedByComposite = false;
+    target.MsaaActive = target.MsaaSamples > 1U && target.MsaaMemory != nullptr;
 }
 
 struct PicaDepthTarget {
@@ -145,6 +170,16 @@ struct PicaDepthTarget {
     // Image descriptor of DepthStencil for the remaster pass's depth AO
     // (kMaxImages: none yet; made on first use by EnsureDepthSampleSlot).
     uint32_t SampleSlot = PicaResources::kMaxImages;
+    // Dedicated hardware MSAA depth/stencil surface paired with MSAA top-screen targets.
+    DkMemBlock MsaaMemory = nullptr;
+    DkImage DepthMsaa{};
+    DkImageView DepthMsaaView{};
+    uint64_t MsaaBytes = 0U;
+    uint8_t MsaaSamples = 1U;
+    bool Pending1xClear = false;
+    float Pending1xClearDepth = 1.0F;
+    uint8_t Pending1xClearStencilMask = 0xFFU;
+    uint8_t Pending1xClearStencil = 0U;
 };
 
 struct PicaDisplayCopy {
@@ -174,6 +209,7 @@ struct PicaDisplay {
     PicaDisplayCopy LastCopy;
     bool Saw3dDraws = false;
     bool FxaaApplied = false;
+    bool MsaaResolved = false;
     // Always false for shared-slab mDisplays; mirrors source->HwCompressed on
     // the transient direct-scanout view so RenderPicaBloom upgrades its barrier.
     bool HwCompressed = false;
@@ -188,6 +224,7 @@ struct PicaTargetStats {
     uint64_t DisplaysCreated = 0;
     uint64_t RawCopiesCaptured = 0;
     uint64_t RawCopiesDerived = 0;
+    uint64_t MsaaResolves = 0;
     uint64_t Failures = 0;
 };
 
@@ -311,6 +348,15 @@ class PicaTargets {
     // handheld and shared mImageSlabs stay uncompressed unless explicitly forced).
     void SetDocked(bool docked);
     [[nodiscard]] bool CompressionActive() const noexcept { return mCompressionActive; }
+    // Hardware MSAA sample count for eligible primary top-screen targets (1 = off, 2 = 2x, 4 = 4x).
+    // Returns true if the active sample count changed and top-screen targets were retired.
+    bool SetMsaaSamples(uint8_t samples);
+    [[nodiscard]] uint8_t MsaaSamples() const noexcept { return mMsaaSamples; }
+    // Resolves target.ColorMsaa -> target.Color via hardware dkCmdBufResolveImage
+    // when target.MsaaColorDirty is set (GPU-only DkBarrier_Full + Image barriers).
+    bool ResolveMsaaIfDirty(PicaTarget& target);
+    // Retires MSAA surfaces on a target reclassified as secondary lower-screen.
+    void ReleaseTargetMsaa(PicaTarget& target);
 
     PicaDisplay* GetDisplay(uint64_t targetNamespace, uint32_t outputAddress, uint32_t width, uint32_t height,
                             uint32_t allocWidth, uint32_t allocHeight);
@@ -424,6 +470,7 @@ class PicaTargets {
     void DestroyTarget(PicaTarget& target) noexcept;
     uint64_t RetireTarget(PicaTarget& target);
     void DestroyDepthTarget(PicaDepthTarget& depth) noexcept;
+    uint64_t RetireDepthTarget(PicaDepthTarget& depth);
     void RebuildColorAddressFilter() noexcept;
     void EvictIdleTargets();
     void RetireCopySurface(uint64_t identity);
@@ -441,6 +488,7 @@ class PicaTargets {
     Deko3dFbCompressionMode mCompressionMode = Deko3dFbCompressionMode::DockedOnly;
     bool mDocked = false;
     bool mCompressionActive = false;
+    uint8_t mMsaaSamples = 1U;
     bool mBlitBarrier = false;
     bool mTargetCap = true; // config/deko3d_target_cap containing 0: off
     std::vector<PicaColorTargetKey> mTargetEvictions;

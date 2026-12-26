@@ -281,6 +281,8 @@ int main(int argc, char** argv) {
         StarboardCtr::GetTitleHooks().UpscaleUnmipmappedWorldTextures);
     Fast::Deko3d::SetGpuScaleForceWorldTextures(
         StarboardCtr::GetTitleHooks().GpuScaleForceWorldTextures);
+    Fast::Deko3d::SetDefaultDeko3dMsaaMode(
+        StarboardCtr::GetTitleHooks().DefaultDeko3dMsaa);
     {
         const auto& titleHooks = StarboardCtr::GetTitleHooks();
         if (!titleHooks.DynamicAtlasSubTileReplacements.empty()) {

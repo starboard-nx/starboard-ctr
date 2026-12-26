@@ -5408,6 +5408,8 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
             "kScanoutVertexDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutFragmentDksh, sizeof(kScanoutFragmentDksh), 1U,
             "kScanoutFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutFxaaFragmentDksh, sizeof(kScanoutFxaaFragmentDksh), 1U,
+            "kScanoutFxaaFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kDepthOnlyFragmentDksh, sizeof(kDepthOnlyFragmentDksh), 1U,
             "kDepthOnlyFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutRoundFragmentDksh, sizeof(kScanoutRoundFragmentDksh), 1U,
@@ -5583,9 +5585,109 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
   }
 }
 
+void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
+  using namespace Fast::Deko3d;
+
+  // 1. config/deko3d_msaa parser + TitleHooks default fallback.
+  Require(ParseDeko3dMsaaConfig(0U, false, "") == kDeko3dMsaaModeOff &&
+              ParseDeko3dMsaaConfig(1U, false, "") == kDeko3dMsaaModeAuto &&
+              ParseDeko3dMsaaConfig(2U, false, "") == kDeko3dMsaaMode2x &&
+              ParseDeko3dMsaaConfig(4U, false, "") == kDeko3dMsaaMode4x &&
+              ParseDeko3dMsaaConfig(99U, false, "") == kDeko3dMsaaModeOff,
+          "ParseDeko3dMsaaConfig falls back to sanitized title default when config file is absent");
+  Require(ParseDeko3dMsaaConfig(0U, true, "") == kDeko3dMsaaModeAuto &&
+              ParseDeko3dMsaaConfig(4U, true, "0\n") == kDeko3dMsaaModeOff &&
+              ParseDeko3dMsaaConfig(4U, true, " off \r\n") == kDeko3dMsaaModeOff &&
+              ParseDeko3dMsaaConfig(4U, true, "1x") == kDeko3dMsaaModeOff &&
+              ParseDeko3dMsaaConfig(0U, true, "1") == kDeko3dMsaaModeAuto &&
+              ParseDeko3dMsaaConfig(0U, true, "AUTO\n") == kDeko3dMsaaModeAuto &&
+              ParseDeko3dMsaaConfig(0U, true, "2") == kDeko3dMsaaMode2x &&
+              ParseDeko3dMsaaConfig(0U, true, "2X") == kDeko3dMsaaMode2x &&
+              ParseDeko3dMsaaConfig(0U, true, "4") == kDeko3dMsaaMode4x &&
+              ParseDeko3dMsaaConfig(0U, true, " 4x ") == kDeko3dMsaaMode4x &&
+              ParseDeko3dMsaaConfig(2U, true, "invalid") == kDeko3dMsaaMode2x,
+          "ParseDeko3dMsaaConfig parses off/auto/2x/4x tokens case-insensitively");
+
+  // 2. ResolveDeko3dMsaaSamples: off, auto (4x docked / 2x handheld), explicit 2x/4x,
+  //    and automatic bypass whenever depth-sampling post effects are active.
+  Require(ResolveDeko3dMsaaSamples(kDeko3dMsaaModeOff, true, false) == 0U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeOff, false, false) == 0U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAuto, true, false) == 4U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAuto, false, false) == 2U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode2x, true, false) == 2U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode2x, false, false) == 2U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode4x, true, false) == 4U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode4x, false, false) == 4U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAuto, true, true) == 0U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode4x, true, true) == 0U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode2x, false, true) == 0U,
+          "ResolveDeko3dMsaaSamples resolves docked/handheld modes and disables cleanly when depth sampling is needed");
+
+  // 3. MSAA target eligibility: primary top-screen targets only (Height > 320, Width >= 240);
+  //    offscreen RTTs, shadow maps, lower screen, secondary lower screen, and dynamic atlases stay 1x.
+  Require(IsPicaTargetMsaaEligible(240U, 400U, 240U, 400U, false) &&
+              IsPicaTargetMsaaEligible(256U, 416U, 240U, 400U, false) &&
+              IsPicaTargetMsaaEligible(256U, 400U, 240U, 400U, false) &&
+              IsPicaTargetMsaaEligible(240U, 416U, 240U, 400U, false) &&
+              IsPicaTargetMsaaEligible(512U, 400U, 512U, 400U, false) &&
+              !IsPicaTargetMsaaEligible(240U, 320U, 240U, 400U, false) &&
+              !IsPicaTargetMsaaEligible(256U, 320U, 240U, 400U, false) &&
+              !IsPicaTargetMsaaEligible(240U, 400U, 240U, 400U, true) &&
+              !IsPicaTargetMsaaEligible(64U, 64U, 240U, 400U, false) &&
+              !IsPicaTargetMsaaEligible(128U, 128U, 240U, 400U, false) &&
+              !IsPicaTargetMsaaEligible(256U, 256U, 240U, 400U, false) &&
+              !IsPicaTargetMsaaEligible(512U, 512U, 240U, 400U, false) &&
+              !IsPicaTargetMsaaEligible(1024U, 1024U, 240U, 400U, false),
+          "IsPicaTargetMsaaEligible restricts MSAA strictly to primary top-screen targets");
+
+  // 4. MSAA resolve state machine: dirty on colour writes, resolves once, clears dirty,
+  //    exits MSAA before 2D HUD draws, preserves MSAA across mid-scene copy resolves,
+  //    and re-arms on next frame / colour clear.
+  {
+    PicaTargetMsaaState st{4U, true, false};
+    Require(!PicaTargetMsaaNeedsResolve(st), "fresh MSAA target does not need resolve before writes");
+    PicaTargetMsaaNoteClearOrDraw(st, false);
+    Require(!PicaTargetMsaaNeedsResolve(st), "depth-only/colorMask=0 draw does not mark MSAA colour dirty");
+    PicaTargetMsaaNoteClearOrDraw(st, true);
+    Require(PicaTargetMsaaNeedsResolve(st), "colour draw into active MSAA target marks ColorDirty");
+    // Mid-scene copy resolve keeps MSAA active for subsequent 3D draws.
+    Require(PicaTargetMsaaConsumeResolve(st, /*exitMsaaAfterResolve=*/false) &&
+                !st.ColorDirty && st.Active,
+            "mid-scene MSAA resolve consumes dirty flag once while keeping MSAA active");
+    Require(!PicaTargetMsaaConsumeResolve(st, /*exitMsaaAfterResolve=*/false),
+            "repeated resolve without intervening writes is a no-op");
+    PicaTargetMsaaNoteClearOrDraw(st, true);
+    // HUD-split resolve exits MSAA so post-grade/CAS and 2D HUD run on 1x Color.
+    Require(PicaTargetMsaaConsumeResolve(st, /*exitMsaaAfterResolve=*/true) &&
+                !st.ColorDirty && !st.Active,
+            "HUD-split MSAA resolve consumes dirty flag once and exits MSAA for 1x 2D HUD");
+    PicaTargetMsaaNoteClearOrDraw(st, true);
+    Require(!st.ColorDirty && !PicaTargetMsaaNeedsResolve(st),
+            "post-resolve 1x 2D HUD draws do not re-dirty MSAA");
+    PicaTargetMsaaRearm(st);
+    Require(st.Active && !st.ColorDirty, "Rearm re-enables MSAA cleanly for next frame or clear");
+  }
+
+  // 5. FXAA is bypassed on MSAA-resolved targets while preserving post-grade / CAS,
+  //    and stays unchanged on 1x targets.
+  Require(!PicaPostFxaaActiveForTarget(true, true, 0.20F, 4.5F, 4.5F, 4U) &&
+              !PicaPostFxaaActiveForTarget(true, true, 0.0F, 3.0F, 3.0F, 2U) &&
+              !PicaPostFxaaActiveForTarget(true, false, 0.0F, 4.5F, 4.5F, 4U) &&
+              PicaPostFxaaActiveForTarget(true, true, 0.20F, 4.5F, 4.5F, 1U) &&
+              !PicaPostFxaaActiveForTarget(false, true, 0.20F, 4.5F, 4.5F, 1U),
+          "PicaPostFxaaActiveForTarget disables FXAA on 2x/4x MSAA targets while preserving 1x behavior");
+
+  // 6. Atomic TitleHooks default MSAA storage defaults to 0 (off) and round-trips cleanly.
+  Require(DefaultDeko3dMsaaMode() == 0U, "DefaultDeko3dMsaaMode defaults to 0 (off)");
+  SetDefaultDeko3dMsaaMode(kDeko3dMsaaModeAuto);
+  Require(DefaultDeko3dMsaaMode() == kDeko3dMsaaModeAuto, "SetDefaultDeko3dMsaaMode stores opt-in mode");
+  SetDefaultDeko3dMsaaMode(0U);
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
   TestSuperWave3VisualParityAndShaderBytecodeAudit();
+  TestDeko3dHardwareMsaaPolicyAndStateMachine();
   TestDrsMipLodBiasAndFxaaPolicy();
   TestHalfResAoAndNonLcdTransferSkip();
   TestPendingFragmentPolicyAndZeroPopIn();

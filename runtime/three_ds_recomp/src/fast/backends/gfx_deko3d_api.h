@@ -238,8 +238,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void InitPica();
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     bool SubmitPicaCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
+    void BindMultisampleMode(uint8_t samples);
+    bool ResolvePicaTargetMsaaIfDirty(Deko3d::PicaTarget& target, bool exitMsaa = false);
     void BindPicaTarget(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth);
-    void BindPicaDepthOnly(Deko3d::PicaDepthTarget& depth);
+    void BindPicaDepthOnly(Deko3d::PicaDepthTarget& depth, bool useMsaa = false);
     bool ApplyPendingPicaColorFills(const Deko3d::PicaColorTargetKey& key, Deko3d::PicaTarget& target);
     bool ApplyPendingPicaDepthFills(const Deko3d::PicaDepthTargetKey& key, Deko3d::PicaDepthTarget& depth);
     void ApplyPicaColorFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaColorTargetKey& key,
@@ -277,6 +279,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         return mScanoutVertex != nullptr &&
                ((mFrameFxaaActive && mScanoutFxaaFragment != nullptr) ||
                 (mFrameGradeActive && mScanoutPostFragment != nullptr));
+    }
+    [[nodiscard]] bool FrameDepthSamplingNeeded() const noexcept {
+        return mFrameGradeActive &&
+               ((mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F)) ||
+                (mPostTuning.CasFarFade > 0.0F && mPostTuning.SharpenStrength > 0.0F &&
+                 mPostTuning.AoDepthMode <= 1U));
     }
     void DrawTargetBottomScrim(Deko3d::PicaTarget& target, float alpha, float heightFrac);
     void DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer, const Deko3d::PicaDisplay& display,
@@ -347,6 +355,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // window, or nothing known (frame start, after a target was created).
     const void* mBoundTarget = nullptr;
     const void* mBoundDepth = nullptr;
+    bool mBoundTargetIsMsaa = false;
+    bool mBoundDepthIsMsaa = false;
+    uint8_t mMsaaConfigMode = 0U;
     const DkShader* mScanoutVertex = nullptr;
     const DkShader* mScanoutFragment = nullptr;
     const DkShader* mScanoutFxaaFragment = nullptr;
@@ -448,6 +459,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         bool IndexValid = false;
         DkIdxFormat IndexFormat = DkIdxFormat_Uint16;
         DkGpuAddr IndexStream = DK_GPU_ADDR_INVALID;
+        bool MultisampleValid = false;
+        uint8_t MultisampleSamples = 1U;
 
         void Reset() noexcept { *this = Deko3dDrawStateCache{}; }
     };

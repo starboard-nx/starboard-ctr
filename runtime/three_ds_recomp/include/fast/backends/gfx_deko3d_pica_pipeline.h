@@ -2412,4 +2412,18 @@ inline constexpr float kPicaDrsFxaaBypassScaleRatio = 0.78F;
     return true;
 }
 
+// Disables FXAA when hardware MSAA antialiased the 3D scene (msaaSamples > 1)
+// so interior texture detail stays razor-sharp while preserving grade / CAS /
+// bloom / lightroom.
+[[nodiscard]] constexpr bool PicaPostFxaaActiveForTarget(
+    bool fxaaConfigured, bool gradeActive, float sharpenStrength,
+    float currentNominalScale, float allocNominalScale,
+    uint8_t msaaSamples) noexcept {
+    if (msaaSamples > 1U) {
+        return false;
+    }
+    return PicaPostFxaaActiveAtScale(fxaaConfigured, gradeActive, sharpenStrength,
+                                     currentNominalScale, allocNominalScale);
+}
+
 } // namespace Fast::Deko3d
