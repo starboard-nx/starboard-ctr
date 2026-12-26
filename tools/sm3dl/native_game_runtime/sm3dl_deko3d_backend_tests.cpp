@@ -5049,6 +5049,149 @@ void TestTransitionCurtainDrainState() {
   }
   Require(extendedHeld == TransitionCurtainDrainState::kExtendedMaxHoldFrames - 1U && !state.Holding(),
           "actively draining burst caps cleanly at kExtendedMaxHoldFrames (45 frames / 750 ms)");
+
+  // 5. Threshold must be strictly >= 0.99F so partially visible fade-in frames
+  //    (e.g. 14/15 = 0.9333 or 44/45 = 0.976) are never treated as opaque blackouts.
+  Require(TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold >= 0.99F,
+          "blackout threshold requires truly opaque black (>= 0.99F) and rejects partial fades");
+
+  // 6. 15-frame fade-in with zero pending pack loads (1.0 -> 0.9333 -> 0.8667 -> ... -> 0.0):
+  //    NEVER slams a 1-frame black curtain over an already-visible fade frame.
+  state.Reset();
+  for (uint32_t f = 0U; f < 10U; ++f) {
+    const float fade = 1.0F;
+    const auto r = state.Observe({
+        .UpperBlackout = fade >= TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold,
+        .StageOrModeChanged = (f == 2U),
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && r.CurtainAlpha == 0.0F && !state.Holding(),
+            "opaque blackout with zero pending loads keeps curtain alpha at 0.0");
+  }
+  Require(state.PendingBlackoutExit(),
+          "qualified opaque blackout arms PendingBlackoutExit before first visible frame");
+  for (uint32_t step = 1U; step <= 15U; ++step) {
+    const float fade = static_cast<float>(15U - step) / 15.0F; // 0.9333, 0.8667, ..., 0.0
+    const bool upperBlackout = fade >= TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
+    Require(!upperBlackout, "15-frame fade-in step 1+ (<= 0.9333) must not count as opaque blackout");
+    const auto r = state.Observe({
+        .UpperBlackout = upperBlackout,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && r.CurtainAlpha == 0.0F && !state.Holding(),
+            "15-frame fade-in with zero pending loads must keep CurtainAlpha == 0.0 and HoldBlackCurtain == false on every frame");
+  }
+  Require(!state.PendingBlackoutExit(),
+          "zero-pending fade-in clears PendingBlackoutExit immediately on frame 1");
+
+  // 7. 45-frame fade-in with zero pending pack loads (1.0 -> 0.976 -> 0.955 -> 0.929 -> 0.907 -> ... -> 0.0):
+  //    NEVER slams a 1-frame black curtain anywhere in the fade.
+  state.Reset();
+  for (uint32_t f = 0U; f < 10U; ++f) {
+    const auto r = state.Observe({
+        .UpperBlackout = true,
+        .StageOrModeChanged = (f == 1U),
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && r.CurtainAlpha == 0.0F,
+            "blackout before 45-frame fade-in keeps CurtainAlpha == 0.0");
+  }
+  constexpr float kEarlySlowFadeSteps[] = {0.976F, 0.955F, 0.929F, 0.907F};
+  for (const float fade : kEarlySlowFadeSteps) {
+    const bool upperBlackout = fade >= TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
+    Require(!upperBlackout, "45-frame fade-in steps (0.976..0.907) must not count as opaque blackout");
+    const auto r = state.Observe({
+        .UpperBlackout = upperBlackout,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && r.CurtainAlpha == 0.0F && !state.Holding(),
+            "45-frame fade-in with zero pending loads must keep CurtainAlpha == 0.0 and HoldBlackCurtain == false on every frame");
+  }
+  for (uint32_t step = 5U; step <= 45U; ++step) {
+    const float fade = static_cast<float>(45U - step) / 45.0F;
+    const auto r = state.Observe({
+        .UpperBlackout = fade >= TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && r.CurtainAlpha == 0.0F && !state.Holding(),
+            "remainder of 45-frame zero-pending fade-in must never trigger black curtain");
+  }
+
+  // 8. Heavy scene blackout transition: 10 opaque frames (fade=1.0) -> first
+  //    non-opaque frame (fade=0.95) with pending pack loads for 12 frames ->
+  //    anyPending becomes false -> seamless CurtainAlpha == 1.0F from the exact
+  //    first non-opaque frame (zero partial bright flash!), then smooth lift 1.0 -> 0.0.
+  state.Reset();
+  for (uint32_t f = 0U; f < 10U; ++f) {
+    const float fade = 1.0F;
+    const auto r = state.Observe({
+        .UpperBlackout = fade >= TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold,
+        .StageOrModeChanged = (f == 4U),
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && r.CurtainAlpha == 0.0F && !state.Holding(),
+            "10-frame opaque blackout accumulates qualified blackout before scene reveal");
+  }
+  Require(state.PendingBlackoutExit(),
+          "10-frame opaque blackout has PendingBlackoutExit ready for frame 1 check");
+  for (uint32_t f = 0U; f < 12U; ++f) {
+    const float fade = (f == 0U) ? 0.95F : std::max(0.0F, 0.95F - static_cast<float>(f) * 0.08F);
+    const bool upperBlackout = fade >= TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
+    Require(!upperBlackout, "first non-opaque frame at fade=0.95 must immediately exit UpperBlackout");
+    const auto r = state.Observe({
+        .UpperBlackout = upperBlackout,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 12U - f,
+        .PendingGpuUploads = true,
+    });
+    Require(r.HoldBlackCurtain && r.DrainBoostActive && r.CurtainAlpha == 1.0F && state.Holding(),
+            "heavy scene blackout transition holds seamless CurtainAlpha == 1.0F from exact fade=0.95 frame until drained");
+  }
+  float heavyLiftPrev = 1.0F;
+  {
+    const auto r = state.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && !state.Holding() &&
+                r.CurtainAlpha > 0.0F && r.CurtainAlpha < 1.0F,
+            "heavy scene curtain begins smooth lift immediately when pending drops to zero");
+    heavyLiftPrev = r.CurtainAlpha;
+  }
+  for (uint32_t f = 0U; f < TransitionCurtainDrainState::kLiftFadeFrames; ++f) {
+    const auto r = state.Observe({.UpperBlackout = false, .PackActive = true});
+    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && r.CurtainAlpha <= heavyLiftPrev,
+            "heavy scene curtain lift ramps monotonically from 1.0 to 0.0");
+    heavyLiftPrev = r.CurtainAlpha;
+  }
+  Require(heavyLiftPrev == 0.0F, "heavy scene curtain lift finishes cleanly at 0.0");
 }
 
 void TestSuperWave3VisualParityAndShaderBytecodeAudit() {

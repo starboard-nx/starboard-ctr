@@ -3196,6 +3196,7 @@ void GfxRenderingAPIDeko3d::DrawTargetBottomScrim(PicaTarget& target, float alph
 void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer,
                                             const PicaDisplay& display, const PicaTransferPlan& plan,
                                             float allocScale) {
+    mResources.PublishPendingReplacementUploads();
     BindWindowTarget();
     if (mScanoutVertex == nullptr || mScanoutFragment == nullptr) {
         return;

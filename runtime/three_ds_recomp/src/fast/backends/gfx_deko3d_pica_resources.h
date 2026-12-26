@@ -253,6 +253,14 @@ class PicaResources {
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
     void BeginFrame(uint64_t frame);
+    // Publishes whether any pack resolve or GPU replacement upload remained
+    // pending during this frame's PICA draws so the transition curtain sees
+    // the exact state of the frame just recorded before swap/present.
+    void PublishPendingReplacementUploads() const noexcept {
+        if (mHadPicaDrawThisFrame || mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame) {
+            SetPendingReplacementUploads(mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame);
+        }
+    }
     void SetDrsLodBiasQuarters(int8_t quarters) noexcept {
         mDrsLodBiasQuarters = static_cast<int8_t>(
             std::clamp<int>(quarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0));
@@ -884,7 +892,16 @@ class PicaResources {
     uint64_t mNativeTexCreateNsThisFrame = 0;   // mandatory native texture decode/create ns this frame
     uint64_t mGeometryUploadBytesThisFrame = 0; // mandatory persistent geometry upload bytes this frame
     uint32_t mConsecutiveOptionalDeferFrames = 0;
+    void NotePackPendingThisFrame() noexcept {
+        mAnyPackPendingThisFrame = true;
+        SetPendingReplacementUploads(true);
+    }
+    void NoteReplacementUploadDeferredThisFrame() noexcept {
+        mReplacementUploadDeferredThisFrame = true;
+        SetPendingReplacementUploads(true);
+    }
     bool mOptionalUploadDeferredThisFrame = false;
+    bool mHadPicaDrawThisFrame = false;
     bool mAnyPackPendingThisFrame = false;
     bool mReplacementUploadDeferredThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames

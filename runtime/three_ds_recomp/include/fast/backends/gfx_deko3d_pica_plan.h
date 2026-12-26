@@ -2587,7 +2587,7 @@ class SceneTransitionSyncTracker {
 // and GPU replacement uploads across blackout scene/stage transitions without
 // blocking Core 0 or stuttering DSP audio.
 struct TransitionCurtainDrainSignals {
-    bool UpperBlackout = false;      // UpperFadeAlpha >= 0.92F or solid blackout cover
+    bool UpperBlackout = false;      // UpperFadeAlpha >= 0.99F or solid blackout cover
     bool StageOrModeChanged = false; // StageChanged || ModeChanged
     bool LoadingPhase = false;       // Boot preparation screen or savestate-load hold
     bool PackActive = false;         // Active HD texture pack with indexed textures
@@ -2603,12 +2603,19 @@ struct TransitionCurtainDrainResult {
 
 class TransitionCurtainDrainState {
   public:
-    static constexpr float kBlackoutFadeAlphaThreshold = 0.92F;
+    static constexpr float kBlackoutFadeAlphaThreshold = 0.99F;
+    static constexpr uint32_t kMinBlackoutFrames = 2U;      // >= 2 truly opaque black frames qualify
     static constexpr uint32_t kDefaultMaxHoldFrames = 36U;  // 600 ms at 60 Hz
     static constexpr uint32_t kExtendedMaxHoldFrames = 45U; // 750 ms when pending is actively draining
     static constexpr uint32_t kLiftFadeFrames = 4U;         // 66 ms smooth reveal once drained
-    static constexpr uint32_t kBlackoutGraceFrames = 2U;    // allow frame 0 of new scene to enqueue loads
     static constexpr uint32_t kCooldownFrames = 20U;
+
+    // True when a qualified opaque blackout has been observed and the next
+    // non-opaque frame may arm the curtain if its PICA pass has pending pack work.
+    [[nodiscard]] constexpr bool PendingBlackoutExit() const noexcept {
+        return mSawBlackout && !mHolding && mCooldown == 0U &&
+               ((mBlackoutFrames >= kMinBlackoutFrames) || mSawStageOrModeDuringBlackout);
+    }
 
     [[nodiscard]] constexpr TransitionCurtainDrainResult Observe(
         const TransitionCurtainDrainSignals& sig) noexcept {
@@ -2630,7 +2637,6 @@ class TransitionCurtainDrainState {
             mLiftRemaining = 0U;
             mHolding = false;
             mHeldFrames = 0U;
-            mPostBlackoutGrace = 0U;
             mCooldown = 0U;
             mLastPendingLoads = sig.PendingPackLoads;
             mDrainingProgressFrames = 0U;
@@ -2652,7 +2658,6 @@ class TransitionCurtainDrainState {
                 mSawBlackout = false;
                 mSawStageOrModeDuringBlackout = false;
                 mBlackoutFrames = 0U;
-                mPostBlackoutGrace = 0U;
                 mCooldown = kCooldownFrames;
                 mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
                 const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
@@ -2672,7 +2677,6 @@ class TransitionCurtainDrainState {
                 mSawBlackout = false;
                 mSawStageOrModeDuringBlackout = false;
                 mBlackoutFrames = 0U;
-                mPostBlackoutGrace = 0U;
                 mCooldown = kCooldownFrames;
                 mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
                 const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
@@ -2681,35 +2685,23 @@ class TransitionCurtainDrainState {
             return {true, true, 1.0F};
         }
 
-        // 4) Blackout just lifted: arm curtain ONLY after a real blackout
-        //    transition (>= 2 black frames or stage/mode switch during blackout).
+        // 4) Blackout just lifted: arm curtain ONLY after a real opaque blackout
+        //    transition (>= kMinBlackoutFrames opaque frames or stage/mode switch
+        //    during blackout) AND ONLY when pending pack loads or GPU replacement
+        //    uploads are actually in flight. Zero-pending fades stay untouched.
         if (mSawBlackout) {
-            const bool qualifiedBlackout = (mBlackoutFrames >= 2U) || mSawStageOrModeDuringBlackout;
-            if (qualifiedBlackout && mCooldown == 0U) {
-                if (anyPending) {
-                    mHolding = true;
-                    mHeldFrames = 1U;
-                    mLastPendingLoads = sig.PendingPackLoads;
-                    mDrainingProgressFrames = 0U;
-                    mPostBlackoutGrace = 0U;
-                    return {true, true, 1.0F};
-                }
-                if (mPostBlackoutGrace < kBlackoutGraceFrames) {
-                    ++mPostBlackoutGrace;
-                    if (mPostBlackoutGrace == 1U &&
-                        (mSawStageOrModeDuringBlackout || mBlackoutFrames >= 6U)) {
-                        // Keep frame 0 black for 1 frame so the new scene's
-                        // first PICA pass can enqueue its HD pack requests
-                        // before the player sees blurry native textures.
-                        return {true, true, 1.0F};
-                    }
-                    return {false, false, 0.0F};
-                }
+            const bool qualifiedBlackout =
+                (mBlackoutFrames >= kMinBlackoutFrames) || mSawStageOrModeDuringBlackout;
+            if (qualifiedBlackout && mCooldown == 0U && anyPending) {
+                mHolding = true;
+                mHeldFrames = 1U;
+                mLastPendingLoads = sig.PendingPackLoads;
+                mDrainingProgressFrames = 0U;
+                return {true, true, 1.0F};
             }
             mSawBlackout = false;
             mSawStageOrModeDuringBlackout = false;
             mBlackoutFrames = 0U;
-            mPostBlackoutGrace = 0U;
         }
 
         if (mCooldown > 0U) {
@@ -2724,7 +2716,6 @@ class TransitionCurtainDrainState {
         mHolding = false;
         mBlackoutFrames = 0U;
         mHeldFrames = 0U;
-        mPostBlackoutGrace = 0U;
         mLiftRemaining = 0U;
         mCooldown = 0U;
         mLastPendingLoads = 0U;
@@ -2740,7 +2731,6 @@ class TransitionCurtainDrainState {
     bool mHolding = false;
     uint32_t mBlackoutFrames = 0U;
     uint32_t mHeldFrames = 0U;
-    uint32_t mPostBlackoutGrace = 0U;
     uint32_t mLiftRemaining = 0U;
     uint32_t mCooldown = 0U;
     uint32_t mLastPendingLoads = 0U;

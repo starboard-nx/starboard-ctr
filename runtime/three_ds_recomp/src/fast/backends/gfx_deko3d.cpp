@@ -370,6 +370,9 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
 }
 
 void GfxRenderingAPIDeko3d::EndFrame() {
+    if (mDeviceReady) {
+        mResources.PublishPendingReplacementUploads();
+    }
     // Called before the window backend's pacing (Interpreter::EndFrame).
     // config/deko3d_early_tail: the scanout and the overlay go to the GPU
     // now; FinishRender, after the wait, adds only the fence and presents.
@@ -383,6 +386,7 @@ void GfxRenderingAPIDeko3d::FinishRender() {
     if (!mDeviceReady) {
         return;
     }
+    mResources.PublishPendingReplacementUploads();
     mResources.ClearExternalUniformPointers();
     const Deko3d::SwapClock swapClock;
     Deko3d::GrassEndFrame(mDevice.Frame()); // config/grass: this frame's placements

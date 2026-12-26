@@ -722,6 +722,7 @@ void PicaResources::Shutdown() noexcept {
     SetPendingReplacementUploads(false);
     SetTexturePackDownscaleShift(0U);
     SetTexturePackLivePreviewBoost(false);
+    mHadPicaDrawThisFrame = false;
     mAnyPackPendingThisFrame = false;
     mReplacementUploadDeferredThisFrame = false;
     mPendingWarmStagingBytes.clear();
@@ -1434,7 +1435,8 @@ void PicaResources::BeginFrame(uint64_t frame) {
         mConsecutiveOptionalDeferFrames = 0U;
     }
     mOptionalUploadDeferredThisFrame = false;
-    SetPendingReplacementUploads(mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame);
+    PublishPendingReplacementUploads();
+    mHadPicaDrawThisFrame = false;
     mAnyPackPendingThisFrame = false;
     mReplacementUploadDeferredThisFrame = false;
     mReplacementBytesThisFrame = 0U;
@@ -3317,7 +3319,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const bool syncWaitBootPrewarmOnly = false;
         if (entry.PackNeedsResolve) {
             if (!packRuntime.IsIndexReady()) {
-                mAnyPackPendingThisFrame = true;
+                NotePackPendingThisFrame();
                 return 0U;
             }
             if (!packRuntime.HasIndexedTextures() ||
@@ -3347,7 +3349,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                                                kNormalModernPackResolvesPerFrame)
                                                     : EffectivePackResolvesPerFrame())));
             if (mPackResolvesThisFrame >= maxPackResolvesPerFrame) {
-                mAnyPackPendingThisFrame = true;
+                NotePackPendingThisFrame();
                 return 0U;
             }
             ++mPackResolvesThisFrame;
@@ -3481,7 +3483,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return replacementEntryHandle(entry);
             }
         } else {
-            mAnyPackPendingThisFrame = true;
+            NotePackPendingThisFrame();
             if (alreadyHasReplacement) {
                 return replacementEntryHandle(entry);
             }
@@ -3915,7 +3917,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         packNeedsResolve || pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
         pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
     if (finalPackPending) {
-        mAnyPackPendingThisFrame = true;
+        NotePackPendingThisFrame();
     }
     if (ctNeedsPostDecodeMatch ||
         (ct.Active() && !ctMatch.Matched && pack.NativeHashAvailable && !pack.UseNewHash &&
@@ -4161,7 +4163,7 @@ DkResHandle PicaResources::UploadReplacement(
     if (!bypassUploadCap &&
         !AllowsReplacementTextureUpload(usedBytesThisFrame, srcBaseBytes, replacementBytesPerFrame,
                                         mReplacementUploadNsThisFrame, replacementUploadBudgetNs)) {
-        mReplacementUploadDeferredThisFrame = true;
+        NoteReplacementUploadDeferredThisFrame();
         return 0U;
     }
 
@@ -4258,7 +4260,7 @@ DkResHandle PicaResources::UploadReplacement(
     if (!bypassUploadCap &&
         !AllowsReplacementTextureUpload(usedBytesThisFrame, stagingBytes, replacementBytesPerFrame,
                                         mReplacementUploadNsThisFrame, replacementUploadBudgetNs)) {
-        mReplacementUploadDeferredThisFrame = true;
+        NoteReplacementUploadDeferredThisFrame();
         return 0U; // the native texture is drawn this frame; the next frames upload it
     }
     // Track both per-frame upload time budget and TextureCreateNanoseconds
@@ -5162,6 +5164,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                             const std::array<DkResHandle, 3>* preResolvedTextures, bool geometryCacheEnabled,
                             size_t vertexUsedBytes, size_t fragmentUsedBytes, bool need2dUiClass, bool* is2dUiOut,
                             bool skipFragment) {
+    mHadPicaDrawThisFrame = true;
     const auto fail = [&](const char* why) {
         if (error != nullptr) {
             *error = why;

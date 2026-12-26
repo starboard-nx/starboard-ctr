@@ -949,6 +949,7 @@ bool NativeA32WindowSession::RunFrame() {
         bottomScreenAutoHiddenAfterBoot,
         userHideHudNow || titleOverlayLastResult.HideHud);
   };
+  bool stageOrModeChangedPre = false;
   if (titleProfile.BottomScreenPictureInPicture) {
     if (bottomScreenStyleLast < 0) {
       bottomScreenStyleLast = bottomScreenStyleNow;
@@ -1071,6 +1072,7 @@ bool NativeA32WindowSession::RunFrame() {
       if (!modeView.empty()) {
         sceneTransitionPrevMode.assign(modeView);
       }
+      stageOrModeChangedPre = stageChanged || modeChanged;
       const bool upperFadeActive =
           (singleScreenComposerStorage.has_value() &&
            singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
@@ -1081,37 +1083,12 @@ bool NativeA32WindowSession::RunFrame() {
            singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
           (widescreenFilterStorage.has_value() &&
            widescreenFilterStorage->UpperSolidBlackoutActive());
-      const float upperFadeAlphaNow =
-          singleScreenComposerStorage.has_value()
-              ? singleScreenComposerStorage->UpperFadeAlpha()
-              : (widescreenFilterStorage.has_value()
-                     ? widescreenFilterStorage->UpperFadeAlpha()
-                     : 0.0F);
-      const bool upperBlackoutForCurtain =
-          solidBlackoutActive ||
-          upperFadeAlphaNow >=
-              Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
       auto &packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-      const bool packActiveForCurtain =
-          packRuntime.IsIndexReady() && packRuntime.HasIndexedTextures() &&
-          (!Fast::Deko3dRendererSelected() || Fast::Deko3d::TexturePackActiveNow());
-      const Fast::Deko3d::TransitionCurtainDrainSignals curtainSignals{
-          .UpperBlackout = upperBlackoutForCurtain,
-          .StageOrModeChanged = stageChanged || modeChanged,
-          .LoadingPhase = !preparationScreen.Done() ||
-                          holdPreservedTopAfterSavestateLoad,
-          .PackActive = packActiveForCurtain,
-          .PendingPackLoads = packActiveForCurtain ? packRuntime.PendingLoadsCount() : 0U,
-          .PendingGpuUploads = packActiveForCurtain &&
-                               Fast::Deko3d::HasPendingReplacementUploads(),
-      };
-      const auto curtainState = transitionCurtainDrain.Observe(curtainSignals);
-      lastFrameTransitionCurtainAlpha = curtainState.CurtainAlpha;
-      packRuntime.SetTransitionCurtainDrainActive(curtainState.DrainBoostActive);
+      const bool curtainHoldingPre = transitionCurtainDrain.Holding();
       Fast::SetDeko3dOpaqueBlackoutActive(
-          solidBlackoutActive || curtainState.HoldBlackCurtain);
+          solidBlackoutActive || curtainHoldingPre);
       lastFrameOpaqueBlackout =
-          solidBlackoutActive || curtainState.HoldBlackCurtain;
+          solidBlackoutActive || curtainHoldingPre;
       const Fast::Deko3d::SceneTransitionSyncSignals signals{
           .UpperFadeActive = upperFadeActive,
           .LoadingPhase = !preparationScreen.Done() ||
@@ -1122,12 +1099,12 @@ bool NativeA32WindowSession::RunFrame() {
           .FsReadCallsDelta = fsCallsDelta,
       };
       const bool sceneTransitionSync =
-          sceneTransitionSyncTracker.Observe(signals) || curtainState.DrainBoostActive;
+          sceneTransitionSyncTracker.Observe(signals) || curtainHoldingPre;
       lastFrameSceneTransitionActive = sceneTransitionSync;
-      lastFrameUpperFadeActive = upperFadeActive || curtainState.HoldBlackCurtain;
+      lastFrameUpperFadeActive = upperFadeActive || curtainHoldingPre;
       packRuntime.SetSceneTransitionSync(
           sceneTransitionSync,
-          !curtainState.HoldBlackCurtain && sceneTransitionSyncTracker.BlockingWaitActive());
+          !curtainHoldingPre && sceneTransitionSyncTracker.BlockingWaitActive());
     }
     if (inGameplayAutoPhase && widescreenFilterStorage.has_value()) {
       const int autoIdx = widescreenFilterStorage->ActiveAutoModeIndex();
@@ -2718,6 +2695,9 @@ bool NativeA32WindowSession::RunFrame() {
   }
   if (preparationScreen.HoldsGuest(preparationStatus,
                                    std::chrono::steady_clock::now())) {
+    transitionCurtainDrain.Reset();
+    lastFrameTransitionCurtainAlpha = 0.0F;
+    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTransitionCurtainDrainActive(false);
     // The guest waits for the initial preparation: its clock does not run
     // and the frame shows the progress instead of a game image.
     pairCadence.Reset();
@@ -3418,6 +3398,90 @@ bool NativeA32WindowSession::RunFrame() {
       subtitleStripBackdropAlpha = 0.0F;
     }
   }
+  // Evaluate transition curtain AFTER RunGuestRefresh + PresentVisualFrame so
+  // UpperFadeAlpha, stage/mode changes, and newly enqueued HD texture-pack
+  // loads / GPU replacement uploads all reflect THIS exact visual frame before
+  // deciding whether to overlay the ImGui black curtain.
+  if (titleProfile.BottomScreenPictureInPicture) {
+    const auto &transitionCheatsPost = StarboardCtr::GetTitleHooks().Cheats;
+    const char *stagePtrPost =
+        transitionCheatsPost.CurrentStageName != nullptr ? transitionCheatsPost.CurrentStageName() : nullptr;
+    const char *modePtrPost =
+        transitionCheatsPost.CurrentModeMarker != nullptr ? transitionCheatsPost.CurrentModeMarker() : nullptr;
+    const std::string_view stageViewPost =
+        stagePtrPost != nullptr ? std::string_view(stagePtrPost) : std::string_view{};
+    const std::string_view modeViewPost =
+        modePtrPost != nullptr ? std::string_view(modePtrPost) : std::string_view{};
+    const bool stageChangedPost = !stageViewPost.empty() && stageViewPost != sceneTransitionPrevStage;
+    const bool modeChangedPost = !modeViewPost.empty() && modeViewPost != sceneTransitionPrevMode;
+    if (!stageViewPost.empty()) {
+      sceneTransitionPrevStage.assign(stageViewPost);
+    }
+    if (!modeViewPost.empty()) {
+      sceneTransitionPrevMode.assign(modeViewPost);
+    }
+    const bool upperFadeActiveNow =
+        (singleScreenComposerStorage.has_value() &&
+         singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
+        (widescreenFilterStorage.has_value() &&
+         widescreenFilterStorage->UpperOpaqueFullscreenFadeActive());
+    const bool solidBlackoutNow =
+        (singleScreenComposerStorage.has_value() &&
+         singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
+        (widescreenFilterStorage.has_value() &&
+         widescreenFilterStorage->UpperSolidBlackoutActive());
+    const float upperFadeAlphaNow =
+        singleScreenComposerStorage.has_value()
+            ? singleScreenComposerStorage->UpperFadeAlpha()
+            : (widescreenFilterStorage.has_value()
+                   ? widescreenFilterStorage->UpperFadeAlpha()
+                   : 0.0F);
+    const bool upperBlackoutNow =
+        solidBlackoutNow ||
+        upperFadeAlphaNow >=
+            Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
+    auto &packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const bool packActiveForCurtain =
+        packRuntime.IsIndexReady() && packRuntime.HasIndexedTextures() &&
+        (!Fast::Deko3dRendererSelected() || Fast::Deko3d::TexturePackActiveNow());
+    const bool loadingPhaseForCurtain =
+        !preparationScreen.Done() || holdPreservedTopAfterSavestateLoad;
+    // On the single frame exiting a qualified opaque blackout (or while
+    // confirming final GPU upload completion on an active hold), wait for
+    // this frame's PICA Prepare / ResolveTexture pass on the render thread so
+    // PendingLoadsCount and HasPendingReplacementUploads reflect Frame 1.
+    const bool needRenderDrainForCurtain =
+        packActiveForCurtain && !loadingPhaseForCurtain && !settingsMenuOpen &&
+        !upperBlackoutNow &&
+        (transitionCurtainDrain.PendingBlackoutExit() ||
+         (transitionCurtainDrain.Holding() && packRuntime.PendingLoadsCount() == 0U));
+    if (needRenderDrainForCurtain) {
+      renderStream.Drain();
+    }
+    const Fast::Deko3d::TransitionCurtainDrainSignals curtainSignals{
+        .UpperBlackout = upperBlackoutNow,
+        .StageOrModeChanged = stageOrModeChangedPre || stageChangedPost || modeChangedPost,
+        .LoadingPhase = loadingPhaseForCurtain,
+        .PackActive = packActiveForCurtain,
+        .PendingPackLoads = packActiveForCurtain ? packRuntime.PendingLoadsCount() : 0U,
+        .PendingGpuUploads = packActiveForCurtain &&
+                             Fast::Deko3d::HasPendingReplacementUploads(),
+    };
+    const auto curtainState = transitionCurtainDrain.Observe(curtainSignals);
+    lastFrameTransitionCurtainAlpha = curtainState.CurtainAlpha;
+    packRuntime.SetTransitionCurtainDrainActive(curtainState.DrainBoostActive);
+    Fast::SetDeko3dOpaqueBlackoutActive(
+        solidBlackoutNow || curtainState.HoldBlackCurtain);
+    lastFrameOpaqueBlackout =
+        solidBlackoutNow || curtainState.HoldBlackCurtain;
+    const bool sceneTransitionSyncPost =
+        sceneTransitionSyncTracker.Active() || curtainState.DrainBoostActive;
+    lastFrameSceneTransitionActive = sceneTransitionSyncPost;
+    lastFrameUpperFadeActive = upperFadeActiveNow || curtainState.HoldBlackCurtain;
+    packRuntime.SetSceneTransitionSync(
+        sceneTransitionSyncPost,
+        !curtainState.HoldBlackCurtain && sceneTransitionSyncTracker.BlockingWaitActive());
+  }
   // Recompute and draw button hints AFTER PresentVisualFrame so they match the
   // guest frame just submitted (zero 1-guest-frame lag during wipes/fades).
   const auto postButtonHints = computeButtonHints(
@@ -3430,6 +3494,18 @@ bool NativeA32WindowSession::RunFrame() {
   // [L3]+[R3] Settings pill on frame 1 and every subsequent frame.
   drawTitleOverlay();
   drawSettingsOverlay(preTitleUiOverlaySeconds);
+  const bool drawTransitionCurtain =
+      lastFrameTransitionCurtainAlpha > 0.001F && !settingsMenuOpen;
+  auto drawTransitionCurtainQuad = [&]() {
+    const int curtainAlphaByte = static_cast<int>(
+        std::lround(std::clamp(lastFrameTransitionCurtainAlpha, 0.0F, 1.0F) * 255.0F));
+    if (curtainAlphaByte > 0) {
+      ImGui::GetForegroundDrawList()->AddRectFilled(
+          ImVec2(0.0F, 0.0F),
+          ImVec2(static_cast<float>(width), static_cast<float>(height)),
+          IM_COL32(0, 0, 0, curtainAlphaByte));
+    }
+  };
   // The first frames render under the preparation screen.
   if (guiFrameActive) {
     if (postButtonHints.HasVisible) {
@@ -3437,22 +3513,16 @@ bool NativeA32WindowSession::RunFrame() {
           width, height, 400.0F * postButtonHints.WideFactor,
           postButtonHints.Hints, postButtonHints.Strength);
     }
-    if (lastFrameTransitionCurtainAlpha > 0.001F && !settingsMenuOpen) {
-      const int curtainAlphaByte = static_cast<int>(
-          std::lround(std::clamp(lastFrameTransitionCurtainAlpha, 0.0F, 1.0F) * 255.0F));
-      if (curtainAlphaByte > 0) {
-        ImGui::GetForegroundDrawList()->AddRectFilled(
-            ImVec2(0.0F, 0.0F),
-            ImVec2(static_cast<float>(width), static_cast<float>(height)),
-            IM_COL32(0, 0, 0, curtainAlphaByte));
-      }
+    if (drawTransitionCurtain) {
+      drawTransitionCurtainQuad();
     }
 #if defined(__SWITCH__)
     const bool postHintsTransition =
         singleScreenComposerStorage.has_value() &&
         (singleScreenComposerStorage->MapFadeActive() ||
          singleScreenComposerStorage->UpperCurtainActive());
-    if (staticHintsCandidate && !postHintsTransition && postButtonHints.HasVisible &&
+    if (staticHintsCandidate && !postHintsTransition && !drawTransitionCurtain &&
+        postButtonHints.HasVisible &&
         !Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsAnimating()) {
       cachedStaticButtonHints.Valid = true;
       cachedStaticButtonHints.Width = width;
@@ -3473,6 +3543,7 @@ bool NativeA32WindowSession::RunFrame() {
         (singleScreenComposerStorage->MapFadeActive() ||
          singleScreenComposerStorage->UpperCurtainActive());
     const bool postMatchesCached =
+        !drawTransitionCurtain &&
         reuseDeferredButtonHints && !postHintsTransition &&
         postButtonHints.HasVisible && cachedStaticButtonHints.Valid &&
         cachedStaticButtonHints.Width == width &&
@@ -3483,14 +3554,19 @@ bool NativeA32WindowSession::RunFrame() {
     if (postMatchesCached) {
       renderStream.Submit([] { Fast::ReplayDeferredGui(); });
       gui->CheckSaveCvars();
-    } else if (postButtonHints.HasVisible) {
+    } else if (postButtonHints.HasVisible || drawTransitionCurtain) {
       cachedStaticButtonHints.Valid = false;
       lastGuiWidth = width;
       lastGuiHeight = height;
       gui->StartDraw();
-      Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
-          width, height, 400.0F * postButtonHints.WideFactor,
-          postButtonHints.Hints, postButtonHints.Strength);
+      if (postButtonHints.HasVisible) {
+        Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
+            width, height, 400.0F * postButtonHints.WideFactor,
+            postButtonHints.Hints, postButtonHints.Strength);
+      }
+      if (drawTransitionCurtain) {
+        drawTransitionCurtainQuad();
+      }
       gui->EndDraw();
     } else {
       if (reuseDeferredButtonHints) {
