@@ -14,6 +14,7 @@
 #include "sm3dl_native_pica_framebuffer_transfer.h"
 #include "fast/renderer/compatibility_combiner.h"
 #include "sm3dl_native_input_frame_delay.h"
+#include "sm3dl_native_guest_wait_policy.h"
 #include "sm3dl_native_hid_edge_capture.h"
 #include "sm3dl_whole_aot_gcov.h"
 #include <deque>
@@ -1109,6 +1110,8 @@ bool NativeA32WindowSession::RunFrame() {
       packRuntime.SetTransitionCurtainDrainActive(curtainState.DrainBoostActive);
       Fast::SetDeko3dOpaqueBlackoutActive(
           solidBlackoutActive || curtainState.HoldBlackCurtain);
+      lastFrameOpaqueBlackout =
+          solidBlackoutActive || curtainState.HoldBlackCurtain;
       const Fast::Deko3d::SceneTransitionSyncSignals signals{
           .UpperFadeActive = upperFadeActive,
           .LoadingPhase = !preparationScreen.Done() ||
@@ -2752,11 +2755,38 @@ bool NativeA32WindowSession::RunFrame() {
   cpuRendererStart.Stop();
   phaseTiming.FrameStartSeconds += FastSecondsSince(phaseStart);
   pairCadence.ConsumePlannedOverride();
+  // If a prior frame deferred an armed auto-savestate because async GX work was
+  // still busy at frame end, fire it cleanly here at the quiescent pre-refresh
+  // boundary before new GX commands are queued.
+  if (autoSaveQuiescentDeferFrames > 0 && !guestRefreshInterrupted &&
+      !hostGuiVisible) {
+    ServiceAutoSavestate(0.0, hostGuiVisible, /*preRefreshQuiescentPass=*/true);
+  }
   // Half-step presents: a refresh the previous pass paused is finished
   // first (its input and services were set when it started). While the mode
   // is active such a pass then runs at most the one refresh that follows,
   // and a pass that did not finish one may pause a refresh it starts.
   const auto hostFrameGuestStart = FastClockNow();
+  const bool blackoutLoadingThisFrame =
+      (hostServicesStorage.has_value() &&
+       hostServicesStorage->LcdForceBlack()) ||
+      lastFrameOpaqueBlackout || lastFrameUpperFadeActive ||
+      consecutiveZeroDrawRefreshes >= 2U ||
+      (preparationScreenStorage.has_value() && !preparationScreenStorage->Done());
+  const bool useHostFrameGuestDeadline =
+      gForegroundSpinSlices != 0U &&
+      !inputTimeline.Enabled() &&
+      launch.SavestateActions.empty() &&
+      !launch.SaveStateFrameAvailable;
+  std::optional<std::chrono::steady_clock::time_point> hostFrameGuestDeadline;
+  if (useHostFrameGuestDeadline) {
+    hostFrameGuestDeadline =
+        std::chrono::steady_clock::now() +
+        Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(
+            blackoutLoadingThisFrame);
+  }
+  const auto *const hostFrameGuestDeadlinePtr =
+      hostFrameGuestDeadline.has_value() ? &*hostFrameGuestDeadline : nullptr;
   const bool continuedGuestRefresh = guestRefreshInterrupted;
   uint32_t guestRefreshesRunThisPass = 0U;
   uint32_t stepsCompletedThisPass = 0U;
@@ -2801,7 +2831,9 @@ bool NativeA32WindowSession::RunFrame() {
     ++guestRefreshesRunThisPass;
     const uint64_t completionBefore = currentTopTransferCompletionId();
     Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::GuestRefresh);
-    RunGuestRefresh(hostFrameGuestStart, /*loadBoostCatchingUp=*/true);
+    RunGuestRefresh(hostFrameGuestStart, /*loadBoostCatchingUp=*/true,
+                    /*pair30HzStep=*/false, hostFrameGuestDeadlinePtr,
+                    blackoutLoadingThisFrame);
     const uint64_t completionAfter = currentTopTransferCompletionId();
     lastRefreshCompletedStep = completionAfter > completionBefore;
     if (lastRefreshCompletedStep) {
@@ -2827,6 +2859,10 @@ bool NativeA32WindowSession::RunFrame() {
   uint32_t guestRefreshesThisPass = guestRefreshesDue;
   if (continuedGuestRefresh && halfStepPresents.Active()) {
     guestRefreshesThisPass = std::min<uint32_t>(guestRefreshesThisPass, 1U);
+  }
+  if (continuedGuestRefresh && hostFrameGuestDeadline.has_value() &&
+      std::chrono::steady_clock::now() >= *hostFrameGuestDeadline) {
+    guestRefreshesThisPass = 0U;
   }
   // Any refresh of such a pass may be paused: a pass often starts with the
   // short refresh that follows a step, and the step's refresh comes second.
@@ -2903,7 +2939,8 @@ bool NativeA32WindowSession::RunFrame() {
       }
       Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::GuestRefresh);
       halfStepArmed = halfStepPass;
-      RunGuestRefresh(hostFrameGuestStart, loadBoostCatchingUp, pairPlan.Active);
+      RunGuestRefresh(hostFrameGuestStart, loadBoostCatchingUp, pairPlan.Active,
+                      hostFrameGuestDeadlinePtr, blackoutLoadingThisFrame);
       halfStepArmed = false;
       const uint64_t completionAfter = currentTopTransferCompletionId();
       lastRefreshCompletedStep = completionAfter > completionBefore;
@@ -2946,6 +2983,16 @@ bool NativeA32WindowSession::RunFrame() {
         }
         presentHostFrame = true;
       }
+    }
+    const bool breakCatchupForDeadline =
+        advanceGuest && !guestRefreshInterrupted &&
+        Sm3dlNativeGame::ShouldBreakGuestRefreshCatchupLoop(
+            guestRefreshIndex, guestRefreshIterations,
+            hostFrameGuestDeadline.has_value(),
+            hostFrameGuestDeadline.has_value() &&
+                std::chrono::steady_clock::now() >= *hostFrameGuestDeadline);
+    if (breakCatchupForDeadline) {
+      presentHostFrame = true;
     }
     // Deferred DSP frames go into the renderer wait when there is one
     // (tour24: after the presentation they delayed the next host frame).
@@ -3036,6 +3083,9 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
 #endif
+    if (breakCatchupForDeadline) {
+      break;
+    }
   }
   if (edgeLatchActiveThisPass && hostFrameCompletedStep && !committedEdgeStepThisPass) {
     Sm3dlA32Window::CommitCoopExtraPortSteps();

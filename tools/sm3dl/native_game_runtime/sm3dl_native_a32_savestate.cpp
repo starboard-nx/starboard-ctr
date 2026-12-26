@@ -345,6 +345,9 @@ struct V4FlushReusableBuffers {
     std::vector<uint8_t> ThumbCompressed;
     std::vector<char> FileIoBuffer;
     bool SingleThreadedZstd = false;
+    int CompressionLevel = kStateFastCompressionLevel;
+    bool PaceBackgroundIo = false;
+    const std::atomic<bool>* PaceSuppressed = nullptr;
 
     void Release() noexcept {
         Cctx.reset();
@@ -357,6 +360,28 @@ struct V4FlushReusableBuffers {
         std::vector<char>{}.swap(FileIoBuffer);
     }
 };
+
+constexpr int kAutoSavestateCompressionLevel = -1;
+constexpr size_t kParallelCopyPoolMinimumBytes = size_t{2U} << 20U;
+constexpr size_t kShadowSeedPagesPerFrame = 64U;
+constexpr size_t kShadowSeedPreSyncPagesPerFrame = 128U;
+constexpr size_t kShadowPreSyncDirtyPagesPerFrame = 128U;
+
+inline void PaceAutoSaveBackgroundChunk(
+    bool enabled, const std::atomic<bool>* suppressed) noexcept {
+    if (!enabled) {
+        return;
+    }
+    if (suppressed != nullptr && suppressed->load(std::memory_order_acquire)) {
+        return;
+    }
+#if defined(__SWITCH__)
+    // Brief 300 us yield every 256 KiB during background Zstd compression and
+    // microSD writeback so LPDDR4 bandwidth and FS IPC never contend with
+    // active 60 FPS gameplay.
+    svcSleepThread(300'000LL);
+#endif
+}
 
 bool EncodeSaveDataSnapshot(const CtrSaveDataSnapshot& snapshot,
                             nlohmann::json* out,
@@ -673,11 +698,11 @@ class PersistentParallelCopyPool {
 #if defined(__SWITCH__)
         const Handle self = threadGetCurHandle();
         const s32 idealCore = (helperIdx == 1U) ? 1 : 2;
-        // Allow Horizon to float helpers across Cores 1 & 2 (mask 0x6) so a
-        // busy RenderStream on Core 2 or PICA frontend on Core 1 never stalls
-        // work-stealing capture.
+        // Float helpers across Cores 1 & 2 (mask 0x6) at priority 0x30,
+        // strictly below RenderStream (0x2C), PicaFrontend (0x2D), and
+        // PicaPlan (0x2E) so parallel copy helpers never preempt rendering.
         (void)svcSetThreadCoreMask(self, idealCore, 0x6U);
-        (void)svcSetThreadPriority(self, 0x2C);
+        (void)svcSetThreadPriority(self, 0x30);
 #endif
         for (;;) {
             WorkerFn fn = nullptr;
@@ -728,6 +753,74 @@ PersistentParallelCopyPool& GlobalParallelCopyPool() noexcept {
     return pool;
 }
 
+bool IsImmutableStaticCodeRegion(
+    const NativeA32MemoryRegionInfo& info) noexcept;
+uint64_t CachedImmutableCodeHash(const NativeA32MemoryRegionInfo& info,
+                                 std::span<const uint8_t> bytes) noexcept;
+
+struct AutoSavestateShadowMirror {
+    struct RegionKey {
+        uint32_t BaseAddress = 0U;
+        size_t Size = 0U;
+        bool Writable = false;
+        bool Executable = false;
+        bool Omitted = false;
+        const uint8_t* DataPtr = nullptr;
+        bool operator==(const RegionKey&) const = default;
+    };
+
+    const NativeA32Memory* BoundMemory = nullptr;
+    std::vector<RegionKey> Layout;
+    bool Valid = false;
+    uint64_t BaseGen = 0U;
+
+    bool Seeding = false;
+    uint64_t SeedStartGen = 0U;
+    uint64_t SeedSafeGen = 0U;
+    size_t SeedRegionIdx = 0U;
+    size_t SeedPageIdx = 0U;
+
+    bool SweepActive = false;
+    uint64_t SweepStartGen = 0U;
+    uint64_t SweepSafeGen = 0U;
+    size_t SweepRegionIdx = 0U;
+    size_t SweepPageIdx = 0U;
+
+    // Reusable scratch for dirty page collection during final capture (0 steady-state allocs).
+    std::vector<std::pair<size_t, size_t>> DirtyPageScratch;
+
+    void Invalidate() noexcept {
+        BoundMemory = nullptr;
+        Layout.clear();
+        Valid = false;
+        BaseGen = 0U;
+        Seeding = false;
+        SeedStartGen = 0U;
+        SeedSafeGen = 0U;
+        SeedRegionIdx = 0U;
+        SeedPageIdx = 0U;
+        SweepActive = false;
+        SweepStartGen = 0U;
+        SweepSafeGen = 0U;
+        SweepRegionIdx = 0U;
+        SweepPageIdx = 0U;
+    }
+};
+
+struct WarmImmutableCodeSpan {
+    uint32_t BaseAddress = 0U;
+    const uint8_t* Data = nullptr;
+    size_t Size = 0U;
+};
+
+struct WarmedSaveDataEntry {
+    std::filesystem::path SaveDir;
+    const CtrSaveJournal* Journal = nullptr;
+    uint64_t Generation = 0U;
+    std::shared_ptr<const CtrSaveDataSnapshot> Snapshot;
+    bool Valid = false;
+};
+
 struct AutoSavestateManager {
     std::mutex JobMutex;
     std::condition_variable JobCv;
@@ -737,16 +830,31 @@ struct AutoSavestateManager {
     bool StopRequested = false;
     bool HasJob = false;
     bool HasWarmJob = false;
+    bool HasWarmSaveDataJob = false;
     bool StagingWarmed = false;
     std::atomic<bool> Busy{false};
     std::atomic<bool> CompletedPending{false};
+    std::atomic<bool> ShadowInvalidatePending{false};
+    std::atomic<bool> BoostedForSyncWait{false};
 
     // Exclusively touched by the game thread while Busy == false and by the
     // dedicated background worker while Busy == true.
     CapturedV4SavestateSnapshot StagingSnapshot;
     V4FlushReusableBuffers FlushBuffers;
+    AutoSavestateShadowMirror ShadowMirror;
 
     std::vector<size_t> PendingWarmRegionSizes;
+    std::vector<WarmImmutableCodeSpan> PendingWarmCodeSpans;
+    std::filesystem::path PendingWarmSaveDir;
+    CtrSaveJournal* PendingWarmSaveJournal = nullptr;
+    uint64_t PendingWarmSaveGen = 0U;
+
+    std::mutex WarmSaveDataMutex;
+    WarmedSaveDataEntry WarmedSaveData;
+    uint64_t LastQueuedWarmSaveGen = 0U;
+    std::filesystem::path LastQueuedWarmSaveDir;
+    const CtrSaveJournal* LastQueuedWarmSaveJournal = nullptr;
+
     std::filesystem::path PendingPath;
     std::vector<uint8_t> PendingThumbRgba;
     uint32_t PendingThumbWidth = 0U;
@@ -782,6 +890,7 @@ struct AutoSavestateManager {
     }
 
     void BoostWorkerForSyncWaitLocked() noexcept {
+        BoostedForSyncWait.store(true, std::memory_order_release);
 #if defined(__SWITCH__)
         if (WorkerHandle != INVALID_HANDLE) {
             (void)svcSetThreadPriority(WorkerHandle, 0x2C);
@@ -804,41 +913,92 @@ struct AutoSavestateManager {
 #endif
         for (;;) {
             std::vector<size_t> warmSizes;
+            std::vector<WarmImmutableCodeSpan> warmCodeSpans;
+            std::filesystem::path warmSaveDir;
+            CtrSaveJournal* warmSaveJournal = nullptr;
+            uint64_t warmSaveGen = 0U;
             bool isWarmJob = false;
+            bool isWarmSaveDataOnlyJob = false;
             std::filesystem::path path;
             uint32_t testDelayMs = 0U;
             bool reuseBuffers = true;
             std::function<void()> onWriteSucceeded;
             {
                 std::unique_lock lock(JobMutex);
-                JobCv.wait(lock, [this]() { return StopRequested || HasJob || HasWarmJob; });
+                JobCv.wait(lock, [this]() {
+                    return StopRequested || HasJob || HasWarmJob || HasWarmSaveDataJob;
+                });
                 if (StopRequested && !HasJob) {
                     HasWarmJob = false;
+                    HasWarmSaveDataJob = false;
                     PendingWarmRegionSizes.clear();
+                    PendingWarmCodeSpans.clear();
+                    PendingWarmSaveDir.clear();
+                    PendingWarmSaveJournal = nullptr;
+                    PendingWarmSaveGen = 0U;
 #if defined(__SWITCH__)
                     WorkerHandle = INVALID_HANDLE;
 #endif
                     return;
                 }
-                if (HasWarmJob && !HasJob) {
-                    isWarmJob = true;
-                    warmSizes = std::move(PendingWarmRegionSizes);
-                    PendingWarmRegionSizes.clear();
-                } else {
+                if (HasJob) {
                     path = PendingPath;
                     testDelayMs = PendingTestDelayMs;
                     reuseBuffers = PendingReuseBuffers;
                     onWriteSucceeded = std::move(PendingOnWriteSucceeded);
                     PendingOnWriteSucceeded = nullptr;
+                } else if (HasWarmJob) {
+                    isWarmJob = true;
+                    warmSizes = std::move(PendingWarmRegionSizes);
+                    warmCodeSpans = std::move(PendingWarmCodeSpans);
+                    warmSaveDir = std::move(PendingWarmSaveDir);
+                    warmSaveJournal = PendingWarmSaveJournal;
+                    warmSaveGen = PendingWarmSaveGen;
+                    PendingWarmRegionSizes.clear();
+                    PendingWarmCodeSpans.clear();
+                    PendingWarmSaveDir.clear();
+                    PendingWarmSaveJournal = nullptr;
+                    PendingWarmSaveGen = 0U;
+                    HasWarmSaveDataJob = false;
+                } else {
+                    isWarmSaveDataOnlyJob = true;
+                    warmSaveDir = std::move(PendingWarmSaveDir);
+                    warmSaveJournal = PendingWarmSaveJournal;
+                    warmSaveGen = PendingWarmSaveGen;
+                    PendingWarmSaveDir.clear();
+                    PendingWarmSaveJournal = nullptr;
+                    PendingWarmSaveGen = 0U;
                 }
             }
 
-            if (isWarmJob) {
-                // Pre-allocate and demand-touch auto-save staging slabs on Core 2
-                // so the very first periodic auto-save incurs zero page-fault
-                // stalls on Core 0.
+            const auto runWarmSaveData = [&]() {
+                if (warmSaveDir.empty() || warmSaveJournal == nullptr ||
+                    warmSaveJournal->HasPendingAsyncCommits()) {
+                    return;
+                }
                 try {
-                    if (StagingSnapshot.Regions.size() < warmSizes.size()) {
+                    auto snap = std::make_shared<CtrSaveDataSnapshot>();
+                    std::string err;
+                    if (CaptureCtrSaveDataSnapshot(warmSaveDir, warmSaveJournal,
+                                                   snap.get(), &err) &&
+                        !warmSaveJournal->HasPendingAsyncCommits()) {
+                        std::scoped_lock warmLock(WarmSaveDataMutex);
+                        WarmedSaveData.SaveDir = warmSaveDir;
+                        WarmedSaveData.Journal = warmSaveJournal;
+                        WarmedSaveData.Generation = warmSaveGen;
+                        WarmedSaveData.Snapshot = std::move(snap);
+                        WarmedSaveData.Valid = true;
+                    }
+                } catch (...) {
+                }
+            };
+
+            if (isWarmJob) {
+                // Pre-allocate and demand-touch auto-save staging slabs, pre-hash
+                // immutable executable .text segments, and pre-warm savedata
+                // snapshot off Core 0 so the very first auto-save has zero cold spike.
+                try {
+                    if (StagingSnapshot.Regions.size() != warmSizes.size()) {
                         StagingSnapshot.Regions.resize(warmSizes.size());
                     }
                     for (size_t i = 0U; i < warmSizes.size(); ++i) {
@@ -856,12 +1016,46 @@ struct AutoSavestateManager {
                             slab.SetSizeWithoutRealloc(0U);
                         }
                     }
+                    for (const auto& codeSpan : warmCodeSpans) {
+                        if (codeSpan.Data != nullptr && codeSpan.Size > 0U) {
+                            NativeA32MemoryRegionInfo info{};
+                            info.Name = "text";
+                            info.BaseAddress = codeSpan.BaseAddress;
+                            info.Size = codeSpan.Size;
+                            info.Writable = false;
+                            info.Executable = true;
+                            (void)CachedImmutableCodeHash(
+                                info, std::span<const uint8_t>(codeSpan.Data, codeSpan.Size));
+                        }
+                    }
+                    runWarmSaveData();
                 } catch (...) {
                 }
+                BoostedForSyncWait.store(false, std::memory_order_release);
+#if defined(__SWITCH__)
+                (void)svcSetThreadPriority(self, 0x3B);
+#endif
                 {
                     std::scoped_lock lock(JobMutex);
                     HasWarmJob = false;
-                    if (!HasJob) {
+                    if (!HasJob && !HasWarmSaveDataJob) {
+                        Busy.store(false, std::memory_order_release);
+                    }
+                }
+                DoneCv.notify_all();
+                continue;
+            }
+
+            if (isWarmSaveDataOnlyJob) {
+                runWarmSaveData();
+                BoostedForSyncWait.store(false, std::memory_order_release);
+#if defined(__SWITCH__)
+                (void)svcSetThreadPriority(self, 0x3B);
+#endif
+                {
+                    std::scoped_lock lock(JobMutex);
+                    HasWarmSaveDataJob = false;
+                    if (!HasJob && !HasWarmJob) {
                         Busy.store(false, std::memory_order_release);
                     }
                 }
@@ -884,6 +1078,9 @@ struct AutoSavestateManager {
 #else
             FlushBuffers.SingleThreadedZstd = false;
 #endif
+            FlushBuffers.CompressionLevel = kAutoSavestateCompressionLevel;
+            FlushBuffers.PaceBackgroundIo = true;
+            FlushBuffers.PaceSuppressed = &BoostedForSyncWait;
 
             uint64_t fileBytes = 0U;
             uint64_t thumbBytes = 0U;
@@ -954,9 +1151,10 @@ struct AutoSavestateManager {
                 workerError = "auto-savestate failed with unknown exception";
             }
 
-            // Release JSON DOM after msgpack encoding while keeping raw RAM
-            // and thumbnail staging capacities ready for the next capture.
+            // Release JSON DOM and CoW raw captures after msgpack encoding while
+            // keeping the raw RAM shadow mirror intact for the next incremental save.
             StagingSnapshot.DeferredDocument = nlohmann::json();
+            StagingSnapshot.DeferredRawCapture.reset();
             StagingSnapshot.DeferredSaveDataSnapshot.reset();
             StagingSnapshot.DeferredDspState.reset();
             PendingThumbWidth = 0U;
@@ -964,6 +1162,7 @@ struct AutoSavestateManager {
             PendingThumbRgba.clear();
             if (!reuseBuffers) {
                 StagingSnapshot = {};
+                ShadowMirror.Invalidate();
                 std::vector<uint8_t>{}.swap(PendingThumbRgba);
                 FlushBuffers.Release();
             }
@@ -985,6 +1184,7 @@ struct AutoSavestateManager {
                 LastCompletedError = std::move(workerError);
             }
 
+            BoostedForSyncWait.store(false, std::memory_order_release);
 #if defined(__SWITCH__)
             // Restore background priority in case Join() temporarily boosted it.
             (void)svcSetThreadPriority(self, 0x3B);
@@ -993,7 +1193,9 @@ struct AutoSavestateManager {
             {
                 std::scoped_lock lock(JobMutex);
                 HasJob = false;
-                Busy.store(false, std::memory_order_release);
+                if (!HasWarmJob && !HasWarmSaveDataJob) {
+                    Busy.store(false, std::memory_order_release);
+                }
                 CompletedPending.store(true, std::memory_order_release);
             }
             DoneCv.notify_all();
@@ -1002,11 +1204,13 @@ struct AutoSavestateManager {
 
     bool Join(std::string* error) noexcept {
         std::unique_lock lock(JobMutex);
-        if (HasJob || HasWarmJob || Busy.load(std::memory_order_acquire)) {
+        if (HasJob || HasWarmJob || HasWarmSaveDataJob ||
+            Busy.load(std::memory_order_acquire)) {
             BoostWorkerForSyncWaitLocked();
             HangWatch::Advance();
             DoneCv.wait(lock, [this]() {
-                return !HasJob && !HasWarmJob && !Busy.load(std::memory_order_acquire);
+                return !HasJob && !HasWarmJob && !HasWarmSaveDataJob &&
+                       !Busy.load(std::memory_order_acquire);
             });
             HangWatch::Advance();
         }
@@ -1024,11 +1228,13 @@ struct AutoSavestateManager {
         std::thread toJoin;
         {
             std::unique_lock lock(JobMutex);
-            if (HasJob || HasWarmJob || Busy.load(std::memory_order_acquire)) {
+            if (HasJob || HasWarmJob || HasWarmSaveDataJob ||
+                Busy.load(std::memory_order_acquire)) {
                 BoostWorkerForSyncWaitLocked();
                 HangWatch::Advance();
                 DoneCv.wait(lock, [this]() {
-                    return !HasJob && !HasWarmJob && !Busy.load(std::memory_order_acquire);
+                    return !HasJob && !HasWarmJob && !HasWarmSaveDataJob &&
+                           !Busy.load(std::memory_order_acquire);
                 });
                 HangWatch::Advance();
             }
@@ -1043,10 +1249,24 @@ struct AutoSavestateManager {
             toJoin.join();
         }
         GlobalParallelCopyPool().Shutdown();
+        {
+            std::scoped_lock warmLock(WarmSaveDataMutex);
+            WarmedSaveData = {};
+            LastQueuedWarmSaveGen = 0U;
+            LastQueuedWarmSaveDir.clear();
+            LastQueuedWarmSaveJournal = nullptr;
+        }
         std::scoped_lock lock(JobMutex);
         StagingSnapshot = {};
+        ShadowMirror.Invalidate();
+        ShadowInvalidatePending.store(false, std::memory_order_release);
+        BoostedForSyncWait.store(false, std::memory_order_release);
         StagingWarmed = false;
         PendingWarmRegionSizes.clear();
+        PendingWarmCodeSpans.clear();
+        PendingWarmSaveDir.clear();
+        PendingWarmSaveJournal = nullptr;
+        PendingWarmSaveGen = 0U;
         std::vector<uint8_t>{}.swap(PendingThumbRgba);
         PendingThumbWidth = 0U;
         PendingThumbHeight = 0U;
@@ -2429,6 +2649,101 @@ size_t CaptureNonZeroPagesParallelSegmented(
     return totalWritten;
 }
 
+constexpr size_t kGuestPageSize = 4096U;
+constexpr uint32_t kGuestPageShift = 12U;
+constexpr size_t kGuestPageMask = kGuestPageSize - 1U;
+static_assert(kGuestPageSize == kStateV4PageSize);
+
+uint64_t QueryV4PageWriteGen(const NativeA32Memory& memory,
+                             uint32_t regionBase,
+                             size_t pageStart,
+                             size_t pageLen,
+                             bool& outAnyDeferred,
+                             uint64_t& outMinDeferredGen) noexcept {
+    outAnyDeferred = false;
+    outMinDeferredGen = std::numeric_limits<uint64_t>::max();
+    if (pageLen == 0U) {
+        return 0U;
+    }
+    const uint64_t startAddr = static_cast<uint64_t>(regionBase) + pageStart;
+    const uint64_t lastAddr = startAddr + (pageLen - 1U);
+    const size_t firstGuestPage =
+        static_cast<size_t>(startAddr >> kGuestPageShift);
+    const size_t lastGuestPage =
+        static_cast<size_t>(lastAddr >> kGuestPageShift);
+    const bool hasDeferred = memory.HasDeferredWrites();
+    uint64_t maxGen = 0U;
+    for (size_t gp = firstGuestPage; gp <= lastGuestPage; ++gp) {
+        const uint64_t g = memory.GuestPageWriteGeneration(gp);
+        if (g > maxGen) {
+            maxGen = g;
+        }
+        if (hasDeferred && memory.IsGuestPageDeferred(gp)) {
+            outAnyDeferred = true;
+            if (g < outMinDeferredGen) {
+                outMinDeferredGen = g;
+            }
+        }
+    }
+    return maxGen;
+}
+
+void CopyRawRegionFlatAuto(uint8_t* dst,
+                           std::span<const uint8_t> bytes,
+                           bool* outUsedParallelPool) noexcept {
+    if (bytes.empty()) {
+        return;
+    }
+    if (bytes.size() < kParallelCopyPoolMinimumBytes) {
+        StreamCopyPageNonTemporal(dst, bytes.data(), bytes.size());
+#if defined(__aarch64__)
+        asm volatile("dmb ishst" ::: "memory");
+#endif
+        return;
+    }
+    if (outUsedParallelPool != nullptr) {
+        *outUsedParallelPool = true;
+    }
+#if defined(__SWITCH__)
+    constexpr unsigned kAutoCaptureHelpers = 2U;
+#else
+    constexpr unsigned kAutoCaptureHelpers = 3U;
+#endif
+    constexpr size_t kChunkBytes = size_t{256U} << 10U;
+    const size_t chunkCount = (bytes.size() + kChunkBytes - 1U) / kChunkBytes;
+    const size_t activeHelpers = std::min<size_t>(
+        kAutoCaptureHelpers, chunkCount > 1U ? chunkCount - 1U : 0U);
+    if (activeHelpers == 0U) {
+        StreamCopyPageNonTemporal(dst, bytes.data(), bytes.size());
+#if defined(__aarch64__)
+        asm volatile("dmb ishst" ::: "memory");
+#endif
+        return;
+    }
+    std::atomic<size_t> nextChunk{0U};
+    auto stealChunks = [&]() {
+        bool wroteAny = false;
+        for (;;) {
+            const size_t c = nextChunk.fetch_add(1U, std::memory_order_relaxed);
+            if (c >= chunkCount) {
+                break;
+            }
+            const size_t off = c * kChunkBytes;
+            const size_t len = std::min(kChunkBytes, bytes.size() - off);
+            StreamCopyPageNonTemporal(dst + off, bytes.data() + off, len);
+            wroteAny = true;
+        }
+#if defined(__aarch64__)
+        if (wroteAny) {
+            asm volatile("dmb ishst" ::: "memory");
+        }
+#else
+        (void)wroteAny;
+#endif
+    };
+    GlobalParallelCopyPool().RunWorkStealing(activeHelpers, stealChunks);
+}
+
 bool CaptureV4SavestateSnapshot(
     const NativeA32SavestateCompatibility& compatibility,
     const NativeA32SavestateRuntimeState& runtime,
@@ -2445,12 +2760,16 @@ bool CaptureV4SavestateSnapshot(
     uint64_t minFreeHeadroomBytes = 0U,
     bool* outSkippedLowRam = nullptr,
     uint64_t* outSlabAllocations = nullptr,
-    bool deferHeavyWorkForAuto = false) {
+    bool deferHeavyWorkForAuto = false,
+    bool* outUsedParallelPool = nullptr) {
     if (outSkippedLowRam != nullptr) {
         *outSkippedLowRam = false;
     }
     if (outSlabAllocations != nullptr) {
         *outSlabAllocations = 0U;
+    }
+    if (outUsedParallelPool != nullptr) {
+        *outUsedParallelPool = false;
     }
     if (!reuseStagingBuffers) {
         outSnapshot = {};
@@ -2696,20 +3015,31 @@ bool CaptureV4SavestateSnapshot(
                 ++(*outSlabAllocations);
             }
 
-            // Zero-stutter auto-save path: for large non-overlaid RAM regions
-            // (>= 1 MiB), run a single-pass 3-core parallel NEON zero-page-skip
-            // + ARM64 non-temporal (`stnp`) streaming copy into disjoint
-            // segments so Core 0 pays ~8-12 ms instead of ~55 ms single-core
-            // write-allocate memcpy, with zero L2 thrash and zero compaction.
+            // Zero-stutter auto-save path: when staging buffers are reused and
+            // no overlay is present, copy into flat RawUnpacked slabs so the
+            // captured buffer immediately serves as the persistent shadow mirror
+            // for subsequent < 0.25 ms incremental dirty-page auto-saves. Never
+            // wake parallel copy helpers for regions smaller than 2 MiB.
             if (deferHeavyWorkForAuto) {
-                constexpr size_t kParallelAutoCaptureMinimumBytes = size_t{1U} << 20U;
 #if defined(__SWITCH__)
                 constexpr unsigned kAutoCaptureHelpers = 2U;
 #else
                 constexpr unsigned kAutoCaptureHelpers = 3U;
 #endif
-                if (!regionHasOverlay && bytes.size() >= kParallelAutoCaptureMinimumBytes) {
+                if (reuseStagingBuffers && !regionHasOverlay) {
+                    dst.RawUnpacked = true;
+                    dst.PackedSegmentCount = 0U;
+                    dst.Bitset.clear();
+                    CopyRawRegionFlatAuto(dst.NonZeroPageBytes.data(), bytes,
+                                          outUsedParallelPool);
+                    return true;
+                }
+                if (!regionHasOverlay &&
+                    bytes.size() >= kParallelCopyPoolMinimumBytes) {
                     dst.RawUnpacked = false;
+                    if (outUsedParallelPool != nullptr) {
+                        *outUsedParallelPool = true;
+                    }
                     (void)CaptureNonZeroPagesParallelSegmented(
                         bytes, dst.Bitset, dst.NonZeroPageBytes.data(),
                         dst.PackedSegments, dst.PackedSegmentCount,
@@ -2938,8 +3268,11 @@ bool FlushV4SavestateSnapshotToDisk(
         SetError(error, "could not allocate savestate compression context");
         return false;
     }
+    const int compressionLevel =
+        reusableBuffers != nullptr ? reusableBuffers->CompressionLevel
+                                   : kStateFastCompressionLevel;
     if (const size_t levelErr = ZSTD_CCtx_setParameter(
-            cctxPtr, ZSTD_c_compressionLevel, kStateFastCompressionLevel);
+            cctxPtr, ZSTD_c_compressionLevel, compressionLevel);
         ZSTD_isError(levelErr) != 0U) {
         SetError(error, std::string("savestate compression setup failed: ") +
                             ZSTD_getErrorName(levelErr));
@@ -2987,6 +3320,11 @@ bool FlushV4SavestateSnapshotToDisk(
     uint64_t metaCompSize = 0U;
     uint64_t ramCompSize = 0U;
     uint64_t bytesSinceHangTick = 0U;
+    uint64_t bytesSincePace = 0U;
+    const bool paceBackgroundIo =
+        reusableBuffers != nullptr && reusableBuffers->PaceBackgroundIo;
+    const std::atomic<bool>* paceSuppressed =
+        reusableBuffers != nullptr ? reusableBuffers->PaceSuppressed : nullptr;
     std::array<uint8_t, 4> ramTrailer{};
 
     const auto streamToBuffer = [&](std::span<const uint8_t> chunk,
@@ -3042,6 +3380,13 @@ bool FlushV4SavestateSnapshotToDisk(
             finished = (mode == ZSTD_e_end) ? (remaining == 0U)
                                             : (inBuf.pos == inBuf.size);
         } while (!finished);
+        if (paceBackgroundIo && !chunk.empty()) {
+            bytesSincePace += chunk.size();
+            if (bytesSincePace >= kStreamingChunkBytes) {
+                bytesSincePace = 0U;
+                PaceAutoSaveBackgroundChunk(true, paceSuppressed);
+            }
+        }
         return true;
     };
 
@@ -3098,6 +3443,9 @@ bool FlushV4SavestateSnapshotToDisk(
                 if (!IsAllZeroPage(
                         std::span<const uint8_t>(rawData + pageStart, pageLen))) {
                     bitset[p >> 3U] |= static_cast<uint8_t>(1U << (p & 7U));
+                }
+                if (paceBackgroundIo && ((p + 1U) & 63U) == 0U) {
+                    PaceAutoSaveBackgroundChunk(true, paceSuppressed);
                 }
             }
             if (!streamToBuffer(bitset, ZSTD_e_continue, ramCompSize, true)) {
@@ -3231,10 +3579,31 @@ bool FlushV4SavestateSnapshotToDisk(
             static_cast<std::streamsize>(fileIoBuffer.size()));
         output.open(temporary, std::ios::binary | std::ios::trunc);
         temporaryCreated = true;
-        if (!output ||
-            !output.write(
-                reinterpret_cast<const char*>(compressedFilePtr->data()),
-                static_cast<std::streamsize>(compressedFilePtr->size()))) {
+        bool writeOk = static_cast<bool>(output);
+        if (writeOk) {
+            if (paceBackgroundIo) {
+                for (size_t off = 0U; off < compressedFilePtr->size();
+                     off += kStreamingChunkBytes) {
+                    const size_t chunkLen = std::min(
+                        kStreamingChunkBytes, compressedFilePtr->size() - off);
+                    if (!output.write(
+                            reinterpret_cast<const char*>(
+                                compressedFilePtr->data() + off),
+                            static_cast<std::streamsize>(chunkLen))) {
+                        writeOk = false;
+                        break;
+                    }
+                    if (off + chunkLen < compressedFilePtr->size()) {
+                        PaceAutoSaveBackgroundChunk(true, paceSuppressed);
+                    }
+                }
+            } else {
+                writeOk = static_cast<bool>(output.write(
+                    reinterpret_cast<const char*>(compressedFilePtr->data()),
+                    static_cast<std::streamsize>(compressedFilePtr->size())));
+            }
+        }
+        if (!writeOk) {
             output.close();
             cleanupTemporary();
             SetError(error, "could not write savestate file");
@@ -3613,33 +3982,364 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
     }
 
     try {
-        // Non-blocking ownership check before touching StagingSnapshot.
+        // Non-blocking ownership check before touching StagingSnapshot or ShadowMirror.
         {
             std::unique_lock lock(mgr.JobMutex, std::try_to_lock);
-            if (!lock.owns_lock() || mgr.HasJob || mgr.IsPending()) {
+            if (!lock.owns_lock() || mgr.HasJob || mgr.HasWarmJob ||
+                mgr.HasWarmSaveDataJob || mgr.IsPending()) {
                 std::scoped_lock metricsLock(mgr.MetricsMutex);
                 ++mgr.Metrics.SkippedBusyCount;
                 return AutoSavestateStatus::SkippedBusy;
             }
         }
 
+        if (mgr.ShadowInvalidatePending.exchange(false, std::memory_order_acq_rel)) {
+            mgr.ShadowMirror.Invalidate();
+            std::scoped_lock metricsLock(mgr.MetricsMutex);
+            mgr.Metrics.ShadowMirrorValid = false;
+        }
+
         const auto captureStarted = std::chrono::steady_clock::now();
         bool skippedLowRam = false;
         uint64_t slabAllocations = 0U;
-        if (!CaptureV4SavestateSnapshot(
-                compatibility, runtime, process, host, picaFrontend,
-                submissionQueue, dspHle, mgr.StagingSnapshot, error,
-                /*deferMetaEncode=*/true,
-                /*reuseStagingBuffers=*/options.ReuseStagingBuffers,
-                options.MaxStagingBytes, options.MinFreeHeadroomBytes,
-                &skippedLowRam, &slabAllocations,
-                /*deferHeavyWorkForAuto=*/true)) {
-            if (skippedLowRam) {
+        bool usedParallelPool = false;
+        bool usedIncrementalShadow = false;
+        uint64_t dirtyPagesCopied = 0U;
+        uint64_t dirtyBytesCopied = 0U;
+
+        const auto& memory = process.Memory();
+        std::vector<AutoSavestateShadowMirror::RegionKey> currentLayout;
+        std::vector<NativeA32MemoryRegionInfo> currentInfos;
+        std::vector<std::span<const uint8_t>> currentSpans;
+        uint64_t totalRawRamBytes = 0U;
+        uint64_t totalWritableStagingBytes = 0U;
+        uint64_t totalWritablePages = 0U;
+        bool rawRamOverflow = false;
+        (void)memory.ForEachRegionRawBytesWithoutMaterialize(
+            [&](size_t, const NativeA32MemoryRegionInfo& info,
+                std::span<const uint8_t> bytes) -> bool {
+                const bool omitted = IsImmutableStaticCodeRegion(info);
+                currentLayout.push_back(AutoSavestateShadowMirror::RegionKey{
+                    info.BaseAddress,
+                    bytes.size(),
+                    info.Writable,
+                    info.Executable,
+                    omitted,
+                    bytes.data(),
+                });
+                currentInfos.push_back(info);
+                currentSpans.push_back(bytes);
+                if (bytes.size() > kMaximumStatePayloadBytes - totalRawRamBytes) {
+                    rawRamOverflow = true;
+                    return false;
+                }
+                totalRawRamBytes += bytes.size();
+                if (!omitted && !bytes.empty()) {
+                    totalWritableStagingBytes += bytes.size();
+                    totalWritablePages +=
+                        ((bytes.size() - 1U) / kStateV4PageSize) + 1U;
+                }
+                return true;
+            });
+
+        if (rawRamOverflow) {
+            SetError(error, "savestate RAM exceeds the supported size");
+            return AutoSavestateStatus::Failed;
+        }
+
+        // Check MaxStagingBytes budget before taking the incremental fast path
+        // so low-memory caps are honored without invalidating the shadow mirror.
+        if (options.ReuseStagingBuffers) {
+            const size_t effectiveMaxStaging =
+                options.MaxStagingBytes > 0U
+                    ? options.MaxStagingBytes
+                    : kDefaultMaxAutoSavestateStagingBytes;
+            if (totalWritableStagingBytes > effectiveMaxStaging) {
+                SetError(error, "auto-savestate skipped: staging RAM budget exceeded");
                 std::scoped_lock metricsLock(mgr.MetricsMutex);
                 ++mgr.Metrics.SkippedLowMemoryCount;
                 return AutoSavestateStatus::SkippedLowMemory;
             }
-            return AutoSavestateStatus::Failed;
+        }
+
+        const uint64_t finalCert = memory.GlobalWriteCertificateAcquire();
+        bool canUseShadowMirror =
+            options.ReuseStagingBuffers &&
+            runtime.GuestMemoryOverlays.empty() &&
+            mgr.ShadowMirror.Valid &&
+            mgr.ShadowMirror.BoundMemory == &memory &&
+            finalCert != 0U &&
+            finalCert >= mgr.ShadowMirror.BaseGen &&
+            mgr.ShadowMirror.Layout == currentLayout &&
+            mgr.StagingSnapshot.Regions.size() == currentLayout.size();
+        if (canUseShadowMirror) {
+            for (size_t i = 0U; i < currentLayout.size(); ++i) {
+                const auto& key = currentLayout[i];
+                if (key.Omitted || key.Size == 0U) {
+                    continue;
+                }
+                const auto& dst = mgr.StagingSnapshot.Regions[i];
+                if (!dst.RawUnpacked || dst.RegionSize != key.Size ||
+                    dst.NonZeroPageBytes.size() != key.Size ||
+                    dst.NonZeroPageBytes.data() == nullptr) {
+                    canUseShadowMirror = false;
+                    break;
+                }
+            }
+        }
+
+        if (canUseShadowMirror) {
+            if (runtime.PicaVisualReplayState.size() >
+                    kMaximumPicaVisualReplayStateBytes ||
+                runtime.PicaVisualReplayStateAvailable !=
+                    !runtime.PicaVisualReplayState.empty()) {
+                SetError(error,
+                         "savestate native PICA visual replay state is invalid");
+                return AutoSavestateStatus::Failed;
+            }
+            if (!memory.MaterializeDeferredWrites()) {
+                SetError(error,
+                         "could not materialize guest memory for savestate");
+                return AutoSavestateStatus::Failed;
+            }
+#if defined(__SWITCH__)
+            constexpr bool kIncludeSubmissionSoftCaches = false;
+#else
+            constexpr bool kIncludeSubmissionSoftCaches = true;
+#endif
+            auto rawCapture =
+                std::make_shared<SavestateInternal::RawSavestateCapture>();
+            rawCapture->Data.Compatibility = compatibility;
+            rawCapture->Data.Runtime = runtime;
+            rawCapture->Data.Process =
+                process.CaptureRawStateSnapshotWithoutMemory();
+            rawCapture->Data.Host = host.CaptureRawStateSnapshot();
+            rawCapture->Data.PicaFrontend =
+                picaFrontend.CaptureRawStateSnapshot();
+            rawCapture->Data.SubmissionQueue =
+                submissionQueue.CaptureRawStateSnapshot(
+                    kIncludeSubmissionSoftCaches);
+            rawCapture->Data.DspState = dspHle.CaptureRawStateSnapshot();
+            if (runtime.SharedSaveDataSnapshot != nullptr) {
+                rawCapture->Data.SaveDataSnapshot =
+                    runtime.SharedSaveDataSnapshot;
+            } else if (runtime.SaveDataSnapshot.Present) {
+                rawCapture->Data.SaveDataSnapshot =
+                    std::make_shared<CtrSaveDataSnapshot>(
+                        runtime.SaveDataSnapshot);
+            }
+
+            mgr.StagingSnapshot.DeferredDocument = nlohmann::json();
+            mgr.StagingSnapshot.DeferredRawCapture = std::move(rawCapture);
+            mgr.StagingSnapshot.DeferredSaveDataSnapshot.reset();
+            mgr.StagingSnapshot.DeferredDspState.reset();
+            mgr.StagingSnapshot.MetaBytes.clear();
+            mgr.StagingSnapshot.MetaRawSize = 0U;
+            mgr.StagingSnapshot.MetaHash64 = 0U;
+            mgr.StagingSnapshot.TotalRawRamBytes = totalRawRamBytes;
+            mgr.StagingSnapshot.RamRegionCount =
+                static_cast<uint32_t>(currentLayout.size());
+            mgr.StagingSnapshot.AnyReadOnlyOmitted = false;
+
+            auto& dirtyPages = mgr.ShadowMirror.DirtyPageScratch;
+            dirtyPages.clear();
+            const uint64_t baseGen = mgr.ShadowMirror.BaseGen;
+
+            for (size_t regionIdx = 0U; regionIdx < currentLayout.size();
+                 ++regionIdx) {
+                const auto& key = currentLayout[regionIdx];
+                auto& dst = mgr.StagingSnapshot.Regions[regionIdx];
+                dst.RegionSize = key.Size;
+                dst.PackedSegmentCount = 0U;
+                dst.Bitset.clear();
+                if (key.Size == 0U) {
+                    dst.ReadOnlyOmitted = false;
+                    dst.RawUnpacked = false;
+                    dst.NonZeroPageBytes.SetSizeWithoutRealloc(0U);
+                    continue;
+                }
+                if (key.Omitted) {
+                    dst.ReadOnlyOmitted = true;
+                    dst.RawUnpacked = false;
+                    dst.NonZeroPageBytes.SetSizeWithoutRealloc(0U);
+                    dst.RegionHash64 =
+                        (!key.Executable && currentInfos[regionIdx].Name == "rodata")
+                            ? uint64_t{0U}
+                            : CachedImmutableCodeHash(currentInfos[regionIdx],
+                                                      currentSpans[regionIdx]);
+                    mgr.StagingSnapshot.AnyReadOnlyOmitted = true;
+                    continue;
+                }
+                dst.ReadOnlyOmitted = false;
+                dst.RawUnpacked = true;
+                const size_t pageCount =
+                    ((key.Size - 1U) / kStateV4PageSize) + 1U;
+                if ((key.BaseAddress & kGuestPageMask) == 0U) {
+                    const size_t baseGuestPage =
+                        static_cast<size_t>(key.BaseAddress) >>
+                        kGuestPageShift;
+                    for (size_t p = 0U; p < pageCount; ++p) {
+                        if (memory.GuestPageWriteGeneration(baseGuestPage + p) >
+                            baseGen) {
+                            const size_t pageStart = p * kStateV4PageSize;
+                            const size_t pageLen = std::min<size_t>(
+                                kStateV4PageSize, key.Size - pageStart);
+                            dirtyPages.emplace_back(regionIdx, p);
+                            dirtyBytesCopied += pageLen;
+                        }
+                    }
+                } else {
+                    for (size_t p = 0U; p < pageCount; ++p) {
+                        const size_t pageStart = p * kStateV4PageSize;
+                        const size_t pageLen =
+                            std::min<size_t>(kStateV4PageSize, key.Size - pageStart);
+                        bool unusedDeferred = false;
+                        uint64_t unusedMinGen = 0U;
+                        const uint64_t pageGen = QueryV4PageWriteGen(
+                            memory, key.BaseAddress, pageStart, pageLen,
+                            unusedDeferred, unusedMinGen);
+                        if (pageGen > baseGen) {
+                            dirtyPages.emplace_back(regionIdx, p);
+                            dirtyBytesCopied += pageLen;
+                        }
+                    }
+                }
+            }
+
+            dirtyPagesCopied = dirtyPages.size();
+            if (!dirtyPages.empty()) {
+                if (dirtyBytesCopied < kParallelCopyPoolMinimumBytes) {
+                    usedParallelPool = false;
+                    for (const auto& [regionIdx, p] : dirtyPages) {
+                        const size_t pageStart = p * kStateV4PageSize;
+                        const size_t pageLen = std::min<size_t>(
+                            kStateV4PageSize,
+                            currentLayout[regionIdx].Size - pageStart);
+                        StreamCopyPageNonTemporal(
+                            mgr.StagingSnapshot.Regions[regionIdx]
+                                    .NonZeroPageBytes.data() +
+                                pageStart,
+                            currentSpans[regionIdx].data() + pageStart,
+                            pageLen);
+                    }
+#if defined(__aarch64__)
+                    asm volatile("dmb ishst" ::: "memory");
+#endif
+                } else {
+                    usedParallelPool = true;
+#if defined(__SWITCH__)
+                    constexpr unsigned kAutoDirtyHelpers = 2U;
+#else
+                    constexpr unsigned kAutoDirtyHelpers = 3U;
+#endif
+                    constexpr size_t kPagesPerBatch = 16U;
+                    const size_t batchCount =
+                        (dirtyPages.size() + kPagesPerBatch - 1U) /
+                        kPagesPerBatch;
+                    const size_t activeHelpers = std::min<size_t>(
+                        kAutoDirtyHelpers,
+                        batchCount > 1U ? batchCount - 1U : 0U);
+                    std::atomic<size_t> nextBatch{0U};
+                    auto stealDirty = [&]() {
+                        bool wroteAny = false;
+                        for (;;) {
+                            const size_t b = nextBatch.fetch_add(
+                                1U, std::memory_order_relaxed);
+                            if (b >= batchCount) {
+                                break;
+                            }
+                            const size_t beginIdx = b * kPagesPerBatch;
+                            const size_t endIdx = std::min(
+                                dirtyPages.size(), beginIdx + kPagesPerBatch);
+                            for (size_t idx = beginIdx; idx < endIdx; ++idx) {
+                                const auto [regionIdx, p] = dirtyPages[idx];
+                                const size_t pageStart = p * kStateV4PageSize;
+                                const size_t pageLen = std::min<size_t>(
+                                    kStateV4PageSize,
+                                    currentLayout[regionIdx].Size - pageStart);
+                                StreamCopyPageNonTemporal(
+                                    mgr.StagingSnapshot.Regions[regionIdx]
+                                            .NonZeroPageBytes.data() +
+                                        pageStart,
+                                    currentSpans[regionIdx].data() + pageStart,
+                                    pageLen);
+                                wroteAny = true;
+                            }
+                        }
+#if defined(__aarch64__)
+                        if (wroteAny) {
+                            asm volatile("dmb ishst" ::: "memory");
+                        }
+#else
+                        (void)wroteAny;
+#endif
+                    };
+                    if (activeHelpers > 0U) {
+                        GlobalParallelCopyPool().RunWorkStealing(
+                            activeHelpers, stealDirty);
+                    } else {
+                        stealDirty();
+                    }
+                }
+            }
+
+            mgr.ShadowMirror.BaseGen = finalCert;
+            mgr.ShadowMirror.SweepActive = false;
+            mgr.ShadowMirror.SweepRegionIdx = 0U;
+            mgr.ShadowMirror.SweepPageIdx = 0U;
+            usedIncrementalShadow = true;
+        } else {
+            mgr.ShadowMirror.Invalidate();
+            const uint64_t preCopyCert = memory.GlobalWriteCertificateAcquire();
+            if (!CaptureV4SavestateSnapshot(
+                    compatibility, runtime, process, host, picaFrontend,
+                    submissionQueue, dspHle, mgr.StagingSnapshot, error,
+                    /*deferMetaEncode=*/true,
+                    /*reuseStagingBuffers=*/options.ReuseStagingBuffers,
+                    options.MaxStagingBytes, options.MinFreeHeadroomBytes,
+                    &skippedLowRam, &slabAllocations,
+                    /*deferHeavyWorkForAuto=*/true,
+                    &usedParallelPool)) {
+                if (skippedLowRam) {
+                    std::scoped_lock metricsLock(mgr.MetricsMutex);
+                    ++mgr.Metrics.SkippedLowMemoryCount;
+                    mgr.Metrics.ShadowMirrorValid = false;
+                    return AutoSavestateStatus::SkippedLowMemory;
+                }
+                std::scoped_lock metricsLock(mgr.MetricsMutex);
+                mgr.Metrics.ShadowMirrorValid = false;
+                return AutoSavestateStatus::Failed;
+            }
+            dirtyPagesCopied = totalWritablePages;
+            dirtyBytesCopied = totalWritableStagingBytes;
+            const uint64_t postCopyCert = memory.GlobalWriteCertificateAcquire();
+            if (options.ReuseStagingBuffers &&
+                runtime.GuestMemoryOverlays.empty() &&
+                preCopyCert != 0U && postCopyCert >= preCopyCert &&
+                mgr.StagingSnapshot.Regions.size() == currentLayout.size()) {
+                bool allRawUnpacked = true;
+                for (size_t i = 0U; i < currentLayout.size(); ++i) {
+                    const auto& key = currentLayout[i];
+                    if (key.Omitted || key.Size == 0U) {
+                        continue;
+                    }
+                    const auto& dst = mgr.StagingSnapshot.Regions[i];
+                    if (!dst.RawUnpacked || dst.RegionSize != key.Size ||
+                        dst.NonZeroPageBytes.size() != key.Size ||
+                        dst.NonZeroPageBytes.data() == nullptr) {
+                        allRawUnpacked = false;
+                        break;
+                    }
+                }
+                if (allRawUnpacked) {
+                    mgr.ShadowMirror.BoundMemory = &memory;
+                    mgr.ShadowMirror.Layout = std::move(currentLayout);
+                    mgr.ShadowMirror.Valid = true;
+                    mgr.ShadowMirror.BaseGen = preCopyCert;
+                    mgr.ShadowMirror.Seeding = false;
+                    mgr.ShadowMirror.SweepActive = false;
+                }
+            }
         }
         const double captureSeconds = SecondsSince(captureStarted);
         const uint64_t payloadBytes =
@@ -3679,6 +4379,15 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
             mgr.Metrics.LastPayloadBytes = payloadBytes;
             mgr.Metrics.StagingAllocations += slabAllocations;
             mgr.Metrics.ThumbStagingAllocations += thumbAllocations;
+            mgr.Metrics.ShadowMirrorValid = mgr.ShadowMirror.Valid;
+            if (usedIncrementalShadow) {
+                ++mgr.Metrics.ShadowIncrementalCaptures;
+            } else {
+                ++mgr.Metrics.ShadowFullFallbackCaptures;
+            }
+            mgr.Metrics.LastDirtyPagesCopied = dirtyPagesCopied;
+            mgr.Metrics.LastDirtyBytesCopied = dirtyBytesCopied;
+            mgr.Metrics.LastCaptureUsedParallelPool = usedParallelPool;
         }
         {
             std::scoped_lock lock(mgr.JobMutex);
@@ -3720,27 +4429,57 @@ size_t HotSavestateCacheEntryCountForTest() noexcept {
     return GlobalHotSavestateCache().EntryCount();
 }
 
-void WarmAutoSavestateStagingAsync(const NativeA32Process& process) noexcept {
+void WarmAutoSavestateStagingAsync(
+    const NativeA32Process& process,
+    const std::filesystem::path& saveDataDir,
+    CtrSaveJournal* saveJournal,
+    uint64_t saveMutationGeneration) noexcept {
     try {
         auto& mgr = GlobalAutoSavestate();
         std::unique_lock lock(mgr.JobMutex, std::try_to_lock);
-        if (!lock.owns_lock() || mgr.StagingWarmed || mgr.HasJob ||
-            mgr.HasWarmJob || mgr.Busy.load(std::memory_order_acquire)) {
+        if (!lock.owns_lock() || mgr.HasJob || mgr.HasWarmJob ||
+            mgr.HasWarmSaveDataJob || mgr.Busy.load(std::memory_order_acquire)) {
             return;
         }
         std::vector<size_t> regionSizes;
+        std::vector<WarmImmutableCodeSpan> codeSpans;
         uint64_t totalBytes = 0U;
-        (void)process.Memory().ForEachRegionBytes(
+        (void)process.Memory().ForEachRegionRawBytesWithoutMaterialize(
             [&](size_t, const NativeA32MemoryRegionInfo& info,
                 std::span<const uint8_t> bytes) -> bool {
                 if (bytes.empty() || IsImmutableStaticCodeRegion(info)) {
                     regionSizes.push_back(0U);
+                    if (!bytes.empty() && info.Executable && !info.Writable) {
+                        codeSpans.push_back(WarmImmutableCodeSpan{
+                            info.BaseAddress, bytes.data(), bytes.size()});
+                    }
                 } else {
                     regionSizes.push_back(bytes.size());
                     totalBytes += bytes.size();
                 }
                 return true;
             });
+        bool slabsAlreadyWarmed =
+            mgr.StagingWarmed &&
+            mgr.StagingSnapshot.Regions.size() == regionSizes.size();
+        if (slabsAlreadyWarmed) {
+            for (size_t i = 0U; i < regionSizes.size(); ++i) {
+                if (regionSizes[i] > 0U &&
+                    mgr.StagingSnapshot.Regions[i].NonZeroPageBytes.capacity() <
+                        regionSizes[i]) {
+                    slabsAlreadyWarmed = false;
+                    break;
+                }
+            }
+        }
+        if (slabsAlreadyWarmed) {
+            lock.unlock();
+            if (!saveDataDir.empty() && saveJournal != nullptr) {
+                WarmAutoSavestateSaveDataAsync(saveDataDir, saveJournal,
+                                               saveMutationGeneration);
+            }
+            return;
+        }
         if (totalBytes == 0U || totalBytes > kDefaultMaxAutoSavestateStagingBytes) {
             mgr.StagingWarmed = true;
             return;
@@ -3754,11 +4493,419 @@ void WarmAutoSavestateStagingAsync(const NativeA32Process& process) noexcept {
 #endif
         mgr.EnsureWorkerStartedLocked();
         mgr.PendingWarmRegionSizes = std::move(regionSizes);
+        mgr.PendingWarmCodeSpans = std::move(codeSpans);
+        if (!saveDataDir.empty() && saveJournal != nullptr &&
+            !saveJournal->HasPendingAsyncCommits()) {
+            const uint64_t gen = saveMutationGeneration != 0U
+                                     ? saveMutationGeneration
+                                     : saveJournal->MutationGeneration();
+            mgr.PendingWarmSaveDir = saveDataDir;
+            mgr.PendingWarmSaveJournal = saveJournal;
+            mgr.PendingWarmSaveGen = gen;
+            std::scoped_lock warmLock(mgr.WarmSaveDataMutex);
+            mgr.LastQueuedWarmSaveDir = saveDataDir;
+            mgr.LastQueuedWarmSaveJournal = saveJournal;
+            mgr.LastQueuedWarmSaveGen = gen;
+        } else {
+            mgr.PendingWarmSaveDir.clear();
+            mgr.PendingWarmSaveJournal = nullptr;
+            mgr.PendingWarmSaveGen = 0U;
+        }
         mgr.StagingWarmed = true;
         mgr.HasWarmJob = true;
         mgr.Busy.store(true, std::memory_order_release);
         lock.unlock();
         mgr.JobCv.notify_one();
+    } catch (...) {
+    }
+}
+
+void WarmAutoSavestateSaveDataAsync(
+    const std::filesystem::path& saveDataDir,
+    CtrSaveJournal* saveJournal,
+    uint64_t saveMutationGeneration) noexcept {
+    try {
+        if (saveDataDir.empty() || saveJournal == nullptr ||
+            saveJournal->HasPendingAsyncCommits()) {
+            return;
+        }
+        const uint64_t gen = saveMutationGeneration != 0U
+                                 ? saveMutationGeneration
+                                 : saveJournal->MutationGeneration();
+        auto& mgr = GlobalAutoSavestate();
+        {
+            std::unique_lock warmLock(mgr.WarmSaveDataMutex, std::try_to_lock);
+            if (!warmLock.owns_lock()) {
+                return;
+            }
+            if ((mgr.WarmedSaveData.Valid &&
+                 mgr.WarmedSaveData.Journal == saveJournal &&
+                 mgr.WarmedSaveData.Generation == gen &&
+                 mgr.WarmedSaveData.SaveDir == saveDataDir &&
+                 mgr.WarmedSaveData.Snapshot != nullptr) ||
+                (mgr.LastQueuedWarmSaveJournal == saveJournal &&
+                 mgr.LastQueuedWarmSaveGen == gen &&
+                 mgr.LastQueuedWarmSaveDir == saveDataDir)) {
+                return;
+            }
+        }
+        std::unique_lock lock(mgr.JobMutex, std::try_to_lock);
+        if (!lock.owns_lock() || mgr.HasJob || mgr.HasWarmJob ||
+            mgr.HasWarmSaveDataJob || mgr.Busy.load(std::memory_order_acquire)) {
+            return;
+        }
+        mgr.EnsureWorkerStartedLocked();
+        mgr.PendingWarmSaveDir = saveDataDir;
+        mgr.PendingWarmSaveJournal = saveJournal;
+        mgr.PendingWarmSaveGen = gen;
+        {
+            std::scoped_lock warmLock(mgr.WarmSaveDataMutex);
+            mgr.LastQueuedWarmSaveDir = saveDataDir;
+            mgr.LastQueuedWarmSaveJournal = saveJournal;
+            mgr.LastQueuedWarmSaveGen = gen;
+        }
+        mgr.HasWarmSaveDataJob = true;
+        mgr.Busy.store(true, std::memory_order_release);
+        lock.unlock();
+        mgr.JobCv.notify_one();
+    } catch (...) {
+    }
+}
+
+bool TryAdoptWarmedAutoSavestateSaveData(
+    const std::filesystem::path& saveDataDir,
+    const CtrSaveJournal* saveJournal,
+    uint64_t saveMutationGeneration,
+    CtrSaveDataSnapshotCache* cache) noexcept {
+    try {
+        if (cache == nullptr || saveDataDir.empty() || saveJournal == nullptr ||
+            saveJournal->HasPendingAsyncCommits()) {
+            return false;
+        }
+        const uint64_t gen = saveMutationGeneration != 0U
+                                 ? saveMutationGeneration
+                                 : saveJournal->MutationGeneration();
+        if (cache->Valid && cache->Journal == saveJournal &&
+            cache->Generation == gen && cache->Snapshot != nullptr &&
+            cache->SaveDir == saveDataDir) {
+            return false;
+        }
+        auto& mgr = GlobalAutoSavestate();
+        std::unique_lock warmLock(mgr.WarmSaveDataMutex, std::try_to_lock);
+        if (!warmLock.owns_lock() || !mgr.WarmedSaveData.Valid ||
+            mgr.WarmedSaveData.Journal != saveJournal ||
+            mgr.WarmedSaveData.Generation != gen ||
+            mgr.WarmedSaveData.Snapshot == nullptr ||
+            mgr.WarmedSaveData.SaveDir != saveDataDir) {
+            return false;
+        }
+        cache->SaveDir = saveDataDir;
+        cache->Journal = saveJournal;
+        cache->Generation = gen;
+        cache->Snapshot = mgr.WarmedSaveData.Snapshot;
+        cache->Valid = true;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void InvalidateAutoSavestateShadowMirror() noexcept {
+    auto& mgr = GlobalAutoSavestate();
+    mgr.ShadowInvalidatePending.store(true, std::memory_order_release);
+    std::unique_lock lock(mgr.JobMutex, std::try_to_lock);
+    if (lock.owns_lock() && !mgr.HasJob && !mgr.HasWarmJob &&
+        !mgr.HasWarmSaveDataJob && !mgr.Busy.load(std::memory_order_acquire)) {
+        mgr.ShadowMirror.Invalidate();
+        mgr.ShadowInvalidatePending.store(false, std::memory_order_release);
+        lock.unlock();
+        std::scoped_lock metricsLock(mgr.MetricsMutex);
+        mgr.Metrics.ShadowMirrorValid = false;
+    }
+}
+
+void TickAutoSavestateShadowMirror(const NativeA32Process& process,
+                                   bool inPreSyncWindow) noexcept {
+    try {
+        auto& mgr = GlobalAutoSavestate();
+        if (GlobalAsyncSavestate().IsPending() || mgr.IsPending()) {
+            return;
+        }
+        {
+            std::unique_lock lock(mgr.JobMutex, std::try_to_lock);
+            if (!lock.owns_lock() || mgr.HasJob || mgr.HasWarmJob ||
+                mgr.HasWarmSaveDataJob || mgr.IsPending()) {
+                return;
+            }
+        }
+        if (mgr.ShadowInvalidatePending.exchange(false, std::memory_order_acq_rel)) {
+            mgr.ShadowMirror.Invalidate();
+            std::scoped_lock metricsLock(mgr.MetricsMutex);
+            mgr.Metrics.ShadowMirrorValid = false;
+        }
+
+        const auto& memory = process.Memory();
+        const uint64_t cert = memory.GlobalWriteCertificateAcquire();
+        if (cert == 0U) {
+            if (mgr.ShadowMirror.Valid || mgr.ShadowMirror.Seeding) {
+                mgr.ShadowMirror.Invalidate();
+                std::scoped_lock metricsLock(mgr.MetricsMutex);
+                mgr.Metrics.ShadowMirrorValid = false;
+            }
+            return;
+        }
+
+        std::vector<AutoSavestateShadowMirror::RegionKey> currentLayout;
+        std::vector<std::span<const uint8_t>> currentSpans;
+        uint64_t totalWritableBytes = 0U;
+        (void)memory.ForEachRegionRawBytesWithoutMaterialize(
+            [&](size_t, const NativeA32MemoryRegionInfo& info,
+                std::span<const uint8_t> bytes) -> bool {
+                const bool omitted = IsImmutableStaticCodeRegion(info);
+                currentLayout.push_back(AutoSavestateShadowMirror::RegionKey{
+                    info.BaseAddress,
+                    bytes.size(),
+                    info.Writable,
+                    info.Executable,
+                    omitted,
+                    bytes.data(),
+                });
+                currentSpans.push_back(bytes);
+                if (!omitted && !bytes.empty()) {
+                    totalWritableBytes += bytes.size();
+                }
+                return true;
+            });
+
+        if (currentLayout.empty() || totalWritableBytes == 0U ||
+            totalWritableBytes > kDefaultMaxAutoSavestateStagingBytes) {
+            return;
+        }
+
+        // Only mirror into slabs already pre-allocated and demand-touched off
+        // Core 0 (never trigger multi-megabyte allocation/page-fault stalls here).
+        if (mgr.StagingSnapshot.Regions.size() != currentLayout.size()) {
+            return;
+        }
+        for (size_t i = 0U; i < currentLayout.size(); ++i) {
+            const auto& key = currentLayout[i];
+            if (key.Omitted || key.Size == 0U) {
+                continue;
+            }
+            if (mgr.StagingSnapshot.Regions[i].NonZeroPageBytes.capacity() <
+                key.Size) {
+                return;
+            }
+        }
+
+        if (!mgr.ShadowMirror.Valid) {
+            if (!mgr.ShadowMirror.Seeding ||
+                mgr.ShadowMirror.BoundMemory != &memory ||
+                mgr.ShadowMirror.Layout != currentLayout ||
+                cert < mgr.ShadowMirror.SeedStartGen) {
+                for (size_t i = 0U; i < currentLayout.size(); ++i) {
+                    const auto& key = currentLayout[i];
+                    auto& dst = mgr.StagingSnapshot.Regions[i];
+                    dst.RegionSize = key.Size;
+                    dst.PackedSegmentCount = 0U;
+                    dst.Bitset.clear();
+                    dst.RegionHash64 = 0U;
+                    if (key.Omitted || key.Size == 0U) {
+                        dst.ReadOnlyOmitted = key.Omitted && key.Size > 0U;
+                        dst.RawUnpacked = false;
+                        dst.NonZeroPageBytes.SetSizeWithoutRealloc(0U);
+                    } else {
+                        dst.ReadOnlyOmitted = false;
+                        dst.RawUnpacked = true;
+                        if (!dst.NonZeroPageBytes.ReserveAndResize(key.Size)) {
+                            mgr.ShadowMirror.Invalidate();
+                            return;
+                        }
+                    }
+                }
+                mgr.ShadowMirror.BoundMemory = &memory;
+                mgr.ShadowMirror.Layout = std::move(currentLayout);
+                mgr.ShadowMirror.Valid = false;
+                mgr.ShadowMirror.BaseGen = 0U;
+                mgr.ShadowMirror.Seeding = true;
+                mgr.ShadowMirror.SeedStartGen = cert;
+                mgr.ShadowMirror.SeedSafeGen = cert;
+                mgr.ShadowMirror.SeedRegionIdx = 0U;
+                mgr.ShadowMirror.SeedPageIdx = 0U;
+                mgr.ShadowMirror.SweepActive = false;
+            }
+
+            const size_t pageBudget = inPreSyncWindow
+                                          ? kShadowSeedPreSyncPagesPerFrame
+                                          : kShadowSeedPagesPerFrame;
+            size_t pagesCopied = 0U;
+            while (mgr.ShadowMirror.SeedRegionIdx < mgr.ShadowMirror.Layout.size() &&
+                   pagesCopied < pageBudget) {
+                const size_t rIdx = mgr.ShadowMirror.SeedRegionIdx;
+                const auto& key = mgr.ShadowMirror.Layout[rIdx];
+                if (key.Omitted || key.Size == 0U) {
+                    ++mgr.ShadowMirror.SeedRegionIdx;
+                    mgr.ShadowMirror.SeedPageIdx = 0U;
+                    continue;
+                }
+                const size_t pageCount =
+                    ((key.Size - 1U) / kStateV4PageSize) + 1U;
+                uint8_t* const dstBase =
+                    mgr.StagingSnapshot.Regions[rIdx].NonZeroPageBytes.data();
+                const uint8_t* const srcBase = currentSpans[rIdx].data();
+                while (mgr.ShadowMirror.SeedPageIdx < pageCount &&
+                       pagesCopied < pageBudget) {
+                    const size_t p = mgr.ShadowMirror.SeedPageIdx;
+                    const size_t pageStart = p * kStateV4PageSize;
+                    const size_t pageLen =
+                        std::min<size_t>(kStateV4PageSize, key.Size - pageStart);
+                    bool anyDeferred = false;
+                    uint64_t minDeferredGen = 0U;
+                    (void)QueryV4PageWriteGen(memory, key.BaseAddress,
+                                              pageStart, pageLen, anyDeferred,
+                                              minDeferredGen);
+                    if (anyDeferred) {
+                        if (minDeferredGen == 0U) {
+                            mgr.ShadowMirror.Invalidate();
+                            return;
+                        }
+                        mgr.ShadowMirror.SeedSafeGen = std::min(
+                            mgr.ShadowMirror.SeedSafeGen, minDeferredGen - 1U);
+                    } else {
+                        StreamCopyPageNonTemporal(dstBase + pageStart,
+                                                  srcBase + pageStart, pageLen);
+                        ++pagesCopied;
+                    }
+                    ++mgr.ShadowMirror.SeedPageIdx;
+                }
+                if (mgr.ShadowMirror.SeedPageIdx >= pageCount) {
+                    ++mgr.ShadowMirror.SeedRegionIdx;
+                    mgr.ShadowMirror.SeedPageIdx = 0U;
+                }
+            }
+#if defined(__aarch64__)
+            if (pagesCopied > 0U) {
+                asm volatile("dmb ishst" ::: "memory");
+            }
+#endif
+            const bool completed =
+                mgr.ShadowMirror.SeedRegionIdx >= mgr.ShadowMirror.Layout.size();
+            if (completed) {
+                mgr.ShadowMirror.Seeding = false;
+                mgr.ShadowMirror.Valid = true;
+                mgr.ShadowMirror.BaseGen = mgr.ShadowMirror.SeedSafeGen;
+            }
+            {
+                std::scoped_lock metricsLock(mgr.MetricsMutex);
+                ++mgr.Metrics.ShadowSeedSlices;
+                mgr.Metrics.ShadowMirrorValid = mgr.ShadowMirror.Valid;
+            }
+            return;
+        }
+
+        // ShadowMirror is valid: verify layout and certificate monotonicity.
+        if (mgr.ShadowMirror.BoundMemory != &memory ||
+            mgr.ShadowMirror.Layout != currentLayout ||
+            cert < mgr.ShadowMirror.BaseGen) {
+            mgr.ShadowMirror.Invalidate();
+            std::scoped_lock metricsLock(mgr.MetricsMutex);
+            mgr.Metrics.ShadowMirrorValid = false;
+            return;
+        }
+        if (!inPreSyncWindow) {
+            mgr.ShadowMirror.SweepActive = false;
+            return;
+        }
+        if (!mgr.ShadowMirror.SweepActive) {
+            if (cert == mgr.ShadowMirror.BaseGen && !memory.HasDeferredWrites()) {
+                return;
+            }
+            mgr.ShadowMirror.SweepActive = true;
+            mgr.ShadowMirror.SweepStartGen = cert;
+            mgr.ShadowMirror.SweepSafeGen = cert;
+            mgr.ShadowMirror.SweepRegionIdx = 0U;
+            mgr.ShadowMirror.SweepPageIdx = 0U;
+        }
+
+        const uint64_t baseGen = mgr.ShadowMirror.BaseGen;
+        const bool hasDeferred = memory.HasDeferredWrites();
+        size_t dirtyCopied = 0U;
+        while (mgr.ShadowMirror.SweepRegionIdx < mgr.ShadowMirror.Layout.size() &&
+               dirtyCopied < kShadowPreSyncDirtyPagesPerFrame) {
+            const size_t rIdx = mgr.ShadowMirror.SweepRegionIdx;
+            const auto& key = mgr.ShadowMirror.Layout[rIdx];
+            if (key.Omitted || key.Size == 0U) {
+                ++mgr.ShadowMirror.SweepRegionIdx;
+                mgr.ShadowMirror.SweepPageIdx = 0U;
+                continue;
+            }
+            const size_t pageCount = ((key.Size - 1U) / kStateV4PageSize) + 1U;
+            uint8_t* const dstBase =
+                mgr.StagingSnapshot.Regions[rIdx].NonZeroPageBytes.data();
+            const uint8_t* const srcBase = currentSpans[rIdx].data();
+            const bool aligned =
+                (key.BaseAddress & kGuestPageMask) == 0U;
+            const size_t baseGuestPage =
+                static_cast<size_t>(key.BaseAddress) >>
+                kGuestPageShift;
+            while (mgr.ShadowMirror.SweepPageIdx < pageCount &&
+                   dirtyCopied < kShadowPreSyncDirtyPagesPerFrame) {
+                const size_t p = mgr.ShadowMirror.SweepPageIdx;
+                const size_t pageStart = p * kStateV4PageSize;
+                const size_t pageLen =
+                    std::min<size_t>(kStateV4PageSize, key.Size - pageStart);
+                if (aligned && !hasDeferred) {
+                    if (memory.GuestPageWriteGeneration(baseGuestPage + p) >
+                        baseGen) {
+                        StreamCopyPageNonTemporal(dstBase + pageStart,
+                                                  srcBase + pageStart, pageLen);
+                        ++dirtyCopied;
+                    }
+                } else {
+                    bool anyDeferred = false;
+                    uint64_t minDeferredGen = 0U;
+                    const uint64_t pageGen = QueryV4PageWriteGen(
+                        memory, key.BaseAddress, pageStart, pageLen,
+                        anyDeferred, minDeferredGen);
+                    if (anyDeferred) {
+                        if (minDeferredGen == 0U) {
+                            mgr.ShadowMirror.Invalidate();
+                            std::scoped_lock metricsLock(mgr.MetricsMutex);
+                            mgr.Metrics.ShadowMirrorValid = false;
+                            return;
+                        }
+                        mgr.ShadowMirror.SweepSafeGen = std::min(
+                            mgr.ShadowMirror.SweepSafeGen, minDeferredGen - 1U);
+                    } else if (pageGen > baseGen) {
+                        StreamCopyPageNonTemporal(dstBase + pageStart,
+                                                  srcBase + pageStart, pageLen);
+                        ++dirtyCopied;
+                    }
+                }
+                ++mgr.ShadowMirror.SweepPageIdx;
+            }
+            if (mgr.ShadowMirror.SweepPageIdx >= pageCount) {
+                ++mgr.ShadowMirror.SweepRegionIdx;
+                mgr.ShadowMirror.SweepPageIdx = 0U;
+            }
+        }
+#if defined(__aarch64__)
+        if (dirtyCopied > 0U) {
+            asm volatile("dmb ishst" ::: "memory");
+        }
+#endif
+        if (mgr.ShadowMirror.SweepRegionIdx >= mgr.ShadowMirror.Layout.size()) {
+            mgr.ShadowMirror.SweepActive = false;
+            if (mgr.ShadowMirror.SweepSafeGen > mgr.ShadowMirror.BaseGen) {
+                mgr.ShadowMirror.BaseGen = mgr.ShadowMirror.SweepSafeGen;
+            }
+        }
+        {
+            std::scoped_lock metricsLock(mgr.MetricsMutex);
+            ++mgr.Metrics.ShadowPreSyncSlices;
+            mgr.Metrics.ShadowPreSyncPagesCopied += dirtyCopied;
+            mgr.Metrics.ShadowMirrorValid = mgr.ShadowMirror.Valid;
+        }
     } catch (...) {
     }
 }

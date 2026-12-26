@@ -2307,7 +2307,8 @@ int main() {
         }
 
         // With a withheld upper transfer (mid-frame waiting for lower HUD pass),
-        // the 14 ms wall cap is suppressed while the 64-slice safety cap still holds.
+        // the 14 ms wall cap is suppressed up to the 28 ms hard safety ceiling
+        // on active frames, while blackout loading enforces the tight wall cap.
         {
             GuestWaitYieldInput in{};
             in.ForegroundSpinSlicesLimit = 64U;
@@ -2316,9 +2317,55 @@ int main() {
             in.ElapsedSinceWaitStart = std::chrono::milliseconds(20);
             Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::Continue,
                     "withheld upper transfer must suppress mid-frame 14 ms wall-cap split");
+            in.ElapsedSinceWaitStart = Sm3dlNativeGame::kWithheldTransferHardWallCap;
+            Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::ForegroundSpinYield,
+                    "withheld upper transfer must still enforce 28 ms hard safety wall cap");
+            in.ElapsedSinceWaitStart = std::chrono::milliseconds(20);
             in.CompletedForegroundSlices = 64U;
             Require(EvaluateGuestWaitYieldAction(in) == GuestWaitYieldAction::ForegroundSpinYield,
                     "slice cap must still bound infinite spin even with withheld upper transfer");
+
+            // During blackout loading, withheld upper transfer MUST NOT bypass
+            // the tight 9.5 ms blackout wall budget.
+            GuestWaitYieldInput blackoutIn{};
+            blackoutIn.ForegroundSpinSlicesLimit = 64U;
+            blackoutIn.CompletedForegroundSlices = 2U;
+            blackoutIn.AllowForegroundSpinWallCap = false;
+            blackoutIn.BlackoutLoadingActive = true;
+            blackoutIn.ForegroundSpinWallCapOverride =
+                Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(/*blackoutLoading=*/true);
+            blackoutIn.ElapsedSinceWaitStart = std::chrono::microseconds(9400);
+            Require(EvaluateGuestWaitYieldAction(blackoutIn) == GuestWaitYieldAction::Continue,
+                    "blackout frame below 9.5 ms budget must continue");
+            blackoutIn.ElapsedSinceWaitStart = std::chrono::microseconds(9500);
+            Require(EvaluateGuestWaitYieldAction(blackoutIn) == GuestWaitYieldAction::ForegroundSpinYield,
+                    "blackout loading must enforce 9.5 ms wall cap even with withheld upper transfer");
+        }
+
+        // Shared host-frame guest wall budget & guestRefreshesDue catch-up break.
+        {
+            Require(Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(true) ==
+                        std::chrono::microseconds(9500),
+                    "blackout host-frame guest budget must be 9.5 ms");
+            Require(Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(false) ==
+                        std::chrono::microseconds(13000),
+                    "active host-frame guest budget must be 13.0 ms");
+            Require(Sm3dlNativeGame::ShouldBreakGuestRefreshCatchupLoop(
+                        /*guestRefreshIndex=*/0U, /*guestRefreshIterations=*/2U,
+                        /*wallDeadlineActive=*/true, /*wallDeadlineReached=*/true),
+                    "expired shared host-frame deadline must break guestRefreshesDue==2 catch-up");
+            Require(!Sm3dlNativeGame::ShouldBreakGuestRefreshCatchupLoop(
+                        /*guestRefreshIndex=*/1U, /*guestRefreshIterations=*/2U,
+                        /*wallDeadlineActive=*/true, /*wallDeadlineReached=*/true),
+                    "last refresh iteration does not break catch-up");
+            Require(!Sm3dlNativeGame::ShouldBreakGuestRefreshCatchupLoop(
+                        /*guestRefreshIndex=*/0U, /*guestRefreshIterations=*/2U,
+                        /*wallDeadlineActive=*/true, /*wallDeadlineReached=*/false),
+                    "non-expired deadline must allow second catch-up refresh");
+            Require(!Sm3dlNativeGame::ShouldBreakGuestRefreshCatchupLoop(
+                        /*guestRefreshIndex=*/0U, /*guestRefreshIterations=*/2U,
+                        /*wallDeadlineActive=*/false, /*wallDeadlineReached=*/true),
+                    "inactive wall deadline must not break catch-up");
         }
 
         // ForegroundSpinSlicesLimit == 0 (SM3DL) never spin-yields.

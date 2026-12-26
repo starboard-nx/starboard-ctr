@@ -12,11 +12,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <span>
 #include <stdexcept>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 
@@ -2464,6 +2466,132 @@ void TestMultiRangeDeferredWritesMergeAndDiscard() {
            "split deferred span halves must resolve via latest reader");
 }
 
+void TestRunWallDeadlineAndCumulativeBudget() {
+    class LoopSvcHost final : public Sm3dlNativeGame::NativeA32HostServices {
+      public:
+        uint32_t SvcCalls = 0U;
+        uint32_t TerminateAt = 32U;
+        uint32_t SleepMicrosecondsPerSvc = 0U;
+
+        Sm3dlNativeGame::NativeA32HostResult HandleSvc(
+            uint32_t immediate, sm3dl::recomp::a32::GuestState& state,
+            Sm3dlNativeGame::NativeA32Memory& memory,
+            Sm3dlNativeGame::NativeA32HostContext& context) override {
+            static_cast<void>(state);
+            static_cast<void>(memory);
+            static_cast<void>(context);
+            if (immediate != 4U) {
+                return {Sm3dlNativeGame::NativeA32HostAction::Fault,
+                        std::nullopt, 0, "unexpected wall-deadline test SVC"};
+            }
+            ++SvcCalls;
+            if (SleepMicrosecondsPerSvc > 0U) {
+                std::this_thread::sleep_for(
+                    std::chrono::microseconds(SleepMicrosecondsPerSvc));
+            }
+            if (SvcCalls >= TerminateAt) {
+                return {Sm3dlNativeGame::NativeA32HostAction::Terminate};
+            }
+            return {Sm3dlNativeGame::NativeA32HostAction::Resume};
+        }
+
+        Sm3dlNativeGame::NativeA32HostResult HandleFallback(
+            sm3dl::recomp::a32::FallbackReason, uint32_t,
+            const sm3dl::recomp::a32::PackedOp&,
+            sm3dl::recomp::a32::GuestState&,
+            Sm3dlNativeGame::NativeA32Memory&) override {
+            return {Sm3dlNativeGame::NativeA32HostAction::Fault, std::nullopt,
+                    0, "unexpected fallback in wall-deadline test"};
+        }
+    };
+
+    const sm3dl::recomp::a32::Registry emptyRegistry{};
+    constexpr uint32_t kThumb = 0x00003000U;
+    // Thumb loop: svc #4; b .-2 (jumps back to kThumb on every iteration).
+    const std::array<uint8_t, 8> thumbLoop{
+        0x04, 0xDF, // svc #4
+        0xFD, 0xE7, // b kThumb
+        0x00, 0x00, 0x00, 0x00,
+    };
+
+    auto makeProcess = [&](LoopSvcHost& host) {
+        Sm3dlNativeGame::NativeA32Process proc(emptyRegistry, host);
+        std::string error;
+        Expect(proc.MapRegion({"thumb", kThumb, thumbLoop.size(), false, true,
+                               thumbLoop},
+                              &error) &&
+                   proc.MapRegion({"data", kData, 0x100U, true, false, {}},
+                                  &error) &&
+                   proc.CreatePrimaryThread(
+                       {kThumb | 1U, kStack, 0x1000U, kTls, 0x100U, 0, 0U,
+                        0x10U, 0x03C00000U},
+                       &error),
+               "setup wall-deadline test process");
+        return proc;
+    };
+
+    // 1. Null wallDeadline fast path runs all 32 SVCs across continue; to completion.
+    {
+        LoopSvcHost host;
+        host.TerminateAt = 32U;
+        auto proc = makeProcess(host);
+        const auto run = proc.Run(10000U, 1024U, nullptr);
+        Expect(run.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated &&
+                   host.SvcCalls == 32U,
+               "null wallDeadline must preserve full completion behavior");
+    }
+
+    // 2. Already-expired wallDeadline yields immediately with zero transitions.
+    {
+        LoopSvcHost host;
+        host.TerminateAt = 32U;
+        auto proc = makeProcess(host);
+        const auto expired =
+            std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+        const auto run = proc.Run(10000U, 1024U, &expired);
+        Expect(run.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
+                   run.HostTransitions == 0U && host.SvcCalls == 0U,
+               "already-expired wallDeadline must yield immediately");
+        const auto resumed = proc.Run(10000U, 1024U, nullptr);
+        Expect(resumed.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated &&
+                   host.SvcCalls == 32U,
+               "resuming after immediate deadline yield must complete cleanly");
+    }
+
+    // 3. Live wallDeadline yields cleanly across repeated Svc continue; transitions.
+    {
+        LoopSvcHost host;
+        host.TerminateAt = 40U;
+        host.SleepMicrosecondsPerSvc = 1500U;
+        auto proc = makeProcess(host);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
+        const auto run = proc.Run(10000U, 1024U, &deadline);
+        Expect(run.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
+                   host.SvcCalls >= 4U && host.SvcCalls < 40U,
+               "Run() must yield cleanly when wallDeadline expires across Svc continue");
+        host.SleepMicrosecondsPerSvc = 0U;
+        const auto resumed = proc.Run(10000U, 1024U, nullptr);
+        Expect(resumed.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated &&
+                   host.SvcCalls == 40U,
+               "resuming after wallDeadline yield must finish remaining iterations");
+    }
+
+    // 4. Cumulative block budget across Svc continue; bounds execution when
+    //    wallDeadline is active instead of resetting blockLimitPerDispatch to full.
+    {
+        LoopSvcHost host;
+        host.TerminateAt = 40U;
+        auto proc = makeProcess(host);
+        const auto distant =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        const auto run = proc.Run(/*blockLimitPerDispatch=*/6U, 1024U, &distant);
+        Expect(run.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
+                   host.SvcCalls > 0U && host.SvcCalls <= 6U,
+               "cumulative block cap must bound Run() across repeated Svc continue");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2511,6 +2639,7 @@ int main(int argc, char** argv) {
         TestProcessStateRoundTrip();
         TestThumbInterworking(true);
         TestFaultReportsGuestStack();
+        TestRunWallDeadlineAndCumulativeBudget();
         TestFallbackBoundary();
         TestBlockEntryCallback();
         TestBlockEntryCallbackFilter();
@@ -2524,6 +2653,7 @@ int main(int argc, char** argv) {
         TestPrioritySchedulerAndTls(false);
         TestThumbInterworking(false);
         TestFaultReportsGuestStack();
+        TestRunWallDeadlineAndCumulativeBudget();
         std::cout << "sm3dl_native_a32_process_tests: 12 interpreter-dispatcher cases "
                      "do not apply in whole-AOT product mode\n";
 #endif

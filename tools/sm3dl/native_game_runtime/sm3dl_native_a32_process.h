@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -152,8 +153,10 @@ class NativeA32Process {
                       std::string* error = nullptr);
     std::optional<uint32_t> CreateThread(const NativeA32ThreadConfig& config,
                                          std::string* error = nullptr);
-    NativeA32ProcessRunResult Run(uint32_t blockLimitPerDispatch = 1'000'000U,
-                                  uint32_t maxHostTransitions = 1024U);
+    NativeA32ProcessRunResult Run(
+        uint32_t blockLimitPerDispatch = 1'000'000U,
+        uint32_t maxHostTransitions = 1024U,
+        const std::chrono::steady_clock::time_point* wallDeadline = nullptr);
     // While set and true, Run returns Yielded after the next system call it
     // has handled (the running thread stays ready): the host has something
     // for the guest that cannot wait for every thread to block (a GX request

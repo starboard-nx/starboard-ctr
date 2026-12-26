@@ -256,6 +256,22 @@ size_t NativeA32CtrHostServices::DeliverFinishedPicaJobs(
 #endif
 }
 
+bool NativeA32CtrHostServices::IsPicaAsyncBusy() const noexcept {
+#if defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
+    return false;
+#else
+    return mConfig.PicaAsync != nullptr && mConfig.PicaAsync->Busy();
+#endif
+}
+
+bool NativeA32CtrHostServices::HasFinishedPicaAsyncJobs() const noexcept {
+#if defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
+    return false;
+#else
+    return mConfig.PicaAsync != nullptr && mConfig.PicaAsync->FinishedPending();
+#endif
+}
+
 size_t NativeA32CtrHostServices::SynchronizePicaAsync(NativeA32Memory& memory) {
 #if defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
     (void)memory;

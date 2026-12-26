@@ -69,6 +69,17 @@ void QueueTest() {
     queue = copy;
     copy.clear();
     Require(copy.empty() && queue.size() == 2, "copy is not independent");
+    // Copy-on-Write detach: copying a queue shares storage with zero memcpy,
+    // and Overwrite() on one copy must never mutate the sibling snapshot.
+    auto cowSnapshot = queue;
+    Require(cowSnapshot.Remaining().data() == queue.Remaining().data(),
+            "CoW queue copy should share immutable backing storage");
+    Sample* dst = queue.Overwrite(1);
+    dst[0] = Sample{99, 100};
+    Require(queue.size() == 1 && queue[0] == Sample{99, 100} &&
+                cowSnapshot.size() == 2 && cowSnapshot[0] == Sample{3, 4} &&
+                cowSnapshot[1] == Sample{5, 6},
+            "CoW Overwrite mutated sibling queue snapshot");
 }
 
 std::size_t ResamplerTests() {
@@ -190,6 +201,58 @@ void SourceStateTest() {
             Require(restored.CaptureState() == original.CaptureState(), "restored source playback differs");
             Require(original.RestoreState(following, &error), "source restore failed");
         }
+    }
+
+    // Compact binary savestate encoding tests:
+    // 1. Mono samples (L == R) pack at 2 bytes/sample (50% smaller) and round-trip bit-exact.
+    {
+        Source monoSource(1);
+        auto monoSnap = monoSource.CaptureState();
+        std::vector<Sample> monoSamples(64);
+        for (std::size_t i = 0; i < monoSamples.size(); ++i) {
+            const s16 v = static_cast<s16>((static_cast<int>(i) - 32) * 311);
+            monoSamples[i] = {v, v};
+        }
+        monoSnap["state"]["current_buffer"] = monoSamples;
+        monoSnap["state"]["enabled"] = true;
+        Require(monoSource.RestoreState(monoSnap, &error), "mono source setup rejected");
+        const auto legacy = monoSource.CaptureState(/*binaryCurrentBuffer=*/false);
+        const auto compact = monoSource.CaptureState(/*binaryCurrentBuffer=*/true);
+        Require(compact["state"]["current_buffer"].is_binary() &&
+                    compact["state"].value("current_buffer_mono", false) &&
+                    compact["state"]["current_buffer"].get_binary().size() == monoSamples.size() * 2U,
+                "mono compact capture must pack at 2 bytes per sample");
+        Source monoRestored(1);
+        Require(monoRestored.RestoreState(
+                    nlohmann::json::from_msgpack(nlohmann::json::to_msgpack(compact)), &error),
+                "mono compact source restore rejected");
+        Require(monoRestored.CaptureState() == legacy,
+                "mono compact round trip differs from legacy capture");
+    }
+
+    // 2. All-zero unread buffer and silent frames compact to zero binary payload
+    //    and default backup_state compacts to null, round-tripping identically.
+    {
+        Source silentSource(2);
+        auto silentSnap = silentSource.CaptureState();
+        std::vector<Sample> zeroSamples(128, Sample{0, 0});
+        silentSnap["state"]["current_buffer"] = zeroSamples;
+        Require(silentSource.RestoreState(silentSnap, &error), "silent source setup rejected");
+        const auto legacy = silentSource.CaptureState(/*binaryCurrentBuffer=*/false);
+        const auto compact = silentSource.CaptureState(/*binaryCurrentBuffer=*/true);
+        Require(compact["state"]["current_buffer"].is_binary() &&
+                    compact["state"]["current_buffer"].get_binary().empty() &&
+                    compact["state"].value("current_buffer_zero_samples", uint64_t{0U}) == 128U &&
+                    compact["current_frame"].is_binary() &&
+                    compact["current_frame"].get_binary().empty() &&
+                    compact["backup_state"].is_null(),
+                "silent source compact capture did not omit zero buffers/default backup_state");
+        Source silentRestored(2);
+        Require(silentRestored.RestoreState(
+                    nlohmann::json::from_msgpack(nlohmann::json::to_msgpack(compact)), &error),
+                "silent compact source restore rejected");
+        Require(silentRestored.CaptureState() == legacy,
+                "silent compact round trip differs from legacy capture");
     }
 }
 

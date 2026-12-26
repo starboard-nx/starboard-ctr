@@ -985,6 +985,16 @@ bool NativeA32Memory::ForEachRegionBytes(
     if (!visitor || !MaterializeDeferredWrites()) {
         return false;
     }
+    return ForEachRegionRawBytesWithoutMaterialize(visitor);
+}
+
+bool NativeA32Memory::ForEachRegionRawBytesWithoutMaterialize(
+    const std::function<bool(size_t index,
+                             const NativeA32MemoryRegionInfo& info,
+                             std::span<const uint8_t> bytes)>& visitor) const {
+    if (!visitor) {
+        return false;
+    }
     for (size_t index = 0U; index < mRegions.size(); ++index) {
         const auto& region = mRegions[index];
         const NativeA32MemoryRegionInfo info{

@@ -832,10 +832,15 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     holdPreservedTopAfterSavestateLoad = displayTransfersByOutput.empty();
     autoSavestateScheduler.Reset();
     autoSaveDataSnapshotCache.Invalidate();
+    Sm3dlNativeGame::InvalidateAutoSavestateShadowMirror();
     autoSaveThumbArmed = false;
     autoSaveThumbWaitFrames = 0;
+    autoSaveThumbReady = false;
+    autoSaveQuiescentDeferFrames = 0;
     autoSaveThumbWidth = 0U;
     autoSaveThumbHeight = 0U;
+    consecutiveZeroDrawRefreshes = 0U;
+    lastFrameOpaqueBlackout = false;
     pcmContinuityDiagnostics = {};
     realtimePacer.ResetDeadline();
     lastPresentationTime = std::chrono::steady_clock::now();
@@ -1006,8 +1011,12 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
 }
 
 void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
-                                                  bool hostGuiVisible) {
+                                                  bool hostGuiVisible,
+                                                  bool preRefreshQuiescentPass) {
   if (savestateLibrary == nullptr) {
+    return;
+  }
+  if (preRefreshQuiescentPass && autoSaveQuiescentDeferFrames <= 0) {
     return;
   }
   {
@@ -1043,6 +1052,8 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     autoSavestateScheduler.Reset();
     autoSaveThumbArmed = false;
     autoSaveThumbWaitFrames = 0;
+    autoSaveThumbReady = false;
+    autoSaveQuiescentDeferFrames = 0;
     autoSaveThumbWidth = 0U;
     autoSaveThumbHeight = 0U;
     return;
@@ -1055,6 +1066,14 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   auto &dspHle = *dspHleStorage;
   auto &frameRatePolicy = *frameRatePolicyStorage;
   auto &presentationScheduler = *presentationSchedulerStorage;
+
+  auto *saveJournalMut = TryGetSaveJournal(hostServices);
+  const uint64_t saveMutationGen = hostServices.SaveDataMutationGeneration();
+  if (!saveDataDirectory.empty() && saveJournalMut != nullptr) {
+    (void)Sm3dlNativeGame::TryAdoptWarmedAutoSavestateSaveData(
+        saveDataDirectory, saveJournalMut, saveMutationGen,
+        &autoSaveDataSnapshotCache);
+  }
 
   bool bootOrTitle = (frameCount < 180U);
   if (singleScreenComposerStorage.has_value()) {
@@ -1077,21 +1096,16 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     }
   }
 
-  const auto *saveJournal = TryGetSaveJournal(hostServices);
-  // When the interval has elapsed, drain any trailing async GX worker
-  // submissions before checking PicaQuiescent so in-between async completions
-  // never starve auto-save triggering.
-  if (intervalSeconds > 0 && !submissionQueue.IsQuiescent() &&
-      !guestRefreshInterrupted && hostServices.ParkedFileReadCount() == 0U &&
-      autoSavestateScheduler.ElapsedGameplaySeconds() +
-              ((dtSeconds > 0.0 && dtSeconds < 1.0) ? dtSeconds : 0.0) >=
-          static_cast<double>(intervalSeconds)) {
-    (void)hostServices.SynchronizePicaAsync(process.Memory());
-    if (!submissionQueue.IsQuiescent()) {
-      std::string drainError;
-      (void)DrainSubmittedPicaWork(&drainError);
-    }
+  // Strictly non-blocking PICA quiescence check: never call SynchronizePicaAsync
+  // (WaitIdle) or DrainSubmittedPicaWork on Core 0 for background auto-saves.
+  // If an async GX job is still running at frame end, defer cleanly to the next
+  // quiescent pre-refresh boundary before new GX commands are queued.
+  if (!hostServices.IsPicaAsyncBusy() && hostServices.HasFinishedPicaAsyncJobs()) {
+    (void)hostServices.DeliverFinishedPicaJobs(process.Memory());
   }
+  const bool picaQuiescentNow =
+      !hostServices.IsPicaAsyncBusy() && submissionQueue.IsQuiescent();
+
   const Sm3dlNativeGame::AutoSavestateGateSignals signals{
       .IntervalSeconds = intervalSeconds,
       .BootOrTitlePhase = bootOrTitle,
@@ -1119,11 +1133,12 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
       .GuestRefreshInterrupted = guestRefreshInterrupted,
       .ParkedFileReadInFlight = (hostServices.ParkedFileReadCount() != 0U),
       .SaveJournalCommitPending =
-          (saveJournal != nullptr && saveJournal->HasPendingAsyncCommits()),
+          (saveJournalMut != nullptr &&
+           saveJournalMut->HasPendingAsyncCommits()),
       .AsyncSaveInFlight =
           Sm3dlNativeGame::IsAsyncSavestatePending() ||
           Sm3dlNativeGame::IsAutoSavestatePending(),
-      .PicaQuiescent = submissionQueue.IsQuiescent(),
+      .PicaQuiescent = picaQuiescentNow,
       .ScriptedSession =
           !launch.SavestateActions.empty() ||
           !launch.ConvertStatePath.empty() ||
@@ -1131,20 +1146,53 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
           hostArgs.FrameLimit > 0,
   };
 
-  if (!autoSavestateScheduler.Tick(dtSeconds, signals)) {
-    if (!signals.BootOrTitlePhase && !signals.LoadingPhase &&
-        !signals.FatalOrShuttingDown && !signals.ScriptedSession &&
-        !signals.AsyncSaveInFlight) {
-      // Pre-allocate and demand-touch auto-save staging slabs on Core 2 once
-      // active gameplay starts so the first periodic auto-save pays zero
-      // demand page faults on Core 0.
-      Sm3dlNativeGame::WarmAutoSavestateStagingAsync(process);
-    }
-    if (signals.BootOrTitlePhase || signals.LoadingPhase ||
-        signals.MenuOrPaused || signals.AppletOrModalOpen ||
-        signals.FatalOrShuttingDown) {
-      autoSaveThumbArmed = false;
-      autoSaveThumbWaitFrames = 0;
+  constexpr int kMaxQuiescentDeferFrames = 30;
+  const double effectiveDt = preRefreshQuiescentPass ? 0.0 : dtSeconds;
+  if (!autoSavestateScheduler.Tick(effectiveDt, signals)) {
+    if (!preRefreshQuiescentPass) {
+      if (!signals.BootOrTitlePhase && !signals.LoadingPhase &&
+          !signals.FatalOrShuttingDown && !signals.ScriptedSession &&
+          !signals.AsyncSaveInFlight) {
+        // Pre-allocate and demand-touch auto-save staging slabs, pre-hash
+        // immutable .text, and pre-warm savedata snapshot off Core 0 so the
+        // first periodic auto-save has zero cold spike.
+        Sm3dlNativeGame::WarmAutoSavestateStagingAsync(
+            process, saveDataDirectory, saveJournalMut, saveMutationGen);
+        if (!saveDataDirectory.empty() && saveJournalMut != nullptr &&
+            !saveJournalMut->HasPendingAsyncCommits() &&
+            (!autoSaveDataSnapshotCache.Valid ||
+             autoSaveDataSnapshotCache.Generation != saveMutationGen ||
+             autoSaveDataSnapshotCache.SaveDir != saveDataDirectory ||
+             autoSaveDataSnapshotCache.Journal != saveJournalMut)) {
+          Sm3dlNativeGame::WarmAutoSavestateSaveDataAsync(
+              saveDataDirectory, saveJournalMut, saveMutationGen);
+        }
+        const double remainingSec =
+            autoSavestateScheduler.RemainingGameplaySeconds(signals);
+        const bool inPreSyncWindow = (remainingSec <= 1.5);
+        Sm3dlNativeGame::TickAutoSavestateShadowMirror(process, inPreSyncWindow);
+        if (remainingSec <= 0.0 && !picaQuiescentNow &&
+            !signals.MenuOrPaused && !signals.AppletOrModalOpen &&
+            !signals.GuestRefreshInterrupted &&
+            !signals.ParkedFileReadInFlight &&
+            !signals.SaveJournalCommitPending) {
+          if (++autoSaveQuiescentDeferFrames >= kMaxQuiescentDeferFrames) {
+            autoSaveQuiescentDeferFrames = 0;
+            autoSaveThumbArmed = false;
+            autoSaveThumbWaitFrames = 0;
+            autoSaveThumbReady = false;
+            autoSavestateScheduler.NoteBackoff(2.0);
+          }
+        }
+      }
+      if (signals.BootOrTitlePhase || signals.LoadingPhase ||
+          signals.MenuOrPaused || signals.AppletOrModalOpen ||
+          signals.FatalOrShuttingDown) {
+        autoSaveThumbArmed = false;
+        autoSaveThumbWaitFrames = 0;
+        autoSaveThumbReady = false;
+        autoSaveQuiescentDeferFrames = 0;
+      }
     }
     return;
   }
@@ -1153,41 +1201,46 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   // downsample+copy first, then consume it on the very next frame (with a
   // 4-frame fallback so saves never block even on a busy GPU).
   constexpr int kMaxThumbWaitFrames = 4;
-  if (!autoSaveThumbArmed) {
-    autoSaveThumbWidth = 0U;
-    autoSaveThumbHeight = 0U;
-    if (api.BeginAsyncThumbnailCapture()) {
-      autoSaveThumbArmed = true;
-      autoSaveThumbWaitFrames = 0;
-      return;
-    }
-  } else {
-    const bool gotThumb = api.TryConsumeAsyncThumbnail(
-        autoSaveThumbScratch, autoSaveThumbWidth, autoSaveThumbHeight);
-    if (!gotThumb && ++autoSaveThumbWaitFrames < kMaxThumbWaitFrames) {
-      return;
-    }
-    autoSaveThumbArmed = false;
-    autoSaveThumbWaitFrames = 0;
-    if (!gotThumb) {
+  if (!autoSaveThumbReady) {
+    if (!autoSaveThumbArmed) {
       autoSaveThumbWidth = 0U;
       autoSaveThumbHeight = 0U;
+      if (api.BeginAsyncThumbnailCapture()) {
+        autoSaveThumbArmed = true;
+        autoSaveThumbWaitFrames = 0;
+        autoSaveQuiescentDeferFrames = 0;
+        return;
+      }
+      autoSaveThumbReady = true;
+    } else {
+      const bool gotThumb = api.TryConsumeAsyncThumbnail(
+          autoSaveThumbScratch, autoSaveThumbWidth, autoSaveThumbHeight);
+      if (!gotThumb && ++autoSaveThumbWaitFrames < kMaxThumbWaitFrames) {
+        return;
+      }
+      autoSaveThumbArmed = false;
+      autoSaveThumbWaitFrames = 0;
+      autoSaveThumbReady = true;
+      if (!gotThumb) {
+        autoSaveThumbWidth = 0U;
+        autoSaveThumbHeight = 0U;
+      }
     }
   }
 
-  // Ensure any finished GX worker reply is synced and drained before
-  // snapshotting (matching manual SaveState()), so in-between async GX
-  // completions never abort auto-save quiescence.
-  (void)hostServices.SynchronizePicaAsync(process.Memory());
-  if (!submissionQueue.IsQuiescent()) {
-    std::string drainError;
-    if (!DrainSubmittedPicaWork(&drainError)) {
-      return;
-    }
+  // Re-check non-blocking quiescence without stalling Core 0 on GX WaitIdle.
+  if (!hostServices.IsPicaAsyncBusy() && hostServices.HasFinishedPicaAsyncJobs()) {
+    (void)hostServices.DeliverFinishedPicaJobs(process.Memory());
   }
-  if (!submissionQueue.IsQuiescent() ||
+  if (hostServices.IsPicaAsyncBusy() || !submissionQueue.IsQuiescent() ||
       hostServices.ParkedFileReadCount() != 0U ||
       renderStream.ShutdownRequested()) {
+    if (!preRefreshQuiescentPass &&
+        ++autoSaveQuiescentDeferFrames >= kMaxQuiescentDeferFrames) {
+      autoSaveQuiescentDeferFrames = 0;
+      autoSaveThumbReady = false;
+      autoSavestateScheduler.NoteBackoff(2.0);
+    }
     return;
   }
 
@@ -1217,12 +1270,13 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   if (!saveDataDirectory.empty()) {
     std::string saveSnapErr;
     if (!Sm3dlNativeGame::CaptureCtrSaveDataSnapshotCached(
-            saveDataDirectory, TryGetSaveJournal(hostServices),
-            &autoSaveDataSnapshotCache, &runtime.SharedSaveDataSnapshot,
-            &saveSnapErr, hostServices.SaveDataMutationGeneration())) {
+            saveDataDirectory, saveJournalMut, &autoSaveDataSnapshotCache,
+            &runtime.SharedSaveDataSnapshot, &saveSnapErr, saveMutationGen)) {
       std::cerr << "sm3dl_native_game: auto-savestate savedata capture "
                    "skipped: "
                 << saveSnapErr << '\n';
+      autoSaveQuiescentDeferFrames = 0;
+      autoSaveThumbReady = false;
       autoSavestateScheduler.NoteBackoff(15.0);
       return;
     }
@@ -1254,6 +1308,8 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   switch (status) {
   case Sm3dlNativeGame::AutoSavestateStatus::Started:
     inFlightAutoSaveRingIndex = ringIdx;
+    autoSaveQuiescentDeferFrames = 0;
+    autoSaveThumbReady = false;
     autoSavestateScheduler.NoteStarted();
     autoSaveCaptureGeneration.fetch_add(1U, std::memory_order_release);
     break;
@@ -1262,11 +1318,15 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     break;
   case Sm3dlNativeGame::AutoSavestateStatus::SkippedLowMemory:
     std::cerr << "sm3dl_native_game: " << autoErr << '\n';
+    autoSaveQuiescentDeferFrames = 0;
+    autoSaveThumbReady = false;
     autoSavestateScheduler.NoteBackoff(30.0);
     break;
   case Sm3dlNativeGame::AutoSavestateStatus::Failed:
     std::cerr << "sm3dl_native_game: auto-savestate failed: " << autoErr
               << '\n';
+    autoSaveQuiescentDeferFrames = 0;
+    autoSaveThumbReady = false;
     autoSavestateScheduler.NoteBackoff(15.0);
     break;
   }

@@ -536,6 +536,9 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // (the guest-memory part of a fill or transfer and the interrupts raised
     // at once). Returns how many were finished; throws when one failed.
     size_t DeliverFinishedPicaJobs(NativeA32Memory& memory);
+    // Non-blocking GX worker state queries (for zero-stall auto-savestate gating).
+    [[nodiscard]] bool IsPicaAsyncBusy() const noexcept;
+    [[nodiscard]] bool HasFinishedPicaAsyncJobs() const noexcept;
     // Waits for the worker, then DeliverFinishedPicaJobs.
     size_t SynchronizePicaAsync(NativeA32Memory& memory);
     std::optional<NativeA32CtrFramebufferState>

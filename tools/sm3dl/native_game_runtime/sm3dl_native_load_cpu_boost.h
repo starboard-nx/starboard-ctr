@@ -60,14 +60,15 @@ class NativeLoadCpuBoost {
     // (hadDraws == true) must immediately cancel/forbid FastLoad. On pure
     // zero-draw refreshes, engage FastLoad after kOnAfterRefreshes consecutive
     // refreshes when either load boost ran slices, a low-priority loader
-    // remained ready (even on a catch-up or over-budget pass), or the zero-draw
-    // refresh itself stalled >= loadBoostBudgetSeconds (avoiding the 11 ms
-    // catch-22 when a loader runs past the budget before load boost is polled).
+    // remained ready (even on a catch-up or over-budget pass), a foreground
+    // blackout decompression hit the guest wall-clock yield cap, or the
+    // zero-draw refresh itself stalled >= loadBoostBudgetSeconds.
     bool ObserveRefresh(bool hadDraws, bool refreshBoosted,
                         bool lowPriorityReady,
                         double refreshElapsedSeconds,
                         double loadBoostBudgetSeconds,
-                        bool gpuDrawsInFlight = false) noexcept {
+                        bool gpuDrawsInFlight = false,
+                        bool foregroundBlackoutYielded = false) noexcept {
         if (gpuDrawsInFlight) {
             mGpuDrainGrace = kGpuDrainGraceRefreshes;
             return Observe(false);
@@ -87,6 +88,7 @@ class NativeLoadCpuBoost {
         }
         const bool zeroDrawLoading =
             refreshBoosted || lowPriorityReady || slowZeroDrawStall ||
+            foregroundBlackoutYielded ||
             (loadBoostBudgetSeconds > 0.0 &&
              refreshElapsedSeconds >= loadBoostBudgetSeconds);
         return Observe(zeroDrawLoading);

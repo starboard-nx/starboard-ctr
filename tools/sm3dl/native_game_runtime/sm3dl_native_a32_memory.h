@@ -210,6 +210,27 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
                                        std::vector<uint64_t>& pageGenerations,
                                        uint64_t& minGenerationOut,
                                        uint64_t& maxGenerationOut) const;
+    // Fast read-only query of one 4 KiB guest page's WriteGeneration (0 if
+    // untracked or unmapped). Used by incremental auto-savestate mirroring.
+    [[nodiscard]] uint64_t GuestPageWriteGeneration(size_t guestPage) const noexcept {
+        if (!mRangeVersionsValid || guestPage >= PageCount) [[unlikely]] {
+            return 0U;
+        }
+        const FastPage* group =
+            mFastPageGroups[guestPage >> (FastGroupShift - PageShift)].get();
+        if (group == nullptr) [[unlikely]] {
+            return 0U;
+        }
+        return group[guestPage & FastGroupPageMask].WriteGeneration;
+    }
+    [[nodiscard]] bool HasDeferredWrites() const noexcept {
+        return !mDeferredWrites.empty();
+    }
+    [[nodiscard]] bool IsGuestPageDeferred(size_t guestPage) const noexcept {
+        return !mDeferredPages.empty() &&
+               std::binary_search(mDeferredPages.begin(), mDeferredPages.end(),
+                                  guestPage);
+    }
     void EnableWriteTraceFingerprint(bool enabled) noexcept;
     uint64_t WriteTraceFingerprint() noexcept;
     uint64_t FastReadMismatchCount() const noexcept;
@@ -319,6 +340,13 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     static nlohmann::json EncodeRawMetadata(const RawMetadataSnapshot& raw);
     nlohmann::json CaptureMetadata() const;
     bool ForEachRegionBytes(
+        const std::function<bool(size_t index,
+                                 const NativeA32MemoryRegionInfo& info,
+                                 std::span<const uint8_t> bytes)>& visitor) const;
+    // Non-materializing backing-store view for incremental shadow mirroring,
+    // which skips any page where IsGuestPageDeferred() is true instead of
+    // forcing synchronous GPU readbacks mid-gameplay.
+    bool ForEachRegionRawBytesWithoutMaterialize(
         const std::function<bool(size_t index,
                                  const NativeA32MemoryRegionInfo& info,
                                  std::span<const uint8_t> bytes)>& visitor) const;

@@ -268,12 +268,16 @@ void WriteA32BlockTrace(const std::filesystem::path &path,
 }
 
 Sm3dlNativeGame::NativeA32ProcessRunResult
-RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
-                  uint32_t wholeAotBlockBudget,
-                  const std::atomic<bool> *attention,
-                  const std::chrono::steady_clock::time_point *deadline,
-                  const std::chrono::steady_clock::time_point *secondaryDeadline,
-                  bool allowForegroundSpinWallCap) {
+RunUntilGuestWait(
+    Sm3dlNativeGame::NativeA32Process &process,
+    uint32_t wholeAotBlockBudget,
+    const std::atomic<bool> *attention,
+    const std::chrono::steady_clock::time_point *deadline,
+    const std::chrono::steady_clock::time_point *secondaryDeadline,
+    bool allowForegroundSpinWallCap,
+    const std::chrono::steady_clock::time_point *foregroundWallDeadline,
+    bool blackoutLoadingActive,
+    uint32_t *sharedForegroundSlices) {
   // With `attention` (GX worker): the run also returns, with threads still
   // ready, once the flag is set and a system call has been handled.
   struct AttentionScope {
@@ -289,11 +293,42 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
   // A block-limit exit unwinds the native whole-AOT call chain. The caller
   // resumes it immediately: this is a stack-safety boundary, not an SDL event
   // pump or guest scheduling boundary.
-  // With `deadline` (half-step presents): the run also returns, with
-  // threads still ready, once that time has come. The guest then runs in
-  // slices short enough to notice it.
+  // With `deadline` or a shared foreground wall deadline: the run also returns,
+  // with threads still ready, once that time has come. The guest runs in slices
+  // short enough to honor the deadline inside NativeA32Process::Run().
   constexpr uint32_t kDeadlineSliceBlocks = 20'000U;
+  const auto foregroundWallBudget =
+      Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(blackoutLoadingActive);
+  std::optional<std::chrono::steady_clock::time_point> effectiveForegroundDeadline;
+  if (gForegroundSpinSlices != 0U) {
+    if (foregroundWallDeadline != nullptr) {
+      if (allowForegroundSpinWallCap || blackoutLoadingActive) {
+        effectiveForegroundDeadline = *foregroundWallDeadline;
+      } else {
+        const auto hardCap = std::max(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(foregroundWallBudget),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Sm3dlNativeGame::kWithheldTransferHardWallCap));
+        effectiveForegroundDeadline =
+            (*foregroundWallDeadline - foregroundWallBudget) + hardCap;
+      }
+    } else if (trackWaitStart) {
+      effectiveForegroundDeadline =
+          waitStart + ((allowForegroundSpinWallCap || blackoutLoadingActive)
+                           ? Sm3dlNativeGame::kForegroundSpinWallCap
+                           : Sm3dlNativeGame::kWithheldTransferHardWallCap);
+    }
+  }
+  std::optional<std::chrono::steady_clock::time_point> processWallDeadline;
   if (deadline != nullptr) {
+    processWallDeadline = *deadline;
+  }
+  if (effectiveForegroundDeadline.has_value() &&
+      (!processWallDeadline.has_value() ||
+       *effectiveForegroundDeadline < *processWallDeadline)) {
+    processWallDeadline = *effectiveForegroundDeadline;
+  }
+  if (processWallDeadline.has_value()) {
     wholeAotBlockBudget = std::min(wholeAotBlockBudget, kDeadlineSliceBlocks);
   }
 #if !defined(__SWITCH__)
@@ -372,9 +407,26 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
   if (applySecondaryDeadline()) {
     return {Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded, {}, 0U, {}};
   }
-  auto result = process.Run(wholeAotBlockBudget);
+  uint32_t localForegroundSlices = 0U;
+  uint32_t &foregroundSlices =
+      sharedForegroundSlices != nullptr ? *sharedForegroundSlices
+                                        : localForegroundSlices;
+  if (sharedForegroundSlices != nullptr && gForegroundSpinSlices != 0U &&
+      !process.OnlyBackgroundThreadsReady() &&
+      (attention == nullptr || !attention->load(std::memory_order_acquire))) {
+    const bool alreadyOverSlices = foregroundSlices >= gForegroundSpinSlices;
+    const bool alreadyOverWall =
+        effectiveForegroundDeadline.has_value() &&
+        std::chrono::steady_clock::now() >= *effectiveForegroundDeadline;
+    if (alreadyOverSlices || alreadyOverWall) {
+      gForegroundSpinYielded = true;
+      return {Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded, {}, 0U, {}};
+    }
+  }
+  const std::chrono::steady_clock::time_point *const runWallDeadline =
+      processWallDeadline.has_value() ? &*processWallDeadline : nullptr;
+  auto result = process.Run(wholeAotBlockBudget, 1024U, runWallDeadline);
   slowGuest();
-  uint32_t foregroundSlices = 0U;
   while (result.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded) {
     // Low-priority workers may poll indefinitely. Once the foreground is
     // waiting, let the host deliver its timers, HID and GPU completions.
@@ -389,7 +441,8 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
         attention != nullptr && attention->load(std::memory_order_acquire);
     const auto now =
         (!onlyBg && !secondaryYielded && !attentionPending &&
-         (deadline != nullptr || trackWaitStart))
+         (deadline != nullptr || trackWaitStart ||
+          foregroundWallDeadline != nullptr))
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
     const bool deadlineReached =
@@ -407,8 +460,17 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
     yieldInput.ForegroundSpinSlicesLimit = gForegroundSpinSlices;
     yieldInput.CompletedForegroundSlices = foregroundSlices;
     yieldInput.AllowForegroundSpinWallCap = allowForegroundSpinWallCap;
-    yieldInput.ElapsedSinceWaitStart =
-        trackWaitStart ? (now - waitStart) : std::chrono::nanoseconds{0};
+    if (foregroundWallDeadline != nullptr) {
+      yieldInput.ElapsedSinceWaitStart =
+          now - (*foregroundWallDeadline - foregroundWallBudget);
+      yieldInput.ForegroundSpinWallCapOverride =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              foregroundWallBudget);
+    } else {
+      yieldInput.ElapsedSinceWaitStart =
+          trackWaitStart ? (now - waitStart) : std::chrono::nanoseconds{0};
+    }
+    yieldInput.BlackoutLoadingActive = blackoutLoadingActive;
     const auto yieldAction =
         Sm3dlNativeGame::EvaluateGuestWaitYieldAction(yieldInput);
     switch (yieldAction) {
@@ -433,7 +495,7 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
       }
       throw std::runtime_error("guest did not reach a wait boundary within diagnostic deadline");
     }
-    result = process.Run(wholeAotBlockBudget);
+    result = process.Run(wholeAotBlockBudget, 1024U, runWallDeadline);
     slowGuest();
   }
   return result;

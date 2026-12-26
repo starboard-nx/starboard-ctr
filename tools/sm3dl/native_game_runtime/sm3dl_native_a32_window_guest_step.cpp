@@ -1540,7 +1540,9 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
 void NativeA32WindowSession::RunGuestRefresh(
     FastClockStamp hostFrameGuestStart,
     bool loadBoostCatchingUp,
-    bool pair30HzStep) {
+    bool pair30HzStep,
+    const std::chrono::steady_clock::time_point *hostFrameGuestDeadline,
+    bool blackoutLoadingActive) {
   auto &hostServices = *hostServicesStorage;
   auto &process = *processStorage;
   auto &submissionQueue = *submissionQueueStorage;
@@ -1649,6 +1651,8 @@ void NativeA32WindowSession::RunGuestRefresh(
       native60Hz
           ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
           : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
+  uint32_t refreshForegroundSlices = 0U;
+  bool refreshHitForegroundWallCap = false;
   {
     const bool initialHasDraws =
         previousRefreshHadHeavyDraws ||
@@ -1667,7 +1671,13 @@ void NativeA32WindowSession::RunGuestRefresh(
         pauseRefreshAt.has_value() ? nullptr : gxAttention,
         pauseRefreshAt.has_value() ? &*pauseRefreshAt : nullptr,
         (capSecondaryThreads && !pauseRefreshAt.has_value()) ? &initialSecondaryDeadline : nullptr,
-        allowForegroundSpinWallCap);
+        allowForegroundSpinWallCap,
+        pauseRefreshAt.has_value() ? nullptr : hostFrameGuestDeadline,
+        blackoutLoadingActive,
+        &refreshForegroundSlices);
+    if (gForegroundSpinYielded) {
+      refreshHitForegroundWallCap = true;
+    }
   }
   phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
   RequireRunnableGuest(processResult);
@@ -1729,10 +1739,18 @@ void NativeA32WindowSession::RunGuestRefresh(
       const double limitSec =
           loadBoost.EffectiveBudgetSeconds(loadBoostHasDraws, pair30HzLightLoad);
       const double remainingSec = std::max(0.0, limitSec - elapsedSec);
-      const auto boostDeadline =
+      auto boostDeadline =
           std::chrono::steady_clock::now() +
           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
               std::chrono::duration<double>(remainingSec));
+      if (hostFrameGuestDeadline != nullptr && blackoutLoadingActive) {
+        if (std::chrono::steady_clock::now() >= *hostFrameGuestDeadline) {
+          break;
+        }
+        if (*hostFrameGuestDeadline < boostDeadline) {
+          boostDeadline = *hostFrameGuestDeadline;
+        }
+      }
       const uint32_t boostBlockBudget = loadBoost.SliceBlockBudget(
           launch.WholeAotBlockBudget, loadBoostHasDraws, native60Hz,
           pair30HzLightLoad);
@@ -1782,7 +1800,13 @@ void NativeA32WindowSession::RunGuestRefresh(
       processResult = RunUntilGuestWait(
           process, launch.WholeAotBlockBudget, gxAttention, nullptr,
           capSecondaryThreads ? &resumeSecondaryDeadline : nullptr,
-          allowForegroundSpinWallCap);
+          allowForegroundSpinWallCap,
+          hostFrameGuestDeadline,
+          blackoutLoadingActive,
+          &refreshForegroundSlices);
+      if (gForegroundSpinYielded) {
+        refreshHitForegroundWallCap = true;
+      }
     }
     const double resumedGuestSeconds = FastSecondsSince(resumeStart);
     phaseTiming.GuestSeconds += resumedGuestSeconds;
@@ -1865,7 +1889,13 @@ void NativeA32WindowSession::RunGuestRefresh(
       processResult = RunUntilGuestWait(
           process, launch.WholeAotBlockBudget, nullptr, nullptr,
           capSecondaryThreads ? &tailSecondaryDeadline : nullptr,
-          allowForegroundSpinWallCap);
+          allowForegroundSpinWallCap,
+          hostFrameGuestDeadline,
+          blackoutLoadingActive,
+          &refreshForegroundSlices);
+      if (gForegroundSpinYielded) {
+        refreshHitForegroundWallCap = true;
+      }
     }
     const double resumedGuestSeconds = FastSecondsSince(phaseStart);
     phaseTiming.GuestSeconds += resumedGuestSeconds;
@@ -1886,6 +1916,11 @@ void NativeA32WindowSession::RunGuestRefresh(
   const double refreshTotalSeconds =
       interruptedRefreshSeconds + FastSecondsSince(guestRefreshStart);
   halfStepPresents.ObserveRefresh(refreshTotalSeconds);
+  if (activeRefreshTraceDraws > 0U) {
+    consecutiveZeroDrawRefreshes = 0U;
+  } else {
+    ++consecutiveZeroDrawRefreshes;
+  }
   const bool lowPriorityStillReady =
       processResult.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
       (native60Hz ? process.OnlySecondaryThreadsReady()
@@ -1905,11 +1940,14 @@ void NativeA32WindowSession::RunGuestRefresh(
       gpuDrawsInFlight = true;
     }
   }
+  const bool foregroundBlackoutYielded =
+      refreshHitForegroundWallCap && activeRefreshTraceDraws == 0U &&
+      (blackoutLoadingActive || consecutiveZeroDrawRefreshes >= 1U);
   if (const bool wanted = loadCpuBoost.ObserveRefresh(
           activeRefreshTraceDraws > 0U, refreshBoosted, lowPriorityStillReady,
           refreshTotalSeconds,
           loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0,
-          gpuDrawsInFlight);
+          gpuDrawsInFlight, foregroundBlackoutYielded);
       wanted != loadCpuBoostApplied) {
     if (wanted) {
       Sm3dlNativeGame::AcquireSwitchFastLoadBoost();

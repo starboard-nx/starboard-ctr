@@ -222,24 +222,64 @@ nlohmann::json Source::CaptureState(bool binaryCurrentBuffer) const {
             {"has_played", buffer.has_played},
         };
     };
-    const auto captureCurrentBuffer =
-        [binaryCurrentBuffer](const AudioInterp::StereoBuffer16& buffer) -> nlohmann::json {
-        if (!binaryCurrentBuffer) {
-            return buffer.CopyRemaining();
+    const auto isAllZeroFrame = [](const StereoFrame16& frame) noexcept -> bool {
+        for (const auto& sample : frame) {
+            if (sample[0] != 0 || sample[1] != 0) {
+                return false;
+            }
         }
-        const auto remaining = buffer.Remaining();
+        return true;
+    };
+    const auto captureFrame =
+        [binaryCurrentBuffer, &isAllZeroFrame](const StereoFrame16& frame) -> nlohmann::json {
+        if (!binaryCurrentBuffer) {
+            return frame;
+        }
         nlohmann::json::binary_t packed;
-        packed.resize(remaining.size() * 4U);
-        for (std::size_t i = 0; i < remaining.size(); ++i) {
-            const uint16_t left = static_cast<uint16_t>(remaining[i][0]);
-            const uint16_t right = static_cast<uint16_t>(remaining[i][1]);
-            const std::size_t off = i * 4U;
-            packed[off + 0U] = static_cast<uint8_t>(left & 0xFFU);
-            packed[off + 1U] = static_cast<uint8_t>((left >> 8U) & 0xFFU);
-            packed[off + 2U] = static_cast<uint8_t>(right & 0xFFU);
-            packed[off + 3U] = static_cast<uint8_t>((right >> 8U) & 0xFFU);
+        if (!isAllZeroFrame(frame)) {
+            packed.resize(frame.size() * 4U);
+            for (std::size_t i = 0; i < frame.size(); ++i) {
+                const uint16_t left = static_cast<uint16_t>(frame[i][0]);
+                const uint16_t right = static_cast<uint16_t>(frame[i][1]);
+                const std::size_t off = i * 4U;
+                packed[off + 0U] = static_cast<uint8_t>(left & 0xFFU);
+                packed[off + 1U] = static_cast<uint8_t>((left >> 8U) & 0xFFU);
+                packed[off + 2U] = static_cast<uint8_t>(right & 0xFFU);
+                packed[off + 3U] = static_cast<uint8_t>((right >> 8U) & 0xFFU);
+            }
         }
         return nlohmann::json::binary(std::move(packed));
+    };
+    const auto isDefaultSourceState = [](const SourceState& s) -> bool {
+        if (s.enabled || s.sync_count != 0 || !s.input_queue.empty() ||
+            s.mono_or_stereo != MonoOrStereo::Mono || s.format != Format::ADPCM ||
+            s.current_sample_number != 0 || s.current_buffer_physical_address != 0 ||
+            !s.current_buffer.empty() || s.buffer_update || s.last_buffer_id != 0 ||
+            s.current_buffer_id != 0 || s.adpcm_state.yn1 != 0 || s.adpcm_state.yn2 != 0 ||
+            s.rate_multiplier != 1.0f || s.interpolation_mode != InterpolationMode::Polyphase ||
+            s.interp_state.xn1 != std::array<s16, 2>{} ||
+            s.interp_state.xn2 != std::array<s16, 2>{} || s.interp_state.fposition != 0) {
+            return false;
+        }
+        for (const auto& row : s.gain) {
+            for (const float g : row) {
+                if (g != 0.0f) {
+                    return false;
+                }
+            }
+        }
+        for (const s16 coeff : s.adpcm_coeffs) {
+            if (coeff != 0) {
+                return false;
+            }
+        }
+        for (const auto& h : s.interp_state.history) {
+            if (h[0] != 0 || h[1] != 0) {
+                return false;
+            }
+        }
+        const SourceFilters defaultFilters{};
+        return s.filters.CaptureState() == defaultFilters.CaptureState();
     };
     const auto captureSourceState = [&](const SourceState& sourceState) {
         nlohmann::json queue = nlohmann::json::array();
@@ -247,6 +287,60 @@ nlohmann::json Source::CaptureState(bool binaryCurrentBuffer) const {
         while (!remaining.empty()) {
             queue.push_back(captureBuffer(remaining.top()));
             remaining.pop();
+        }
+        nlohmann::json encodedCurrentBuffer;
+        bool encodedMono = false;
+        std::size_t zeroSampleCount = 0U;
+        if (!binaryCurrentBuffer) {
+            encodedCurrentBuffer = sourceState.current_buffer.CopyRemaining();
+        } else {
+            const auto rem = sourceState.current_buffer.Remaining();
+            bool allZero = !rem.empty();
+            bool allMono = !rem.empty();
+            if (sourceState.current_buffer.IsMono()) {
+                for (const auto& sample : rem) {
+                    if (sample[0] != 0) {
+                        allZero = false;
+                        break;
+                    }
+                }
+            } else {
+                for (const auto& sample : rem) {
+                    if (sample[0] != sample[1]) {
+                        allMono = false;
+                        allZero = false;
+                        break;
+                    }
+                    if (sample[0] != 0) {
+                        allZero = false;
+                    }
+                }
+            }
+            nlohmann::json::binary_t packed;
+            if (allZero) {
+                zeroSampleCount = rem.size();
+            } else if (allMono) {
+                encodedMono = true;
+                packed.resize(rem.size() * 2U);
+                for (std::size_t i = 0; i < rem.size(); ++i) {
+                    const uint16_t mono = static_cast<uint16_t>(rem[i][0]);
+                    const std::size_t off = i * 2U;
+                    packed[off + 0U] = static_cast<uint8_t>(mono & 0xFFU);
+                    packed[off + 1U] = static_cast<uint8_t>((mono >> 8U) & 0xFFU);
+                }
+            } else {
+                packed.resize(rem.size() * 4U);
+                for (std::size_t i = 0; i < rem.size(); ++i) {
+                    const uint16_t left = static_cast<uint16_t>(rem[i][0]);
+                    const uint16_t right = static_cast<uint16_t>(rem[i][1]);
+                    const std::size_t off = i * 4U;
+                    packed[off + 0U] = static_cast<uint8_t>(left & 0xFFU);
+                    packed[off + 1U] = static_cast<uint8_t>((left >> 8U) & 0xFFU);
+                    packed[off + 2U] = static_cast<uint8_t>(right & 0xFFU);
+                    packed[off + 3U] = static_cast<uint8_t>((right >> 8U) & 0xFFU);
+                }
+            }
+            encodedCurrentBuffer = nlohmann::json::binary(std::move(packed));
         }
         nlohmann::json captured{
             {"enabled", sourceState.enabled},
@@ -259,7 +353,7 @@ nlohmann::json Source::CaptureState(bool binaryCurrentBuffer) const {
             {"current_sample_number", sourceState.current_sample_number},
             {"current_buffer_physical_address",
              sourceState.current_buffer_physical_address},
-            {"current_buffer", captureCurrentBuffer(sourceState.current_buffer)},
+            {"current_buffer", std::move(encodedCurrentBuffer)},
             {"buffer_update", sourceState.buffer_update},
             {"last_buffer_id", sourceState.last_buffer_id},
             {"current_buffer_id", sourceState.current_buffer_id},
@@ -276,6 +370,12 @@ nlohmann::json Source::CaptureState(bool binaryCurrentBuffer) const {
               {"fractional_position", sourceState.interp_state.fposition}}},
             {"filters", sourceState.filters.CaptureState()},
         };
+        if (encodedMono) {
+            captured["current_buffer_mono"] = true;
+        }
+        if (zeroSampleCount > 0U) {
+            captured["current_buffer_zero_samples"] = zeroSampleCount;
+        }
         // Sm3dl: extra history of the optional cubic/sinc interpolators. Always zero in the
         // original mode, where it is omitted so the snapshot schema stays unchanged.
         const auto& history = sourceState.interp_state.history;
@@ -289,10 +389,13 @@ nlohmann::json Source::CaptureState(bool binaryCurrentBuffer) const {
     return {
         {"schema", "azahar_hle_source_v1"},
         {"source_id", source_id},
-        {"current_frame", current_frame},
-        {"backup_frame", backup_frame},
+        {"current_frame", captureFrame(current_frame)},
+        {"backup_frame", captureFrame(backup_frame)},
         {"state", captureSourceState(state)},
-        {"backup_state", captureSourceState(backup_state)},
+        {"backup_state",
+         (binaryCurrentBuffer && isDefaultSourceState(backup_state))
+             ? nlohmann::json(nullptr)
+             : captureSourceState(backup_state)},
     };
 }
 
@@ -369,15 +472,21 @@ bool Source::RestoreState(const nlohmann::json& snapshot,
                                 .get<std::array<std::array<float, 4>, 3>>();
             const auto& queue = encoded.at("input_queue");
             const auto& currentBuffer = encoded.at("current_buffer");
+            const bool isMonoBinary = encoded.value("current_buffer_mono", false);
+            const std::size_t zeroSampleCount =
+                encoded.value("current_buffer_zero_samples", std::size_t{0U});
             if (!queue.is_array() ||
-                queue.size() > kMaximumSerializedSourceBuffers) {
+                queue.size() > kMaximumSerializedSourceBuffers ||
+                zeroSampleCount > kMaximumSerializedSourceSamples) {
                 SetStateError(error, "HLE source state exceeds size limits");
                 return false;
             }
             if (currentBuffer.is_binary()) {
                 const auto& packed = currentBuffer.get_binary();
-                if ((packed.size() % 4U) != 0U ||
-                    (packed.size() / 4U) > kMaximumSerializedSourceSamples) {
+                const std::size_t sampleStride = isMonoBinary ? 2U : 4U;
+                if ((zeroSampleCount > 0U && !packed.empty()) ||
+                    (packed.size() % sampleStride) != 0U ||
+                    (packed.size() / sampleStride) > kMaximumSerializedSourceSamples) {
                     SetStateError(error, "HLE source binary buffer exceeds size limits");
                     return false;
                 }
@@ -403,18 +512,36 @@ bool Source::RestoreState(const nlohmann::json& snapshot,
             restored.current_buffer_physical_address =
                 encoded.at("current_buffer_physical_address").get<PAddr>();
             if (currentBuffer.is_binary()) {
-                const auto& packed = currentBuffer.get_binary();
-                const std::size_t sampleCount = packed.size() / 4U;
-                auto* dst = restored.current_buffer.Overwrite(sampleCount);
-                for (std::size_t i = 0; i < sampleCount; ++i) {
-                    const std::size_t off = i * 4U;
-                    const uint16_t left =
-                        static_cast<uint16_t>(packed[off + 0U]) |
-                        (static_cast<uint16_t>(packed[off + 1U]) << 8U);
-                    const uint16_t right =
-                        static_cast<uint16_t>(packed[off + 2U]) |
-                        (static_cast<uint16_t>(packed[off + 3U]) << 8U);
-                    dst[i] = {static_cast<s16>(left), static_cast<s16>(right)};
+                if (zeroSampleCount > 0U) {
+                    auto* dst = restored.current_buffer.Overwrite(zeroSampleCount);
+                    std::fill_n(dst, zeroSampleCount, std::array<s16, 2>{0, 0});
+                    restored.current_buffer.SetMono(true);
+                } else if (isMonoBinary) {
+                    const auto& packed = currentBuffer.get_binary();
+                    const std::size_t sampleCount = packed.size() / 2U;
+                    auto* dst = restored.current_buffer.Overwrite(sampleCount);
+                    for (std::size_t i = 0; i < sampleCount; ++i) {
+                        const std::size_t off = i * 2U;
+                        const s16 mono = static_cast<s16>(
+                            static_cast<uint16_t>(packed[off + 0U]) |
+                            (static_cast<uint16_t>(packed[off + 1U]) << 8U));
+                        dst[i] = {mono, mono};
+                    }
+                    restored.current_buffer.SetMono(true);
+                } else {
+                    const auto& packed = currentBuffer.get_binary();
+                    const std::size_t sampleCount = packed.size() / 4U;
+                    auto* dst = restored.current_buffer.Overwrite(sampleCount);
+                    for (std::size_t i = 0; i < sampleCount; ++i) {
+                        const std::size_t off = i * 4U;
+                        const uint16_t left =
+                            static_cast<uint16_t>(packed[off + 0U]) |
+                            (static_cast<uint16_t>(packed[off + 1U]) << 8U);
+                        const uint16_t right =
+                            static_cast<uint16_t>(packed[off + 2U]) |
+                            (static_cast<uint16_t>(packed[off + 3U]) << 8U);
+                        dst[i] = {static_cast<s16>(left), static_cast<s16>(right)};
+                    }
                 }
             } else {
                 restored.current_buffer =
@@ -459,17 +586,50 @@ bool Source::RestoreState(const nlohmann::json& snapshot,
             return true;
         };
 
+        const auto decodeFrame = [&](const nlohmann::json& encodedFrame,
+                                     StereoFrame16& outputFrame) -> bool {
+            if (encodedFrame.is_binary()) {
+                const auto& packed = encodedFrame.get_binary();
+                if (packed.empty()) {
+                    outputFrame.fill({0, 0});
+                    return true;
+                }
+                if (packed.size() != outputFrame.size() * 4U) {
+                    SetStateError(error, "invalid binary HLE source frame size");
+                    return false;
+                }
+                for (std::size_t i = 0; i < outputFrame.size(); ++i) {
+                    const std::size_t off = i * 4U;
+                    const uint16_t left =
+                        static_cast<uint16_t>(packed[off + 0U]) |
+                        (static_cast<uint16_t>(packed[off + 1U]) << 8U);
+                    const uint16_t right =
+                        static_cast<uint16_t>(packed[off + 2U]) |
+                        (static_cast<uint16_t>(packed[off + 3U]) << 8U);
+                    outputFrame[i] = {static_cast<s16>(left), static_cast<s16>(right)};
+                }
+                return true;
+            }
+            outputFrame = encodedFrame.get<StereoFrame16>();
+            return true;
+        };
+
         SourceState restoredState{};
         SourceState restoredBackupState{};
-        if (!decodeSourceState(snapshot.at("state"), restoredState) ||
-            !decodeSourceState(snapshot.at("backup_state"),
-                               restoredBackupState)) {
+        const auto& encodedBackupState = snapshot.at("backup_state");
+        if (!decodeSourceState(snapshot.at("state"), restoredState)) {
             return false;
         }
-        const auto restoredCurrentFrame =
-            snapshot.at("current_frame").get<StereoFrame16>();
-        const auto restoredBackupFrame =
-            snapshot.at("backup_frame").get<StereoFrame16>();
+        if (!encodedBackupState.is_null() &&
+            !decodeSourceState(encodedBackupState, restoredBackupState)) {
+            return false;
+        }
+        StereoFrame16 restoredCurrentFrame{};
+        StereoFrame16 restoredBackupFrame{};
+        if (!decodeFrame(snapshot.at("current_frame"), restoredCurrentFrame) ||
+            !decodeFrame(snapshot.at("backup_frame"), restoredBackupFrame)) {
+            return false;
+        }
 
         state = std::move(restoredState);
         backup_state = std::move(restoredBackupState);

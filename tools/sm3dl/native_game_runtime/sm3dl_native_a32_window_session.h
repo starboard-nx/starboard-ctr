@@ -193,12 +193,16 @@ inline double FastSecondsSince(FastClockStamp start) noexcept {
 #endif
 
 Sm3dlNativeGame::NativeA32ProcessRunResult
-RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
-                  uint32_t wholeAotBlockBudget,
-                  const std::atomic<bool> *attention = nullptr,
-                  const std::chrono::steady_clock::time_point *deadline = nullptr,
-                  const std::chrono::steady_clock::time_point *secondaryDeadline = nullptr,
-                  bool allowForegroundSpinWallCap = true);
+RunUntilGuestWait(
+    Sm3dlNativeGame::NativeA32Process &process,
+    uint32_t wholeAotBlockBudget,
+    const std::atomic<bool> *attention = nullptr,
+    const std::chrono::steady_clock::time_point *deadline = nullptr,
+    const std::chrono::steady_clock::time_point *secondaryDeadline = nullptr,
+    bool allowForegroundSpinWallCap = true,
+    const std::chrono::steady_clock::time_point *foregroundWallDeadline = nullptr,
+    bool blackoutLoadingActive = false,
+    uint32_t *sharedForegroundSlices = nullptr);
 
 void RequireRunnableGuest(
     const Sm3dlNativeGame::NativeA32ProcessRunResult &result);
@@ -293,9 +297,12 @@ private:
   bool UpdateGuestServicesForRefresh(
       Sm3dlNativeGame::NativeA32InputFrame &inputFrame);
   void DeliverDspAudioFrames(uint32_t dspAudioFrames);
-  void RunGuestRefresh(FastClockStamp hostFrameGuestStart,
-                       bool loadBoostCatchingUp,
-                       bool pair30HzStep = false);
+  void RunGuestRefresh(
+      FastClockStamp hostFrameGuestStart,
+      bool loadBoostCatchingUp,
+      bool pair30HzStep = false,
+      const std::chrono::steady_clock::time_point *hostFrameGuestDeadline = nullptr,
+      bool blackoutLoadingActive = false);
   void PresentVisualFrame(const double &presentationElapsedSeconds, const float &visualInterpolationAlpha);
 #if defined(__SWITCH__)
   void FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api);
@@ -364,7 +371,8 @@ private:
   // F5/F8 and the F1 Save states tab: one request per frame boundary.
   void ServiceSavestateRequests();
   // Periodic zero-stutter rolling background auto-savestate tick.
-  void ServiceAutoSavestate(double dtSeconds, bool hostGuiVisible);
+  void ServiceAutoSavestate(double dtSeconds, bool hostGuiVisible,
+                            bool preRefreshQuiescentPass = false);
   Sm3dlNativeGame::SavestateSettingsOwners SavestateSettingsOwners() const;
 
   // The former locals, in declaration order: construction (in Setup()), lifetime and destruction order are
@@ -543,12 +551,16 @@ private:
   int inFlightAutoSaveRingIndex = -1;
   bool autoSaveThumbArmed = false;
   int autoSaveThumbWaitFrames = 0;
+  bool autoSaveThumbReady = false;
+  int autoSaveQuiescentDeferFrames = 0;
   std::vector<uint8_t> autoSaveThumbScratch;
   uint32_t autoSaveThumbWidth = 0U;
   uint32_t autoSaveThumbHeight = 0U;
   bool lastFrameSceneTransitionActive = false;
   bool lastFrameUpperFadeActive = false;
+  bool lastFrameOpaqueBlackout = false;
   bool lastFrameOverlayModalOpen = false;
+  uint32_t consecutiveZeroDrawRefreshes = 0U;
   std::optional<Sm3dlNativeGame::NativePresentationScheduler> presentationSchedulerStorage;
   Sm3dlNativeGame::NativeVisualSampleCadence visualSampleCadence;
   Sm3dlNativeGame::Sm3dlPicaPresentationScheduler picaPresentationScheduler;

@@ -37,21 +37,28 @@ sm3dl::recomp::a32::ExecutionResult DispatchWholeAotProduct(
     void* blockEntryUser, const uint32_t* blockEntryPcs,
     size_t blockEntryPcCount, std::optional<uint32_t> stopPc,
     bool enableManualCompiledFunctions,
-    sm3dl::recomp::a32::NativeBlockCallback productMod, void* productModUser) {
+    sm3dl::recomp::a32::NativeBlockCallback productMod, void* productModUser,
+    uint32_t* outConsumedBlocks = nullptr) {
     using sm3dl::recomp::a32::ExecutionResult;
     using sm3dl::recomp::a32::ExitKind;
     using sm3dl::recomp::a32::FallbackReason;
 
     uint32_t consumedTotal = 0U;
+    const auto finish = [&](ExecutionResult res) {
+        if (outConsumedBlocks != nullptr) {
+            *outConsumedBlocks = consumedTotal;
+        }
+        return res;
+    };
     while (consumedTotal < blockLimit) {
         if (consumedTotal != 0U && stopPc.has_value() &&
             state.r[15] == *stopPc) {
-            return {ExitKind::Branch, *stopPc, FallbackReason::None, 0U};
+            return finish({ExitKind::Branch, *stopPc, FallbackReason::None, 0U});
         }
         if ((state.r[15] & 1U) != 0U) {
             // Thumb code is never looked up as ARM: Run() interprets it.
-            return {ExitKind::MissingBlock, state.r[15],
-                    FallbackReason::MissingBlock, 0U};
+            return finish({ExitKind::MissingBlock, state.r[15],
+                           FallbackReason::MissingBlock, 0U});
         }
 
         ExecutionResult result{};
@@ -64,12 +71,12 @@ sm3dl::recomp::a32::ExecutionResult DispatchWholeAotProduct(
             blockEntry, blockEntryUser, blockEntryPcs, blockEntryPcCount,
             false, enableManualCompiledFunctions, true, stopPc.value_or(0U));
         if (!handled) {
-            return {
+            return finish({
                 ExitKind::MissingBlock,
                 state.r[15],
                 FallbackReason::MissingBlock,
                 0x57414F54U,
-            };
+            });
         }
 
         consumed = std::clamp(consumed, 1U, remaining);
@@ -79,17 +86,17 @@ sm3dl::recomp::a32::ExecutionResult DispatchWholeAotProduct(
             if (result.kind == ExitKind::BlockLimit) {
                 result.detail = consumedTotal;
             }
-            return result;
+            return finish(result);
         }
         state.r[15] = result.pc;
     }
 
-    return {
+    return finish({
         ExitKind::BlockLimit,
         state.r[15],
         FallbackReason::None,
         consumedTotal,
-    };
+    });
 }
 #endif
 
@@ -100,12 +107,16 @@ sm3dl::recomp::a32::ExecutionResult DispatchWholeAotProduct(
 // its address) instead of being retried.
 sm3dl::recomp::a32::ExecutionResult RunThumbDispatch(
     sm3dl::recomp::a32::GuestState& state,
-    sm3dl::recomp::a32::MemoryBus& memory, uint32_t blockBudget) {
+    sm3dl::recomp::a32::MemoryBus& memory, uint32_t blockBudget,
+    uint32_t* outConsumedBlocks = nullptr) {
     using sm3dl::recomp::a32::ExitKind;
     using sm3dl::recomp::a32::FallbackReason;
     const uint32_t instructions = static_cast<uint32_t>(
         std::min<uint64_t>(uint64_t{std::max(blockBudget, 1U)} * 16U, 1U << 24U));
     const CtrThumbRunResult run = RunCtrThumb(state, memory, instructions);
+    if (outConsumedBlocks != nullptr) {
+        *outConsumedBlocks = std::max(1U, (run.Instructions + 15U) / 16U);
+    }
     switch (run.Stop) {
     case CtrThumbStop::ArmState:
         return {ExitKind::Branch, state.r[15], FallbackReason::None, 0U};
@@ -666,7 +677,8 @@ NativeA32ProcessRunResult NativeA32Process::ApplyHostResult(
 }
 
 NativeA32ProcessRunResult NativeA32Process::Run(
-    uint32_t blockLimitPerDispatch, uint32_t maxHostTransitions) {
+    uint32_t blockLimitPerDispatch, uint32_t maxHostTransitions,
+    const std::chrono::steady_clock::time_point* wallDeadline) {
     CpuPhaseProbe::Scope cpuRun(CpuPhaseProbe::Phase::GuestScheduler);
     if (mTimingEnabled) {
         ++mTimingStats.ProcessRunCalls;
@@ -687,6 +699,13 @@ NativeA32ProcessRunResult NativeA32Process::Run(
     if (!SelectReadyThread()) {
         return {NativeA32ProcessRunKind::Waiting, {}, 0, {}};
     }
+    if (wallDeadline != nullptr &&
+        std::chrono::steady_clock::now() >= *wallDeadline) {
+        CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
+        return {NativeA32ProcessRunKind::Yielded, {}, 0U, {}};
+    }
+    uint32_t cumulativeBlocks = 0U;
+    uint32_t transitionsSinceClockCheck = 0U;
     for (uint32_t transitions = 0; transitions < maxHostTransitions;
          ++transitions) {
         if (mDeferSecondaryWorkers && OnlySecondaryThreadsReady()) {
@@ -695,7 +714,11 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         }
         mPendingFallback = {};
         auto& state = CurrentThreadState();
-        const uint32_t dispatchBudget = DispatchBlockBudget(blockLimitPerDispatch);
+        const uint32_t effectiveBlockLimit =
+            (wallDeadline != nullptr && cumulativeBlocks < blockLimitPerDispatch)
+                ? (blockLimitPerDispatch - cumulativeBlocks)
+                : blockLimitPerDispatch;
+        const uint32_t dispatchBudget = DispatchBlockBudget(effectiveBlockLimit);
         const bool timed =
             mTimingEnabled || mThreadTimingEnabled || mGuestSpikeProfileEnabled;
         const uint32_t dispatchThreadId = mCurrentThreadId;
@@ -709,14 +732,19 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                                          : TimingClock::time_point{};
         CpuPhaseProbe::Scope cpuDispatch(CpuPhaseProbe::Phase::Aot);
         const bool thumb = (state.r[15] & 1U) != 0U;
-        const auto exit = thumb ? RunThumbDispatch(state, mMemory, dispatchBudget) :
+        uint32_t dispatchConsumed = 0U;
+        const auto exit = thumb
+            ? RunThumbDispatch(state, mMemory, dispatchBudget,
+                               wallDeadline != nullptr ? &dispatchConsumed : nullptr)
+            :
 #if defined(SM3DL_WHOLE_AOT_PRODUCT_MODE)
             DispatchWholeAotProduct(
                 state, mMemory, dispatchBudget,
                 mBlockEntryCallback, mBlockEntryUser,
                 mBlockEntryFilterPcs.data(), mBlockEntryFilterPcs.size(), std::nullopt,
                 mManualCompiledFunctions,
-                mNativeBlockCallback, mNativeBlockUser);
+                mNativeBlockCallback, mNativeBlockUser,
+                wallDeadline != nullptr ? &dispatchConsumed : nullptr);
 #else
             sm3dl::recomp::a32::Dispatch(
             mRegistry, state.r[15], state, mMemory,
@@ -728,6 +756,35 @@ NativeA32ProcessRunResult NativeA32Process::Run(
             mNativeBlockCallback, mNativeBlockUser);
 #endif
         cpuDispatch.Stop();
+        if (wallDeadline != nullptr) {
+#if !defined(SM3DL_WHOLE_AOT_PRODUCT_MODE)
+            if (!thumb) {
+                dispatchConsumed =
+                    (exit.kind == sm3dl::recomp::a32::ExitKind::BlockLimit)
+                        ? dispatchBudget
+                        : 1U;
+            }
+#endif
+            const uint32_t headroom =
+                blockLimitPerDispatch > cumulativeBlocks
+                    ? (blockLimitPerDispatch - cumulativeBlocks)
+                    : 0U;
+            cumulativeBlocks += std::min(dispatchConsumed, headroom);
+            ++transitionsSinceClockCheck;
+        }
+        const auto wallDeadlineOrBudgetReached = [&]() noexcept -> bool {
+            if (wallDeadline == nullptr) {
+                return false;
+            }
+            if (cumulativeBlocks >= blockLimitPerDispatch) {
+                return true;
+            }
+            if (transitionsSinceClockCheck >= 4U || dispatchConsumed >= 1024U) {
+                transitionsSinceClockCheck = 0U;
+                return std::chrono::steady_clock::now() >= *wallDeadline;
+            }
+            return false;
+        };
         if (timed) {
             const uint64_t nanoseconds = ElapsedNanoseconds(dispatchStart);
             if (mThreadTimingEnabled) AddThreadTime(dispatchThreadId, nanoseconds);
@@ -755,6 +812,11 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 if ((result.Kind == NativeA32ProcessRunKind::Waiting ||
                      result.Kind == NativeA32ProcessRunKind::Terminated) &&
                     SelectReadyThread()) {
+                    if (wallDeadlineOrBudgetReached()) {
+                        CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
+                        return {NativeA32ProcessRunKind::Yielded, exit,
+                                transitions + 1U, {}};
+                    }
                     continue;
                 }
                 if (AllThreadsTerminated()) {
@@ -769,6 +831,11 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 return result;
             }
             SelectReadyThread();
+            if (wallDeadlineOrBudgetReached()) {
+                CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
+                return {NativeA32ProcessRunKind::Yielded, exit,
+                        transitions + 1U, {}};
+            }
             continue;
         }
 
@@ -779,6 +846,11 @@ NativeA32ProcessRunResult NativeA32Process::Run(
             (!thumb && exit.kind == sm3dl::recomp::a32::ExitKind::MissingBlock &&
              (exit.pc & 1U) != 0U)) {
             state.r[15] = exit.pc;
+            if (wallDeadlineOrBudgetReached()) {
+                CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
+                return {NativeA32ProcessRunKind::Yielded, exit,
+                        transitions + 1U, {}};
+            }
             continue;
         }
 
@@ -818,6 +890,11 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 if ((result.Kind == NativeA32ProcessRunKind::Waiting ||
                      result.Kind == NativeA32ProcessRunKind::Terminated) &&
                     SelectReadyThread()) {
+                    if (wallDeadlineOrBudgetReached()) {
+                        CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
+                        return {NativeA32ProcessRunKind::Yielded, exit,
+                                transitions + 1U, {}};
+                    }
                     continue;
                 }
                 if (AllThreadsTerminated()) {
@@ -838,6 +915,11 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 return result;
             }
             SelectReadyThread();
+            if (wallDeadlineOrBudgetReached()) {
+                CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
+                return {NativeA32ProcessRunKind::Yielded, exit,
+                        transitions + 1U, {}};
+            }
             continue;
         }
         if (exit.kind == sm3dl::recomp::a32::ExitKind::BlockLimit) {
@@ -847,6 +929,11 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         if (exit.kind == sm3dl::recomp::a32::ExitKind::Wait) {
             CurrentThreadStatus() = NativeA32ThreadStatus::Waiting;
             if (SelectReadyThread()) {
+                if (wallDeadlineOrBudgetReached()) {
+                    CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
+                    return {NativeA32ProcessRunKind::Yielded, exit,
+                            transitions + 1U, {}};
+                }
                 continue;
             }
             return {NativeA32ProcessRunKind::Waiting, exit, transitions, {}};

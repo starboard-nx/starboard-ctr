@@ -97,6 +97,35 @@ int main() {
                 "fast idle zero-draw refreshes falsely engaged FastLoad");
     }
 
+    // Foreground blackout decompression hitting the 9.5 ms wall-clock yield cap
+    // engages FastLoad after GPU work finishes draining, and drops immediately
+    // back to normal GPU clocks the instant 3D drawing resumes.
+    Require(!boost.ObserveRefresh(/*hadDraws=*/false, /*refreshBoosted=*/false,
+                                  /*lowPriorityReady=*/false,
+                                  /*refreshElapsedSeconds=*/0.0095,
+                                  /*loadBoostBudgetSeconds=*/0.011,
+                                  /*gpuDrawsInFlight=*/true,
+                                  /*foregroundBlackoutYielded=*/true),
+            "blackout foreground yield must wait while GPU draws are still in flight");
+    for (uint32_t g = 0U; g < NativeLoadCpuBoost::kGpuDrainGraceRefreshes; ++g) {
+        Require(!boost.ObserveRefresh(false, false, false, 0.0095, 0.011,
+                                      false, true),
+                "blackout foreground yield must honor GPU drain grace refreshes");
+    }
+    for (uint32_t i = 0U; i + 1U < NativeLoadCpuBoost::kOnAfterRefreshes; ++i) {
+        Require(!boost.ObserveRefresh(false, false, false, 0.0095, 0.011,
+                                      false, true),
+                "blackout foreground yield activated before kOnAfterRefreshes");
+    }
+    Require(boost.ObserveRefresh(false, false, false, 0.0095, 0.011,
+                                 false, true) &&
+                boost.Wanted(),
+            "consecutive foreground blackout decompression yields must engage FastLoad");
+    Require(!boost.ObserveRefresh(/*hadDraws=*/true, false, false, 0.0095, 0.011,
+                                  false, true) &&
+                !boost.Wanted(),
+            "first 3D draw refresh after blackout decompression must immediately drop FastLoad");
+
     std::puts("sm3dl_native_load_cpu_boost_tests: ok");
     return 0;
 }

@@ -2853,6 +2853,9 @@ bool LoadNativeA32State(
     if (!pendingRawSnapshot) {
         (void)JoinPendingAsyncSavestate();
     }
+    // Always invalidate the auto-savestate incremental shadow mirror before
+    // restoring guest RAM so the next auto-save never reuses pre-load pages.
+    InvalidateAutoSavestateShadowMirror();
     // The rollback copies taken below must not hold a thread that waits for
     // a file read on the host worker.
     host.DrainParkedFileReads();

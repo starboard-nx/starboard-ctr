@@ -246,8 +246,42 @@ bool SaveNativeA32StateFastStreamingAsync(
 
 // Pre-allocates and touches the auto-savestate staging slabs on the background
 // worker thread so the first periodic auto-save never incurs demand page faults
-// on Core 0. Safe, non-blocking, idempotent.
-void WarmAutoSavestateStagingAsync(const NativeA32Process& process) noexcept;
+// on Core 0. When saveDataDir/saveJournal are supplied, also pre-warms the
+// immutable .text hash and savedata snapshot off Core 0. Safe, non-blocking,
+// idempotent.
+void WarmAutoSavestateStagingAsync(
+    const NativeA32Process& process,
+    const std::filesystem::path& saveDataDir = {},
+    CtrSaveJournal* saveJournal = nullptr,
+    uint64_t saveMutationGeneration = 0U) noexcept;
+
+// Pre-warms a CtrSaveDataSnapshot on the auto-savestate background worker so
+// the next periodic auto-save hits CtrSaveDataSnapshotCache with zero Core-0
+// filesystem I/O (after boot, load, or in-game save writes).
+void WarmAutoSavestateSaveDataAsync(
+    const std::filesystem::path& saveDataDir,
+    CtrSaveJournal* saveJournal,
+    uint64_t saveMutationGeneration) noexcept;
+
+// Adopts a completed background-warmed CtrSaveDataSnapshot into `cache` in O(1)
+// if its directory, journal, and mutation generation still match and no async
+// journal commit is pending. Returns true when adopted.
+bool TryAdoptWarmedAutoSavestateSaveData(
+    const std::filesystem::path& saveDataDir,
+    const CtrSaveJournal* saveJournal,
+    uint64_t saveMutationGeneration,
+    CtrSaveDataSnapshotCache* cache) noexcept;
+
+// Advances the incremental dirty-page auto-savestate shadow mirror on Core 0
+// in tiny bounded per-frame slices (64 pages/frame initial seed; up to 128
+// dirty pages/frame during the pre-sync window before an auto-save triggers).
+// Strictly non-blocking: returns immediately if the background worker is busy.
+void TickAutoSavestateShadowMirror(const NativeA32Process& process,
+                                   bool inPreSyncWindow) noexcept;
+
+// Invalidates the incremental auto-savestate shadow mirror (lock-free; safe to
+// call at any time, e.g. on LoadState or process reset).
+void InvalidateAutoSavestateShadowMirror() noexcept;
 
 // JoinPendingAsyncSavestate() and ClearHotSavestateCache() are declared in
 // starboard_runtime_toggles.h (included above).
@@ -320,6 +354,15 @@ struct AutoSavestateMetrics {
     uint64_t SkippedLowMemoryCount = 0U;
     uint64_t StagingAllocations = 0U;
     uint64_t ThumbStagingAllocations = 0U;
+    bool ShadowMirrorValid = false;
+    uint64_t ShadowSeedSlices = 0U;
+    uint64_t ShadowPreSyncSlices = 0U;
+    uint64_t ShadowPreSyncPagesCopied = 0U;
+    uint64_t ShadowIncrementalCaptures = 0U;
+    uint64_t ShadowFullFallbackCaptures = 0U;
+    uint64_t LastDirtyPagesCopied = 0U;
+    uint64_t LastDirtyBytesCopied = 0U;
+    bool LastCaptureUsedParallelPool = false;
     bool LastSuccess = true;
     std::string LastError;
 };
@@ -429,6 +472,18 @@ class AutoSavestateScheduler {
 
     [[nodiscard]] double ElapsedGameplaySeconds() const noexcept {
         return mElapsedGameplaySeconds;
+    }
+
+    [[nodiscard]] double RemainingGameplaySeconds(
+        const AutoSavestateGateSignals& signals) const noexcept {
+        const int effectiveIntervalSec = signals.EffectiveIntervalSeconds();
+        if (effectiveIntervalSec <= 0) {
+            return 1.0e9;
+        }
+        const double target = static_cast<double>(effectiveIntervalSec);
+        return mElapsedGameplaySeconds >= target
+                   ? 0.0
+                   : (target - mElapsedGameplaySeconds);
     }
 
     [[nodiscard]] bool Tick(double dtSeconds,

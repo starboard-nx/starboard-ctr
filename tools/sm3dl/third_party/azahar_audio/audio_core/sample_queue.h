@@ -44,24 +44,36 @@ public:
 
     DecodedSampleQueue() = default;
     DecodedSampleQueue(const StereoBuffer16& samples) { Assign(samples.data(), samples.size()); }
-    DecodedSampleQueue(const DecodedSampleQueue& other) {
-        const auto remaining = other.Remaining();
-        Assign(remaining.data(), remaining.size());
-        mono_ = other.mono_;
+    DecodedSampleQueue(const DecodedSampleQueue& other) noexcept {
+        if (other.first_ < other.size_ && other.data_) {
+            // O(1) copy-on-write share: Overwrite() detaches whenever
+            // data_.use_count() > 1, so background auto-savestate snapshots
+            // copy zero decoded PCM bytes on Core 0.
+            data_ = other.data_;
+            size_ = other.size_;
+            capacity_ = other.capacity_;
+            first_ = other.first_;
+            mono_ = other.mono_;
+        }
     }
-    DecodedSampleQueue& operator=(const DecodedSampleQueue& other) {
+    DecodedSampleQueue& operator=(const DecodedSampleQueue& other) noexcept {
         if (this != &other) {
-            const auto remaining = other.Remaining();
-            if (remaining.size() > capacity_) {
-                DecodedSampleQueue copy(other);
-                *this = std::move(copy);
-            } else {
-                std::copy(remaining.begin(), remaining.end(), data_.get());
-                size_ = remaining.size();
-                first_ = 0;
+            if (other.first_ < other.size_ && other.data_) {
+                data_ = other.data_;
+                size_ = other.size_;
+                capacity_ = other.capacity_;
+                first_ = other.first_;
                 mono_ = other.mono_;
-                remembered_ = false;
+            } else {
+                data_.reset();
+                size_ = 0;
+                capacity_ = 0;
+                first_ = 0;
+                mono_ = false;
             }
+            remembered_ = false;
+            decoded_ = 0;
+            encoded_.clear();
         }
         return *this;
     }
@@ -98,8 +110,10 @@ public:
     /// Replaces the contents with `count` samples the caller writes through the returned pointer
     /// (all of them, before any other use of the queue). The cursor restarts at the first sample.
     Sample* Overwrite(std::size_t count) {
-        // Keep the storage unless it is far larger than needed (a long buffer played once).
-        if (count > capacity_ || (capacity_ > kShrinkAbove && count < capacity_ / 4)) {
+        // Detach if a background savestate snapshot still shares this storage,
+        // otherwise keep the storage unless it is far larger than needed.
+        const bool shared = data_ && data_.use_count() > 1;
+        if (shared || count > capacity_ || (capacity_ > kShrinkAbove && count < capacity_ / 4)) {
             data_.reset();
             capacity_ = 0;
             if (count != 0) data_.reset(new Sample[count]); // Default-initialized: no zero fill.
@@ -157,6 +171,10 @@ public:
     auto begin() const noexcept { return Remaining().begin(); }
     auto end() const noexcept { return Remaining().end(); }
     void clear() noexcept {
+        if (data_ && data_.use_count() > 1) {
+            data_.reset();
+            capacity_ = 0;
+        }
         size_ = 0;
         first_ = 0;
         mono_ = false;
@@ -178,7 +196,7 @@ private:
         std::copy(samples, samples + count, Overwrite(count));
     }
 
-    std::unique_ptr<Sample[]> data_;
+    std::shared_ptr<Sample[]> data_;
     std::size_t size_ = 0;
     std::size_t capacity_ = 0;
     std::size_t first_ = 0;

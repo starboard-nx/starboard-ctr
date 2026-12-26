@@ -3813,6 +3813,318 @@ int main() {
             }
         }
 
+        // Incremental dirty-page shadow-mirror auto-savestate tests:
+        // proves 100% bit-for-bit identical RAM snapshots across incremental
+        // 64-page seeding, writes during seeding, Fill, CopyGuestBytes,
+        // DeferWrites + ResolveDeferredRead, two-stage pre-sync, back-to-back
+        // saves, LoadState invalidation, off-Core-0 savedata pre-warming, and
+        // bypassing PersistentParallelCopyPool when dirty bytes < 2 MiB.
+        {
+            ReleaseAutoSavestateResources();
+            ResetAutoSavestateMetricsForTest();
+            ClearHotSavestateCache();
+
+            const auto shadowDir = root / "shadow_mirror";
+            const auto shadowSaveDir = shadowDir / "savedata";
+            std::filesystem::create_directories(shadowSaveDir, cleanupError);
+            {
+                std::ofstream out(shadowSaveDir / "slot0.bin", std::ios::binary);
+                const std::string body = "shadow-mirror-savedata-v1";
+                out.write(body.data(), static_cast<std::streamsize>(body.size()));
+            }
+
+            Sm3dlNativePicaFrontend shadowFrontend;
+            NativeA32CtrHostConfig shadowHostCfg;
+            shadowHostCfg.SaveDataDirectory = shadowSaveDir;
+            shadowHostCfg.PicaFrontend = &shadowFrontend;
+            NativeA32CtrHostServices shadowHost(shadowHostCfg);
+            CtrSaveJournal* shadowJournal = shadowHost.SaveJournal();
+            Require(shadowJournal != nullptr, "shadow test save journal missing");
+
+            sm3dl::recomp::a32::Registry shadowRegistry;
+            NativeA32Process shadowProc(shadowRegistry, shadowHost);
+            std::vector<uint8_t> codeRegion(64U * 1024U, 0xE1U);
+            codeRegion[0] = 0x11U;
+            codeRegion.back() = 0x22U;
+            constexpr uint32_t kMainBase = 0x08000000U;
+            constexpr size_t kMainBytes = 4U << 20U; // 1024 pages
+            constexpr uint32_t kTailBase = 0x14000000U;
+            constexpr size_t kTailBytes = 256U * 1024U + 333U; // non-page-multiple tail
+            Require(shadowProc.MapRegion({"text", 0x00100000U, codeRegion.size(),
+                                          false, true, codeRegion}, &error),
+                    "shadow text map failed: " + error);
+            Require(shadowProc.MapRegion({"ram", kMainBase, kMainBytes,
+                                          true, false, {}}, &error),
+                    "shadow ram map failed: " + error);
+            Require(shadowProc.MapRegion({"tail", kTailBase, kTailBytes,
+                                          true, false, {}}, &error),
+                    "shadow tail map failed: " + error);
+            Require(shadowProc.CreatePrimaryThread(
+                        {0x00100000U, 0x0FFF0000U, 0x4000U,
+                         0x1FF80000U, 0x1000U, 0, 0U, 0x10U,
+                         0x03C00000U},
+                        &error),
+                    "shadow primary thread failed: " + error);
+
+            for (size_t p = 0U; p < 1024U; p += 11U) {
+                Require(shadowProc.Memory().Write32(
+                            kMainBase + static_cast<uint32_t>(p * 4096U + 12U),
+                            0xA1000000U + static_cast<uint32_t>(p)),
+                        "seed initial shadow ram");
+            }
+            Require(shadowProc.Memory().Write32(kTailBase + 4096U * 64U + 16U,
+                                                0xFACEB00CU),
+                    "seed non-page-aligned tail region");
+
+            Sm3dlPicaPhysicalMemoryView shadowPhys(
+                shadowProc.Memory(), {{0x20000000U, kMainBase, kMainBytes}});
+            Sm3dlNativePicaSubmissionQueue shadowSubmission(shadowPhys, true);
+            NativeA32DspHle shadowDsp({{0x20000000U, kMainBase, kMainBytes}});
+            NativeA32SavestateCompatibility shadowCompat{};
+            shadowCompat.CodeBinSha256 =
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            shadowCompat.ProcessName = "shadow-mirror-test";
+
+            // Off-Core-0 pre-warm of slabs + .text hash + savedata snapshot.
+            const uint64_t saveGen = shadowHost.SaveDataMutationGeneration();
+            WarmAutoSavestateStagingAsync(shadowProc, shadowSaveDir,
+                                          shadowJournal, saveGen);
+            std::string joinErr;
+            Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+
+            CtrSaveDataSnapshotCache warmedSaveCache{};
+            const uint64_t diskCountBeforeAdopt =
+                CtrSaveDataSnapshotDiskCaptureCount();
+            Require(TryAdoptWarmedAutoSavestateSaveData(
+                        shadowSaveDir, shadowJournal, saveGen, &warmedSaveCache),
+                    "off-Core-0 warmed savedata must be adopted without disk I/O");
+            std::shared_ptr<const CtrSaveDataSnapshot> adoptedSnap;
+            Require(CaptureCtrSaveDataSnapshotCached(
+                        shadowSaveDir, shadowJournal, &warmedSaveCache,
+                        &adoptedSnap, &error, saveGen) &&
+                        adoptedSnap != nullptr && adoptedSnap->Present &&
+                        CtrSaveDataSnapshotDiskCaptureCount() == diskCountBeforeAdopt,
+                    "adopted warmed savedata must hit cache with 0 Core-0 disk reads");
+
+            // Seed ShadowMirror incrementally in 64-page slices; inject writes
+            // to already-seeded page 0, future page 700, and a deferred write
+            // on page 10 mid-seeding.
+            int seedTicks = 0;
+            bool injectedMidSeed = false;
+            while (!GetAutoSavestateMetrics().ShadowMirrorValid && seedTicks < 64) {
+                TickAutoSavestateShadowMirror(shadowProc, /*inPreSyncWindow=*/false);
+                ++seedTicks;
+                if (!injectedMidSeed && seedTicks == 3) {
+                    injectedMidSeed = true;
+                    Require(shadowProc.Memory().Write32(kMainBase + 64U, 0x11223344U),
+                            "write already-seeded page during incremental seed");
+                    Require(shadowProc.Memory().Write32(kMainBase + 700U * 4096U + 8U,
+                                                        0x55667788U),
+                            "write unseeded page during incremental seed");
+                    const std::array<std::pair<uint32_t, size_t>, 2> defRanges{
+                        std::pair<uint32_t, size_t>{kMainBase + 10U * 4096U, 4096U},
+                        std::pair<uint32_t, size_t>{kMainBase + 500U * 4096U, 4096U}};
+                    Require(shadowProc.Memory().DeferWrites(
+                                defRanges,
+                                [kMainBase](uint32_t addr, std::span<uint8_t> out) {
+                                    const uint32_t pageOff = addr & 0xFFFU;
+                                    for (size_t i = 0U; i < out.size(); ++i) {
+                                        out[i] = static_cast<uint8_t>(
+                                            ((pageOff + i) * 7U + 3U) & 0xFFU);
+                                    }
+                                    return true;
+                                }),
+                            "defer writes on pages 10 and 500 during incremental seed");
+                }
+            }
+            const auto afterSeedMetrics = GetAutoSavestateMetrics();
+            Require(afterSeedMetrics.ShadowMirrorValid &&
+                        afterSeedMetrics.ShadowSeedSlices > 1U,
+                    "incremental shadow mirror must finish seeding across multiple slices");
+
+            // Exercise Write32, Fill, CopyGuestBytes, and ResolveDeferredRead.
+            Require(shadowProc.Memory().Fill(kMainBase + 40U * 4096U, 8192U, 0x5AU),
+                    "Fill two pages");
+            uint32_t copyFaultAddr = 0U;
+            Require(shadowProc.Memory().CopyGuestBytes(
+                        kMainBase + 80U * 4096U, kMainBase + 40U * 4096U,
+                        4096U, /*allowOverlap=*/false, &copyFaultAddr),
+                    "CopyGuestBytes one page");
+            uint8_t resolvedByte = 0U;
+            Require(shadowProc.Memory().Read8(kMainBase + 10U * 4096U + 5U, &resolvedByte) &&
+                        resolvedByte == static_cast<uint8_t>((5U * 7U + 3U) & 0xFFU),
+                    "ResolveDeferredRead on page 10");
+
+            // Two-stage pre-sync sweeps dirty pages ahead of the trigger.
+            for (int f = 0; f < 4; ++f) {
+                TickAutoSavestateShadowMirror(shadowProc, /*inPreSyncWindow=*/true);
+            }
+            const auto afterPreSyncMetrics = GetAutoSavestateMetrics();
+            Require(afterPreSyncMetrics.ShadowPreSyncSlices >= 4U &&
+                        afterPreSyncMetrics.ShadowPreSyncPagesCopied > 0U,
+                    "pre-sync sweep must advance shadow mirror before trigger");
+
+            // Final 3 dirty pages written right before auto-save fires.
+            Require(shadowProc.Memory().Write32(kMainBase + 5U * 4096U + 100U, 0xCAFEBABEU),
+                    "final dirty page 5");
+            Require(shadowProc.Memory().Write32(kMainBase + 900U * 4096U + 200U, 0xDEADC0DEU),
+                    "final dirty page 900");
+            Require(shadowProc.Memory().Write8(kTailBase + kTailBytes - 1U, 0x99U),
+                    "final dirty tail byte");
+
+            // Add another deferred write right before final capture to prove
+            // materialization + dirty copy catches it bit-exact too.
+            const std::array<std::pair<uint32_t, size_t>, 1> finalDefRange{
+                std::pair<uint32_t, size_t>{kMainBase + 123U * 4096U, 2048U}};
+            Require(shadowProc.Memory().DeferWrites(
+                        finalDefRange, [](uint32_t, std::span<uint8_t> out) {
+                            std::fill(out.begin(), out.end(), 0x7EU);
+                            return true;
+                        }),
+                    "final deferred write before capture");
+
+            NativeA32SavestateRuntimeState shadowRt{};
+            shadowRt.FrameCount = 1234U;
+            shadowRt.SharedSaveDataSnapshot = adoptedSnap;
+
+            const auto autoShadowPath = shadowDir / "auto_shadow_1.sm3dlsav";
+            const auto fullRefPath = shadowDir / "full_ref_1.sm3dlsav";
+            AutoSavestateOptions shadowOpts{};
+            shadowOpts.ReuseStagingBuffers = true;
+            Require(TrySaveNativeA32StateAutoAsync(
+                        autoShadowPath, shadowCompat, shadowRt, shadowProc,
+                        shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                        shadowOpts, nullptr, &error) == AutoSavestateStatus::Started,
+                    "incremental shadow auto-save #1 failed: " + error);
+            Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+            (void)ConsumeAutoSavestateCompleted();
+
+            const auto incMetrics1 = GetAutoSavestateMetrics();
+            Require(incMetrics1.ShadowIncrementalCaptures == 1U &&
+                        incMetrics1.ShadowFullFallbackCaptures == 0U &&
+                        !incMetrics1.LastCaptureUsedParallelPool &&
+                        incMetrics1.LastDirtyPagesCopied > 0U &&
+                        incMetrics1.LastDirtyPagesCopied <= 16U &&
+                        incMetrics1.LastDirtyBytesCopied < (size_t{2U} << 20U),
+                    "auto-save #1 must use incremental shadow path and skip parallel pool");
+
+            // Full synchronous reference capture of the exact same state.
+            Require(SaveNativeA32StateFastStreaming(
+                        fullRefPath, shadowCompat, shadowRt, shadowProc,
+                        shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                        nullptr, &error),
+                    "reference full savestate failed: " + error);
+
+            // Capture expected RAM bytes before dirtying.
+            std::vector<uint8_t> expectedMain(kMainBytes);
+            std::vector<uint8_t> expectedTail(kTailBytes);
+            {
+                const auto mv = shadowProc.Memory().SynchronousReadView(kMainBase, kMainBytes);
+                const auto tv = shadowProc.Memory().SynchronousReadView(kTailBase, kTailBytes);
+                std::memcpy(expectedMain.data(), mv.data(), kMainBytes);
+                std::memcpy(expectedTail.data(), tv.data(), kTailBytes);
+            }
+
+            // Back-to-back second incremental auto-save: dirty 20 pages, run
+            // pre-sync to sweep them ahead of time, then dirty just 2 final
+            // pages and verify final capture copies ONLY those 2 pages!
+            for (uint32_t p = 200U; p < 220U; ++p) {
+                Require(shadowProc.Memory().Write32(
+                            kMainBase + p * 4096U + 16U, 0x44000000U + p),
+                        "dirty 20 pages before pre-sync");
+            }
+            for (int f = 0; f < 4; ++f) {
+                TickAutoSavestateShadowMirror(shadowProc, /*inPreSyncWindow=*/true);
+            }
+            Require(shadowProc.Memory().Write32(kMainBase + 2U * 4096U + 4U, 0x22222222U) &&
+                        shadowProc.Memory().Write32(kMainBase + 50U * 4096U + 8U, 0x33333333U),
+                    "dirty 2 pages after pre-sync for back-to-back auto-save #2");
+            shadowRt.FrameCount = 1294U;
+            const auto autoShadowPath2 = shadowDir / "auto_shadow_2.sm3dlsav";
+            Require(TrySaveNativeA32StateAutoAsync(
+                        autoShadowPath2, shadowCompat, shadowRt, shadowProc,
+                        shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                        shadowOpts, nullptr, &error) == AutoSavestateStatus::Started,
+                    "incremental shadow auto-save #2 failed: " + error);
+            Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+            (void)ConsumeAutoSavestateCompleted();
+            const auto incMetrics2 = GetAutoSavestateMetrics();
+            Require(incMetrics2.ShadowIncrementalCaptures == 2U &&
+                        incMetrics2.ShadowFullFallbackCaptures == 0U &&
+                        !incMetrics2.LastCaptureUsedParallelPool &&
+                        incMetrics2.LastDirtyPagesCopied == 2U,
+                    "back-to-back auto-save #2 must copy exactly 2 dirty pages without parallel pool");
+
+            // Scrub RAM completely, load autoShadowPath, verify 100% bit-exact RAM
+            // against fullRefPath AND verify LoadNativeA32State invalidated ShadowMirror!
+            Require(shadowProc.Memory().Fill(kMainBase, kMainBytes, 0xEEU) &&
+                        shadowProc.Memory().Fill(kTailBase, kTailBytes, 0xEEU),
+                    "scrub ram before shadow load check");
+            NativeA32SavestateRuntimeState loadedShadowRt{};
+            Require(LoadNativeA32State(
+                        autoShadowPath, shadowCompat, loadedShadowRt, shadowProc,
+                        shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                        nullptr, &error),
+                    "load incremental shadow auto-save #1 failed: " + error);
+            Require(!GetAutoSavestateMetrics().ShadowMirrorValid,
+                    "LoadNativeA32State must invalidate incremental shadow mirror");
+            {
+                const auto mv = shadowProc.Memory().SynchronousReadView(kMainBase, kMainBytes);
+                const auto tv = shadowProc.Memory().SynchronousReadView(kTailBase, kTailBytes);
+                Require(std::memcmp(mv.data(), expectedMain.data(), kMainBytes) == 0 &&
+                            std::memcmp(tv.data(), expectedTail.data(), kTailBytes) == 0,
+                        "incremental shadow auto-save RAM must be 100% bit-exact with reference");
+            }
+
+            // Immediately after LoadState (without re-seeding), auto-save falls
+            // back cleanly to full copy, re-seeds ShadowMirror, and the next save
+            // is immediately incremental again!
+            Require(shadowProc.Memory().Write32(kMainBase + 7U * 4096U + 16U, 0x77777777U),
+                    "write post-load page 7");
+            const auto postLoadPath = shadowDir / "auto_post_load.sm3dlsav";
+            Require(TrySaveNativeA32StateAutoAsync(
+                        postLoadPath, shadowCompat, shadowRt, shadowProc,
+                        shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                        shadowOpts, nullptr, &error) == AutoSavestateStatus::Started,
+                    "post-load fallback auto-save failed: " + error);
+            Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+            (void)ConsumeAutoSavestateCompleted();
+            const auto postLoadMetrics = GetAutoSavestateMetrics();
+            Require(postLoadMetrics.ShadowFullFallbackCaptures == 1U &&
+                        postLoadMetrics.ShadowMirrorValid,
+                    "post-load save must fall back once and re-validate shadow mirror");
+
+            Require(shadowProc.Memory().Write32(kMainBase + 9U * 4096U + 32U, 0x99999999U),
+                    "write single page after fallback re-seed");
+            const auto postFallbackPath = shadowDir / "auto_post_fallback.sm3dlsav";
+            Require(TrySaveNativeA32StateAutoAsync(
+                        postFallbackPath, shadowCompat, shadowRt, shadowProc,
+                        shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                        shadowOpts, nullptr, &error) == AutoSavestateStatus::Started,
+                    "post-fallback incremental auto-save failed: " + error);
+            Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+            (void)ConsumeAutoSavestateCompleted();
+            const auto postFallbackMetrics = GetAutoSavestateMetrics();
+            Require(postFallbackMetrics.ShadowIncrementalCaptures == 3U &&
+                        postFallbackMetrics.LastDirtyPagesCopied == 1U &&
+                        !postFallbackMetrics.LastCaptureUsedParallelPool,
+                    "save after fallback re-seed must immediately be 1-page incremental");
+
+            // Scheduler RemainingGameplaySeconds enters the 1.5 s pre-sync window cleanly.
+            AutoSavestateScheduler remSched;
+            AutoSavestateGateSignals remSig{};
+            remSig.IntervalSeconds = 10;
+            remSig.PicaQuiescent = true;
+            Require(remSched.RemainingGameplaySeconds(remSig) == 10.0,
+                    "initial RemainingGameplaySeconds must equal interval");
+            for (int f = 0; f < 540; ++f) {
+                (void)remSched.Tick(1.0 / 60.0, remSig);
+            }
+            const double rem = remSched.RemainingGameplaySeconds(remSig);
+            Require(rem > 0.5 && rem <= 1.5,
+                    "RemainingGameplaySeconds at 9s/10s must be inside 1.5s pre-sync window");
+        }
+
         ReleaseAutoSavestateResources();
     }
 
