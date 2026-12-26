@@ -545,6 +545,12 @@ class AzaharTexturePackRuntime final {
     // valid while a matching replacement is decoded by the pack worker.
     [[nodiscard]] AzaharTextureResolveResult
     ResolveOrQueue(const AzaharTextureRequest& request);
+    // Non-blocking lookup and async decode enqueue by precomputed Azahar pack
+    // hash (modern or legacy index) without hashing raw native bytes. Used by
+    // dynamic-atlas sub-tile HD pack compositing.
+    [[nodiscard]] AzaharTextureResolveResult
+    ResolveByHashOrQueue(uint64_t packHash, uint16_t nativeWidth, uint16_t nativeHeight,
+                         uint8_t nativeFormat, bool prioritizeFront = false);
     [[nodiscard]] AzaharTextureResolveResult
     PollQueued(uint64_t nativeHash, uint32_t syncWaitMs = 0U) const;
     // Waits briefly for the initial pack index scan to finish during non-gameplay

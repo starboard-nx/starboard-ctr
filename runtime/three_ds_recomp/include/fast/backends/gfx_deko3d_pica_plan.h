@@ -2610,7 +2610,7 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     return true;
 }
 
-// ---- GPU 2-Pass Isotropic 2x/4x ScaleForce world texture upscaling policy --
+// ---- GPU Single-Pass 2x/4x xBRZ Freescale world texture upscaling policy ---
 
 inline constexpr uint32_t kPicaScaleForceMinDim = 16U;
 inline constexpr uint32_t kPicaScaleForceMaxDim = 1024U;
@@ -2619,8 +2619,6 @@ inline constexpr size_t kPicaScaleForceDynamicMaxSlots = 8U;
 inline constexpr uint64_t kPicaScaleForceDynamicBudgetBytes = 72ULL << 20;
 inline constexpr uint64_t kPicaScaleForceStaticBudgetBytes = 96ULL << 20;
 inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
-inline constexpr size_t kPicaScaleForceForceScratchSlots = 8U;
-inline constexpr uint64_t kPicaScaleForceForceScratchBudgetBytes = 6ULL << 20;
 
 // Runtime toggle resolution for GPU ScaleForce: config/gpu_scaleforce ("0"
 // disables, "1" or empty enables) overrides the TitleHooks default.
@@ -2701,8 +2699,8 @@ inline constexpr uint64_t kPicaScaleForceForceScratchBudgetBytes = 6ULL << 20;
     return static_cast<uint8_t>(PicaScaleForceWrapCode(wrapS) | (PicaScaleForceWrapCode(wrapT) << 2U));
 }
 
-// Nearest mip-0 sampler used by Pass 1 and Pass 2 for pica_source so Repeat
-// and MirroredRepeat textures stay seamless across tile boundaries.
+// Nearest mip-0 sampler used by single-pass xBRZ Freescale for pica_source so
+// Repeat and MirroredRepeat textures stay seamless across tile boundaries.
 [[nodiscard]] constexpr PicaSamplerKey MakeScaleForceSourceSamplerKey(
     const Renderer3ds::PicaTextureView& texture) noexcept {
     PicaSamplerKey key{};
@@ -2718,18 +2716,7 @@ inline constexpr uint64_t kPicaScaleForceForceScratchBudgetBytes = 6ULL << 20;
     return key;
 }
 
-// Linear mip-0 sampler used by Pass 2 for pica_force with exact matching wrap
-// modes so hardware bilinear interpolation of the repulsive force field wraps
-// identically to pica_source.
-[[nodiscard]] constexpr PicaSamplerKey MakeScaleForceFieldSamplerKey(
-    const Renderer3ds::PicaTextureView& texture) noexcept {
-    PicaSamplerKey key = MakeScaleForceSourceSamplerKey(texture);
-    key.MinLinear = true;
-    key.MagLinear = true;
-    return key;
-}
-
-// Output sampler for a 2x/4x ScaleForce RGBA8 target: preserves the source
+// Output sampler for a 2x/4x xBRZ Freescale RGBA8 target: preserves the source
 // texture's wrap modes and border color while enabling smooth bilinear
 // filtering for non-integer 720p/1080p presentation.
 [[nodiscard]] constexpr PicaSamplerKey MakeScaleForceOutputSamplerKey(const Renderer3ds::PicaTextureView& texture,
@@ -2738,24 +2725,28 @@ inline constexpr uint64_t kPicaScaleForceForceScratchBudgetBytes = 6ULL << 20;
     return MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, 1U, 0);
 }
 
-// Uniform block matching tools/sm3dl/deko3d_scanout/scanout_scaleforce_{force,apply}_fsh.glsl.
+// Uniform block matching tools/sm3dl/deko3d_scanout/scanout_xbrz_freescale_fsh.glsl.
 struct PicaScaleForcePassParams {
     float SrcWidth = 1.0F;
     float SrcHeight = 1.0F;
     float InvSrcWidth = 1.0F;
     float InvSrcHeight = 1.0F;
+    float DstWidth = 1.0F;
+    float DstHeight = 1.0F;
+    float Scale = 1.0F;
     float FlipY = 0.0F;
-    float Reserved0 = 0.0F;
-    float Reserved1 = 0.0F;
-    float Reserved2 = 0.0F;
 };
 static_assert(sizeof(PicaScaleForcePassParams) == 32U);
 
 [[nodiscard]] constexpr PicaScaleForcePassParams BuildPicaScaleForcePassParams(uint32_t srcWidth, uint32_t srcHeight,
+                                                                               uint32_t dstWidth, uint32_t dstHeight,
                                                                                bool flipY) noexcept {
-    const float w = srcWidth > 0U ? static_cast<float>(srcWidth) : 1.0F;
-    const float h = srcHeight > 0U ? static_cast<float>(srcHeight) : 1.0F;
-    return {w, h, 1.0F / w, 1.0F / h, flipY ? 1.0F : 0.0F, 0.0F, 0.0F, 0.0F};
+    const float sw = srcWidth > 0U ? static_cast<float>(srcWidth) : 1.0F;
+    const float sh = srcHeight > 0U ? static_cast<float>(srcHeight) : 1.0F;
+    const float dw = dstWidth > 0U ? static_cast<float>(dstWidth) : sw;
+    const float dh = dstHeight > 0U ? static_cast<float>(dstHeight) : sh;
+    const float scale = dw / sw;
+    return {sw, sh, 1.0F / sw, 1.0F / sh, dw, dh, scale, flipY ? 1.0F : 0.0F};
 }
 
 // Cache key for static (<= 512x512) GPU 2x/4x ScaleForce targets. Distinguishes

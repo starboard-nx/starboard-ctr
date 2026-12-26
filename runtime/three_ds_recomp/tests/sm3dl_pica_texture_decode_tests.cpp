@@ -74,4 +74,53 @@ TEST(Sm3dlPicaTextureDecode, RejectsTruncatedAndUnknownFormats) {
     EXPECT_FALSE(error.empty());
 }
 
+TEST(Sm3dlPicaTextureDecode, SubRectDecodeMatchesFullDecodeBitForBitAcrossDynamicFormats) {
+    constexpr uint16_t kFullW = 64U;
+    constexpr uint16_t kFullH = 48U;
+    constexpr uint32_t kRectX = 16U;
+    constexpr uint32_t kRectY = 8U;
+    constexpr uint32_t kRectW = 24U;
+    constexpr uint32_t kRectH = 24U;
+    const std::array<std::pair<uint8_t, uint32_t>, 6U> formats{{
+        {0U, 256U},  // RGBA8
+        {2U, 128U},  // RGB5A1
+        {3U, 128U},  // RGB565
+        {4U, 128U},  // RGBA4
+        {12U, 32U},  // ETC1
+        {13U, 64U},  // ETC1A4
+    }};
+    for (const auto& [fmt, tileBytes] : formats) {
+        const size_t totalBytes = static_cast<size_t>(kFullW / 8U) * (kFullH / 8U) * tileBytes;
+        std::vector<uint8_t> encoded(totalBytes);
+        for (size_t i = 0U; i < encoded.size(); ++i) {
+            encoded[i] = static_cast<uint8_t>((i * 73U + fmt * 19U + 11U) & 0xFFU);
+        }
+        std::vector<uint8_t> fullRgba;
+        std::string error;
+        ASSERT_TRUE(Sm3dl::Renderer::DecodePicaTextureRgba8(
+            fmt, kFullW, kFullH, encoded, fullRgba, &error))
+            << "format=" << static_cast<unsigned>(fmt) << " err=" << error;
+        std::vector<uint8_t> subRgba(static_cast<size_t>(kRectW) * kRectH * 4U, 0xA5U);
+        ASSERT_TRUE(Sm3dl::Renderer::DecodePicaTextureSubRectRgba8(
+            fmt, kFullW, kFullH, encoded, kRectX, kRectY, kRectW, kRectH,
+            subRgba.data(), subRgba.size()))
+            << "format=" << static_cast<unsigned>(fmt);
+        for (uint32_t y = 0U; y < kRectH; ++y) {
+            const size_t fullOff = (static_cast<size_t>(kRectY + y) * kFullW + kRectX) * 4U;
+            const size_t subOff = static_cast<size_t>(y) * kRectW * 4U;
+            for (uint32_t x = 0U; x < kRectW * 4U; ++x) {
+                ASSERT_EQ(subRgba[subOff + x], fullRgba[fullOff + x])
+                    << "mismatch format=" << static_cast<unsigned>(fmt)
+                    << " row=" << y << " byte=" << x;
+            }
+        }
+    }
+    std::array<uint8_t, 64> smallBuf{};
+    EXPECT_FALSE(Sm3dl::Renderer::DecodePicaTextureSubRectRgba8(
+        13U, kFullW, kFullH, {}, 0U, 0U, 8U, 8U, smallBuf.data(), smallBuf.size()));
+    EXPECT_FALSE(Sm3dl::Renderer::DecodePicaTextureSubRectRgba8(
+        13U, kFullW, kFullH, std::vector<uint8_t>(4096U, 0U), 4U, 0U, 8U, 8U,
+        smallBuf.data(), smallBuf.size()));
+}
+
 } // namespace

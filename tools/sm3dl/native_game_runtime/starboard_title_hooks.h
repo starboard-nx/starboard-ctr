@@ -219,6 +219,29 @@ struct BootPrewarmTextureSeed {
     bool Blocking = true;
 };
 
+// Title-agnostic sub-tile HD pack compositing rule for dynamically rewritten
+// VRAM atlases. Matched cells composite directly from a cached HD pack sheet
+// on top of the xBRZ-upscaled dynamic atlas (gracefully falling back to xBRZ
+// when no matching HD pack texture is installed or ready yet).
+struct DynamicAtlasSubTileReplacement {
+    uint32_t AtlasWidth = 0U;
+    uint32_t AtlasHeight = 0U;
+    uint8_t AtlasFormat = 0U;
+    uint16_t CellX = 0U;
+    uint16_t CellY = 0U;
+    uint16_t CellW = 0U;
+    uint16_t CellH = 0U;
+    uint64_t RawTileHash = 0U;
+    uint32_t PackSourceWidth = 0U;
+    uint32_t PackSourceHeight = 0U;
+    uint8_t PackSourceFormat = 0U;
+    uint64_t PackSourceHash = 0U;
+    uint16_t PackSrcX = 0U;
+    uint16_t PackSrcY = 0U;
+    uint16_t PackSrcW = 0U;
+    uint16_t PackSrcH = 0U;
+};
+
 struct TextureColorTransformHooks {
     uint64_t (*Revision)() noexcept = nullptr;
     bool (*MatchesTexture)(uint64_t nativeHash, uint64_t legacyHash) noexcept = nullptr;
@@ -436,13 +459,17 @@ struct TitleHooks {
     // sidescrollers can opt in with true. Active HD texture packs always win,
     // and dynamically rewritten VRAM atlases are excluded automatically.
     bool UpscaleUnmipmappedWorldTextures = false;
-    // Opt in to real-time GPU 2x edge-directed texture upscaling (ScaleForce)
+    // Opt in to real-time GPU single-pass xBRZ Freescale texture upscaling
     // on deko3d for unreplaced non-UI world/tileset/actor textures (16..1024 px,
     // including dynamically rewritten VRAM atlases) and 1.0x same-resolution
     // texture-pack replacements. Off by default; >= 2x HD pack replacements
-    // bypass ScaleForce untouched, and config/gpu_scaleforce ("0"/"1") can
+    // bypass GPU upscaling untouched, and config/gpu_scaleforce ("0"/"1") can
     // override at runtime.
     bool GpuScaleForceWorldTextures = false;
+    // Optional sub-tile HD pack compositing rules for dynamically rewritten
+    // VRAM atlases. Titles may populate this statically or call
+    // Fast::Deko3d::SetDynamicAtlasSubTileReplacements() after RomFS mount.
+    std::span<const DynamicAtlasSubTileReplacement> DynamicAtlasSubTileReplacements{};
     // Optional first-boot config/ files seeded when missing so .nro-only
     // upgraders and fresh installs receive title defaults without overwriting
     // existing user edits (handled by starboard_config_defaults.h).

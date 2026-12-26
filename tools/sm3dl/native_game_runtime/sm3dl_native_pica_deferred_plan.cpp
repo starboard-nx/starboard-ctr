@@ -1,6 +1,8 @@
 #include "sm3dl_native_pica_deferred_plan.h"
 #include "sm3dl_switch_threads.h"
 
+#include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gfx_deko3d_dirty_atlas_plan.h"
 #include "fast/sm3dl/pica_texture_predecode.h"
 
 #include <array>
@@ -307,6 +309,14 @@ void CollectPredecodeJobs(const Sm3dlPicaVulkanDrawPlan& plan,
             texture.State.Width, texture.State.Height,
             texture.State.MaxMipLevel);
         if (levels == 0U) {
+            continue;
+        }
+        // When Deko3D's incremental dirty-tile dynamic atlas path is active,
+        // skip full-atlas CPU predecoding on >512 single-level atlases so
+        // animated tile ticks do not burn background CPU decoding 1M+ pixels.
+        if (levels == 1U && ::Fast::Deko3d::GpuScaleForceDynamicDirtyActive() &&
+            (texture.State.Width > 512U || texture.State.Height > 512U) &&
+            ::Fast::Deko3d::IsDirtyTileAtlasFormatSupported(texture.State.Format)) {
             continue;
         }
         const ::Fast::Sm3dl::PicaPredecodeKey key{

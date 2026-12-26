@@ -13,6 +13,7 @@
 // for the slot, so no in-flight frame can still read an evicted image.
 
 #if defined(__SWITCH__)
+#include "fast/backends/gfx_deko3d_dirty_atlas_plan.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/backends/pica_ab_cycle.h"
@@ -64,11 +65,14 @@ struct PicaResourceStats {
     uint64_t UniformUploads = 0;
     uint64_t TextureCreateNanoseconds = 0;      // render thread, new textures (hitch log tex_ms)
     uint64_t TexturesDecodedOnRenderThread = 0; // not predecoded by the plan worker (tex_rt)
-    uint64_t ScaleForcePassesQueued = 0;        // GPU 2x ScaleForce passes recorded
-    uint64_t ScaleForceCacheHits = 0;           // GPU 2x ScaleForce hits that skipped re-rendering
+    uint64_t ScaleForcePassesQueued = 0;        // GPU single-pass xBRZ Freescale passes recorded
+    uint64_t ScaleForceIncrementalPasses = 0;   // scissored dirty-tile incremental xBRZ passes
+    uint64_t ScaleForceDirtyNoOps = 0;          // dynamic atlas ticks with 0 dirty tiles (no-op)
+    uint64_t ScaleForceSubTileBlits = 0;        // HD pack sub-tile blits composited onto dynamic atlases
+    uint64_t ScaleForceCacheHits = 0;           // GPU xBRZ hits that skipped re-rendering
     uint64_t ScaleForceDynamicReuses = 0;       // dynamic atlas mutations reusing an existing GPU slot
-    uint64_t ScaleForceStaticEntries = 0;       // live static (<= 512x512) ScaleForce targets
-    uint64_t ScaleForceBytes = 0;               // live GPU VRAM held by dynamic + static ScaleForce targets
+    uint64_t ScaleForceStaticEntries = 0;       // live static (<= 512x512) xBRZ targets
+    uint64_t ScaleForceBytes = 0;               // live GPU VRAM held by dynamic + static + sub-tile pack images
 };
 
 [[nodiscard]] inline DkVtxAttribSize DkPicaAttributeSize(PicaAttributeKind kind, uint8_t components) noexcept {
@@ -295,21 +299,49 @@ class PicaResources {
         return pending;
     }
 
-    // Value-only descriptor for a pending GPU 2-Pass Isotropic ScaleForce job.
-    // Holds NO raw DkImageView or DkImage pointers so queued jobs can never
-    // dangle; DkImageViews are built on the fly from the stable target
-    // containers right before dkCmdBufBindRenderTargets.
+    struct PendingSubTilePackKey {
+        uint64_t PackHash = 0U;
+        uint32_t NativeWidth = 0U;
+        uint32_t NativeHeight = 0U;
+        uint8_t NativeFormat = 0U;
+
+        bool operator==(const PendingSubTilePackKey&) const noexcept = default;
+    };
+    struct PendingSubTilePackKeyHash {
+        size_t operator()(const PendingSubTilePackKey& key) const noexcept {
+            uint64_t h = key.PackHash ^ (static_cast<uint64_t>(key.NativeWidth) << 32U) ^
+                         (static_cast<uint64_t>(key.NativeHeight) << 16U) ^ key.NativeFormat;
+            h ^= h >> 33U;
+            h *= 0xFF51AFD7ED558CCDULL;
+            h ^= h >> 33U;
+            return static_cast<size_t>(h);
+        }
+    };
+    struct PendingSubTileBlit {
+        PendingSubTilePackKey PackKey{};
+        DirtyAtlasRect SrcRect{};
+        DirtyAtlasRect DstRect{};
+        bool UseLinearFilter = false;
+    };
+
+    // Value-only descriptor for a pending GPU single-pass xBRZ Freescale job
+    // (full target or scissored dirty-tile sub-rects) plus optional sub-tile
+    // HD pack blits. Holds NO raw DkImageView or DkImage pointers so queued
+    // jobs can never dangle; DkImageViews are built on demand right before
+    // dkCmdBufBindRenderTargets / dkCmdBufBlitImage.
     struct PendingScaleForceJob {
         uint32_t SrcImageSlot = 0U;
         uint32_t SrcSamplerSlot = 0U;
-        uint32_t ForceSamplerSlot = 0U;
         uint32_t SrcWidth = 0U;
         uint32_t SrcHeight = 0U;
         uint32_t DstWidth = 0U;
         uint32_t DstHeight = 0U;
         bool IsDynamicSlot = false;
+        bool SkipUpscale = false;
         size_t DynamicSlotIndex = 0U;
         PicaScaleForceStaticKey StaticKey{};
+        std::vector<DirtyAtlasRect> ScissorRects;
+        std::vector<PendingSubTileBlit> SubTileBlits;
     };
 
     void SetDocked(bool docked) noexcept {
@@ -326,8 +358,9 @@ class PicaResources {
     }
     [[nodiscard]] bool BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
                                                         DkImageView& outView) const noexcept;
-    [[nodiscard]] bool AcquireScaleForceForceScratch(uint32_t srcWidth, uint32_t srcHeight, DkImageView& outView,
-                                                     uint32_t& outImageSlot, bool& outNewSlot);
+    [[nodiscard]] bool BuildSubTilePackView(const PendingSubTilePackKey& packKey,
+                                            DkImageView& outView) const noexcept;
+    void NoteSubTileBlitExecuted() noexcept { ++mStats.ScaleForceSubTileBlits; }
     void InvalidatePendingScaleForceJob(const PendingScaleForceJob& job) noexcept;
     void ClearPendingScaleForceJobs() noexcept { mPendingScaleForceJobs.clear(); }
     void DiscardPendingScaleForceJobs() noexcept;
@@ -429,6 +462,48 @@ class PicaResources {
     };
     static_assert(!std::is_copy_constructible_v<ScaleForceTarget> && !std::is_copy_assignable_v<ScaleForceTarget> &&
                   !std::is_move_constructible_v<ScaleForceTarget> && !std::is_move_assignable_v<ScaleForceTarget>);
+
+    struct ScaleForceDynamicSource {
+        ScaleForceDynamicSource() = default;
+        ScaleForceDynamicSource(const ScaleForceDynamicSource&) = delete;
+        ScaleForceDynamicSource& operator=(const ScaleForceDynamicSource&) = delete;
+        ScaleForceDynamicSource(ScaleForceDynamicSource&&) = delete;
+        ScaleForceDynamicSource& operator=(ScaleForceDynamicSource&&) = delete;
+
+        ImageSlabBlock Allocation;
+        DkImage Image{};
+        uint32_t ImageSlot = 0U;
+        uint32_t Width = 0U;
+        uint32_t Height = 0U;
+        uint8_t Format = 0U;
+        uint64_t Bytes = 0U;
+        std::vector<uint8_t> LastRawBytes;
+        bool LastRawValid = false;
+        uint64_t LastSubTileRuleRevision = 0U;
+        uint64_t LastSubTilePackGeneration = 0U;
+        bool PendingSubTilePackRetry = false;
+        bool LastSubTileHadMatches = false;
+    };
+    static_assert(!std::is_copy_constructible_v<ScaleForceDynamicSource> &&
+                  !std::is_move_constructible_v<ScaleForceDynamicSource>);
+
+    struct SubTilePackGpuImage {
+        SubTilePackGpuImage() = default;
+        SubTilePackGpuImage(const SubTilePackGpuImage&) = delete;
+        SubTilePackGpuImage& operator=(const SubTilePackGpuImage&) = delete;
+        SubTilePackGpuImage(SubTilePackGpuImage&&) = delete;
+        SubTilePackGpuImage& operator=(SubTilePackGpuImage&&) = delete;
+
+        ImageSlabBlock Allocation;
+        DkImage Image{};
+        uint32_t Width = 0U;
+        uint32_t Height = 0U;
+        uint64_t SourceId = 0U;
+        uint64_t Bytes = 0U;
+        uint64_t LastUsedFrame = 0U;
+    };
+    static constexpr uint64_t kSubTilePackImageBudgetBytes = 16ULL << 20;
+    static constexpr size_t kSubTilePackImageMaxEntries = 32U;
 
     struct TextureL1Entry {
         bool Valid = false;
@@ -646,7 +721,20 @@ class PicaResources {
     bool CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight);
     void DestroyScaleForceTarget(ScaleForceTarget& target) noexcept;
     void RetireScaleForceTarget(ScaleForceTarget& target, uint64_t retiredFrame);
+    bool CreateDynamicSourceImage(ScaleForceDynamicSource& source, uint32_t srcWidth, uint32_t srcHeight);
+    void DestroyDynamicSourceImage(ScaleForceDynamicSource& source) noexcept;
+    void RetireDynamicSourceImage(ScaleForceDynamicSource& source, uint64_t retiredFrame);
+    void ClearSubTilePackImages(bool retireForGpu);
+    void RefreshSubTileRuleIndex();
+    bool AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement& rule, uint32_t& outPackW, uint32_t& outPackH,
+                                 bool& outPending);
+    void CollectSubTileBlits(uint32_t atlasW, uint32_t atlasH, uint8_t atlasFormat, uint32_t targetScale,
+                             uint32_t dstW, uint32_t dstH, std::span<const uint8_t> rawSpan,
+                             std::span<const DirtyAtlasRect> touchedSourceRects,
+                             std::vector<PendingSubTileBlit>& outBlits, bool& outAnyPending, bool& outAnyMatched);
     void EvictScaleForceStatic();
+    DkResHandle TryResolveDirtyTileDynamicAtlas(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
+                                                size_t l1Slot, const PicaTextureKey& l1Key);
     DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
                                         bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame);
@@ -795,14 +883,20 @@ class PicaResources {
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::array<ScaleForceTarget, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSlots{};
+    std::array<ScaleForceDynamicSource, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSources{};
     PicaScaleForceDynamicSlotPool mScaleForceDynamicPool{};
-    std::array<ScaleForceTarget, kPicaScaleForceForceScratchSlots> mScaleForceForceScratch{};
     std::unordered_map<PicaScaleForceStaticKey, ScaleForceTarget, PicaScaleForceStaticKeyHash> mScaleForceStatic;
     std::vector<PicaScaleForceStaticKey> mScaleForceStaticEvictions;
     std::vector<PendingScaleForceJob> mPendingScaleForceJobs;
+    DirtyAtlasUpdatePlan mDirtyAtlasPlanScratch;
+    std::vector<const DynamicAtlasSubTileReplacement*> mSubTileMatchScratch;
+    DynamicAtlasSubTileIndex mSubTileIndex;
+    uint64_t mSubTileRuleRevision = 0U;
+    std::unordered_map<PendingSubTilePackKey, SubTilePackGpuImage, PendingSubTilePackKeyHash> mSubTilePackImages;
+    uint64_t mSubTilePackImageBytes = 0U;
     uint64_t mScaleForceDynamicBytes = 0U;
+    uint64_t mScaleForceDynamicSourceBytes = 0U;
     uint64_t mScaleForceStaticBytes = 0U;
-    uint64_t mScaleForceForceScratchBytes = 0U;
     std::unordered_map<PicaTextureAddressKey, std::vector<PicaImageKey>, PicaTextureAddressKeyHash> mAddressVersions;
     std::unordered_map<PicaTextureAddressKey, PicaAddressStability, PicaTextureAddressKeyHash> mAddressStability;
     PicaPackMissQuarantine mPackMissQuarantine{};

@@ -5,6 +5,8 @@
 // (or with "gl") the OpenGL/Mesa backend stays in use, unchanged.
 // docs/DEKO3D_PROGRESSO.md has the design and the package status.
 
+#include "gfx_deko3d_dirty_atlas_plan.h"
+
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -56,6 +58,19 @@ inline std::atomic<bool>& UpscaleUnmipmappedWorldTexturesFlag() noexcept {
 inline std::atomic<bool>& GpuScaleForceWorldTexturesFlag() noexcept {
     static std::atomic<bool> enabled{false};
     return enabled;
+}
+inline std::atomic<bool>& GpuScaleForceDynamicDirtyActiveFlag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
+struct DynamicAtlasSubTileState {
+    std::mutex Mutex;
+    std::atomic<uint64_t> Revision{0U};
+    std::vector<DynamicAtlasSubTileReplacement> Rules;
+};
+inline DynamicAtlasSubTileState& SharedDynamicAtlasSubTileState() noexcept {
+    static DynamicAtlasSubTileState state;
+    return state;
 }
 inline std::atomic<bool>& LastTailFinishedBeforeSwapFlag() noexcept {
     static std::atomic<bool> finished{false};
@@ -196,14 +211,44 @@ inline void SetUpscaleUnmipmappedWorldTextures(bool enabled) noexcept {
     return detail::UpscaleUnmipmappedWorldTexturesFlag().load(std::memory_order_acquire);
 }
 
-// Title opt-in for real-time GPU 2x ScaleForce upscaling of non-UI world
-// textures (16..1024 px, including dynamic atlases and 1.0x pack replacements).
+// Title opt-in for real-time GPU single-pass xBRZ Freescale upscaling of
+// non-UI world textures (16..1024 px, including dynamic atlases and 1.0x pack
+// replacements).
 inline void SetGpuScaleForceWorldTextures(bool enabled) noexcept {
     detail::GpuScaleForceWorldTexturesFlag().store(enabled, std::memory_order_release);
 }
 
 [[nodiscard]] inline bool GpuScaleForceWorldTextures() noexcept {
     return detail::GpuScaleForceWorldTexturesFlag().load(std::memory_order_acquire);
+}
+
+// Live status set by Deko3D when the incremental dirty-tile dynamic atlas path
+// is active so the plan predecode worker skips redundant full-atlas decodes.
+inline void SetGpuScaleForceDynamicDirtyActive(bool active) noexcept {
+    detail::GpuScaleForceDynamicDirtyActiveFlag().store(active, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool GpuScaleForceDynamicDirtyActive() noexcept {
+    return detail::GpuScaleForceDynamicDirtyActiveFlag().load(std::memory_order_acquire);
+}
+
+// Registers (or replaces) title-agnostic sub-tile HD pack compositing rules
+// for dynamically rewritten VRAM atlases. Safe to call at startup or RomFS mount.
+inline void SetDynamicAtlasSubTileReplacements(std::span<const DynamicAtlasSubTileReplacement> rules) {
+    auto& state = detail::SharedDynamicAtlasSubTileState();
+    std::lock_guard<std::mutex> lock(state.Mutex);
+    state.Rules.assign(rules.begin(), rules.end());
+    state.Revision.fetch_add(1U, std::memory_order_release);
+}
+
+[[nodiscard]] inline uint64_t DynamicAtlasSubTileReplacementsRevision() noexcept {
+    return detail::SharedDynamicAtlasSubTileState().Revision.load(std::memory_order_acquire);
+}
+
+inline void CopyDynamicAtlasSubTileReplacements(std::vector<DynamicAtlasSubTileReplacement>& out) {
+    auto& state = detail::SharedDynamicAtlasSubTileState();
+    std::lock_guard<std::mutex> lock(state.Mutex);
+    out = state.Rules;
 }
 
 // Pure parser for config/hd_texture_scale and SM3DL_HD_TEXTURE_SCALE:

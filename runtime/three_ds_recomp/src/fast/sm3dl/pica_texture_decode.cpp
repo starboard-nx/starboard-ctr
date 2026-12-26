@@ -960,4 +960,153 @@ bool DecodePicaTextureRgba8Reference(
     return DecodeChecked(nativeFormat, width, height, nativeBytes, rgba8, error, false);
 }
 
+namespace {
+
+template <bool HasAlpha>
+void DecodeEtc1SubRectFast(const uint8_t* __restrict in, uint8_t* __restrict out,
+                           uint32_t fullTilesX, uint32_t tx0, uint32_t ty0,
+                           uint32_t tw, uint32_t th, uint32_t rectWidth) noexcept {
+    constexpr size_t kSubBlockBytes = HasAlpha ? 16U : 8U;
+    constexpr size_t kTileBytes = kSubBlockBytes * 4U;
+    const size_t rowStride = static_cast<size_t>(rectWidth) * 4U;
+    for (uint32_t dy = 0U; dy < th; ++dy) {
+        const uint8_t* const rowIn =
+            in + (static_cast<size_t>(ty0 + dy) * fullTilesX + tx0) * kTileBytes;
+        uint8_t* const tileRowTop = out + static_cast<size_t>(dy) * 8U * rowStride;
+        uint8_t* const tileRowBot = tileRowTop + 4U * rowStride;
+        for (uint32_t dx = 0U; dx < tw; ++dx) {
+            const uint8_t* block = rowIn + static_cast<size_t>(dx) * kTileBytes;
+            const size_t xOff = static_cast<size_t>(dx) * 32U;
+            uint8_t* const dst0 = tileRowTop + xOff;
+            uint8_t* const dst1 = dst0 + 16U;
+            uint8_t* const dst2 = tileRowBot + xOff;
+            uint8_t* const dst3 = dst2 + 16U;
+            if constexpr (HasAlpha) {
+                DecodeEtc1BlockDirect<true>(LoadU64LeFast(block + 8U), LoadU64LeFast(block), dst0, rowStride);
+                block += kSubBlockBytes;
+                DecodeEtc1BlockDirect<true>(LoadU64LeFast(block + 8U), LoadU64LeFast(block), dst1, rowStride);
+                block += kSubBlockBytes;
+                DecodeEtc1BlockDirect<true>(LoadU64LeFast(block + 8U), LoadU64LeFast(block), dst2, rowStride);
+                block += kSubBlockBytes;
+                DecodeEtc1BlockDirect<true>(LoadU64LeFast(block + 8U), LoadU64LeFast(block), dst3, rowStride);
+            } else {
+                DecodeEtc1BlockDirect<false>(LoadU64LeFast(block), 0U, dst0, rowStride);
+                block += kSubBlockBytes;
+                DecodeEtc1BlockDirect<false>(LoadU64LeFast(block), 0U, dst1, rowStride);
+                block += kSubBlockBytes;
+                DecodeEtc1BlockDirect<false>(LoadU64LeFast(block), 0U, dst2, rowStride);
+                block += kSubBlockBytes;
+                DecodeEtc1BlockDirect<false>(LoadU64LeFast(block), 0U, dst3, rowStride);
+            }
+        }
+    }
+}
+
+template <size_t Bpp, typename PixelFn>
+void DecodeMortonSubRectFast(const uint8_t* __restrict in, uint8_t* __restrict out,
+                             uint32_t fullTilesX, uint32_t tx0, uint32_t ty0,
+                             uint32_t tw, uint32_t th, uint32_t rectWidth,
+                             PixelFn&& decodePixel) noexcept {
+    constexpr size_t kTileBytes = 64U * Bpp;
+    const size_t rowStride = static_cast<size_t>(rectWidth) * 4U;
+    for (uint32_t dy = 0U; dy < th; ++dy) {
+        const uint8_t* const rowIn =
+            in + (static_cast<size_t>(ty0 + dy) * fullTilesX + tx0) * kTileBytes;
+        uint8_t* const tileRow = out + static_cast<size_t>(dy) * 8U * rowStride;
+        for (uint32_t dx = 0U; dx < tw; ++dx) {
+            const uint8_t* const tile = rowIn + static_cast<size_t>(dx) * kTileBytes;
+            uint8_t* row = tileRow + static_cast<size_t>(dx) * 32U;
+            for (uint32_t y = 0U; y < 8U; ++y) {
+                const uint32_t base = kMortonRowBase[y];
+                StoreU32Rgba(row, decodePixel(tile + base * Bpp));
+                StoreU32Rgba(row + 4U, decodePixel(tile + (base + 1U) * Bpp));
+                StoreU32Rgba(row + 8U, decodePixel(tile + (base + 4U) * Bpp));
+                StoreU32Rgba(row + 12U, decodePixel(tile + (base + 5U) * Bpp));
+                StoreU32Rgba(row + 16U, decodePixel(tile + (base + 16U) * Bpp));
+                StoreU32Rgba(row + 20U, decodePixel(tile + (base + 17U) * Bpp));
+                StoreU32Rgba(row + 24U, decodePixel(tile + (base + 20U) * Bpp));
+                StoreU32Rgba(row + 28U, decodePixel(tile + (base + 21U) * Bpp));
+                row += rowStride;
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool DecodePicaTextureSubRectRgba8(
+    uint8_t nativeFormat, uint16_t fullWidth, uint16_t fullHeight,
+    std::span<const uint8_t> nativeBytes, uint32_t rectX, uint32_t rectY,
+    uint32_t rectW, uint32_t rectH, uint8_t* outRgba8,
+    size_t outRgba8Bytes) noexcept {
+    if (outRgba8 == nullptr || fullWidth == 0U || fullHeight == 0U || rectW == 0U || rectH == 0U ||
+        (fullWidth % 8U) != 0U || (fullHeight % 8U) != 0U ||
+        (rectX % 8U) != 0U || (rectY % 8U) != 0U || (rectW % 8U) != 0U || (rectH % 8U) != 0U ||
+        rectX + rectW > fullWidth || rectY + rectH > fullHeight) {
+        return false;
+    }
+    const uint64_t requiredOut = static_cast<uint64_t>(rectW) * static_cast<uint64_t>(rectH) * 4ULL;
+    if (outRgba8Bytes < requiredOut) {
+        return false;
+    }
+    const uint32_t fullTilesX = fullWidth / 8U;
+    const uint32_t fullTilesY = fullHeight / 8U;
+    const size_t fullTiles = static_cast<size_t>(fullTilesX) * fullTilesY;
+    const uint32_t tx0 = rectX / 8U;
+    const uint32_t ty0 = rectY / 8U;
+    const uint32_t tw = rectW / 8U;
+    const uint32_t th = rectH / 8U;
+    const uint8_t* const in = nativeBytes.data();
+
+    switch (nativeFormat) {
+        case 12U:
+            if (nativeBytes.size() < fullTiles * 32U) return false;
+            DecodeEtc1SubRectFast<false>(in, outRgba8, fullTilesX, tx0, ty0, tw, th, rectW);
+            return true;
+        case 13U:
+            if (nativeBytes.size() < fullTiles * 64U) return false;
+            DecodeEtc1SubRectFast<true>(in, outRgba8, fullTilesX, tx0, ty0, tw, th, rectW);
+            return true;
+        case 0U:
+            if (nativeBytes.size() < fullTiles * 256U) return false;
+            DecodeMortonSubRectFast<4U>(in, outRgba8, fullTilesX, tx0, ty0, tw, th, rectW,
+                                        [](const uint8_t* s) noexcept {
+                                            const uint32_t abgr = LoadU32LeFast(s);
+                                            return ((abgr & 0x000000FFU) << 24U) | ((abgr & 0x0000FF00U) << 8U) |
+                                                   ((abgr & 0x00FF0000U) >> 8U) | ((abgr & 0xFF000000U) >> 24U);
+                                        });
+            return true;
+        case 2U:
+            if (nativeBytes.size() < fullTiles * 128U) return false;
+            DecodeMortonSubRectFast<2U>(in, outRgba8, fullTilesX, tx0, ty0, tw, th, rectW,
+                                        [](const uint8_t* s) noexcept {
+                                            const uint16_t v = LoadU16LeFast(s);
+                                            return PackRgba(kExpand5[(v >> 11U) & 0x1FU],
+                                                            kExpand5[(v >> 6U) & 0x1FU],
+                                                            kExpand5[(v >> 1U) & 0x1FU],
+                                                            (v & 1U) != 0U ? 255U : 0U);
+                                        });
+            return true;
+        case 3U:
+            if (nativeBytes.size() < fullTiles * 128U) return false;
+            DecodeMortonSubRectFast<2U>(in, outRgba8, fullTilesX, tx0, ty0, tw, th, rectW,
+                                        [](const uint8_t* s) noexcept {
+                                            const uint16_t v = LoadU16LeFast(s);
+                                            return PackRgba(kExpand5[(v >> 11U) & 0x1FU],
+                                                            kExpand6[(v >> 5U) & 0x3FU],
+                                                            kExpand5[v & 0x1FU], 255U);
+                                        });
+            return true;
+        case 4U:
+            if (nativeBytes.size() < fullTiles * 128U) return false;
+            DecodeMortonSubRectFast<2U>(in, outRgba8, fullTilesX, tx0, ty0, tw, th, rectW,
+                                        [](const uint8_t* s) noexcept {
+                                            return kRgba4444Hi[s[1]] | kRgba4444Lo[s[0]];
+                                        });
+            return true;
+        default:
+            return false;
+    }
+}
+
 } // namespace Sm3dl::Renderer

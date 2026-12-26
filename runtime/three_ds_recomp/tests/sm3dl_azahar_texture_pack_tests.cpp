@@ -2416,6 +2416,20 @@ TEST_F(Sm3dlAzaharTexturePackTest, LegacyNamedFileInUseNewHashPackResolvesThroug
     const auto t3Repl = runtime.ResolveAndMaybeDump(t3Req);
     ASSERT_NE(t3Repl, nullptr);
     EXPECT_EQ(t3Repl->Width, 32U);
+
+    // ResolveByHashOrQueue looks up and queues a pack texture by precomputed
+    // hash without hashing raw native bytes (used by sub-tile HD compositing).
+    const auto byHashMiss = runtime.ResolveByHashOrQueue(0xDEADBEEFCAFEBABEULL, 32U, 512U, 13U);
+    EXPECT_EQ(byHashMiss.State, AzaharTextureResolveState::Missing);
+    const auto byHashHit = runtime.ResolveByHashOrQueue(t2Modern, 8U, 8U, 0U, /*prioritizeFront=*/true);
+    EXPECT_TRUE(byHashHit.State == AzaharTextureResolveState::Ready ||
+                byHashHit.State == AzaharTextureResolveState::Pending);
+    runtime.WaitForPendingLoads();
+    const auto byHashReady = runtime.ResolveByHashOrQueue(t2Modern, 8U, 8U, 0U);
+    ASSERT_EQ(byHashReady.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(byHashReady.Replacement, nullptr);
+    EXPECT_EQ(byHashReady.Replacement->Width, 16U);
+    EXPECT_EQ(byHashReady.Replacement->Height, 16U);
 }
 
 } // namespace

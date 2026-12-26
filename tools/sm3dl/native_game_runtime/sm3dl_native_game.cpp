@@ -283,6 +283,31 @@ int main(int argc, char** argv) {
         StarboardCtr::GetTitleHooks().GpuScaleForceWorldTextures);
     {
         const auto& titleHooks = StarboardCtr::GetTitleHooks();
+        if (!titleHooks.DynamicAtlasSubTileReplacements.empty()) {
+            std::vector<Fast::Deko3d::DynamicAtlasSubTileReplacement> rules;
+            rules.reserve(titleHooks.DynamicAtlasSubTileReplacements.size());
+            for (const auto& r : titleHooks.DynamicAtlasSubTileReplacements) {
+                rules.push_back({
+                    r.AtlasWidth,
+                    r.AtlasHeight,
+                    r.AtlasFormat,
+                    r.CellX,
+                    r.CellY,
+                    r.CellW,
+                    r.CellH,
+                    r.RawTileHash,
+                    r.PackSourceWidth,
+                    r.PackSourceHeight,
+                    r.PackSourceFormat,
+                    r.PackSourceHash,
+                    r.PackSrcX,
+                    r.PackSrcY,
+                    r.PackSrcW,
+                    r.PackSrcH,
+                });
+            }
+            Fast::Deko3d::SetDynamicAtlasSubTileReplacements(rules);
+        }
         if (!titleHooks.TextureHashAliases.empty()) {
             std::vector<Sm3dl::Renderer::AzaharTextureHashAlias> aliases;
             aliases.reserve(titleHooks.TextureHashAliases.size());

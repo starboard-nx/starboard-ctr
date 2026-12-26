@@ -4157,6 +4157,94 @@ class AzaharTexturePackRuntime::Impl {
         return PollLocked(lookupHash);
     }
 
+    AzaharTextureResolveResult ResolveByHashOrQueue(uint64_t packHash, uint16_t nativeWidth,
+                                                    uint16_t nativeHeight, uint8_t nativeFormat,
+                                                    bool prioritizeFront) {
+        if (packHash == 0U) {
+            return {AzaharTextureResolveState::Missing, 0U, nullptr};
+        }
+        std::unique_lock lock(mMutex);
+        if (!mConfigured || !mConfiguration.LoadCustomTextures) {
+            return {};
+        }
+        if (!mIndexReady) {
+            return {AzaharTextureResolveState::Pending, packHash, nullptr};
+        }
+        struct LookupMatch {
+            uint64_t LookupHash = 0U;
+            const IndexedTexture* Indexed = nullptr;
+        };
+        const auto lookupIn = [&](const std::unordered_map<uint64_t, IndexedTexture>& table) -> LookupMatch {
+            if (table.empty()) {
+                return {};
+            }
+            if (const auto it = table.find(packHash); it != table.end()) {
+                return {packHash, &it->second};
+            }
+            if (!mHashAliases.empty()) {
+                if (const auto canonical = FindAliasLocked(packHash); canonical.has_value()) {
+                    if (const auto it = table.find(*canonical); it != table.end()) {
+                        return {*canonical, &it->second};
+                    }
+                }
+            }
+            return {};
+        };
+        const LookupMatch modernMatch = lookupIn(mModernIndex);
+        const LookupMatch legacyMatch = lookupIn(mLegacyIndex);
+        LookupMatch chosen{};
+        bool chosenUseNewHash = mUseNewHash;
+        const auto consider = [&](const LookupMatch& candidate, bool useNewHash) noexcept {
+            if (candidate.Indexed == nullptr) return;
+            if (chosen.Indexed == nullptr || candidate.Indexed->Priority < chosen.Indexed->Priority) {
+                chosen = candidate;
+                chosenUseNewHash = useNewHash;
+            }
+        };
+        consider(legacyMatch, false);
+        consider(modernMatch, true);
+        if (chosen.Indexed == nullptr) {
+            return {AzaharTextureResolveState::Missing, packHash, nullptr, true, mUseNewHash};
+        }
+        const uint64_t lookupHash = chosen.LookupHash;
+        const IndexedTexture& chosenTexture = *chosen.Indexed;
+        const uint64_t sourceId = ReplacementSourceId(
+            chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash, mConfiguration.GenerateMipmaps,
+            mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch, /*uiTexture=*/false,
+            mConfiguration.MaxWorldDimension);
+        const auto cached = mReplacementCache.find(lookupHash);
+        if ((cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
+             cached->second->UseNewHash != chosenUseNewHash ||
+             cached->second->SourcePath != chosenTexture.Path) &&
+            !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
+            mPendingLoadGenerations.emplace(lookupHash, PendingLoadInfo{mGeneration, chosenUseNewHash});
+            LoadJob job;
+            job.Hash = lookupHash;
+            job.Generation = mGeneration;
+            job.GenerateMipmaps = mConfiguration.GenerateMipmaps;
+            job.CompactFormats = mConfiguration.CompactFormats;
+            job.UseNewHash = chosenUseNewHash;
+            job.DownscaleShift = mConfiguration.DownscaleShift;
+            job.MaxWorldDimension = mConfiguration.MaxWorldDimension;
+            job.NativeWidth = nativeWidth;
+            job.NativeHeight = nativeHeight;
+            job.NativeFormat = nativeFormat;
+            job.UiTexture = false;
+            job.SourceId = sourceId;
+            job.Texture = chosenTexture;
+            job.Texture.UseNewHash = chosenUseNewHash;
+            if (prioritizeFront) {
+                mLoadJobs.push_front(std::move(job));
+            } else {
+                mLoadJobs.push_back(std::move(job));
+            }
+            ++mPendingLoads;
+            SyncPendingLoadsLocked();
+            mWorkAvailable.notify_all();
+        }
+        return PollLocked(lookupHash);
+    }
+
     AzaharTextureResolveResult PollQueued(uint64_t hash, uint32_t syncWaitMs = 0U) const {
         std::unique_lock lock(mMutex);
         if (syncWaitMs > 0U && mPendingLoadGenerations.contains(hash)) {
@@ -5741,6 +5829,13 @@ AzaharTextureResolveResult
 AzaharTexturePackRuntime::ResolveOrQueue(
     const AzaharTextureRequest& request) {
     return mImpl->ResolveOrQueue(request);
+}
+
+AzaharTextureResolveResult
+AzaharTexturePackRuntime::ResolveByHashOrQueue(
+    uint64_t packHash, uint16_t nativeWidth, uint16_t nativeHeight,
+    uint8_t nativeFormat, bool prioritizeFront) {
+    return mImpl->ResolveByHashOrQueue(packHash, nativeWidth, nativeHeight, nativeFormat, prioritizeFront);
 }
 
 AzaharTextureResolveResult

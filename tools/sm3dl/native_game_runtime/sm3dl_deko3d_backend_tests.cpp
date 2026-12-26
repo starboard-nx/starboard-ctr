@@ -2,6 +2,7 @@
 // without a GPU is tested here on the host.
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_compile_order.h"
+#include "fast/backends/gfx_deko3d_dirty_atlas_plan.h"
 #include "fast/backends/gfx_deko3d_pica_pipeline.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/pica_ab_cycle.h"
@@ -4221,23 +4222,71 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
                 srcKey.MinLevel == 0U && srcKey.MaxLevel == 0U,
             "ScaleForce source sampler is Nearest mip-0 while preserving Repeat/MirroredRepeat");
 
-    const PicaSamplerKey forceKey = MakeScaleForceFieldSamplerKey(tex);
-    Require(forceKey.MinLinear && forceKey.MagLinear && forceKey.Mip == PicaMipFilter::None &&
-                forceKey.WrapS == PicaWrap::Repeat && forceKey.WrapT == PicaWrap::MirroredRepeat &&
-                forceKey.MinLevel == 0U && forceKey.MaxLevel == 0U,
-            "ScaleForce Pass-2 force-field sampler is Linear mip-0 with identical wrap modes");
-
     const PicaSamplerKey outKey = MakeScaleForceOutputSamplerKey(tex, 4096U, 4096U);
     Require(outKey.MinLinear && outKey.MagLinear && outKey.Mip == PicaMipFilter::None &&
                 outKey.WrapS == PicaWrap::Repeat && outKey.WrapT == PicaWrap::MirroredRepeat,
             "ScaleForce output sampler preserves wrap modes with Linear filtering");
 
-    const PicaScaleForcePassParams passParams = BuildPicaScaleForcePassParams(1024U, 512U, true);
+    const PicaScaleForcePassParams passParams = BuildPicaScaleForcePassParams(1024U, 512U, 4096U, 2048U, true);
     Require(passParams.SrcWidth == 1024.0F && passParams.SrcHeight == 512.0F &&
                 std::fabs(passParams.InvSrcWidth - (1.0F / 1024.0F)) < 1.0e-7F &&
                 std::fabs(passParams.InvSrcHeight - (1.0F / 512.0F)) < 1.0e-7F &&
-                passParams.FlipY == 1.0F,
-            "BuildPicaScaleForcePassParams populates exact source dimensions, reciprocals, and Y-flip");
+                passParams.DstWidth == 4096.0F && passParams.DstHeight == 2048.0F &&
+                passParams.Scale == 4.0F && passParams.FlipY == 1.0F,
+            "BuildPicaScaleForcePassParams populates exact docked 4x source/dst dimensions, scale, and Y-flip");
+
+    const PicaScaleForcePassParams hhParams = BuildPicaScaleForcePassParams(1024U, 1024U, 2048U, 2048U, false);
+    Require(hhParams.DstWidth == 2048.0F && hhParams.DstHeight == 2048.0F &&
+                hhParams.Scale == 2.0F && hhParams.FlipY == 0.0F,
+            "BuildPicaScaleForcePassParams populates exact handheld 2x scale and non-flipped Y");
+
+    // Verify embedded single-pass xBRZ Freescale DKSH header & Maxwell bytecode safety:
+    // valid DKSH magic, fragment stage, 0 B scratch, 0 RET (0xe32) instructions, >= 1 EXIT (0xe30).
+    {
+      constexpr const uint8_t* dksh = Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh;
+      constexpr size_t dkshLen = sizeof(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh);
+      auto readU32 = [&](size_t off) noexcept -> uint32_t {
+        uint32_t v = 0U;
+        std::memcpy(&v, dksh + off, sizeof(v));
+        return v;
+      };
+      Require(dkshLen >= 0x100U && readU32(0U) == 0x48534B44U,
+              "embedded xBRZ Freescale DKSH has valid DKSH magic");
+      const uint32_t controlSz = readU32(8U);
+      const uint32_t codeSz = readU32(12U);
+      const uint32_t programsOff = readU32(16U);
+      Require(controlSz + codeSz <= dkshLen && programsOff + 24U <= controlSz,
+              "embedded xBRZ Freescale DKSH section bounds are valid");
+      const uint32_t progType = readU32(programsOff + 0U);
+      const uint32_t constbuf1Off = readU32(programsOff + 12U);
+      const uint32_t perWarpScratch = readU32(programsOff + 20U);
+      Require(progType == 1U && perWarpScratch == 0U,
+              "embedded xBRZ Freescale DKSH is a fragment shader with 0 B per-warp scratch");
+      const size_t codeStart = static_cast<size_t>(controlSz) + 0x80U;
+      const size_t codeEnd =
+          constbuf1Off > 0x80U ? (static_cast<size_t>(controlSz) + constbuf1Off)
+                               : (static_cast<size_t>(controlSz) + codeSz);
+      Require(codeEnd > codeStart && codeEnd <= dkshLen,
+              "embedded xBRZ Freescale Maxwell code range is valid");
+      uint32_t exitCount = 0U;
+      uint32_t retCount = 0U;
+      size_t wordIndex = 0U;
+      for (size_t off = codeStart; off + 8U <= codeEnd; off += 8U, ++wordIndex) {
+        if ((wordIndex % 4U) == 0U) {
+          continue; // Maxwell SM53 scheduling control word
+        }
+        uint64_t insn = 0U;
+        std::memcpy(&insn, dksh + off, sizeof(insn));
+        const uint32_t top12 = static_cast<uint32_t>((insn >> 52U) & 0xFFFU);
+        if (top12 == 0xE30U) {
+          ++exitCount;
+        } else if (top12 == 0xE32U) {
+          ++retCount;
+        }
+      }
+      Require(exitCount == 1U && retCount == 0U,
+              "embedded xBRZ Freescale DKSH has exact 1 Maxwell EXIT and 0 RET instructions");
+    }
 
     const auto tkNative = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(0U, 0));
     const auto tkUi = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(1U, 0));
@@ -4369,6 +4418,242 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
   }
 }
 
+void TestDirtyTileAtlasPlannerAndSubTileRules() {
+  using namespace Fast::Deko3d;
+
+  // 1. Format tile-size table and base-level byte calculations.
+  Require(DirtyTileBytesPer8x8Block(0U) == 256U && DirtyTileBytesPer8x8Block(2U) == 128U &&
+              DirtyTileBytesPer8x8Block(3U) == 128U && DirtyTileBytesPer8x8Block(4U) == 128U &&
+              DirtyTileBytesPer8x8Block(12U) == 32U && DirtyTileBytesPer8x8Block(13U) == 64U &&
+              DirtyTileBytesPer8x8Block(1U) == 0U && DirtyTileBytesPer8x8Block(7U) == 0U &&
+              DirtyTileBytesPer8x8Block(14U) == 0U,
+          "DirtyTileBytesPer8x8Block reports exact 8x8 tile bytes for supported PICA formats");
+  Require(DirtyTileBaseLevelBytes(13U, 1024U, 1024U) == (1ULL << 20) &&
+              DirtyTileBaseLevelBytes(12U, 1024U, 1024U) == (512ULL << 10) &&
+              DirtyTileBaseLevelBytes(0U, 1024U, 1024U) == (4ULL << 20) &&
+              DirtyTileBaseLevelBytes(3U, 512U, 512U) == (512ULL << 10) &&
+              DirtyTileBaseLevelBytes(13U, 1020U, 1024U) == 0U,
+          "DirtyTileBaseLevelBytes computes exact byte sizes and rejects non-multiple-of-8 dims");
+
+  // 2. 1024x1024 ETC1A4 dynamic atlas diffing: 0 dirty -> NoOp, 6 scattered
+  //    24x24 animated tiles -> <= 6 compact rects covering < 1% of pixels,
+  //    exact 2-texel halo clamping & 4x/2x scaling, > 25% -> FullRefresh.
+  constexpr uint32_t kW = 1024U;
+  constexpr uint32_t kH = 1024U;
+  constexpr uint8_t kFmt = 13U; // ETC1A4
+  constexpr uint32_t kTileBytes = 64U;
+  constexpr uint32_t kTilesX = kW / 8U;
+  const size_t atlasBytes = DirtyTileBaseLevelBytes(kFmt, kW, kH);
+  std::vector<uint8_t> shadow(atlasBytes, 0x3AU);
+  std::vector<uint8_t> cur = shadow;
+
+  auto mutateTile = [&](std::vector<uint8_t>& buf, uint32_t tx, uint32_t ty, uint8_t val) {
+    const size_t off = (static_cast<size_t>(ty) * kTilesX + tx) * kTileBytes;
+    std::memset(buf.data() + off, val, kTileBytes);
+  };
+  auto mutateCell = [&](std::vector<uint8_t>& buf, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t val) {
+    for (uint32_t ty = y / 8U; ty < (y + h) / 8U; ++ty) {
+      for (uint32_t tx = x / 8U; tx < (x + w) / 8U; ++tx) {
+        mutateTile(buf, tx, ty, val);
+      }
+    }
+  };
+
+  DirtyAtlasUpdatePlan plan;
+  PlanDirtyTileAtlasUpdate(kFmt, kW, kH, 4U, shadow, cur, plan);
+  Require(plan.Mode == DirtyAtlasUpdateMode::NoOp && plan.DirtyTiles == 0U &&
+              plan.DirtyRects.empty() && plan.UpscaleScissorRects.empty(),
+          "identical 1024x1024 ETC1A4 atlas produces 0-work NoOp plan");
+
+  // Mutate 6 scattered 24x24 animated tiles (including top-left edge (0,0) and
+  // bottom-right corner (1000,1000) to verify exact 2-texel halo clamping).
+  const std::array<DirtyAtlasRect, 6U> animCells{{
+      {0U, 0U, 24U, 24U},
+      {360U, 0U, 24U, 24U},
+      {512U, 128U, 24U, 24U},
+      {120U, 480U, 24U, 24U},
+      {768U, 640U, 24U, 24U},
+      {1000U, 1000U, 24U, 24U},
+  }};
+  for (size_t i = 0U; i < animCells.size(); ++i) {
+    mutateCell(cur, animCells[i].X, animCells[i].Y, animCells[i].W, animCells[i].H,
+               static_cast<uint8_t>(0x80U + i));
+  }
+
+  // Docked 4x (1024 -> 4096)
+  PlanDirtyTileAtlasUpdate(kFmt, kW, kH, 4U, shadow, cur, plan);
+  Require(plan.Mode == DirtyAtlasUpdateMode::Incremental && plan.TotalTiles == 16384U &&
+              plan.DirtyTiles == 54U && plan.DirtyRects.size() == 6U &&
+              plan.HaloSourceRects.size() == 6U && plan.UpscaleScissorRects.size() == 6U,
+          "6 scattered 24x24 animated tiles coalesce into exact 6 dirty rects (54/16384 tiles)");
+  uint64_t dirtyArea = 0U;
+  uint64_t scissorArea4x = 0U;
+  for (const DirtyAtlasRect& r : plan.DirtyRects) {
+    dirtyArea += r.Area();
+  }
+  for (const DirtyAtlasRect& r : plan.UpscaleScissorRects) {
+    scissorArea4x += r.Area();
+  }
+  Require(dirtyArea == 6ULL * 24ULL * 24ULL && dirtyArea * 100ULL < static_cast<uint64_t>(kW) * kH,
+          "6 dirty 24x24 tiles cover 3456 px (< 1% of 1024x1024 atlas)");
+  Require(scissorArea4x < 80000ULL && scissorArea4x * 200ULL < 4096ULL * 4096ULL,
+          "4x halo-expanded scissor rects cover < 0.5% of 4096x4096 target (>200x less GPU shading)");
+
+  // Exact halo clamping checks:
+  // (0,0,24,24) -> halo clamped to (0,0,26,26) -> 4x (0,0,104,104)
+  // (360,0,24,24) -> halo clamped to (358,0,28,26) -> 4x (1432,0,112,104)
+  // (512,128,24,24) -> halo (510,126,28,28) -> 4x (2040,504,112,112)
+  // (1000,1000,24,24) -> halo clamped to (998,998,26,26) -> 4x (3992,3992,104,104)
+  Require(plan.HaloSourceRects[0] == (DirtyAtlasRect{0U, 0U, 26U, 26U}) &&
+              plan.UpscaleScissorRects[0] == (DirtyAtlasRect{0U, 0U, 104U, 104U}) &&
+              plan.HaloSourceRects[1] == (DirtyAtlasRect{358U, 0U, 28U, 26U}) &&
+              plan.UpscaleScissorRects[1] == (DirtyAtlasRect{1432U, 0U, 112U, 104U}) &&
+              plan.HaloSourceRects[2] == (DirtyAtlasRect{510U, 126U, 28U, 28U}) &&
+              plan.UpscaleScissorRects[2] == (DirtyAtlasRect{2040U, 504U, 112U, 112U}) &&
+              plan.HaloSourceRects[5] == (DirtyAtlasRect{998U, 998U, 26U, 26U}) &&
+              plan.UpscaleScissorRects[5] == (DirtyAtlasRect{3992U, 3992U, 104U, 104U}),
+          "2-texel halo expansion clamps accurately at [0..srcW, 0..srcH] and scales 4x");
+
+  // Handheld 2x (1024 -> 2048)
+  DirtyAtlasUpdatePlan hhPlan;
+  PlanDirtyTileAtlasUpdate(kFmt, kW, kH, 2U, shadow, cur, hhPlan);
+  Require(hhPlan.Mode == DirtyAtlasUpdateMode::Incremental &&
+              hhPlan.UpscaleScissorRects[0] == (DirtyAtlasRect{0U, 0U, 52U, 52U}) &&
+              hhPlan.UpscaleScissorRects[2] == (DirtyAtlasRect{1020U, 252U, 56U, 56U}) &&
+              hhPlan.UpscaleScissorRects[5] == (DirtyAtlasRect{1996U, 1996U, 52U, 52U}),
+          "2-texel halo expansion scales cleanly at 2x handheld (2048x2048)");
+
+  // Repeat-wrap boundary check: dirty cell at (0,0) adds opposite wrap edge strips.
+  DirtyAtlasUpdatePlan wrapPlan;
+  std::vector<uint8_t> curCorner = shadow;
+  mutateCell(curCorner, 0U, 0U, 16U, 16U, 0xCC);
+  PlanDirtyTileAtlasUpdate(kFmt, kW, kH, 4U, shadow, curCorner, wrapPlan, /*wrapRepeatS=*/true, /*wrapRepeatT=*/true);
+  bool sawRightWrap = false;
+  bool sawBottomWrap = false;
+  for (const DirtyAtlasRect& hr : wrapPlan.HaloSourceRects) {
+    if (hr.X == kW - kDirtyAtlasHaloTexels && hr.W == kDirtyAtlasHaloTexels) {
+      sawRightWrap = true;
+    }
+    if (hr.Y == kH - kDirtyAtlasHaloTexels && hr.H == kDirtyAtlasHaloTexels) {
+      sawBottomWrap = true;
+    }
+  }
+  Require(wrapPlan.Mode == DirtyAtlasUpdateMode::Incremental && sawRightWrap && sawBottomWrap,
+          "repeat-wrap dirty atlas adds opposite-edge halo strips when boundary tiles mutate");
+
+  // CopyDirtyAtlasRectRawTiles synchronizes only dirty tiles into shadow -> next diff is NoOp.
+  for (const DirtyAtlasRect& r : plan.DirtyRects) {
+    Require(CopyDirtyAtlasRectRawTiles(cur, shadow, kW, kH, kFmt, r),
+            "CopyDirtyAtlasRectRawTiles copies dirty tile block rows cleanly");
+  }
+  PlanDirtyTileAtlasUpdate(kFmt, kW, kH, 4U, shadow, cur, plan);
+  Require(plan.Mode == DirtyAtlasUpdateMode::NoOp && plan.DirtyTiles == 0U,
+          "shadow updated by CopyDirtyAtlasRectRawTiles matches cur identically (NoOp)");
+
+  // > 16 scattered small tiles coalesce down to <= kDirtyAtlasMaxRects (16).
+  std::vector<uint8_t> manyCur = shadow;
+  for (uint32_t i = 0U; i < 24U; ++i) {
+    mutateTile(manyCur, (i * 5U) % kTilesX, (i * 3U) % kTilesX, 0x55U);
+  }
+  PlanDirtyTileAtlasUpdate(kFmt, kW, kH, 4U, shadow, manyCur, plan);
+  Require(plan.Mode == DirtyAtlasUpdateMode::Incremental && plan.DirtyRects.size() <= kDirtyAtlasMaxRects &&
+              plan.UpscaleScissorRects.size() <= kDirtyAtlasMaxRects,
+          "24 scattered dirty tiles coalesce within the 16-rect budget");
+
+  // > 25% dirty tiles -> FullRefresh (4097 / 16384 > 1/4).
+  std::vector<uint8_t> bigCur = shadow;
+  for (uint32_t i = 0U; i < 4200U; ++i) {
+    mutateTile(bigCur, i % kTilesX, i / kTilesX, 0x77U);
+  }
+  PlanDirtyTileAtlasUpdate(kFmt, kW, kH, 4U, shadow, bigCur, plan);
+  Require(plan.Mode == DirtyAtlasUpdateMode::FullRefresh && plan.DirtyRects.size() == 1U &&
+              plan.DirtyRects[0] == (DirtyAtlasRect{0U, 0U, kW, kH}) &&
+              plan.UpscaleScissorRects[0] == (DirtyAtlasRect{0U, 0U, 4096U, 4096U}),
+          ">25% dirty tiles triggers clean single FullRefresh plan");
+
+  // 3. Sub-tile raw block hashing determinism, parity with contiguous block hash,
+  //    multi-frame animation matching, adjacent halo re-match, and blit rect mapping.
+  std::vector<uint8_t> subAtlas(atlasBytes, 0x11U);
+  std::vector<uint8_t> frame0Blocks(9U * kTileBytes, 0U);
+  std::vector<uint8_t> frame3Blocks(9U * kTileBytes, 0U);
+  for (size_t i = 0U; i < frame0Blocks.size(); ++i) {
+    frame0Blocks[i] = static_cast<uint8_t>((i * 37U + 13U) & 0xFFU);
+    frame3Blocks[i] = static_cast<uint8_t>((i * 53U + 97U) & 0xFFU);
+  }
+  auto writeCellBlocks = [&](uint16_t cx, uint16_t cy, std::span<const uint8_t> blocks) {
+    size_t srcOff = 0U;
+    for (uint32_t dy = 0U; dy < 3U; ++dy) {
+      for (uint32_t dx = 0U; dx < 3U; ++dx) {
+        const size_t dstOff =
+            (static_cast<size_t>(cy / 8U + dy) * kTilesX + (cx / 8U + dx)) * kTileBytes;
+        std::memcpy(subAtlas.data() + dstOff, blocks.data() + srcOff, kTileBytes);
+        srcOff += kTileBytes;
+      }
+    }
+  };
+  writeCellBlocks(360U, 0U, frame0Blocks);
+  const uint64_t h0Atlas = HashSubTileRawBlocks(subAtlas, kW, kH, kFmt, 360U, 0U, 24U, 24U);
+  const uint64_t h0Contig = HashRawTileBlockBytes(frame0Blocks);
+  const uint64_t h3Contig = HashRawTileBlockBytes(frame3Blocks);
+  Require(h0Atlas != 0U && h0Atlas == h0Contig && h0Atlas != h3Contig,
+          "HashSubTileRawBlocks matches HashRawTileBlockBytes deterministically and distinguishes frames");
+  Require(HashSubTileRawBlocks(subAtlas, kW, kH, kFmt, 362U, 0U, 24U, 24U) == 0U &&
+              HashSubTileRawBlocks(subAtlas, kW, kH, kFmt, 1008U, 0U, 24U, 24U) == 0U,
+          "HashSubTileRawBlocks rejects misaligned or out-of-bounds cells");
+
+  const std::array<DynamicAtlasSubTileReplacement, 2U> rules{{
+      {kW, kH, kFmt, 360U, 0U, 24U, 24U, h0Contig, 32U, 512U, kFmt, 0x1122334455667788ULL, 0U, 0U, 24U, 24U},
+      {kW, kH, kFmt, 360U, 0U, 24U, 24U, h3Contig, 32U, 512U, kFmt, 0x1122334455667788ULL, 0U, 72U, 24U, 24U},
+  }};
+  DynamicAtlasSubTileIndex index;
+  index.Build(rules);
+  Require(!index.Empty() && index.RuleCount() == 2U && index.HasRulesForAtlas(kW, kH, kFmt) &&
+              !index.HasRulesForAtlas(512U, 512U, kFmt),
+          "DynamicAtlasSubTileIndex indexes valid rules grouped by atlas shape");
+
+  std::vector<const DynamicAtlasSubTileReplacement*> matches;
+  // Unrelated dirty rect -> 0 matches.
+  const std::array<DirtyAtlasRect, 1U> unrelatedRect{{DirtyAtlasRect{0U, 256U, 24U, 24U}}};
+  index.MatchTouchedCells(kW, kH, kFmt, subAtlas, unrelatedRect, matches);
+  Require(matches.empty(), "untouched sub-tile cells emit zero matches");
+
+  // Adjacent dirty rect whose 2-texel halo touches (382..384) re-matches cell (360,0,24,24)!
+  const std::array<DirtyAtlasRect, 1U> adjacentHalo{{DirtyAtlasRect{382U, 0U, 28U, 26U}}};
+  index.MatchTouchedCells(kW, kH, kFmt, subAtlas, adjacentHalo, matches);
+  Require(matches.size() == 1U && matches[0]->RawTileHash == h0Contig && matches[0]->PackSrcY == 0U,
+          "adjacent 2-texel xBRZ halo overlap triggers clean sub-tile re-match for frame 0");
+
+  // Swap cell to frame 3 -> matches rule 1 (PackSrcY == 72).
+  writeCellBlocks(360U, 0U, frame3Blocks);
+  const std::array<DirtyAtlasRect, 1U> cellTouch{{DirtyAtlasRect{358U, 0U, 28U, 26U}}};
+  index.MatchTouchedCells(kW, kH, kFmt, subAtlas, cellTouch, matches);
+  Require(matches.size() == 1U && matches[0]->RawTileHash == h3Contig && matches[0]->PackSrcY == 72U,
+          "mutated animated cell switches cleanly to matching frame-3 sub-tile rule");
+
+  // Blit rect mapping: 4x pack (128x2048) -> 4x docked (1:1 Nearest) and 2x handheld (Linear).
+  SubTileBlitPlan blitDocked{};
+  Require(ComputeSubTileBlitPlan(*matches[0], 128U, 2048U, 4U, 4096U, 4096U, blitDocked) &&
+              blitDocked.SrcRect == (DirtyAtlasRect{0U, 288U, 96U, 96U}) &&
+              blitDocked.DstRect == (DirtyAtlasRect{1440U, 0U, 96U, 96U}) && !blitDocked.UseLinearFilter,
+          "4x pack -> 4x docked sub-tile blit maps 1:1 (96x96 Nearest at PackSrcY*4=288)");
+
+  SubTileBlitPlan blitHandheld{};
+  Require(ComputeSubTileBlitPlan(*matches[0], 128U, 2048U, 2U, 2048U, 2048U, blitHandheld) &&
+              blitHandheld.SrcRect == (DirtyAtlasRect{0U, 288U, 96U, 96U}) &&
+              blitHandheld.DstRect == (DirtyAtlasRect{720U, 0U, 48U, 48U}) && blitHandheld.UseLinearFilter,
+          "4x pack -> 2x handheld sub-tile blit downscales smoothly with Linear filter (96x96 -> 48x48)");
+
+  SubTileBlitPlan blitHalfPack{};
+  Require(ComputeSubTileBlitPlan(*matches[0], 64U, 1024U, 4U, 4096U, 4096U, blitHalfPack) &&
+              blitHalfPack.SrcRect == (DirtyAtlasRect{0U, 144U, 48U, 48U}) &&
+              blitHalfPack.DstRect == (DirtyAtlasRect{1440U, 0U, 96U, 96U}) && blitHalfPack.UseLinearFilter,
+          "2x downscaled pack -> 4x docked sub-tile blit scales cleanly (48x48 -> 96x96)");
+
+  SubTileBlitPlan badBlit{};
+  Require(!ComputeSubTileBlitPlan(*matches[0], 128U, 2048U, 4U, 1024U, 1024U, badBlit),
+          "ComputeSubTileBlitPlan rejects destination rect exceeding target bounds");
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
   TestDrsMipLodBiasAndFxaaPolicy();
@@ -4387,6 +4672,7 @@ int main() {
   TestDeko3dLatencyDefaults();
   TestDeko3dHwCompressionSyncAndSlabPolicy();
   TestGpuScaleForcePolicyAndDynamicPool();
+  TestDirtyTileAtlasPlannerAndSubTileRules();
   TestIs2dUiOrArtworkDrawPlan();
   TestCompiledDkshRamCache();
   TestCompactMipPlanAndLargeStagingPool();
