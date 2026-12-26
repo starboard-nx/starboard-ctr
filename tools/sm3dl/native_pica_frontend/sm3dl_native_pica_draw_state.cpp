@@ -578,6 +578,7 @@ bool DecodeSm3dlPicaDrawStateImpl(const RegisterSource& registers,
         viewport.CornerY = DecodeSigned10(viewportCorner >> 16U);
         viewport.ZBuffering = (page3[kDepthMapRegister & 31U] & 1U) != 0U;
         viewport.WidePlacement = 0U;
+        viewport.NoPlacementGlide = false;
         viewport.WideCanvasShift = 0.0F;
         viewport.BottomScrimAlpha = 0.0F;
         viewport.BottomScrimHeightFrac = 0.0F;

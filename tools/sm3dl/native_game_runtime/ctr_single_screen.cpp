@@ -1088,8 +1088,8 @@ void CtrSingleScreenComposer::NoteUpperCurtain(const DrawView& draw,
     const float height = upper.Bottom - upper.Top;
     const bool isWipeCurtain =
         state.Textures[0].Enabled && state.Textures[0].Width == 32U && state.Textures[0].Height == 32U &&
-        width >= 740.0F && width <= 860.0F && height >= 230.0F && height <= 254.0F &&
-        upper.Top >= -14.0F && upper.Top <= 14.0F && upper.Bottom >= 226.0F && upper.Bottom <= 254.0F &&
+        width >= 740.0F && width <= 860.0F && height >= 230.0F && height <= 284.0F &&
+        upper.Top >= -24.0F && upper.Top <= 14.0F && upper.Bottom >= 226.0F && upper.Bottom <= 276.0F &&
         upper.Right > 0.0F && upper.Left < kCtrUpperScreenWidth;
     if (isWipeCurtain) {
         const float centred = (wideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F;

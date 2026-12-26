@@ -7,6 +7,7 @@
 // interface elements, not game files.
 
 #include "ctr_single_screen_layout.h"
+#include "sm3dl_native_gui_frame_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -2618,6 +2619,57 @@ int main() {
     TestEveryRuleStaysOnScreen();
     TestPlacementMath();
     TestUpperPlacementMath();
+    // Switch GUI-frame late-wakeup policy (0-frame-lag overlays when FPS counter is off).
+    {
+        // 1. Quiet frame: no pre-frame GUI, no late overlay -> stays inactive, zero StartDraw.
+        SwitchGuiFrameState quiet{.GuiFrameActive = false, .ReuseDeferredButtonHints = true, .LateActivated = false};
+        const auto dQuiet = PlanSwitchGuiLateWakeup(quiet, false);
+        Require(!dQuiet.ActivateNow && !dQuiet.ResetDeferredReplay && !dQuiet.InvalidateStaticHintCache &&
+                    !quiet.GuiFrameActive && quiet.ReuseDeferredButtonHints && !quiet.LateActivated,
+                "quiet Switch frame must remain inactive and preserve deferred static button hints");
+
+        // 2. Pre-frame active (e.g. FPS counter on): late wakeup is a no-op (no double StartDraw).
+        SwitchGuiFrameState alreadyActive{.GuiFrameActive = true, .ReuseDeferredButtonHints = false, .LateActivated = false};
+        const auto dActive = PlanSwitchGuiLateWakeup(alreadyActive, true);
+        Require(!dActive.ActivateNow && !dActive.ResetDeferredReplay && !dActive.InvalidateStaticHintCache &&
+                    alreadyActive.GuiFrameActive && !alreadyActive.LateActivated,
+                "already-active GUI frame must never issue a second StartDraw");
+
+        // 3. Inactive frame without static button hints: title overlay flips false -> true during UpdateTitleCheats.
+        SwitchGuiFrameState latePlain{.GuiFrameActive = false, .ReuseDeferredButtonHints = false, .LateActivated = false};
+        const auto dPlain = PlanSwitchGuiLateWakeup(latePlain, true);
+        Require(dPlain.ActivateNow && !dPlain.ResetDeferredReplay && dPlain.InvalidateStaticHintCache &&
+                    latePlain.GuiFrameActive && !latePlain.ReuseDeferredButtonHints && latePlain.LateActivated,
+                "late overlay wakeup on plain inactive frame must start GUI once without unnecessary replay reset");
+
+        // 4. Inactive frame reusing cached static button hints: overlay wakes up -> starts GUI once,
+        //    resets deferred replay, invalidates hint cache, refuses to re-cache frame as static hints,
+        //    and ignores subsequent late triggers in the same frame (balanced StartDraw/EndDraw).
+        SwitchGuiFrameState lateWithReplay{.GuiFrameActive = false, .ReuseDeferredButtonHints = true, .LateActivated = false};
+        int startDraws = 0;
+        int replayResets = 0;
+        const auto step = [&](bool needNow) {
+            const auto d = PlanSwitchGuiLateWakeup(lateWithReplay, needNow);
+            if (d.ActivateNow) ++startDraws;
+            if (d.ResetDeferredReplay) ++replayResets;
+        };
+        step(true);  // title overlay wakes up after UpdateTitleCheats()
+        step(true);  // cutscene skip / notification also visible before drawSettingsOverlay()
+        Require(startDraws == 1 && replayResets == 1 &&
+                    lateWithReplay.GuiFrameActive && !lateWithReplay.ReuseDeferredButtonHints &&
+                    lateWithReplay.LateActivated,
+                "late wakeup with cached button hints must start GUI once, reset deferred replay once, and stay paired");
+        Require(!ShouldCacheSwitchStaticButtonHints(
+                    /*staticHintsCandidate=*/true, lateWithReplay.LateActivated,
+                    /*postHintsTransition=*/false, /*drawTransitionCurtain=*/false,
+                    /*postButtonHintsVisible=*/true, /*buttonHintsAnimating=*/false),
+                "late-activated overlay frame must never be cached as static-button-hints-only");
+        Require(ShouldCacheSwitchStaticButtonHints(
+                    /*staticHintsCandidate=*/true, /*lateActivated=*/false,
+                    /*postHintsTransition=*/false, /*drawTransitionCurtain=*/false,
+                    /*postButtonHintsVisible=*/true, /*buttonHintsAnimating=*/false),
+                "normal static-hints-only frame must remain cacheable");
+    }
     std::cout << "ctr_single_screen_layout_tests: ok\n";
     return 0;
 }

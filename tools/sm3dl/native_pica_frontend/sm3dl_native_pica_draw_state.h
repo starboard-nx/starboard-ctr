@@ -241,6 +241,7 @@ struct Sm3dlPicaViewportState {
           CornerY(0),
           ZBuffering(false),
           WidePlacement(0),
+          NoPlacementGlide(false),
           WideCanvasShift(0.0F),
           BottomScrimAlpha(0.0F),
           BottomScrimHeightFrac(0.0F),
@@ -263,6 +264,11 @@ struct Sm3dlPicaViewportState {
     // on a canvas moved along the target's Y by WideCanvasShift (-1 = at
     // Y 0, 0 = centred, +1 = at the end). Not PICA state.
     uint8_t WidePlacement;
+    // When true, 60 Hz visual-frame interpolation snaps viewport placement
+    // (CornerX/CornerY/WideCanvasShift) directly to the current step rather
+    // than gliding halfway on in-between frames (used for atomic bottom-aligned
+    // multi-line subtitle blocks so existing lines never split from new lines).
+    bool NoPlacementGlide;
     float WideCanvasShift;
     // Optional pre-draw bottom cinema gradient scrim rendered directly into
     // the active PICA color target strictly before this draw executes (used

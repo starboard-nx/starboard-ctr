@@ -16,6 +16,7 @@
 #include "ctr_title_profile.h"
 #include "pica_vertex_program_cpu.h"
 #include "sm3dl_native_a32_memory.h"
+#include "sm3dl_native_pica_visual_frame.h"
 #include "pica_vertex_program_test_assembler.h"
 #include "starboard_title_hooks.h"
 
@@ -5480,11 +5481,71 @@ void TestCtrWidescreenFilter() {
                         "typewriter pass must emit upper + every subtitle line draw on Frame 0");
                 for (size_t i = 0U; i < lines.size(); ++i) {
                     const auto& vp = batch.Draws[1U + i].State.Viewport;
-                    Require(vp.CornerX == expVp.CornerX && vp.CornerY == expVp.CornerY,
-                            "every subtitle draw on Frame 0 of typewriter wrap/shrink must align to exact same-pass TargetBottomY");
+                    Require(vp.CornerX == expVp.CornerX && vp.CornerY == expVp.CornerY &&
+                                vp.NoPlacementGlide,
+                            "every subtitle draw on Frame 0 of typewriter wrap/shrink must align to exact same-pass TargetBottomY with NoPlacementGlide");
                 }
                 Require(std::fabs(alignFilter.LowerSubtitleBottomY() - alignRule.SubtitleSpec.TargetBottomY) < 0.05F,
                         "published LowerSubtitleBottomY must equal TargetBottomY with zero 1-frame overshoot");
+            }
+
+            // Atomic 60 Hz in-between repositioning for AlignBottomToContent:
+            // When line 1 stays identical while line 2 wraps in (shifting CornerX),
+            // ViewportPlacementGlides must NOT half-step line 1 at alpha=0.5 while
+            // newly wrapped line 2 snaps to 1.0 (which caused a 1-frame overlap).
+            {
+                auto buildVisualFrame = [](uint64_t seq, const Sm3dlPicaSubmissionBatch& batch) {
+                    Sm3dlPicaVisualFrame vf;
+                    vf.Sequence = seq;
+                    for (const auto& sub : batch.Draws) {
+                        Sm3dlPicaVulkanDrawPlan plan;
+                        std::string planErr;
+                        Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &planErr),
+                                "AlignBottomToContent visual plan build failed: " + planErr);
+                        vf.Draws.push_back(std::move(plan));
+                    }
+                    return vf;
+                };
+                // Frame A: 1 line [100..116]
+                Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)),
+                        "atomic sub fA upper");
+                Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "atomic sub fA upper xfer");
+                Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "atomic sub fA clear");
+                Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 100.0F, 272.0F, 116.0F)),
+                        "atomic sub fA line1");
+                Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "atomic sub fA lower xfer");
+                const auto batchA = queue.TakePendingBatch();
+                // Frame B: same line 1 [100..116] + newly wrapped line 2 [116..132]
+                Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)),
+                        "atomic sub fB upper");
+                Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "atomic sub fB upper xfer");
+                Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "atomic sub fB clear");
+                Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 100.0F, 272.0F, 116.0F)),
+                        "atomic sub fB line1");
+                Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 116.0F, 272.0F, 132.0F)),
+                        "atomic sub fB line2");
+                Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "atomic sub fB lower xfer");
+                const auto batchB = queue.TakePendingBatch();
+                Require(batchA.Draws.size() == 2U && batchB.Draws.size() == 3U,
+                        "atomic sub frames must contain upper + 1 line then upper + 2 lines");
+                const int16_t cornerA = batchA.Draws[1].State.Viewport.CornerX;
+                const int16_t cornerB = batchB.Draws[1].State.Viewport.CornerX;
+                Require(cornerA != cornerB && batchB.Draws[2].State.Viewport.CornerX == cornerB,
+                        "AlignBottomToContent line wrap must shift CornerX identically across both lines");
+                const Sm3dlPicaVisualFrame vfA = buildVisualFrame(100U, batchA);
+                const Sm3dlPicaVisualFrame vfB = buildVisualFrame(101U, batchB);
+                Sm3dlPicaVisualTransitionStats interpStats{};
+                Sm3dlPicaVisualFrameViewSample sample{};
+                Require(AnalyzeAndSampleSm3dlPicaVisualFrameView(vfA, vfB, 0.5F, interpStats, sample) &&
+                            sample.Draws.size() == 3U,
+                        "AnalyzeAndSampleSm3dlPicaVisualFrameView failed on AlignBottomToContent transition");
+                const auto sampledCornerX = [&](size_t idx) {
+                    return sample.Draws[idx].Viewport.has_value()
+                               ? sample.Draws[idx].Viewport->CornerX
+                               : sample.Draws[idx].BasePlan->State.Viewport.CornerX;
+                };
+                Require(sampledCornerX(1U) == cornerB && sampledCornerX(2U) == cornerB,
+                        "AlignBottomToContent line 1 and line 2 must reposition atomically at alpha=0.5 with zero 1-frame split");
             }
 
             // Single-draw growing AABB (100..116 -> 100..136): Frame 0 must also align immediately to 136.
@@ -6921,6 +6982,79 @@ void TestCtrWidescreenFilter() {
         (void)queue.TakePendingBatch();
         Require(probeFilter.Stats().SuppressedUpperHudDraws == 1U,
                 "RequireUpperProbeMask must suppress primary counter when probe matches");
+
+        // 5b. kMaxUpperDrawProbes supports up to 8 probes (indices 0..7, uint8_t bitmask),
+        //     specifically verifying probe index 4 (bit 16U) and probe index 7 (bit 128U).
+        {
+            static_assert(CtrTitleProfile::kMaxUpperDrawProbes == 8U);
+            CtrTitleProfile eightProfile{};
+            for (uint8_t i = 0U; i < 9U; ++i) {
+                CtrTitleProfile::UpperDrawProbe p{};
+                p.SrcLeft = 0.0F; p.SrcTop = 0.0F;
+                p.SrcRight = 400.0F; p.SrcBottom = 240.0F;
+                p.RequiredTextureWidth = static_cast<uint16_t>(8U + i * 8U);
+                p.RequiredTextureHeight = 16U;
+                eightProfile.AddUpperDrawProbe(p);
+            }
+            Require(eightProfile.UpperDrawProbeCount == 8U &&
+                        eightProfile.UpperDrawProbes[4].RequiredTextureWidth == 40U &&
+                        eightProfile.UpperDrawProbes[7].RequiredTextureWidth == 64U,
+                    "CtrTitleProfile::AddUpperDrawProbe must retain exactly 8 probes (indices 0..7)");
+
+            CtrWidescreenFilter eightFilter(queue, mem, kWide);
+            eightFilter.SetUpperDrawProbes(eightProfile.UpperDrawProbes.data(),
+                                           eightProfile.UpperDrawProbeCount);
+            CtrTitleProfile::UpperHudRegion gatedRegs[3]{};
+            // Region 0: suppress when probe 4 (bit 16U, tex 40x16) is active.
+            gatedRegs[0].SrcLeft = 0.0F; gatedRegs[0].SrcTop = 0.0F;
+            gatedRegs[0].SrcRight = 400.0F; gatedRegs[0].SrcBottom = 240.0F;
+            gatedRegs[0].Action = UpperHudAction::Suppress;
+            gatedRegs[0].RequireUpperProbeMask = static_cast<uint8_t>(1U << 4U);
+            // Region 1: suppress when probe 7 (bit 128U, tex 64x16) is active.
+            gatedRegs[1].SrcLeft = 0.0F; gatedRegs[1].SrcTop = 0.0F;
+            gatedRegs[1].SrcRight = 400.0F; gatedRegs[1].SrcBottom = 240.0F;
+            gatedRegs[1].Action = UpperHudAction::Suppress;
+            gatedRegs[1].RequireUpperProbeMask = static_cast<uint8_t>(1U << 7U);
+            // Region 2: relocate when neither probe 4 nor probe 7 is active.
+            gatedRegs[2].SrcLeft = 0.0F; gatedRegs[2].SrcTop = 0.0F;
+            gatedRegs[2].SrcRight = 400.0F; gatedRegs[2].SrcBottom = 240.0F;
+            gatedRegs[2].AnchorX = 390.0F; gatedRegs[2].AnchorY = 10.0F;
+            gatedRegs[2].TargetX = 380.0F; gatedRegs[2].TargetY = 60.0F;
+            gatedRegs[2].Scale = 0.70F; gatedRegs[2].WideSide = 1.0F;
+            gatedRegs[2].ExcludeUpperProbeMask = static_cast<uint8_t>((1U << 4U) | (1U << 7U));
+            eightFilter.SetUpperHudRegions(gatedRegs, 3U);
+
+            // Probe 0 only (8x16, bit 1U) -> neither bit 4 nor bit 7 set -> relocated!
+            Require(eightFilter.SubmitDrawPacket(makeUpperTexBox(300.0F, 6.0F, 332.0F, 22.0F, 8U, 16U)),
+                    "probe 0 draw");
+            Require(eightFilter.SubmitDisplayTransfer(upperXfer, &deferred), "probe 0 upper");
+            Require(eightFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "probe 0 lower");
+            (void)queue.TakePendingBatch();
+            Require(eightFilter.Stats().RelocatedUpperHudDraws == 1U &&
+                        eightFilter.Stats().SuppressedUpperHudDraws == 0U,
+                    "ExcludeUpperProbeMask(bit4|bit7) must relocate when only probe 0 matches");
+
+            // Probe 4 (40x16, bit 16U) -> Region 0 suppresses!
+            Require(eightFilter.SubmitDrawPacket(makeUpperTexBox(300.0F, 6.0F, 340.0F, 22.0F, 40U, 16U)),
+                    "probe 4 draw");
+            Require(eightFilter.SubmitDisplayTransfer(upperXfer, &deferred), "probe 4 upper");
+            Require(eightFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "probe 4 lower");
+            (void)queue.TakePendingBatch();
+            Require(eightFilter.Stats().SuppressedUpperHudDraws == 1U,
+                    "RequireUpperProbeMask(16U) must trigger for probe index 4");
+
+            // Clear previous-frame probe mask with an unrelated pass, then test probe 7 (64x16, bit 128U).
+            Require(eightFilter.SubmitDisplayTransfer(upperXfer, &deferred), "clear probes upper");
+            Require(eightFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "clear probes lower");
+            (void)queue.TakePendingBatch();
+            Require(eightFilter.SubmitDrawPacket(makeUpperTexBox(300.0F, 6.0F, 364.0F, 22.0F, 64U, 16U)),
+                    "probe 7 draw");
+            Require(eightFilter.SubmitDisplayTransfer(upperXfer, &deferred), "probe 7 upper");
+            Require(eightFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "probe 7 lower");
+            (void)queue.TakePendingBatch();
+            Require(eightFilter.Stats().SuppressedUpperHudDraws == 2U,
+                    "RequireUpperProbeMask(128U) must trigger for probe index 7");
+        }
 
         // 6. LowerPopupTransform compacts oversized lower popup, clamps inside bounds,
         //    and reports exact Src/Dst rectangles for inverse touch mapping.
@@ -8865,8 +8999,8 @@ void TestRc5Worker2ComposerFixes() {
         const std::array<Sm3dlPicaDrawPacket, 4> nonCurtains{
             makeUpperTexRect({-200.0F, 0.0F, 600.0F, 240.0F}, 32U, 32U, 18U, 1.0F), // vtx > 12
             makeUpperTexRect({-125.0F, 0.0F, 525.0F, 240.0F}, 32U, 32U, 6U, 1.0F),  // width 650 < 740
-            makeUpperTexRect({-200.0F, -30.0F, 600.0F, 210.0F}, 32U, 32U, 6U, 1.0F), // top -30 < -14
-            makeUpperTexRect({-200.0F, 0.0F, 600.0F, 260.0F}, 32U, 32U, 6U, 1.0F),  // height 260 > 254
+            makeUpperTexRect({-200.0F, -30.0F, 600.0F, 210.0F}, 32U, 32U, 6U, 1.0F), // top -30 < -24
+            makeUpperTexRect({-200.0F, 0.0F, 600.0F, 292.0F}, 32U, 32U, 6U, 1.0F),   // height 292 > 284, bottom 292 > 276
         };
         for (size_t i = 0; i < nonCurtains.size(); ++i) {
             FeedCustomLowerFrame(stream, courseLower, 4U + static_cast<unsigned>(i), {nonCurtains[i]});
@@ -9057,6 +9191,24 @@ void TestRc5Worker2ComposerFixes() {
             FeedCustomLowerFrame(titleStream, titleLower, 5U, {parkedCurtain});
             Require(titleFix.Queue->TakePendingBatch().Draws.size() == 4U && !titleComposer.UpperCurtainActive(),
                     "parked offscreen WipeCurtain on normal Title screen must leave start prompt visible");
+
+            // Vertically oversized 32x32 WipeCurtain variants observed in live UI draw dumps:
+            // [-194.6, -8.2, 594.5, 260.1] (789.1 x 268.3) and [-197.3, -15.1, 597.3, 255.1] (794.6 x 270.2).
+            const auto bleedCurtainA = makeUpperTexRect({-194.6F, -8.2F, 594.5F, 260.1F}, 32U, 32U, 6U, 1.0F);
+            FeedCustomLowerFrame(titleStream, titleLower, 6U, {bleedCurtainA});
+            Require(titleFix.Queue->TakePendingBatch().Draws.size() == 3U && titleComposer.UpperCurtainActive(),
+                    "32x32 WipeCurtain [-194.6, -8.2, 594.5, 260.1] must arm UpperCurtainActive and hide prompt");
+
+            const auto bleedCurtainB = makeUpperTexRect({-197.3F, -15.1F, 597.3F, 255.1F}, 32U, 32U, 6U, 1.0F);
+            FeedCustomLowerFrame(titleStream, titleLower, 7U, {bleedCurtainB});
+            Require(titleFix.Queue->TakePendingBatch().Draws.size() == 3U && titleComposer.UpperCurtainActive(),
+                    "32x32 WipeCurtain [-197.3, -15.1, 597.3, 255.1] must arm UpperCurtainActive and hide prompt");
+
+            // Out-of-range vertical quad (height 296 > 284, Top -30 < -24) must NOT trigger WipeCurtain.
+            const auto tooTallQuad = makeUpperTexRect({-197.3F, -30.0F, 597.3F, 266.0F}, 32U, 32U, 6U, 1.0F);
+            FeedCustomLowerFrame(titleStream, titleLower, 8U, {tooTallQuad});
+            Require(titleFix.Queue->TakePendingBatch().Draws.size() == 4U && !titleComposer.UpperCurtainActive(),
+                    "out-of-range tall 32x32 quad must not falsely trigger WipeCurtain");
         }
     }
 

@@ -1399,6 +1399,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         scale * static_cast<float>(vpCornerY - mLowerBaseCornerY)));
                     viewport.HalfWidth = vpHalfW * scale * subXScale;
                     viewport.HalfHeight = vpHalfH * scale;
+                    // Bottom-aligned multi-line subtitle blocks grow or shrink atomically
+                    // when a line wraps or completes; skip in-between viewport corner glide
+                    // so existing upper lines never half-step into newly added lower lines.
+                    viewport.NoPlacementGlide = sub.AlignBottomToContent;
                     mQueue.SetNextDrawViewport(viewport);
                     if (sub.AlignBottomToContent && activeIdx >= 0 &&
                         activeIdx < static_cast<int>(mLowerAutoModeRuleCount)) {

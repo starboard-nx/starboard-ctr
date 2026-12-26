@@ -422,10 +422,16 @@ bool PicaResources::Init(Device& device) {
         const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
         mLastColorTransformRevision = ct.Active() ? ct.Revision() : 0U;
     }
-    std::string text;
+    std::string deko3dBudgetText;
+    if (ConfigFilePresent("deko3d_tex_budget_mb")) {
+        if (std::ifstream budget(SwitchPath("config/deko3d_tex_budget_mb")); budget) {
+            deko3dBudgetText.assign((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
+        }
+    }
+    std::string glBudgetText;
     if (ConfigFilePresent("gl_texture_budget_mb")) {
         if (std::ifstream budget(SwitchPath("config/gl_texture_budget_mb")); budget) {
-            text.assign((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
+            glBudgetText.assign((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
         }
     }
     const bool gpuScaleForceDefault = GpuScaleForceWorldTextures();
@@ -447,16 +453,19 @@ bool PicaResources::Init(Device& device) {
     }
     const bool gpuScaleForceEffective =
         mGpuScaleForceConfigPresent ? mGpuScaleForceConfigValue : gpuScaleForceDefault;
-    // Full title-override heap (~3.2 GiB): HD texture packs get a 512 MiB
-    // residency budget so large overworld packs stay resident across area
-    // transitions; smaller heaps keep 256 MiB (gfx_deko3d_memory_policy.h).
-    const uint64_t packDefaultBudgetBytes = warmReserve.PackBudgetBytes;
-    const uint64_t baseDefaultBudgetBytes =
-        ((UpscaleUnmipmappedWorldTextures() || gpuScaleForceEffective) && warmReserve.PackBudgetBytes >= (256ULL << 20))
-            ? (256ULL << 20)
-            : PicaGlResidency::Policy{}.BudgetBytes;
-    const uint64_t defaultBudgetBytes = mTexturePack ? packDefaultBudgetBytes : baseDefaultBudgetBytes;
-    mBudgetBytes = PicaGlResidency::ParseBudgetBytes(text, defaultBudgetBytes);
+    // Plan the Deko3D texture residency budget from effective Switch RAM
+    // (min(process total, newlib heap cap)), active texture mode, and optional
+    // config/deko3d_tex_budget_mb or config/gl_texture_budget_mb overrides.
+    const MemoryPolicy::TextureBudgetPlan budgetPlan = MemoryPolicy::PlanTextureCacheBudget({
+        .ProcessTotalBytes = totalProcessMemory,
+        .HeapCapacityBytes = heapCapacity,
+        .HasTexturePack = mTexturePack,
+        .UpscaleOrScaleForce = UpscaleUnmipmappedWorldTextures() || gpuScaleForceEffective,
+        .BaseDefaultBudgetBytes = PicaGlResidency::Policy{}.BudgetBytes,
+        .Deko3dOverrideText = deko3dBudgetText,
+        .GlOverrideText = glBudgetText,
+    });
+    mBudgetBytes = budgetPlan.BudgetBytes;
     if (ConfigFilePresent("gl_uniform_trim")) {
         if (std::ifstream trim(SwitchPath("config/gl_uniform_trim")); trim) {
             std::string line;
@@ -495,8 +504,9 @@ bool PicaResources::Init(Device& device) {
         }
     }
     device.SetPreSubmitCallback(&PicaResources::PreSubmitFlushCallback, this);
-    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB, uniform trim %d, aniso %ux, gpu_scaleforce %d%s",
-        kMaxImages, kMaxSamplers, static_cast<unsigned long long>(mBudgetBytes >> 20), mUniformTrim ? 1 : 0,
+    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB (%s), uniform trim %d, aniso %ux, gpu_scaleforce %d%s",
+        kMaxImages, kMaxSamplers, static_cast<unsigned long long>(mBudgetBytes >> 20),
+        MemoryPolicy::TextureBudgetTierName(budgetPlan.Tier), mUniformTrim ? 1 : 0,
         static_cast<unsigned>(mMaxAnisotropy), gpuScaleForceEffective ? 1 : 0,
         mGpuScaleForceConfigPresent ? " (config)" : "");
     return true;

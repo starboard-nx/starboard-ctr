@@ -275,7 +275,8 @@ add_executable(ctr_single_screen_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_single_screen_tests.cpp
 )
 target_link_libraries(ctr_single_screen_tests PRIVATE
-    sm3dl_native_pica_submission)
+    sm3dl_native_pica_submission
+    sm3dl_native_pica_vulkan_plan)
 sm3dl_target_defaults(ctr_single_screen_tests FOLDER Tests)
 
 add_executable(sm3dl_native_pica_submission_tests EXCLUDE_FROM_ALL

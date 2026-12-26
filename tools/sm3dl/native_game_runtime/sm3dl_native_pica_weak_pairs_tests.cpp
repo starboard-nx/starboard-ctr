@@ -4296,6 +4296,56 @@ int main() {
               "v0.3.1 Course Clear tally: opposite-sign shift across centre snaps to current");
     }
 
+    // NoPlacementGlide atomic vertical repositioning (bottom-aligned subtitles):
+    // When WidePlacement == 2 with NoPlacementGlide == true shifts CornerX
+    // (e.g. a new subtitle line wraps in), the matched line snaps to current
+    // CornerX at alpha = 0.5 instead of half-stepping into the newly added line.
+    {
+        const auto makeAlignedLine = [&](uint64_t sub, uint64_t key, int16_t cornerX, bool noGlide) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.State.Viewport.CornerX = cornerX;
+            plan.State.Viewport.CornerY = 40;
+            plan.State.Viewport.HalfWidth = 100.0F;
+            plan.State.Viewport.HalfHeight = 132.0F;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.NoPlacementGlide = noGlide;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 256U;
+            tex.State.Height = 256U;
+            tex.State.PhysicalAddress = 0x18740000U;
+            plan.Textures.push_back(tex);
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 996U;
+        f1.Sequence = 997U;
+        // 0: NoPlacementGlide == true -> snaps to current CornerX = -22.
+        f0.Draws.push_back(makeAlignedLine(1U, 9971U, -8, true));
+        f1.Draws.push_back(makeAlignedLine(11U, 9971U, -22, true));
+        // 1: NoPlacementGlide == false -> glides halfway to CornerX = -15.
+        f0.Draws.push_back(makeAlignedLine(2U, 9972U, -8, false));
+        f1.Draws.push_back(makeAlignedLine(12U, 9972U, -22, false));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 2U;
+        const auto cornerXOf = [&](size_t idx) {
+            return sample.Draws[idx].Viewport.has_value()
+                       ? sample.Draws[idx].Viewport->CornerX
+                       : sample.Draws[idx].BasePlan->State.Viewport.CornerX;
+        };
+        Check(ok && cornerXOf(0U) == -22,
+              "NoPlacementGlide=true must snap CornerX atomically to current on in-between frames");
+        Check(ok && cornerXOf(1U) == -15,
+              "NoPlacementGlide=false must continue gliding CornerX halfway on in-between frames");
+    }
+
     // RC7 stencil raycast-height snap guard:
     //  0: StrictUnique stencil shadow volume gliding over flat ground (constant
     //     Y extrusion) still interpolates smoothly at 60 FPS.

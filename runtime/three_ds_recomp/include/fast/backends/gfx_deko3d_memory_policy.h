@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <utility>
 
 #if defined(__SWITCH__)
@@ -29,7 +30,24 @@ namespace Fast::Deko3d::MemoryPolicy {
 
 // Full Title Override sessions on the console (~3.2 GiB heap).
 inline constexpr uint64_t kFullRamBytes = 2560ULL << 20;
+// 2 GiB+ medium-high heap (e.g. 2048 MiB dev builds).
+inline constexpr uint64_t kLargeMediumRamBytes = 1920ULL << 20;
+// 1.5 GiB medium heap (e.g. Ryujinx 1536 MiB heap inside a 3285 MiB process).
+inline constexpr uint64_t kMediumRamBytes = 1408ULL << 20;
+// Below 768 MiB (non-zero): constrained Switch Applet Mode (~380-480 MiB heap).
+inline constexpr uint64_t kConstrainedAppletRamBytes = 768ULL << 20;
 inline constexpr uint32_t kSlabBytes = 16U << 20;
+
+inline constexpr uint64_t kMinConfigTextureBudgetMb = 16U;
+inline constexpr uint64_t kMaxConfigTextureBudgetMb = 2048U;
+inline constexpr uint64_t kAppletPackBudgetBytes = 160ULL << 20;
+inline constexpr uint64_t kAppletUpscaleBudgetBytes = 128ULL << 20;
+inline constexpr uint64_t kStandardLeanPackBudgetBytes = 256ULL << 20;
+inline constexpr uint64_t kMediumHeapPackBudgetBytes = 384ULL << 20;
+inline constexpr uint64_t kLargeMediumHeapPackBudgetBytes = 512ULL << 20;
+inline constexpr uint64_t kFullRamPackBudgetBytes = 1152ULL << 20;
+inline constexpr uint64_t kFullRamUpscaleBudgetBytes = 384ULL << 20;
+inline constexpr uint64_t kDefaultBaseTextureBudgetBytes = 96ULL << 20;
 
 // The RAM the warm reserves can plan for: the smaller of the process total
 // and the heap they are carved from (0 means "unknown" for either).
@@ -73,9 +91,125 @@ struct WarmReserve {
         // Full 3.2 GiB Switch title-override heap: hold large 4K texture packs
         // (~1.1 GiB across overworld + interiors) with zero eviction thrashing
         // while leaving >300 MiB heap headroom.
-        reserve.PackBudgetBytes = 1152ULL << 20;
+        reserve.PackBudgetBytes = kFullRamPackBudgetBytes;
     }
     return reserve;
+}
+
+enum class TextureBudgetTier : uint8_t {
+    ConstrainedApplet = 0U,
+    StandardLean = 1U,
+    MediumHeap = 2U,
+    FullTitleOverride = 3U,
+    ConfigDeko3dOverride = 4U,
+    ConfigGlOverride = 5U,
+};
+
+[[nodiscard]] constexpr const char* TextureBudgetTierName(TextureBudgetTier tier) noexcept {
+    switch (tier) {
+    case TextureBudgetTier::ConstrainedApplet:
+        return "applet";
+    case TextureBudgetTier::StandardLean:
+        return "lean";
+    case TextureBudgetTier::MediumHeap:
+        return "medium";
+    case TextureBudgetTier::FullTitleOverride:
+        return "full";
+    case TextureBudgetTier::ConfigDeko3dOverride:
+        return "config/deko3d_tex_budget_mb";
+    case TextureBudgetTier::ConfigGlOverride:
+        return "config/gl_texture_budget_mb";
+    }
+    return "lean";
+}
+
+// Parses a positive whole-MiB config value in [16, 2048]; returns 0 on empty
+// or invalid/out-of-range text.
+[[nodiscard]] constexpr uint64_t ParseTextureBudgetMb(std::string_view text) noexcept {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
+        text.remove_prefix(1U);
+    }
+    uint64_t megabytes = 0U;
+    size_t digits = 0U;
+    while (digits < text.size() && text[digits] >= '0' && text[digits] <= '9' && digits < 5U) {
+        megabytes = megabytes * 10U + static_cast<uint64_t>(text[digits] - '0');
+        ++digits;
+    }
+    if (digits == 0U || megabytes < kMinConfigTextureBudgetMb || megabytes > kMaxConfigTextureBudgetMb) {
+        return 0U;
+    }
+    return megabytes << 20;
+}
+
+struct TextureBudgetPlanInput {
+    uint64_t ProcessTotalBytes = 0U;
+    uint64_t HeapCapacityBytes = 0U;
+    bool HasTexturePack = false;
+    bool UpscaleOrScaleForce = false;
+    uint64_t BaseDefaultBudgetBytes = kDefaultBaseTextureBudgetBytes;
+    std::string_view Deko3dOverrideText{};
+    std::string_view GlOverrideText{};
+};
+
+struct TextureBudgetPlan {
+    uint64_t BudgetBytes = kDefaultBaseTextureBudgetBytes;
+    TextureBudgetTier Tier = TextureBudgetTier::StandardLean;
+};
+
+// Plans the Deko3D texture cache residency budget from effective available RAM
+// (min of process total and newlib heap cap), active texture features, and
+// optional config overrides (config/deko3d_tex_budget_mb > config/gl_texture_budget_mb).
+//
+// Switch RAM pool budget math (all Deko3D blocks + C++ live in newlib heap):
+//   - Guest 3DS FCRAM/VRAM/core: ~150 MiB
+//   - Deko3D fixed (swapchain, cmd, code, descriptors, stream, staging): ~75-115 MiB
+//   - Render targets (720p ~45 MiB, 1080p 4.5x ~130-180 MiB) + LUTs (8 MiB)
+//   - Geometry live cap (64 MiB lean / 128 MiB full) + HD pack CPU prewarm (48 MiB)
+//   - Auto-savestate hot cache (up to 128 MiB, self-gated on >=256 MiB free headroom)
+// Tiers:
+//   - Full Title Override (>=2560 MiB, ~3.2 GiB heap): 1152 MiB pack / 384 MiB upscale
+//   - Large-Medium Heap (1920..2559 MiB, e.g. 2 GiB):   512 MiB pack / 256 MiB upscale (lean slabs)
+//   - Medium Heap (1408..1919 MiB, e.g. 1.5 GiB):       384 MiB pack / 256 MiB upscale (lean slabs)
+//   - Constrained Applet (<768 MiB non-zero, ~440 MiB): 160 MiB pack / 128 MiB upscale
+//   - Standard Lean (768..1407 MiB or unknown 0):       256 MiB pack / 256 MiB upscale
+[[nodiscard]] constexpr TextureBudgetPlan PlanTextureCacheBudget(const TextureBudgetPlanInput& input) noexcept {
+    if (const uint64_t overrideBytes = ParseTextureBudgetMb(input.Deko3dOverrideText); overrideBytes != 0U) {
+        return {overrideBytes, TextureBudgetTier::ConfigDeko3dOverride};
+    }
+    if (const uint64_t overrideBytes = ParseTextureBudgetMb(input.GlOverrideText); overrideBytes != 0U) {
+        return {overrideBytes, TextureBudgetTier::ConfigGlOverride};
+    }
+    const uint64_t effective = EffectiveRamBytes(input.ProcessTotalBytes, input.HeapCapacityBytes);
+    const uint64_t baseBytes =
+        input.BaseDefaultBudgetBytes != 0U ? input.BaseDefaultBudgetBytes : kDefaultBaseTextureBudgetBytes;
+    if (effective >= kFullRamBytes) {
+        const uint64_t bytes = input.HasTexturePack
+                                   ? kFullRamPackBudgetBytes
+                                   : (input.UpscaleOrScaleForce ? kFullRamUpscaleBudgetBytes : baseBytes);
+        return {bytes, TextureBudgetTier::FullTitleOverride};
+    }
+    if (effective >= kLargeMediumRamBytes) {
+        const uint64_t bytes = input.HasTexturePack
+                                   ? kLargeMediumHeapPackBudgetBytes
+                                   : (input.UpscaleOrScaleForce ? kStandardLeanPackBudgetBytes : baseBytes);
+        return {bytes, TextureBudgetTier::MediumHeap};
+    }
+    if (effective >= kMediumRamBytes) {
+        const uint64_t bytes = input.HasTexturePack
+                                   ? kMediumHeapPackBudgetBytes
+                                   : (input.UpscaleOrScaleForce ? kStandardLeanPackBudgetBytes : baseBytes);
+        return {bytes, TextureBudgetTier::MediumHeap};
+    }
+    if (effective != 0U && effective < kConstrainedAppletRamBytes) {
+        const uint64_t bytes = input.HasTexturePack
+                                   ? kAppletPackBudgetBytes
+                                   : (input.UpscaleOrScaleForce ? kAppletUpscaleBudgetBytes : baseBytes);
+        return {bytes, TextureBudgetTier::ConstrainedApplet};
+    }
+    const uint64_t bytes = (input.HasTexturePack || input.UpscaleOrScaleForce)
+                               ? kStandardLeanPackBudgetBytes
+                               : baseBytes;
+    return {bytes, TextureBudgetTier::StandardLean};
 }
 
 // Heap bytes pinned at boot with an HD pack (slabs + extra staging + stream

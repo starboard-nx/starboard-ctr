@@ -2316,9 +2316,14 @@ bool ContinuousFragmentUniformValuesDiffer(
 // its canvas shift changed, within what CompatibleFlatWidePlacement takes for
 // one element in motion. An in-between frame then places it part of the way,
 // like its size; otherwise the corner and the shift are the current step's
-// (two unrelated placements have no in-between).
+// (two unrelated placements have no in-between). Atomic-repositioning groups
+// such as bottom-aligned subtitle blocks (NoPlacementGlide) never glide, so
+// matched earlier lines stay locked to newly wrapped lines on in-between frames.
 bool ViewportPlacementGlides(const Sm3dlPicaViewportState& previous,
                              const Sm3dlPicaViewportState& current) noexcept {
+    if (previous.NoPlacementGlide || current.NoPlacementGlide) {
+        return false;
+    }
     return (previous.CornerX != current.CornerX || previous.CornerY != current.CornerY ||
             previous.WideCanvasShift != current.WideCanvasShift) &&
            previous.WidePlacement == current.WidePlacement && previous.ZBuffering == current.ZBuffering &&

@@ -497,6 +497,7 @@ bool SameDrawState(const Sm3dlPicaDecodedDrawState& a,
         a.Viewport.CornerY != b.Viewport.CornerY ||
         a.Viewport.ZBuffering != b.Viewport.ZBuffering ||
         a.Viewport.WidePlacement != b.Viewport.WidePlacement ||
+        a.Viewport.NoPlacementGlide != b.Viewport.NoPlacementGlide ||
         !SameFloatBits(a.Viewport.WideCanvasShift, b.Viewport.WideCanvasShift) ||
         !SameFloatBits(a.Viewport.BottomScrimAlpha, b.Viewport.BottomScrimAlpha) ||
         !SameFloatBits(a.Viewport.GlyphOutline, b.Viewport.GlyphOutline) ||

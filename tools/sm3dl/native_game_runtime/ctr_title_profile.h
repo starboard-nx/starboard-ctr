@@ -357,7 +357,8 @@ struct CtrTitleProfile {
                    MaxDrawWidth > 0.0F && MaxDrawHeight > 0.0F;
         }
     };
-    static constexpr size_t kMaxUpperDrawProbes = 4U;
+    static constexpr size_t kMaxUpperDrawProbes = 8U;
+    static_assert(kMaxUpperDrawProbes <= 8U, "UpperDrawProbe bitmasks are 8-bit");
     std::array<UpperDrawProbe, kMaxUpperDrawProbes> UpperDrawProbes{};
     uint8_t UpperDrawProbeCount = 0U;
     [[nodiscard]] constexpr bool HasUpperDrawProbes() const noexcept {

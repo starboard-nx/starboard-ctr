@@ -187,6 +187,156 @@ void LeftoversAreFreed() {
     CHECK(heap.Live == 0);
 }
 
+void TextureBudgetPlannerCoversAllRamTiersAndOverrides() {
+    constexpr uint64_t kAppletProcess = 440ULL * kMiB;
+    constexpr uint64_t kAppletHeap = 380ULL * kMiB;
+    constexpr uint64_t kDev2GbHeap = 2048ULL * kMiB;
+    constexpr uint64_t kSmallHeap = 1024ULL * kMiB;
+    constexpr uint64_t kWorkingSet4kScene = 343ULL * kMiB;
+
+    // 1. Applet mode (~380-440 MiB heap): stays tightly bounded to avoid OOM.
+    {
+        const auto pack = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kAppletProcess,
+            .HeapCapacityBytes = kAppletHeap,
+            .HasTexturePack = true,
+            .UpscaleOrScaleForce = false,
+        });
+        CHECK(pack.Tier == TextureBudgetTier::ConstrainedApplet);
+        CHECK(pack.BudgetBytes == 160ULL * kMiB);
+
+        const auto upscale = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kAppletProcess,
+            .HeapCapacityBytes = kAppletHeap,
+            .HasTexturePack = false,
+            .UpscaleOrScaleForce = true,
+        });
+        CHECK(upscale.Tier == TextureBudgetTier::ConstrainedApplet);
+        CHECK(upscale.BudgetBytes == 128ULL * kMiB);
+
+        const auto native = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kAppletProcess,
+            .HeapCapacityBytes = kAppletHeap,
+            .HasTexturePack = false,
+            .UpscaleOrScaleForce = false,
+        });
+        CHECK(native.Tier == TextureBudgetTier::ConstrainedApplet);
+        CHECK(native.BudgetBytes == 96ULL * kMiB);
+    }
+
+    // 2. Medium 1.5 GiB heap (e.g. Ryujinx 1536 MiB heap inside 3285 MiB process):
+    //    Keeps lean warm slabs (76 MiB) while sizing HD pack budget to 384 MiB so
+    //    ~343 MiB 4K HD working sets stay resident with zero eviction thrashing.
+    {
+        const auto pack = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kRyujinxProcess,
+            .HeapCapacityBytes = kRyujinxHeap,
+            .HasTexturePack = true,
+            .UpscaleOrScaleForce = false,
+        });
+        CHECK(pack.Tier == TextureBudgetTier::MediumHeap);
+        CHECK(pack.BudgetBytes == 384ULL * kMiB);
+        CHECK(pack.BudgetBytes > kWorkingSet4kScene);
+        const WarmReserve lean = ComputeWarmReserve(IsFullRam(kRyujinxProcess, kRyujinxHeap));
+        // Warm slabs + pack budget stays well under 1/3 of the 1536 MiB heap.
+        CHECK(PinnedBytesWithPack(lean, kSlots, kAppletStream) + pack.BudgetBytes <= 460ULL * kMiB);
+    }
+
+    // 3. Medium 2 GiB heap: 512 MiB pack budget with lean warm slabs.
+    {
+        const auto pack = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kRyujinxProcess,
+            .HeapCapacityBytes = kDev2GbHeap,
+            .HasTexturePack = true,
+        });
+        CHECK(pack.Tier == TextureBudgetTier::MediumHeap);
+        CHECK(pack.BudgetBytes == 512ULL * kMiB);
+    }
+
+    // 4. Full Title Override (~3.2 GiB console heap): preserves 1152 MiB HD pack
+    //    budget and bumps non-pack upscaled/ScaleForce budget to 384 MiB.
+    {
+        const auto pack = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kRyujinxProcess,
+            .HeapCapacityBytes = kConsoleHeap,
+            .HasTexturePack = true,
+        });
+        CHECK(pack.Tier == TextureBudgetTier::FullTitleOverride);
+        CHECK(pack.BudgetBytes == 1152ULL * kMiB);
+
+        const auto upscale = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kRyujinxProcess,
+            .HeapCapacityBytes = kConsoleHeap,
+            .HasTexturePack = false,
+            .UpscaleOrScaleForce = true,
+        });
+        CHECK(upscale.Tier == TextureBudgetTier::FullTitleOverride);
+        CHECK(upscale.BudgetBytes == 384ULL * kMiB);
+
+        const auto native = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kRyujinxProcess,
+            .HeapCapacityBytes = kConsoleHeap,
+            .HasTexturePack = false,
+            .UpscaleOrScaleForce = false,
+        });
+        CHECK(native.Tier == TextureBudgetTier::FullTitleOverride);
+        CHECK(native.BudgetBytes == 96ULL * kMiB);
+    }
+
+    // 5. Standard lean (1 GiB heap or unknown 0/0): safe 256 MiB fallback.
+    {
+        const auto smallHeap = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kSmallHeap,
+            .HeapCapacityBytes = kSmallHeap,
+            .HasTexturePack = true,
+        });
+        CHECK(smallHeap.Tier == TextureBudgetTier::StandardLean);
+        CHECK(smallHeap.BudgetBytes == 256ULL * kMiB);
+
+        const auto unknown = PlanTextureCacheBudget({
+            .ProcessTotalBytes = 0U,
+            .HeapCapacityBytes = 0U,
+            .HasTexturePack = true,
+        });
+        CHECK(unknown.Tier == TextureBudgetTier::StandardLean);
+        CHECK(unknown.BudgetBytes == 256ULL * kMiB);
+    }
+
+    // 6. Config overrides: deko3d_tex_budget_mb wins over gl_texture_budget_mb,
+    //    and invalid/out-of-range values fall back cleanly.
+    {
+        const auto dekoWins = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kRyujinxProcess,
+            .HeapCapacityBytes = kConsoleHeap,
+            .HasTexturePack = true,
+            .Deko3dOverrideText = " 448\n",
+            .GlOverrideText = "192\n",
+        });
+        CHECK(dekoWins.Tier == TextureBudgetTier::ConfigDeko3dOverride);
+        CHECK(dekoWins.BudgetBytes == 448ULL * kMiB);
+
+        const auto glFallback = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kRyujinxProcess,
+            .HeapCapacityBytes = kConsoleHeap,
+            .HasTexturePack = true,
+            .Deko3dOverrideText = "invalid",
+            .GlOverrideText = "320",
+        });
+        CHECK(glFallback.Tier == TextureBudgetTier::ConfigGlOverride);
+        CHECK(glFallback.BudgetBytes == 320ULL * kMiB);
+
+        const auto outOfRange = PlanTextureCacheBudget({
+            .ProcessTotalBytes = kRyujinxProcess,
+            .HeapCapacityBytes = kRyujinxHeap,
+            .HasTexturePack = true,
+            .Deko3dOverrideText = "8",
+            .GlOverrideText = "4096",
+        });
+        CHECK(outOfRange.Tier == TextureBudgetTier::MediumHeap);
+        CHECK(outOfRange.BudgetBytes == 384ULL * kMiB);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -199,6 +349,7 @@ int main() {
     HandoffMatchesOnlyCoveredRequests();
     FullHeapFailsTheReservationAndLeaksNothing();
     LeftoversAreFreed();
+    TextureBudgetPlannerCoversAllRamTiersAndOverrides();
     if (gFailures != 0) {
         std::fprintf(stderr, "sm3dl_deko3d_memory_policy_tests: %d failure(s)\n", gFailures);
         return 1;

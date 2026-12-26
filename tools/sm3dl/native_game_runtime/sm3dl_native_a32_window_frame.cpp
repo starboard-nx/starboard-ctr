@@ -15,6 +15,7 @@
 #include "fast/renderer/compatibility_combiner.h"
 #include "sm3dl_native_input_frame_delay.h"
 #include "sm3dl_native_guest_wait_policy.h"
+#include "sm3dl_native_gui_frame_policy.h"
 #include "sm3dl_native_hid_edge_capture.h"
 #include "sm3dl_whole_aot_gcov.h"
 #include <deque>
@@ -1321,15 +1322,20 @@ bool NativeA32WindowSession::RunFrame() {
     }
     return true;
   };
-  const bool reuseDeferredButtonHints =
+  bool reuseDeferredButtonHints =
       staticHintsCandidate && cachedStaticButtonHints.Valid &&
       cachedStaticButtonHints.Width == width &&
       cachedStaticButtonHints.Height == height &&
       cachedStaticButtonHints.WideFactor == buttonHintWideFactor &&
       cachedStaticButtonHints.Strength == buttonHintStrength &&
       buttonHintsEqual(cachedStaticButtonHints.Hints, buttonHints);
-  const bool guiFrameActive =
+  bool guiFrameActive =
       otherGuiNeeded || (hasVisibleButtonHints && !reuseDeferredButtonHints);
+  Sm3dlNativeGame::SwitchGuiFrameState switchGuiFrameState{
+      .GuiFrameActive = guiFrameActive,
+      .ReuseDeferredButtonHints = reuseDeferredButtonHints,
+      .LateActivated = false,
+  };
   if (staticHintsCandidate && !reuseDeferredButtonHints) {
     cachedStaticButtonHints.Valid = true;
     cachedStaticButtonHints.Width = width;
@@ -1346,11 +1352,32 @@ bool NativeA32WindowSession::RunFrame() {
     gui->StartDraw();
     Sm3dlNativeGame::SettingsMenuRuntime::BeginGuiOverlayFrame();
   }
+  const auto activateGuiFrameLateIfNeeded = [&](bool needOverlayNow) {
+    const auto decision = Sm3dlNativeGame::PlanSwitchGuiLateWakeup(
+        switchGuiFrameState, needOverlayNow);
+    if (!decision.ActivateNow) {
+      return;
+    }
+    guiFrameActive = true;
+    guiFrameActiveThisFrame = true;
+    reuseDeferredButtonHints = false;
+    if (decision.InvalidateStaticHintCache) {
+      cachedStaticButtonHints.Valid = false;
+    }
+    if (decision.ResetDeferredReplay) {
+      renderStream.Submit([] { Fast::ResetDeferredGuiReplay(); });
+    }
+    lastGuiWidth = width;
+    lastGuiHeight = height;
+    gui->StartDraw();
+    Sm3dlNativeGame::SettingsMenuRuntime::BeginGuiOverlayFrame();
+  };
 #else
   const bool reuseDeferredButtonHints = false;
   const bool guiFrameActive = true;
   gui->StartDraw();
   Sm3dlNativeGame::SettingsMenuRuntime::BeginGuiOverlayFrame();
+  const auto activateGuiFrameLateIfNeeded = [](bool) noexcept {};
 #endif
   guiFrameActiveThisFrame = guiFrameActive;
   hostStartSteps.Mark("gui_start_draw");
@@ -1470,6 +1497,7 @@ bool NativeA32WindowSession::RunFrame() {
     titleOverlayVisibleForFrame =
         titleNativeOverlay.Enabled() && preparationScreen.Done() &&
         (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible());
+    activateGuiFrameLateIfNeeded(titleOverlayVisibleForFrame);
     if (guiFrameActive && titleOverlayVisibleForFrame) {
       float titleOverlayVisualAlpha = 1.0F;
       if (visualInterpolationEnabled && InBetweenVisualSampleReady()) {
@@ -1497,6 +1525,10 @@ bool NativeA32WindowSession::RunFrame() {
     }
     drewSettingsOverlay = true;
     const auto overlayStart = FastClockNow();
+    const bool lateSettingsOverlayNeeded =
+        cutsceneSkipState.Visible ||
+        Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification();
+    activateGuiFrameLateIfNeeded(lateSettingsOverlayNeeded);
     if (guiFrameActive) {
       const float scale720 = static_cast<float>(height) / 720.0F;
       const float statusToastOffsetX =
@@ -2990,6 +3022,17 @@ bool NativeA32WindowSession::RunFrame() {
     }
     if (presentHostFrame) {
       drawTitleOverlay();
+#if defined(__SWITCH__)
+      if (!guiFrameActive && titleProfile.BottomScreenPictureInPicture &&
+          preparationScreen.Done() && !settingsMenuOpen) {
+        const auto ovPrePresent = computeOverlayVisibility();
+        const bool lateChromeNeeded =
+            ovPrePresent.ModalOpen ||
+            (titleProfile.OverlayStyledModalChrome && ovPrePresent.CornerVisible) ||
+            ovPrePresent.QuickTapRule != nullptr;
+        activateGuiFrameLateIfNeeded(lateChromeNeeded);
+      }
+#endif
       Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::PresentVisual);
       PresentVisualFrame(presentationElapsedSeconds, visualInterpolationAlpha);
     }
@@ -3521,9 +3564,11 @@ bool NativeA32WindowSession::RunFrame() {
         singleScreenComposerStorage.has_value() &&
         (singleScreenComposerStorage->MapFadeActive() ||
          singleScreenComposerStorage->UpperCurtainActive());
-    if (staticHintsCandidate && !postHintsTransition && !drawTransitionCurtain &&
-        postButtonHints.HasVisible &&
-        !Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsAnimating()) {
+    if (Sm3dlNativeGame::ShouldCacheSwitchStaticButtonHints(
+            staticHintsCandidate, switchGuiFrameState.LateActivated,
+            postHintsTransition, drawTransitionCurtain,
+            postButtonHints.HasVisible,
+            Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsAnimating())) {
       cachedStaticButtonHints.Valid = true;
       cachedStaticButtonHints.Width = width;
       cachedStaticButtonHints.Height = height;
