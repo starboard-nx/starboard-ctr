@@ -1298,6 +1298,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             // The repaint is the scene itself (config/post_repaint): the
             // re-armed pass runs after it, at the next HUD draw.
         } else if (is2dUi && !(mPostRepaint && anyCopyReference) &&
+                   !Deko3d::IsPicaPostProcessDrawForFxaa(draw, merger.ColorMask, anyCopyReference,
+                                                         viewport.X, viewport.Y, viewport.Width, viewport.Height,
+                                                         dkScissor.width, dkScissor.height,
+                                                         target.Extent.Width, target.Extent.Height) &&
                    PicaPostPassDue(target.Saw3dDrawSinceClear, target.FxaaAppliedSinceClear, FramePostPassActive())) {
             // The scene's depth: what the last 3D draws into this target bound
             // (this HUD draw's own depth when nothing is bound).

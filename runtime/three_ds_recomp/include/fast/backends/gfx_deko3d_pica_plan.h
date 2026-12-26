@@ -2920,6 +2920,9 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
         return true;
     }
     if (draw.WidescreenPlacement == 1U) {
+        if (draw.Stencil.Enabled) {
+            return false;
+        }
         return !effectiveDepthTest;
     }
     const auto hasOrthoAt = [&](size_t rowOffset) noexcept -> bool {
@@ -3392,6 +3395,74 @@ inline constexpr float kPicaSceneCompositeMinCoverage = 0.9F;
     };
     return covered(viewportX, viewportWidth, targetWidth) >= kPicaSceneCompositeMinCoverage &&
            covered(viewportY, viewportHeight, targetHeight) >= kPicaSceneCompositeMinCoverage;
+}
+
+// Pure detector for fullscreen 3D post-process passes drawn onto a top-screen
+// target after 3D world geometry (native bloom/blur/DoF RTT composites,
+// additive screen glows, destination-alpha post passes, and alpha-only masks).
+// These belong to the 3D world pass and must complete before ApplyTargetFxaa
+// runs; subsequent sub-fullscreen 2D HUD/UI draws still trigger the post pass
+// so HUD widgets remain crisp and ungraded.
+[[nodiscard]] inline bool IsPicaPostProcessDrawForFxaa(
+    const Renderer3ds::PicaDrawView& draw, uint8_t colorWriteMask, bool anyCopyReference,
+    int32_t viewportX, int32_t viewportY, int32_t viewportWidth, int32_t viewportHeight,
+    uint32_t scissorWidth, uint32_t scissorHeight,
+    uint32_t targetWidth, uint32_t targetHeight) noexcept {
+    if (draw.DepthOnly || targetWidth == 0U || targetHeight == 0U ||
+        viewportWidth <= 0 || viewportHeight <= 0) {
+        return false;
+    }
+    // Alpha-only writes (R/G/B all masked off) never draw visible 2D HUD.
+    if ((colorWriteMask & 0x7U) == 0U) {
+        return true;
+    }
+    // Explicit native UI canvas or explicit Ui layer always splits before UI.
+    if (draw.WidescreenPlacement == 2U ||
+        draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Ui) {
+        return false;
+    }
+    if (draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
+        draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::TransparentWorld ||
+        draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere) {
+        return true;
+    }
+    const auto covered = [](int64_t begin, int64_t size, int64_t extent) noexcept {
+        const int64_t lo = std::max<int64_t>(begin, 0);
+        const int64_t hi = std::min<int64_t>(begin + size, extent);
+        return hi > lo ? static_cast<float>(hi - lo) / static_cast<float>(extent) : 0.0F;
+    };
+    const bool fullViewport =
+        covered(viewportX, viewportWidth, targetWidth) >= kPicaSceneCompositeMinCoverage &&
+        covered(viewportY, viewportHeight, targetHeight) >= kPicaSceneCompositeMinCoverage;
+    const bool fullScissor =
+        static_cast<float>(scissorWidth) / static_cast<float>(targetWidth) >= kPicaSceneCompositeMinCoverage &&
+        static_cast<float>(scissorHeight) / static_cast<float>(targetHeight) >= kPicaSceneCompositeMinCoverage;
+    if (!fullViewport || !fullScissor) {
+        return false;
+    }
+    if (draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Ui) {
+        return false;
+    }
+    // Any full-viewport non-UI draw after 3D sampling a live PICA color RTT or
+    // raw-copy texture (native blur/bloom/DoF/glow pyramid) is 3D post-processing.
+    if (anyCopyReference) {
+        return true;
+    }
+    // Fullscreen additive blend (dstRgb == One) or destination-alpha blend on a
+    // stretched or untextured post-3D quad is a 3D screen effect, never 2D HUD.
+    if (draw.Blend.Enabled) {
+        const bool additiveBlend =
+            draw.Blend.DestRgb == Renderer3ds::NativeBlendFactor::One &&
+            draw.Blend.EquationRgb == Renderer3ds::NativeBlendEquation::Add;
+        const bool destAlphaBlend =
+            draw.Blend.DestRgb == Renderer3ds::NativeBlendFactor::DestAlpha ||
+            draw.Blend.DestRgb == Renderer3ds::NativeBlendFactor::OneMinusDestAlpha;
+        if ((additiveBlend || destAlphaBlend) &&
+            (draw.WidescreenPlacement == 1U || draw.Textures.empty())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // config/post_repaint: whether a draw repaints a target that already had the

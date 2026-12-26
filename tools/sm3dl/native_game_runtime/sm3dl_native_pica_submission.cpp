@@ -3420,6 +3420,9 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         if ((overrideMask & kOverrideCompositionDomain) != 0U) {
             submission.Packet.CompositionDomain = mNextDrawCompositionDomain;
         }
+        if ((overrideMask & kOverrideCompositionLayer) != 0U) {
+            submission.Packet.Composition.Layer = mNextDrawCompositionLayer;
+        }
         if ((overrideMask & kOverrideVertexSlice) != 0U && !submission.State.VertexInput.Indexed) {
             const uint32_t origCount = submission.State.VertexInput.VertexCount;
             if (mNextDrawVertexOffsetAdd >= origCount || mNextDrawVertexCount == 0U) {

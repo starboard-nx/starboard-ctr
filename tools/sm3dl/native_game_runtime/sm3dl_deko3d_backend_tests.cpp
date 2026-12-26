@@ -2745,6 +2745,11 @@ void TestIs2dUiOrArtworkDrawPlan() {
     d.DepthWriteEnabled = false;
     Require(IsPica2dUiOrArtworkDrawPlan(d),
             "placement 1 with DepthTestEnabled=false and DepthWriteEnabled=false is 2D artwork");
+
+    d.Stencil.Enabled = true;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 1 with stencil enabled is 3D shadow/mask geometry, not 2D UI");
+    d.Stencil.Enabled = false;
   }
 
   // Explicit layers/domains and small offscreen targets still take precedence.
@@ -3435,6 +3440,95 @@ void TestPostPassSceneComposite() {
                 !CopyResolutionCarriesUnprocessed3d(groupsProcessed, surfaces) &&
                 !Fast::PicaRawCopy::CopySurfaceMeta{}.Unprocessed3d,
             "raw copy: unprocessed 3D is carried through direct binds and region groups, lost surfaces count as processed");
+  }
+  {
+    using Fast::Deko3d::IsPica2dUiOrArtworkDrawPlan;
+    using Fast::Deko3d::IsPicaPostProcessDrawForFxaa;
+    using Domain = Fast::Renderer3ds::PicaCompositionDomain;
+    using Layer = Fast::Renderer3ds::PicaCompositionLayer;
+    using BlendEq = Fast::Renderer3ds::NativeBlendEquation;
+    using BlendFactor = Fast::Renderer3ds::NativeBlendFactor;
+
+    auto makeUpperPostDraw = []() {
+      Fast::Renderer3ds::PicaDrawView draw{};
+      draw.FramebufferWidth = 240U;
+      draw.FramebufferHeight = 400U;
+      draw.WidescreenPlacement = 1U;
+      draw.DepthTestEnabled = false;
+      draw.DepthWriteEnabled = false;
+      draw.CompositionDomain = Domain::Unknown;
+      draw.Composition.Layer = Layer::Unknown;
+      return draw;
+    };
+
+    // Fullscreen RTT-textured ortho bloom/blur composite quad after 3D draws:
+    // must NOT trigger premature ApplyTargetFxaa (works in both 16:9 and 5:3).
+    auto rttBloom = makeUpperPostDraw();
+    Require(IsPicaPostProcessDrawForFxaa(rttBloom, 0xFU, true, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U),
+            "post-process guard: fullscreen RTT bloom composite (placement 1) stays in 3D post pass");
+    rttBloom.WidescreenPlacement = 0U;
+    Require(IsPicaPostProcessDrawForFxaa(rttBloom, 0xFU, true, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U),
+            "post-process guard: fullscreen RTT bloom composite (placement 0 / 5:3) stays in 3D post pass");
+
+    // Fullscreen additive / destination-alpha atmospheric glow/fog quad stays in World.
+    auto additiveFog = makeUpperPostDraw();
+    additiveFog.Blend.Enabled = true;
+    additiveFog.Blend.EquationRgb = BlendEq::Add;
+    additiveFog.Blend.SourceRgb = BlendFactor::SourceAlpha;
+    additiveFog.Blend.DestRgb = BlendFactor::One;
+    Require(IsPicaPostProcessDrawForFxaa(additiveFog, 0xFU, false, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U),
+            "post-process guard: fullscreen additive screen glow stays in 3D post pass");
+
+    auto dstAlphaPost = makeUpperPostDraw();
+    dstAlphaPost.Blend.Enabled = true;
+    dstAlphaPost.Blend.EquationRgb = BlendEq::Add;
+    dstAlphaPost.Blend.DestRgb = BlendFactor::DestAlpha;
+    Require(IsPicaPostProcessDrawForFxaa(dstAlphaPost, 0xFU, false, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U),
+            "post-process guard: fullscreen DestAlpha post-process quad stays in 3D post pass");
+
+    // Atmosphere-layer quad (tagged by CtrWidescreenFilter for fullscreen atmospheric
+    // fog/RTT composites) is neither 2D UI nor a premature FXAA trigger.
+    auto atmosFog = makeUpperPostDraw();
+    atmosFog.Composition.Layer = Layer::Atmosphere;
+    Require(!IsPica2dUiOrArtworkDrawPlan(atmosFog) &&
+                IsPicaPostProcessDrawForFxaa(atmosFog, 0xFU, false, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U),
+            "post-process guard: Atmosphere layer fullscreen fog/post quad never triggers premature FXAA");
+
+    // Alpha-only write mask (R/G/B masked off) never triggers HUD FXAA split.
+    auto alphaOnlyMask = makeUpperPostDraw();
+    Require(IsPicaPostProcessDrawForFxaa(alphaOnlyMask, 0x8U, false, 0, 0, 200, 200, 200U, 200U, 1080U, 1920U),
+            "post-process guard: alpha-only write mask never triggers FXAA HUD split");
+
+    // Subsequent sub-fullscreen 2D HUD sprite (Ui domain, placement 2, or partial
+    // viewport/scissor) MUST trigger ApplyTargetFxaa right before HUD draws.
+    auto hudSprite = makeUpperPostDraw();
+    hudSprite.CompositionDomain = Domain::Ui;
+    Require(IsPica2dUiOrArtworkDrawPlan(hudSprite) &&
+                !IsPicaPostProcessDrawForFxaa(hudSprite, 0xFU, false, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U) &&
+                !IsPicaPostProcessDrawForFxaa(hudSprite, 0xFU, true, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U),
+            "post-process guard: Ui-tagged HUD sprite (even sampling an RTT icon) triggers FXAA split");
+
+    auto hudCanvas = makeUpperPostDraw();
+    hudCanvas.WidescreenPlacement = 2U;
+    Require(IsPica2dUiOrArtworkDrawPlan(hudCanvas) &&
+                !IsPicaPostProcessDrawForFxaa(hudCanvas, 0xFU, true, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U),
+            "post-process guard: native UI canvas (placement 2) always triggers FXAA split");
+
+    auto partialViewportHud = makeUpperPostDraw();
+    Require(!IsPicaPostProcessDrawForFxaa(partialViewportHud, 0xFU, true, 0, 0, 400, 400, 1080U, 1920U, 1080U, 1920U) &&
+                !IsPicaPostProcessDrawForFxaa(partialViewportHud, 0xFU, true, 0, 0, 1080, 1920, 400U, 1920U, 1080U, 1920U),
+            "post-process guard: sub-fullscreen viewport or scissor never treated as fullscreen post-process");
+
+    // Pause dim scrim & real opaque black fade (non-RTT, normal alpha blend or non-blended,
+    // not Atmosphere) still split cleanly before UI / fade.
+    auto pauseDimScrim = makeUpperPostDraw();
+    pauseDimScrim.Blend.Enabled = true;
+    pauseDimScrim.Blend.EquationRgb = BlendEq::Add;
+    pauseDimScrim.Blend.SourceRgb = BlendFactor::SourceAlpha;
+    pauseDimScrim.Blend.DestRgb = BlendFactor::OneMinusSourceAlpha;
+    Require(IsPica2dUiOrArtworkDrawPlan(pauseDimScrim) &&
+                !IsPicaPostProcessDrawForFxaa(pauseDimScrim, 0xFU, false, 0, 0, 1080, 1920, 1080U, 1920U, 1080U, 1920U),
+            "post-process guard: Pause dim scrim / normal alpha fade triggers FXAA split cleanly");
   }
 }
 

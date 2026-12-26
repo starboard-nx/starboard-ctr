@@ -895,10 +895,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const std::array<uint32_t, 0x300>& registers) noexcept {
         // PICA 0x100 bit 8 = alpha blend enabled (vs logic op);
         // 0x101 bits 20..23 = dst RGB blend factor (0 = Zero = opaque overwrite,
-        // 1 = One = additive glow/bloom, never a dark dim scrim).
+        // 1 = One = additive glow/bloom, 8/9 = DstAlpha/OneMinusDstAlpha post-FX,
+        // never a dark dim scrim).
         const bool blendEnabled = (registers[0x100U] & 0x100U) != 0U;
         const uint32_t dstRgb = (registers[0x101U] >> 20U) & 0xFU;
-        return blendEnabled && dstRgb != 0U && dstRgb != 1U;
+        return blendEnabled && dstRgb != 0U && dstRgb != 1U && dstRgb != 8U && dstRgb != 9U;
     }
 
     [[nodiscard]] static bool WritesAllRgbChannels(
@@ -1453,6 +1454,45 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mUpperPauseDimActive{false};
     uint8_t mUpperPauseDimStreak = 0U;
     std::atomic<bool> mUpperCenterModalActive{false};
+    void RecordOffscreenRttAddr(uint32_t phys) noexcept {
+        if (phys == 0U) {
+            return;
+        }
+        for (uint8_t i = 0U; i < mOffscreenRttAddrCount; ++i) {
+            if (mOffscreenRttAddrsThisPass[i] == phys) {
+                return;
+            }
+        }
+        if (mOffscreenRttAddrCount < mOffscreenRttAddrsThisPass.size()) {
+            mOffscreenRttAddrsThisPass[mOffscreenRttAddrCount++] = phys;
+        }
+    }
+
+    [[nodiscard]] bool SamplesTrackedOffscreenRtt(
+        const std::array<uint32_t, 0x300>& registers,
+        uint32_t currentColorPhys) const noexcept {
+        const uint32_t texEnable = registers[0x080U];
+        constexpr std::array<uint16_t, 3> kTexAddrRegs{0x085U, 0x095U, 0x09DU};
+        for (size_t u = 0U; u < kTexAddrRegs.size(); ++u) {
+            if ((texEnable & (1U << u)) == 0U) {
+                continue;
+            }
+            const uint32_t texPhys = (registers[kTexAddrRegs[u]] & 0x0FFFFFFFU) * 8U;
+            if (texPhys == 0U) {
+                continue;
+            }
+            if (currentColorPhys != 0U && texPhys == currentColorPhys) {
+                return true;
+            }
+            for (uint8_t i = 0U; i < mOffscreenRttAddrCount; ++i) {
+                if (mOffscreenRttAddrsThisPass[i] == texPhys) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     std::array<Upper3dSceneProjection, 8> mCurrentUpper3dProjections{};
     uint8_t mCurrentUpper3dProjectionCount = 0U;
     std::array<Upper3dSceneProjection, 8> mPrevUpper3dProjections{};
@@ -1496,6 +1536,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mSawNonEmptyLowerTransfer{false};
     std::atomic<bool> mSawUpper3dSceneDraw{false};
     std::atomic<bool> mUpper3dSceneActive{false};
+    std::array<uint32_t, 16> mOffscreenRttAddrsThisPass{};
+    uint8_t mOffscreenRttAddrCount = 0U;
     bool mCurrentUpper3dSceneSeen = false;
     bool mUpper3dSceneSeenThisPass = false;
     uint8_t mUpper3dSceneGracePasses = 0U;

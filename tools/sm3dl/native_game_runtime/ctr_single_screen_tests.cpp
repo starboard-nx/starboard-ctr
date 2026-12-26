@@ -10703,8 +10703,11 @@ int main() {
                 brightConst.Registers[0x102U] = 3U; // LogicOp::Copy
                 setTevConstantOnly(brightConst, 0xFFE0C860U, fillPass);
                 runPost3dQuad(brightConst);
-                Require(!wf.UpperSolidBlackoutActive(),
-                        "non-black TEV constant fullscreen quad must NOT activate UpperSolidBlackoutActive");
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            !wf.UpperOpaqueFullscreenFadeActive() &&
+                            !wf.UpperFullscreenFadeActive() &&
+                            wf.UpperFadeAlpha() == 0.0F,
+                        "non-black non-blended TEV constant fullscreen quad must NOT activate blackout, opaque fade, or fade=1");
                 finishLowerPass();
             }
             {
@@ -10796,8 +10799,11 @@ int main() {
                 finishLowerPass();
 
                 runPost3dQuad(makeVertexColorCopyQuad({0.9F, 0.9F, 0.9F, 1.0F}));
-                Require(!wf.UpperSolidBlackoutActive(),
-                        "vertex-colored bright quad (PrimaryColor) must NOT activate UpperSolidBlackoutActive");
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            !wf.UpperOpaqueFullscreenFadeActive() &&
+                            !wf.UpperFullscreenFadeActive() &&
+                            wf.UpperFadeAlpha() == 0.0F,
+                        "vertex-colored bright non-blended quad (PrimaryColor) must NOT activate blackout or fade=1");
                 finishLowerPass();
 
                 auto blendedBlack = makeUpperFullQuad(true, 255U);
@@ -10821,6 +10827,183 @@ int main() {
                 Require(!wf.UpperSolidBlackoutActive() && wf.UpperFadeAlpha() == 0.0F,
                         "start-of-pass clear quad before 3D draws on consecutive upper frame must not trigger blackout");
                 finishLowerPass();
+            }
+
+            // 5i) Fullscreen post-process quads after 3D draws (live offscreen RTT bloom/blur
+            //     pyramid composite, additive glow, zero-alpha / DstAlpha / semi-transparent
+            //     atmospheric fog) must stay in World (Composition.Layer == Atmosphere, NOT
+            //     CompositionDomain == Ui) so ApplyTargetFxaa runs AFTER them and BEFORE real
+            //     sub-fullscreen 2D HUD widgets; zero-alpha / DstAlpha / non-dark opaque quads
+            //     must not falsely trigger fade=1; Pause dim scrims and real opaque blackouts
+            //     must still trigger cleanly without Atmosphere tagging.
+            {
+                auto makeUpperSubRect = [&](float left, float top, float right, float bottom, bool persp) {
+                    const float minX = 1.0F - bottom / 120.0F;
+                    const float maxX = 1.0F - top / 120.0F;
+                    const float minY = 1.0F - right / 200.0F;
+                    const float maxY = 1.0F - left / 200.0F;
+                    const float verts[24] = {
+                        minX, minY, 0.0F, 1.0F,  maxX, minY, 0.0F, 1.0F,  maxX, maxY, 0.0F, 1.0F,
+                        minX, minY, 0.0F, 1.0F,  maxX, maxY, 0.0F, 1.0F,  minX, maxY, 0.0F, 1.0F,
+                    };
+                    const uint32_t off = vboCursor;
+                    vboCursor += sizeof(verts);
+                    Require(mem.WriteBytes(kGuestBase + off,
+                                           std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                            "write upper sub-rect HUD verts");
+                    auto p = makeUpperFullQuad(true, 255U);
+                    p.Registers[0x203U] = off;
+                    p.Registers[0x080U] = 0x01U;
+                    p.Registers[0x082U] = (64U << 16U) | 64U;
+                    p.Registers[0x085U] = (kPhysicalBase + 0x00020000U) / 8U;
+                    if (persp) {
+                        p.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+                    }
+                    return p;
+                };
+
+                // Offscreen blur/bloom RTT draw (128x256) -> fullscreen ortho & persp RTT composite
+                // -> sub-fullscreen 2D HUD sprite.
+                constexpr uint32_t kBloomRttPhys = kPhysicalBase + 0x00180000U;
+                auto offscreenBloomDraw = makeUpperFullQuad(false, 255U);
+                offscreenBloomDraw.Registers[0x11DU] = kBloomRttPhys / 8U;
+                offscreenBloomDraw.Registers[0x11EU] = 128U | (255U << 12U) | (1U << 24U);
+                offscreenBloomDraw.Registers[0x041U] = encF24(64.0F);
+                offscreenBloomDraw.Registers[0x043U] = encF24(128.0F);
+
+                for (bool persp : {false, true}) {
+                    (void)q.TakePendingDraws();
+                    auto rttComposite = persp ? makePerspUpperFullQuad(true, 180U)
+                                              : makeUpperFullQuad(true, 180U);
+                    rttComposite.Registers[0x080U] = 0x01U; // tex0 enabled
+                    rttComposite.Registers[0x082U] = (128U << 16U) | 256U;
+                    rttComposite.Registers[0x085U] = kBloomRttPhys / 8U;
+                    auto hudHeart = makeUpperSubRect(12.0F, 10.0F, 92.0F, 36.0F, persp);
+
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(offscreenBloomDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(rttComposite, &err), err);
+                    Require(wf.SubmitDrawPacket(hudHeart, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    const auto rttDraws = q.TakePendingDraws();
+                    Require(rttDraws.size() == 4U &&
+                                rttDraws[2].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
+                                rttDraws[2].Packet.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
+                                rttDraws[3].Packet.CompositionDomain == Sm3dlPicaCompositionDomain::Ui &&
+                                rttDraws[3].Packet.Composition.Layer != Sm3dlPicaCompositionLayer::Atmosphere &&
+                                !wf.UpperFullscreenFadeActive() && !wf.UpperDimScrimActive(),
+                            "fullscreen RTT bloom composite after 3D must stay Atmosphere (not Ui/fade/dim) while subsequent HUD sprite tags Ui");
+                    finishLowerPass();
+                }
+
+                // Fullscreen additive glow, zero-alpha (alpha=0 and alpha=4 <= 0.02), DstAlpha
+                // blend (dstRgb=8), and semi-transparent atmospheric fog (alpha=64) after 3D draws:
+                // all stay Atmosphere; zero/near-zero/DstAlpha/additive never set fade=1.
+                {
+                    (void)q.TakePendingDraws();
+                    auto additiveGlow = makeUpperFullQuad(true, 200U);
+                    additiveGlow.Registers[0x101U] = (1U << 20U) | (6U << 16U); // dstRgb = One
+                    auto zeroAlphaQuad = makeUpperFullQuad(true, 0U);
+                    auto nearZeroQuad = makeUpperFullQuad(true, 4U); // 4/255 = 0.0157 <= 0.02
+                    auto dstAlphaQuad = makeUpperFullQuad(true, 200U);
+                    dstAlphaQuad.Registers[0x101U] = (8U << 20U) | (6U << 16U); // dstRgb = DestAlpha
+                    auto hudSprite = makeUpperSubRect(12.0F, 10.0F, 92.0F, 36.0F, false);
+
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(additiveGlow, &err), err);
+                    Require(wf.SubmitDrawPacket(zeroAlphaQuad, &err), err);
+                    Require(wf.SubmitDrawPacket(nearZeroQuad, &err), err);
+                    Require(wf.SubmitDrawPacket(dstAlphaQuad, &err), err);
+                    Require(wf.SubmitDrawPacket(hudSprite, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    const auto postDraws = q.TakePendingDraws();
+                    Require(postDraws.size() == 6U &&
+                                postDraws[1].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
+                                postDraws[2].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
+                                postDraws[3].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
+                                postDraws[4].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
+                                postDraws[5].Packet.CompositionDomain == Sm3dlPicaCompositionDomain::Ui &&
+                                !wf.UpperFullscreenFadeActive() &&
+                                !wf.UpperOpaqueFullscreenFadeActive() &&
+                                wf.UpperFadeAlpha() == 0.0F,
+                            "additive, zero-alpha, <=0.02 alpha, and DstAlpha fullscreen quads after 3D must stay Atmosphere without fade=1, followed by Ui HUD");
+                    finishLowerPass();
+                }
+
+                // Semi-transparent atmospheric fog quad (alpha ~0.25) after 3D stays Atmosphere.
+                {
+                    (void)q.TakePendingDraws();
+                    auto mistFog = makeUpperFullQuad(true, 64U);
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(mistFog, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    const auto fogDraws = q.TakePendingDraws();
+                    Require(fogDraws.size() == 2U &&
+                                fogDraws[1].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
+                                fogDraws[1].Packet.CompositionDomain != Sm3dlPicaCompositionDomain::Ui,
+                            "semi-transparent atmospheric fog quad after 3D must stay Atmosphere");
+                    finishLowerPass();
+                }
+
+                // Fullscreen Pause dim scrim (once UpperPauseDimActive latches) and genuine opaque
+                // black fade MUST NOT be tagged Atmosphere.
+                {
+                    auto pauseScrim = makeUpperFullQuad(true, 128U);
+                    auto pausePanel = makeUpperSubRect(90.0F, 50.0F, 310.0F, 160.0F, false);
+                    // Frame 1 latches UpperPauseDimActive.
+                    (void)q.TakePendingDraws();
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(pauseScrim, &err), err);
+                    Require(wf.SubmitDrawPacket(pausePanel, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(wf.UpperPauseDimActive(), "pause frame 1 must latch UpperPauseDimActive");
+                    finishLowerPass();
+                    // Frame 2 with UpperPauseDimActive==true: pause dim scrim stays non-Atmosphere,
+                    // pause panel tags Ui.
+                    (void)q.TakePendingDraws();
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(pauseScrim, &err), err);
+                    Require(wf.SubmitDrawPacket(pausePanel, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    const auto pauseDraws = q.TakePendingDraws();
+                    Require(pauseDraws.size() == 3U &&
+                                pauseDraws[1].Packet.Composition.Layer != Sm3dlPicaCompositionLayer::Atmosphere &&
+                                pauseDraws[2].Packet.CompositionDomain == Sm3dlPicaCompositionDomain::Ui &&
+                                wf.UpperPauseDimActive(),
+                            "active Pause dim scrim must stay non-Atmosphere so Pause UI stays crisp after FXAA");
+                    finishLowerPass();
+
+                    // Clear pause state, then verify opaque black fade stays non-Atmosphere.
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    finishLowerPass();
+                    (void)q.TakePendingDraws();
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(opaqueSolid, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    const auto blackDraws = q.TakePendingDraws();
+                    Require(blackDraws.size() == 2U &&
+                                blackDraws[1].Packet.Composition.Layer != Sm3dlPicaCompositionLayer::Atmosphere &&
+                                wf.UpperSolidBlackoutActive() &&
+                                wf.UpperOpaqueFullscreenFadeActive() &&
+                                std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                            "real opaque black fade must stay non-Atmosphere and trigger blackout/opaque fade");
+                    finishLowerPass();
+                }
+
+                // Pure-2D screen (no 3D draws on pass): fullscreen quad stays non-Atmosphere.
+                {
+                    (void)q.TakePendingDraws();
+                    auto menuBg = makePerspUpperFullQuad(true, 128U);
+                    Require(wf.SubmitDrawPacket(menuBg, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    const auto pure2dDraws = q.TakePendingDraws();
+                    Require(pure2dDraws.size() == 1U &&
+                                pure2dDraws[0].Packet.Composition.Layer != Sm3dlPicaCompositionLayer::Atmosphere &&
+                                pure2dDraws[0].Packet.CompositionDomain == Sm3dlPicaCompositionDomain::Ui,
+                            "pure-2D fullscreen menu without 3D draws must keep Ui domain and never tag Atmosphere");
+                    finishLowerPass();
+                }
             }
         }
 
