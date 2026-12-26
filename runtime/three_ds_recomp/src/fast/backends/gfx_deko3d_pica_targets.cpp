@@ -702,7 +702,31 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     return &stored;
 }
 
+void PicaTargets::DestroyBloomWideSlot(size_t frameSlot, bool retire) noexcept {
+    PicaBloomImages& bloom = mBloom[frameSlot];
+    for (size_t i = 0U; i < PicaBloomImages::kWideImageCount; ++i) {
+        if (retire) {
+            if (bloom.WideMemory[i] != nullptr || bloom.WideSlot[i] < PicaResources::kMaxImages) {
+                mRetired.push_back({{bloom.WideMemory[i], {}}, bloom.WideSlot[i], mFrame});
+            }
+        } else {
+            if (bloom.WideMemory[i] != nullptr) {
+                dkMemBlockDestroy(bloom.WideMemory[i]);
+            }
+            if (mResources != nullptr) {
+                mResources->FreeImageSlot(bloom.WideSlot[i]);
+            }
+        }
+        bloom.WideMemory[i] = nullptr;
+        bloom.WideSlot[i] = PicaResources::kMaxImages;
+    }
+    ReleasePicaGroupBytes(mStats.LiveTargetBytes, bloom.WideBytes);
+    bloom.WideWidth = 0U;
+    bloom.WideHeight = 0U;
+}
+
 void PicaTargets::DestroyBloomSlot(size_t frameSlot, bool retire) noexcept {
+    DestroyBloomWideSlot(frameSlot, retire);
     PicaBloomImages& bloom = mBloom[frameSlot];
     for (size_t i = 0U; i < PicaBloomImages::kImageCount; ++i) {
         if (retire) {
@@ -803,6 +827,76 @@ bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
         return false;
     }
     return EnsureBloomSlot(mDevice->Slot() % kFramesInFlight, width, height);
+}
+
+bool PicaTargets::EnsureBloomWideSlot(size_t frameSlot, uint32_t width, uint32_t height) {
+    if (mDevice == nullptr || mResources == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    PicaBloomImages& bloom = mBloom[frameSlot];
+    if (bloom.WideReady(width, height)) {
+        return true;
+    }
+    DestroyBloomWideSlot(frameSlot, true);
+    uint64_t pendingBytes = 0U;
+    for (size_t i = 0U; i < PicaBloomImages::kWideImageCount; ++i) {
+        ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, kDefaultRenderFlags, width,
+                                        height)};
+        uint64_t bytes = 0U;
+        if (!Place({&image}, bytes)) {
+            DestroyBloomWideSlot(frameSlot, true);
+            ++mStats.Failures;
+            return false;
+        }
+        const uint32_t slot = mResources->AllocateImageSlot();
+        DkMemBlock memory = slot < PicaResources::kMaxImages
+                                ? mDevice->MakeBlock(static_cast<uint32_t>(bytes),
+                                                     DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "bloom wide")
+                                : nullptr;
+        if (memory == nullptr) {
+            mResources->FreeImageSlot(slot);
+            DestroyBloomWideSlot(frameSlot, true);
+            if (mStats.Failures++ < 10U) {
+                Log("targets: no memory or slot for a %ux%u wide bloom image", width, height);
+            }
+            return false;
+        }
+        bloom.WideMemory[i] = memory;
+        bloom.WideSlot[i] = slot;
+        dkImageInitialize(&bloom.WideImage[i], &image.Layout, memory, image.Offset);
+        dkImageViewDefaults(&bloom.WideView[i], &bloom.WideImage[i]);
+        mResources->WriteImageDescriptor(slot, bloom.WideImage[i]);
+        pendingBytes += bytes;
+    }
+    bloom.WideWidth = width;
+    bloom.WideHeight = height;
+    if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
+        const DkScissor scissor = {0, 0, width, height};
+        dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+        for (size_t i = 0U; i < PicaBloomImages::kWideImageCount; ++i) {
+            const DkImageView* colors[] = {&bloom.WideView[i]};
+            dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+        }
+        dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+        // Drain ROP clears to L2 before Subch-6 invalidates CPU-written descriptor lines.
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
+    }
+    CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, bloom.WideBytes, pendingBytes);
+    Log("targets: bloom wide slot %zu 2x %ux%u RGBA16F (%llu KiB)", frameSlot, width, height,
+        static_cast<unsigned long long>(bloom.WideBytes >> 10));
+    return true;
+}
+
+bool PicaTargets::EnsureBloomWide(uint32_t width, uint32_t height) {
+    if (mDevice == nullptr) {
+        return false;
+    }
+    return EnsureBloomWideSlot(mDevice->Slot() % kFramesInFlight, width, height);
 }
 
 void PicaTargets::DestroyAo(bool retire) noexcept {

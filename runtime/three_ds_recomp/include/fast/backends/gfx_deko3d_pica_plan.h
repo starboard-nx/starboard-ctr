@@ -1608,6 +1608,11 @@ struct PicaInvalidationBarrierPlan {
 inline constexpr uint32_t kPicaBloomImageCount = 3U;
 inline constexpr uint32_t kPicaBloomResultIndex = 2U;
 inline constexpr std::array<uint32_t, 3> kPicaBloomPassOutputIndices = {0U, 1U, 2U};
+// Optional non-aliasing 2-image 1/16 wide atmospheric halo pair (allocated
+// lazily per frame-in-flight slot only when bloomwide > 0):
+// Pass 3 (wide H-blur) [2] -> Wide[0], Pass 4 (wide V-blur) Wide[0] -> Wide[1],
+// Pass 5 (ConstAlpha hardware blend) Wide[1] -> [2].
+inline constexpr uint32_t kPicaBloomWideImageCount = 2U;
 
 // Pure barrier planner for GPU-only ROP -> TEX post-FX transitions
 // (RenderPicaBloom, RenderPicaHalfResAo, ApplyTargetFxaa, direct scanout).

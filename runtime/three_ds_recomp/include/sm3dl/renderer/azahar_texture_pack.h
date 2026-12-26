@@ -80,11 +80,18 @@ inline constexpr uint32_t kAzaharSwitchDefaultLargeNativeThreshold = 512U;
     bool uiTexture, uint16_t nativeWidth, uint16_t nativeHeight,
     uint32_t configuredWorldMaxDim = 0U) noexcept {
     AzaharSwitchTextureLimits limits{};
-    if (uiTexture || nativeWidth >= kAzaharSwitchDefaultLargeNativeThreshold ||
-        nativeHeight >= kAzaharSwitchDefaultLargeNativeThreshold) {
+    if (uiTexture) {
         return limits;
     }
-    if (configuredWorldMaxDim == 0U && nativeWidth == 0U && nativeHeight == 0U) {
+    if (configuredWorldMaxDim == 0U &&
+        (nativeWidth >= kAzaharSwitchDefaultLargeNativeThreshold ||
+         nativeHeight >= kAzaharSwitchDefaultLargeNativeThreshold ||
+         (nativeWidth == 0U && nativeHeight == 0U))) {
+        return limits;
+    }
+    if (configuredWorldMaxDim != 0U && configuredWorldMaxDim <= 1024U &&
+        (nativeWidth >= kAzaharSwitchDefaultLargeNativeThreshold ||
+         nativeHeight >= kAzaharSwitchDefaultLargeNativeThreshold)) {
         return limits;
     }
     const uint32_t worldDim = configuredWorldMaxDim != 0U
@@ -96,9 +103,54 @@ inline constexpr uint32_t kAzaharSwitchDefaultLargeNativeThreshold = 512U;
     } else if (worldDim <= 1024U) {
         limits.MaxBytes = 4ULL << 20;
     } else {
-        limits.MaxBytes = 8ULL << 20;
+        // Explicit >=2048px world override needs 16 MiB so a square 2048x2048
+        // RGBA8 sheet (16 MiB) is not halved back down to 1024x1024 by the
+        // post-decode byte cap.
+        limits.MaxBytes = 16ULL << 20;
     }
     return limits;
+}
+
+inline constexpr uint32_t kAzaharSwitchUiStreamHardMaxDim = 4096U;
+
+// Computes the streaming decode dimension ceiling for libpng and post-decode
+// dimension capping. For 2D UI / fonts, preserves up to native * UiKeepScale
+// (capped at 4096px) BEFORE format compaction so 1024x1024 A4 fonts stay
+// 4096x4096 R8Alpha (16 MiB <= UiKeepMaxBytes) instead of being prematurely
+// downscaled to 2048x2048 during streaming. Full-color 4096x4096 RGBA8 UI
+// (64 MiB) is then cleanly reduced to 2048x2048 (16 MiB) by
+// ShouldDownscaleForSwitchByteCap using its actual compacted bytes-per-pixel.
+[[nodiscard]] constexpr uint32_t ComputeAzaharStreamMaxDim(
+    const AzaharSwitchTextureLimits& limits, bool uiTexture,
+    uint16_t nativeWidth, uint16_t nativeHeight) noexcept {
+    if (!uiTexture) {
+        return limits.MaxDimension;
+    }
+    const uint32_t nativeMax = std::max<uint32_t>(nativeWidth, nativeHeight);
+    const uint32_t scale = std::max<uint32_t>(limits.UiKeepScale, 1U);
+    const uint32_t uiTarget = nativeMax <= (kAzaharSwitchUiStreamHardMaxDim / scale)
+        ? (nativeMax * scale)
+        : kAzaharSwitchUiStreamHardMaxDim;
+    return std::min<uint32_t>(kAzaharSwitchUiStreamHardMaxDim,
+                              std::max<uint32_t>(limits.MaxDimension, uiTarget));
+}
+
+// Evaluates the Switch level-0 byte budget after compact format classification
+// using actual GPU pixel size (1 B/px for R8Alpha/R8, 2 B/px for RG8, 4 B/px
+// for RGBA8).
+[[nodiscard]] constexpr bool ShouldDownscaleForSwitchByteCap(
+    uint32_t curW, uint32_t curH, uint32_t bytesPerPixel, bool uiTexture,
+    uint32_t minWidth, uint32_t minHeight, const AzaharSwitchTextureLimits& limits) noexcept {
+    const uint64_t bytes = static_cast<uint64_t>(curW) * static_cast<uint64_t>(curH) * bytesPerPixel;
+    if (bytes <= limits.MaxBytes) {
+        return false;
+    }
+    if (uiTexture && bytes <= limits.UiKeepMaxBytes &&
+        ((curW >> 1U) < minWidth * limits.UiKeepScale ||
+         (curH >> 1U) < minHeight * limits.UiKeepScale)) {
+        return false;
+    }
+    return true;
 }
 
 struct AzaharTexturePackConfiguration {
@@ -603,6 +655,7 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] size_t ProactivePrewarmLoadedCount() const noexcept;
     [[nodiscard]] uint64_t ProactivePrewarmResidentBytes() const noexcept;
     void SetProactivePrewarmBudgetBytesForTest(uint64_t budgetBytes) noexcept;
+    void SetEnforceSwitchTextureLimitsForTest(bool enabled) noexcept;
     void WaitForProactivePrewarm();
     [[nodiscard]] std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const;
     // Image imports share the existing pack worker; no file decoding in UI/frame code.

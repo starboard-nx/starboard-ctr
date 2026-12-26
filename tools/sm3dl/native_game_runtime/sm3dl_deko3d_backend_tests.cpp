@@ -1160,8 +1160,12 @@ void TestTransferAndScanout() {
                 offsetof(PicaScanoutPostParams, GiInvBlackFade) == 244 &&
                 offsetof(PicaScanoutPostParams, AoFarInvSpan) == 248 &&
                 offsetof(PicaScanoutPostParams, AoFarLo) == 252 &&
-                sizeof(PicaScanoutPostParams) == 256 && sizeof(PicaScanoutPostParams) <= 256U,
-            "post params: bloom/Lightroom/fake GI/precomputed fields match the scanout_post_fsh.glsl std140 layout");
+                offsetof(PicaScanoutPostParams, GiContrast) == 256 &&
+                offsetof(PicaScanoutPostParams, AoShine) == 260 &&
+                offsetof(PicaScanoutPostParams, CasFarFade) == 264 &&
+                offsetof(PicaScanoutPostParams, CasFarRef) == 268 &&
+                sizeof(PicaScanoutPostParams) == 272 && sizeof(PicaScanoutPostParams) <= 512U,
+            "post params: bloom/Lightroom/fake GI/precomputed/Super-Wave 3 fields match scanout_post_fsh.glsl std140 layout");
     // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
     Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
                 bloomed.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
@@ -3780,9 +3784,9 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
               panoLim.MaxDimension == 2048U && panoLim.MaxBytes == (8ULL << 20) &&
               unknownLim.MaxDimension == 2048U && unknownLim.MaxBytes == (8ULL << 20) &&
               worldLim.MaxDimension == 1024U && worldLim.MaxBytes == (4ULL << 20) &&
-              world4kLim.MaxDimension == 2048U && world4kLim.MaxBytes == (8ULL << 20) &&
+              world4kLim.MaxDimension == 2048U && world4kLim.MaxBytes == (16ULL << 20) &&
               world512Lim.MaxDimension == 512U && world512Lim.MaxBytes == (1ULL << 20),
-          "ResolveSwitchTexturePackLimits preserves 1080p UI/panoramas while capping 3D world sheets to 1024px");
+          "ResolveSwitchTexturePackLimits preserves 1080p UI/panoramas, 16 MiB for explicit 2048px world override, and 1024px default");
 }
 
 void TestHalfResAoAndNonLcdTransferSkip() {
@@ -5047,8 +5051,237 @@ void TestTransitionCurtainDrainState() {
           "actively draining burst caps cleanly at kExtendedMaxHoldFrames (45 frames / 750 ms)");
 }
 
+void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
+  using namespace Fast::Deko3d;
+
+  // 1. Exhaustive Maxwell GM20B DKSH bytecode audit for every regenerated scanout shader:
+  //    valid magic & section bounds, 0 B per-warp scratch, exact 1 EXIT (0xE30),
+  //    0 RET (0xE32), 0 TLD4S (top8 == 0xDF) / TLD4 (top12 == 0xC09).
+  auto auditDksh = [](const uint8_t* dksh, size_t dkshLen, uint32_t expectedType, const char* label) {
+    auto readU32 = [&](size_t off) noexcept -> uint32_t {
+      uint32_t v = 0U;
+      std::memcpy(&v, dksh + off, sizeof(v));
+      return v;
+    };
+    Require(dkshLen >= 0x100U && readU32(0U) == 0x48534B44U, label);
+    const uint32_t controlSz = readU32(8U);
+    const uint32_t codeSz = readU32(12U);
+    const uint32_t programsOff = readU32(16U);
+    Require(controlSz + codeSz <= dkshLen && programsOff + 24U <= controlSz, label);
+    const uint32_t progType = readU32(programsOff + 0U);
+    const uint32_t constbuf1Off = readU32(programsOff + 12U);
+    const uint32_t perWarpScratch = readU32(programsOff + 20U);
+    Require(progType == expectedType && perWarpScratch == 0U, label);
+    const size_t codeStart = static_cast<size_t>(controlSz) + 0x80U;
+    const size_t codeEnd =
+        constbuf1Off > 0x80U ? (static_cast<size_t>(controlSz) + constbuf1Off)
+                             : (static_cast<size_t>(controlSz) + codeSz);
+    Require(codeEnd > codeStart && codeEnd <= dkshLen, label);
+    uint32_t exitCount = 0U;
+    uint32_t retCount = 0U;
+    uint32_t tld4Count = 0U;
+    size_t wordIndex = 0U;
+    for (size_t off = codeStart; off + 8U <= codeEnd; off += 8U, ++wordIndex) {
+      if ((wordIndex % 4U) == 0U) {
+        continue; // Maxwell SM53 scheduling control word
+      }
+      uint64_t insn = 0U;
+      std::memcpy(&insn, dksh + off, sizeof(insn));
+      const uint32_t top12 = static_cast<uint32_t>((insn >> 52U) & 0xFFFU);
+      const uint32_t top8 = static_cast<uint32_t>((insn >> 56U) & 0xFFU);
+      if (top12 == 0xE30U) {
+        ++exitCount;
+      } else if (top12 == 0xE32U) {
+        ++retCount;
+      } else if (top8 == 0xDFU || top12 == 0xC09U) {
+        ++tld4Count;
+      }
+    }
+    Require(exitCount == 1U && retCount == 0U && tld4Count == 0U, label);
+  };
+
+  auditDksh(kScanoutVertexDksh, sizeof(kScanoutVertexDksh), 0U,
+            "kScanoutVertexDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutFragmentDksh, sizeof(kScanoutFragmentDksh), 1U,
+            "kScanoutFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kDepthOnlyFragmentDksh, sizeof(kDepthOnlyFragmentDksh), 1U,
+            "kDepthOnlyFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutRoundFragmentDksh, sizeof(kScanoutRoundFragmentDksh), 1U,
+            "kScanoutRoundFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutPostFragmentDksh, sizeof(kScanoutPostFragmentDksh), 1U,
+            "kScanoutPostFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutAoFragmentDksh, sizeof(kScanoutAoFragmentDksh), 1U,
+            "kScanoutAoFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutBloomDownFragmentDksh, sizeof(kScanoutBloomDownFragmentDksh), 1U,
+            "kScanoutBloomDownFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutBloomBlurFragmentDksh, sizeof(kScanoutBloomBlurFragmentDksh), 1U,
+            "kScanoutBloomBlurFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutXbrzFreescaleFragmentDksh, sizeof(kScanoutXbrzFreescaleFragmentDksh), 1U,
+            "kScanoutXbrzFreescaleFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+
+  // 2. New post_tune keys default to 0.0F, parse cleanly, reject invalid ranges,
+  //    and round-trip through FormatPicaPostTuning -> ParsePicaPostTuning.
+  const PicaPostTuning def = ParsePicaPostTuning("");
+  Require(def.GiContrast == 0.0F && def.AoShine == 0.0F && def.BloomAdapt == 0.0F &&
+              def.BloomWide == 0.0F && def.CasFarFade == 0.0F,
+          "Super-Wave 3 post_tune keys default to 0.0F for 100% backward compatibility");
+  const PicaPostTuning sw3 = ParsePicaPostTuning(
+      "gicon=0.25 aoshine=0.3 bloomadapt=1.0 bloomwide=0.4 casfar=0.5 bloomth=0.28");
+  Require(std::fabs(sw3.GiContrast - 0.25F) < 1e-6F && std::fabs(sw3.AoShine - 0.30F) < 1e-6F &&
+              std::fabs(sw3.BloomAdapt - 1.0F) < 1e-6F && std::fabs(sw3.BloomWide - 0.40F) < 1e-6F &&
+              std::fabs(sw3.CasFarFade - 0.50F) < 1e-6F && std::fabs(sw3.BloomThreshold - 0.28F) < 1e-6F,
+          "Super-Wave 3 post_tune keys parse accurately");
+  const PicaPostTuning sw3Bad = ParsePicaPostTuning(
+      "gicon=-0.2 gicon=3.0 aoshine=-1 aoshine=2.5 bloomadapt=1.5 bloomwide=2.0 casfar=1.2");
+  Require(sw3Bad.GiContrast == 0.0F && sw3Bad.AoShine == 0.0F && sw3Bad.BloomAdapt == 0.0F &&
+              sw3Bad.BloomWide == 0.0F && sw3Bad.CasFarFade == 0.0F,
+          "out-of-range Super-Wave 3 post_tune keys are ignored");
+  const std::string formatted = FormatPicaPostTuning(sw3);
+  const PicaPostTuning rt = ParsePicaPostTuning(formatted);
+  Require(std::fabs(rt.Exposure - sw3.Exposure) < 1e-3F && std::fabs(rt.Gamma - sw3.Gamma) < 1e-3F &&
+              std::fabs(rt.GiContrast - sw3.GiContrast) < 1e-4F &&
+              std::fabs(rt.AoShine - sw3.AoShine) < 1e-4F &&
+              std::fabs(rt.BloomAdapt - sw3.BloomAdapt) < 1e-4F &&
+              std::fabs(rt.BloomWide - sw3.BloomWide) < 1e-4F &&
+              std::fabs(rt.CasFarFade - sw3.CasFarFade) < 1e-4F &&
+              std::fabs(rt.BloomThreshold - sw3.BloomThreshold) < 1e-4F,
+          "FormatPicaPostTuning round-trips every key cleanly through ParsePicaPostTuning");
+
+  // 3. Glamayre multiplicative colored GI + adaptive local contrast (gicon):
+  //    pure black stays exact (0,0,0), dark crevices deepen instead of lifting 2x,
+  //    and lit surfaces pick up warm colored bounce tint.
+  {
+    const auto black = PicaPostApplyGlamayreGi({0.0F, 0.0F, 0.0F}, {0.8F, 0.5F, 0.1F, 0.35F},
+                                               0.5F, 0.5F, 0.10F, 0.25F);
+    Require(black[0] == 0.0F && black[1] == 0.0F && black[2] == 0.0F,
+            "Glamayre GI preserves pure black (0,0,0) with zero additive haze lift");
+    const auto shadow = PicaPostApplyGlamayreGi({0.04F, 0.05F, 0.04F}, {0.3F, 0.25F, 0.2F, 0.25F},
+                                                0.5F, 0.5F, 0.10F, 0.25F);
+    Require(shadow[1] <= 0.052F,
+            "Glamayre GI with gicon=0.25 keeps dark shadows deep instead of 2x gray fog lift");
+    const auto warmLit = PicaPostApplyGlamayreGi({0.40F, 0.40F, 0.40F}, {0.90F, 0.45F, 0.09F, 0.35F},
+                                                 0.5F, 0.6F, 0.10F, 0.25F);
+    Require(warmLit[0] > warmLit[1] && warmLit[1] > warmLit[2] && warmLit[0] > 0.42F,
+            "Glamayre GI imparts warm colored bounce hue onto lit surfaces");
+    Require(PicaPostNeedsBloomImage(ParsePicaPostTuning("bloom=0 gi=0 gicon=0.25")) &&
+                !PicaPostNeedsBloomImage(ParsePicaPostTuning("bloom=0 gi=0 gicon=0")),
+            "PicaPostNeedsBloomImage activates when gicon > 0 even with bloom=0 gi=0");
+  }
+
+  // 4. Convex AO Shine (aoshine): flat planes and concave corners give 0, smooth
+  //    convex ridges give >0.9, silhouette depth cliffs give 0 (zero bright halo).
+  {
+    const auto zw = [](float z) { return 1.0F - 1.0F / z; };
+    const float gain = 100.0F;
+    const float maxRel = 0.08F;
+    const float dPlane = 0.9F;
+    Require(PicaAoPairConvexity(dPlane, dPlane - 0.003F, dPlane + 0.003F, 1.0F, 1.0F, gain, maxRel, 0.03F) == 0.0F,
+            "AO shine: sloped planes produce zero convex shine");
+    const float dNear = zw(10.0F);
+    const float dFar = zw(10.1F);
+    Require(PicaAoPairConvexity(dFar, dNear, dNear, 1.0F, 1.0F, gain, maxRel, 0.03F) == 0.0F,
+            "AO shine: concave crevices produce zero convex shine");
+    const float ridge = PicaAoPairConvexity(dNear, dFar, dFar, 1.0F, 1.0F, gain, maxRel, 0.03F);
+    Require(ridge > 0.9F && ridge <= 1.0F, "AO shine: smooth convex ridge produces strong exposure");
+    // Foreground edge next to 5% deeper background drop -> rejected by aoasym=0.03 (zero halo).
+    const float silhouette = PicaAoPairConvexity(zw(10.0F), zw(10.5F), zw(10.0F), 1.0F, 1.0F, gain, maxRel, 0.03F);
+    Require(silhouette == 0.0F, "AO shine: one-sided silhouette step drops cleanly with zero halo");
+
+    const auto plan = PlanPicaHalfResAo(1080U, 1920U, 1080U, 1920U);
+    const auto aoPassOff = BuildPicaAoPassParams(true, plan, 1080U, 1920U, def, 0.005F, 0.003F);
+    const auto aoPassOn = BuildPicaAoPassParams(true, plan, 1080U, 1920U, sw3, 0.005F, 0.003F);
+    Require(aoPassOff.ComputeConvex == 0.0F && aoPassOn.ComputeConvex == 1.0F,
+            "BuildPicaAoPassParams gates convex exposure ALU cleanly on aoshine > 0");
+    // aoshine works even when ao=0.
+    const auto shineOnly = ParsePicaPostTuning("ao=0 aoshine=0.35");
+    auto post = BuildPicaScanoutPostParams(PicaScanoutUvParams{}, false, true, true, shineOnly);
+    EnablePicaScanoutPostAo(post, shineOnly, 0.005F, 0.003F);
+    SetPicaScanoutPostHalfResAo(post, plan, shineOnly);
+    Require(post.AoStrength == 0.0F && std::fabs(post.AoShine - 0.35F) < 1e-6F &&
+                post.AoStepU == 540.0F && post.AoStepV == 960.0F,
+            "aoshine enables half-res bilateral upsample cleanly even when ao=0");
+  }
+
+  // 5. PD80 scene-adaptive bloom (bloomadapt) + 1/16 wide atmospheric halo (bloomwide).
+  {
+    const auto darkAdapt = ComputePicaBloomAdaptiveParams(0.28F, 0.12F, 1.0F);
+    const auto sunnyAdapt = ComputePicaBloomAdaptiveParams(0.28F, 0.58F, 1.0F);
+    const auto fixedOff = ComputePicaBloomAdaptiveParams(0.28F, 0.58F, 0.0F);
+    Require(std::fabs(darkAdapt.Threshold - 0.28F) < 1e-5F && darkAdapt.Gain > 1.6F &&
+                std::fabs(sunnyAdapt.Threshold - 0.5336F) < 1e-3F && sunnyAdapt.Gain < darkAdapt.Gain &&
+                std::fabs(fixedOff.Threshold - 0.28F) < 1e-5F,
+            "PD80 bloomadapt keeps dark cave glow threshold at 0.28 while lifting sunny scenes to ~0.53");
+
+    const PicaBloomPlan full = PlanPicaBloom(1080U, 1920U, 1080U, 1920U);
+    const PicaBloomPlan drs = PlanPicaBloom(720U, 1280U, 1080U, 1920U);
+    Require(kPicaBloomWideImageCount == 2U &&
+                full.WideAllocWidth == (full.AllocWidth + 1U) / 2U &&
+                full.WideAllocHeight == (full.AllocHeight + 1U) / 2U &&
+                drs.WideAllocWidth == full.WideAllocWidth &&
+                drs.WideAllocHeight == full.WideAllocHeight &&
+                drs.WideWidth < full.WideWidth && full.WideSigmaU > full.SigmaU,
+            "1/16 wide bloom plan keeps WideAlloc invariant across DRS steps with wider halo sigma");
+
+    const auto uv = PlanPicaScanoutUv(true, 1080U, 1920U, 1080U, 1920U);
+    const auto p0 = BuildPicaBloomPassParams(uv, true, full, 0, sw3);
+    const auto p3 = BuildPicaBloomPassParams(uv, true, full, 3, sw3);
+    const auto p4 = BuildPicaBloomPassParams(uv, true, full, 4, sw3);
+    const auto p5 = BuildPicaBloomPassParams(uv, true, full, 5, sw3);
+    Require(p0.BloomAdapt == 1.0F &&
+                std::fabs(p3.StepU - 2.0F / static_cast<float>(full.AllocWidth)) < 1e-6F &&
+                p3.StepV == 0.0F && p3.PassLoopCount >= 4.0F &&
+                p4.StepU == 0.0F &&
+                std::fabs(p4.StepV - 1.0F / static_cast<float>(full.WideAllocHeight)) < 1e-6F &&
+                p5.PassLoopCount == 0.0F && p5.BlurCenterWeight == 1.0F &&
+                p5.StepU == 0.0F && p5.StepV == 0.0F,
+            "BuildPicaBloomPassParams builds exact 1/16 wide halo H/V blur and single-tap composite params");
+  }
+
+  // 6. Depth-attenuated CAS (casfar): off at scanout (no depth), 100% foreground,
+  //    smoothly reduced by casfar on distant background.
+  {
+    auto post = BuildPicaScanoutPostParams(PicaScanoutUvParams{}, false, true, true, sw3);
+    Require(post.CasFarFade == 0.0F && post.AoShine == 0.0F,
+            "BuildPicaScanoutPostParams leaves depth-dependent casfar/aoshine off until depth is bound");
+    EnablePicaScanoutPostDepthCas(post, sw3);
+    Require(std::fabs(post.CasFarFade - 0.50F) < 1e-6F &&
+                std::fabs(post.CasFarRef - kPicaAoFarFade) < 1e-6F &&
+                post.AoPivot == 1.0F && post.AoSign == 1.0F,
+            "EnablePicaScanoutPostDepthCas wires casfar and depth reference when scene depth is bound");
+    const float fgScale = PicaCasFarScale(1.0F - 0.030F, 1.0F, 1.0F, 0.50F, 0.010F);
+    const float midScale = PicaCasFarScale(1.0F - 0.007F, 1.0F, 1.0F, 0.50F, 0.010F);
+    const float farScale = PicaCasFarScale(1.0F - 0.0015F, 1.0F, 1.0F, 0.50F, 0.010F);
+    Require(fgScale == 1.0F && midScale > 0.65F && midScale < 0.90F &&
+                std::fabs(farScale - 0.50F) < 1e-5F,
+            "PicaCasFarScale keeps foreground 100% sharp while attenuating distant background by casfar");
+    auto wbufPost = BuildPicaScanoutPostParams(PicaScanoutUvParams{}, false, true, true,
+                                               ParsePicaPostTuning("casfar=0.5 aodepth=2"));
+    EnablePicaScanoutPostDepthCas(wbufPost, ParsePicaPostTuning("casfar=0.5 aodepth=2"));
+    Require(wbufPost.CasFarFade == 0.0F, "casfar stays disabled for w-buffer depth mode");
+  }
+
+  // 7. ComputeAzaharStreamMaxDim & ShouldDownscaleForSwitchByteCap policy verification.
+  {
+    using namespace Sm3dl::Renderer;
+    const auto uiFontLimits = ResolveSwitchTexturePackLimits(true, 1024U, 1024U, 0U);
+    Require(ComputeAzaharStreamMaxDim(uiFontLimits, true, 1024U, 1024U) == 4096U &&
+                !ShouldDownscaleForSwitchByteCap(4096U, 4096U, 1U, true, 1024U, 1024U, uiFontLimits) &&
+                ShouldDownscaleForSwitchByteCap(4096U, 4096U, 4U, true, 1024U, 1024U, uiFontLimits) &&
+                !ShouldDownscaleForSwitchByteCap(2048U, 2048U, 4U, true, 1024U, 1024U, uiFontLimits),
+            "Switch stream ceiling keeps 4096x4096 R8Alpha UI fonts (16 MiB) while capping 4096 RGBA8 to 2048 (16 MiB)");
+    const auto ui512Limits = ResolveSwitchTexturePackLimits(true, 512U, 512U, 0U);
+    Require(ComputeAzaharStreamMaxDim(ui512Limits, true, 512U, 512U) == 2048U,
+            "512x512 UI streams directly at 2048px (4x native)");
+    const auto world2kLimits = ResolveSwitchTexturePackLimits(false, 256U, 256U, 2048U);
+    Require(ComputeAzaharStreamMaxDim(world2kLimits, false, 256U, 256U) == 2048U &&
+                !ShouldDownscaleForSwitchByteCap(2048U, 2048U, 4U, false, 256U, 256U, world2kLimits),
+            "hd_texture_max_dim=2048 preserves full 2048x2048 RGBA8 world textures without halving to 1024");
+  }
+}
+
 int main() {
   TestDeko3dConfigDirIndex();
+  TestSuperWave3VisualParityAndShaderBytecodeAudit();
   TestDrsMipLodBiasAndFxaaPolicy();
   TestHalfResAoAndNonLcdTransferSkip();
   TestPendingFragmentPolicyAndZeroPopIn();

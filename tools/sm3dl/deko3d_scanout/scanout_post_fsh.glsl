@@ -51,6 +51,7 @@ layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_post6;  // xy: AO pairs / asym (unused here), zw: (1/aoAllocW, 1/aoAllocH)
     vec4 pica_post7;  // xy: active bloom sub-rect UV scale, zw: active bloom max UV (min = xy - zw)
     vec4 pica_post8;  // x: precomputed CAS peak (-1/mix(8,5,cas)), y: 1/max(GiBlackFade,1/256), z: AO far invSpan, w: AO farLo
+    vec4 pica_post9;  // x: Glamayre GI contrast/multiplicative mode (0 = legacy), y: AO convex shine (0 = off), z: CAS far depth attenuation [0,1], w: CAS far depth ref
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
@@ -151,18 +152,18 @@ vec3 Lightroom(vec3 c) {
 }
 
 // 4-tap depth-aware bilateral upsample of half-res crease AO (pica_ao, RGBA16F:
-// .r = half-res occlusion [0, 1], .g = signed distance to far pivot).
+// .r = half-res occlusion [0, 1], .g = signed distance to far pivot,
+// .b = half-res convex ridge exposure [0, 1] for AO Shine).
 // Samples the exact 2x2 half-res texel centers with standard TEX fetches
 // (matching fract weights f with zero edge bleed outside active DRS content
 // and avoiding Maxwell uam TLD4S gather hazards). Must match
 // PicaAoBilateralUpsample.
-float BilateralAo(vec2 baseUv, vec2 bUv) {
-    float d0 = texture(pica_depth, baseUv).r;
+vec2 BilateralAo(float d0, vec2 bUv) {
     float signedE0 = (d0 - pica_post5.z) * pica_post5.w;
     float e0 = abs(signedE0);
     // Far-plane early-out before issuing any AO texture fetches.
     if (pica_post8.z > 0.0 && e0 <= pica_post8.w) {
-        return 0.0;
+        return vec2(0.0);
     }
     vec2 halfContent = pica_post5.xy;
     vec2 maxIdx = max(vec2(0.0), floor(halfContent + 0.5) - 2.0);
@@ -176,12 +177,13 @@ float BilateralAo(vec2 baseUv, vec2 bUv) {
     vec2 uv10 = uv00 + vec2(pica_post6.z, 0.0);
     vec2 uv01 = uv00 + vec2(0.0, pica_post6.w);
     vec2 uv11 = uv00 + pica_post6.zw;
-    vec2 t01 = texture(pica_ao, uv01).rg;
-    vec2 t11 = texture(pica_ao, uv11).rg;
-    vec2 t10 = texture(pica_ao, uv10).rg;
-    vec2 t00 = texture(pica_ao, uv00).rg;
+    vec3 t01 = texture(pica_ao, uv01).rgb;
+    vec3 t11 = texture(pica_ao, uv11).rgb;
+    vec3 t10 = texture(pica_ao, uv10).rgb;
+    vec3 t00 = texture(pica_ao, uv00).rgb;
     vec4 occs = vec4(t01.r, t11.r, t10.r, t00.r);
     vec4 es = vec4(t01.g, t11.g, t10.g, t00.g);
+    vec4 cvxs = vec4(t01.b, t11.b, t10.b, t00.b);
 
     vec4 spatialW = vec4(
         (1.0 - f.x) * f.y,
@@ -195,16 +197,17 @@ float BilateralAo(vec2 baseUv, vec2 bUv) {
     vec4 w = spatialW * (u * u);
     float wSum = dot(w, vec4(1.0));
     if (wSum > 1.0e-4) {
-        return dot(occs, w) / wSum;
+        return vec2(dot(occs, w), dot(cvxs, w)) / wSum;
     }
     // Steep-slope fallback: accept closest-depth neighbour within 2x tolerance;
     // reject >2x discontinuities so thin silhouettes over distant walls get 0 halo.
     float minDiff = min(min(diff.x, diff.y), min(diff.z, diff.w));
     if (minDiff * invTol >= 2.0) {
-        return 0.0;
+        return vec2(0.0);
     }
     vec4 best = vec4(equal(diff, vec4(minDiff)));
-    return dot(occs, best) / max(dot(best, vec4(1.0)), 1.0);
+    float bestCount = max(dot(best, vec4(1.0)), 1.0);
+    return vec2(dot(occs, best), dot(cvxs, best)) / bestCount;
 }
 
 void main() {
@@ -215,6 +218,14 @@ void main() {
     // baseUv is already inside [minUv, maxUv]: no second clamp.
     vec4 rgbaM = texture(pica_scanout, baseUv);
     vec3 color = rgbaM.rgb;
+    bool haveDepth = false;
+    float centerDepth = 1.0;
+    float centerE0 = 1.0;
+    if (pica_post9.z > 0.0 && pica_post0.y > 0.0) {
+        centerDepth = texture(pica_depth, baseUv).r;
+        centerE0 = abs((centerDepth - pica_post5.z) * pica_post5.w);
+        haveDepth = true;
+    }
     // Skip all 4 cardinal fetches when both FXAA and CAS sharpening are off.
     // Directional 1-axis clamps replace 16 MIN/MAX ops with 4, and all 4 cardinal
     // TEXes issue back-to-back for latency hiding.
@@ -262,61 +273,92 @@ void main() {
             float rangeMax = max(lumaMax, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
             color = (lumaB < rangeMin || lumaB > rangeMax) ? rgbA : rgbB;
         } else if (pica_post0.y > 0.0) {
-            color += CasRgb(color, cN, cS, cW, cE);
+            vec3 casDelta = CasRgb(color, cN, cS, cW, cE);
+            if (pica_post9.z > 0.0) {
+                float nearW = smoothstep(pica_post9.w * 0.2, pica_post9.w * 1.2, centerE0);
+                casDelta *= (1.0 - pica_post9.z * (1.0 - nearW));
+            }
+            color += casDelta;
         }
     }
     if (pica_post0.w != 0.0) {
         color = Grade(color);
     }
-    if (pica_post2.y > 0.0 || pica_post3.x > 0.0 || pica_post4.x > 0.0) {
+    bool debugOverride = false;
+    vec3 debugRgb = vec3(0.0);
+    bool wantGi = pica_post3.x > 0.0 || pica_post9.x > 0.0;
+    bool wantAoPass = pica_post4.x > 0.0 || pica_post9.y > 0.0;
+    if (pica_post2.y > 0.0 || wantGi || wantAoPass) {
         // Recompute oriented viewport uv once here for both bloom and half-res AO
         // so uv does not occupy 2 GPRs across the FXAA/CAS/Grade peak.
         vec2 bUv = (pica_params.y != 0.0) ? pica_uv : vec2(pica_uv.y, pica_uv.x);
         if (pica_params.x != 0.0) bUv.y = 1.0 - bUv.y;
         vec4 bloom = vec4(0.0);
-        if (pica_post2.y > 0.0 || pica_post3.x > 0.0) {
+        if (pica_post2.y > 0.0 || wantGi) {
             vec2 bloomMin = pica_post7.xy - pica_post7.zw;
             vec2 bloomUv = clamp(bUv * pica_post7.xy, bloomMin, pica_post7.zw);
             bloom = texture(pica_bloom, bloomUv);
         }
-        if (pica_post3.x > 0.0) {
+        if (wantGi) {
             color = clamp(color, 0.0, 1.0);
             float luma = Luma(color);
-            float invLuma = 1.0 - luma;
+            float localLuma = clamp(bloom.a, 0.0, 1.0);
             float ft = clamp(luma * pica_post8.y, 0.0, 1.0);
             float fade = ft * ft * (3.0 - 2.0 * ft);
-            float fill = pica_post3.x * clamp(bloom.a, 0.0, 1.0) * (invLuma * invLuma) * fade;
-            float peak = max(color.r, max(color.g, color.b));
-            float giSat = pica_post3.y;
-            // Exact fold: color + fill * mix(1, color/peak, giSat)
-            // == color * (1 + fill*giSat/peak) + fill*(1 - giSat).
-            float fillHue = (fill * giSat) / max(peak, 1.0 / 256.0);
-            color = color * (1.0 + fillHue) + vec3(fill * (1.0 - giSat));
+            if (pica_post9.x > 0.0) {
+                // Glamayre multiplicative colored bounce + adaptive local contrast:
+                // purely multiplicative so black (0,0,0) stays true black, shadow
+                // crevices deepen relative to the local neighborhood, and lit surfaces
+                // pick up warm/colored bounce from the blurred bloom image.
+                float bloomMax = max(bloom.r, max(bloom.g, bloom.b));
+                vec3 bounceHue = (bloomMax > 1.0 / 256.0)
+                                     ? mix(vec3(1.0), bloom.rgb / bloomMax, pica_post3.y)
+                                     : vec3(1.0);
+                float bounceAmt = pica_post3.x * localLuma * (1.0 - luma) * fade;
+                float contrastGain = clamp(1.0 + pica_post9.x * (luma - localLuma) * 2.0, 0.5, 1.5);
+                color = clamp(color * (vec3(contrastGain) + bounceHue * bounceAmt), 0.0, 1.0);
+            } else {
+                float invLuma = 1.0 - luma;
+                float fill = pica_post3.x * localLuma * (invLuma * invLuma) * fade;
+                float peak = max(color.r, max(color.g, color.b));
+                float giSat = pica_post3.y;
+                // Exact fold: color + fill * mix(1, color/peak, giSat)
+                // == color * (1 + fill*giSat/peak) + fill*(1 - giSat).
+                float fillHue = (fill * giSat) / max(peak, 1.0 / 256.0);
+                color = color * (1.0 + fillHue) + vec3(fill * (1.0 - giSat));
+            }
         }
-        if (pica_post4.x > 0.0) {
+        if (wantAoPass) {
+            float d0 = haveDepth ? centerDepth : texture(pica_depth, baseUv).r;
             if (pica_post3.w == 2.0) {
-                float dv = texture(pica_depth, baseUv).r;
-                pica_color = vec4(dv, fract(dv * 32.0), clamp(abs(dv - pica_post5.z) * 16.0, 0.0, 1.0), rgbaM.a);
-                return;
-            }
-            float occ = BilateralAo(baseUv, bUv);
-            if (pica_post3.w == 1.0) {
-                pica_color = vec4(vec3(1.0 - occ), rgbaM.a);
-                return;
-            }
-            color = clamp(color, 0.0, 1.0);
-            if (occ > 0.0) {
-                float ao = pica_post4.x * occ * (1.0 - pica_post4.w * Luma(color));
-                color *= 1.0 - clamp(ao, 0.0, 1.0);
+                debugOverride = true;
+                debugRgb = vec3(d0, fract(d0 * 32.0), clamp(abs(d0 - pica_post5.z) * 16.0, 0.0, 1.0));
+            } else {
+                vec2 aoVal = BilateralAo(d0, bUv);
+                if (pica_post3.w == 1.0) {
+                    debugOverride = true;
+                    debugRgb = vec3(1.0 - aoVal.x);
+                } else {
+                    color = clamp(color, 0.0, 1.0);
+                    float aoLuma = Luma(color);
+                    if (pica_post4.x > 0.0 && aoVal.x > 0.0) {
+                        float ao = pica_post4.x * aoVal.x * (1.0 - pica_post4.w * aoLuma);
+                        color *= 1.0 - clamp(ao, 0.0, 1.0);
+                    }
+                    if (pica_post9.y > 0.0 && aoVal.y > 0.0) {
+                        float lumaGuard = clamp(aoLuma * 4.0, 0.0, 1.0) * (1.0 - 0.5 * aoLuma);
+                        color = clamp(color * (1.0 + pica_post9.y * aoVal.y * lumaGuard), 0.0, 1.0);
+                    }
+                }
             }
         }
-        if (pica_post2.y > 0.0) {
+        if (!debugOverride && pica_post2.y > 0.0) {
             // Exact identity: mix(c, 1 - (1 - c)*(1 - b), m) == c + (b * m) * (1 - c).
             color += (bloom.rgb * pica_post2.y) * (vec3(1.0) - color);
         }
     }
-    if (pica_post2.z != 0.0) {
+    if (!debugOverride && pica_post2.z != 0.0) {
         color = Lightroom(clamp(color, 0.0, 1.0));
     }
-    pica_color = vec4(color, rgbaM.a);
+    pica_color = vec4(debugOverride ? debugRgb : color, rgbaM.a);
 }

@@ -3271,13 +3271,170 @@ TEST_F(Sm3dlAzaharTexturePackTest, Switch1080pTextureLimitsAndConfigParsing) {
     EXPECT_EQ(worldDefault.MaxDimension, 1024U);
     EXPECT_EQ(worldDefault.MaxBytes, 4ULL << 20);
 
-    // Explicit config overrides scale the 3D world cap cleanly.
+    // Explicit config overrides scale the 3D world cap cleanly (16 MiB for 2048px
+    // so square 2048x2048 RGBA8 world sheets are not halved back down to 1024px).
     const auto world4k = ResolveSwitchTexturePackLimits(false, 256U, 256U, 2048U);
     EXPECT_EQ(world4k.MaxDimension, 2048U);
-    EXPECT_EQ(world4k.MaxBytes, 8ULL << 20);
+    EXPECT_EQ(world4k.MaxBytes, 16ULL << 20);
     const auto world512 = ResolveSwitchTexturePackLimits(false, 128U, 128U, 512U);
     EXPECT_EQ(world512.MaxDimension, 512U);
     EXPECT_EQ(world512.MaxBytes, 1ULL << 20);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, SwitchStreamMaxDimPreserves4096UiR8FontsAnd2048WorldTextures) {
+    using namespace Sm3dl::Renderer;
+
+    // 1. Pure streaming-ceiling and byte-cap policy unit assertions.
+    const auto fontLimits = ResolveSwitchTexturePackLimits(true, 1024U, 1024U, 0U);
+    EXPECT_EQ(ComputeAzaharStreamMaxDim(fontLimits, true, 1024U, 1024U), 4096U);
+    EXPECT_FALSE(ShouldDownscaleForSwitchByteCap(4096U, 4096U, 1U, true, 1024U, 1024U, fontLimits));
+    EXPECT_TRUE(ShouldDownscaleForSwitchByteCap(4096U, 4096U, 4U, true, 1024U, 1024U, fontLimits));
+    EXPECT_FALSE(ShouldDownscaleForSwitchByteCap(2048U, 2048U, 4U, true, 1024U, 1024U, fontLimits));
+
+    const auto ui512Limits = ResolveSwitchTexturePackLimits(true, 512U, 512U, 0U);
+    EXPECT_EQ(ComputeAzaharStreamMaxDim(ui512Limits, true, 512U, 512U), 2048U);
+    EXPECT_FALSE(ShouldDownscaleForSwitchByteCap(2048U, 2048U, 4U, true, 512U, 512U, ui512Limits));
+
+    const auto world2kLimits = ResolveSwitchTexturePackLimits(false, 256U, 256U, 2048U);
+    EXPECT_EQ(ComputeAzaharStreamMaxDim(world2kLimits, false, 256U, 256U), 2048U);
+    EXPECT_FALSE(ShouldDownscaleForSwitchByteCap(2048U, 2048U, 4U, false, 256U, 256U, world2kLimits));
+
+    const auto worldAutoLimits = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U);
+    EXPECT_EQ(ComputeAzaharStreamMaxDim(worldAutoLimits, false, 256U, 256U), 1024U);
+    EXPECT_TRUE(ShouldDownscaleForSwitchByteCap(2048U, 2048U, 4U, false, 256U, 256U, worldAutoLimits));
+    EXPECT_FALSE(ShouldDownscaleForSwitchByteCap(1024U, 1024U, 4U, false, 256U, 256U, worldAutoLimits));
+
+    // 2. End-to-end decode verification with Switch limits enforced on real PNGs:
+    //    - 1024x1024 A4 (fmt=11) 8192x8192 UI font -> 4096x4096 R8Alpha (16 MiB)
+    //    - 512x512 RGBA8 (fmt=0) 8192x8192 UI -> 2048x2048 Rgba8 (16 MiB)
+    //    - 1024x1024 RGBA8 (fmt=0) 8192x8192 UI -> 2048x2048 Rgba8 (16 MiB)
+    //    - 256x256 world 2048x2048 RGBA8 with MaxWorldDimension=2048 -> 2048x2048 Rgba8 (16 MiB)
+    const auto loadDir = Root / "switch_stream_max_dim_pack";
+    std::filesystem::create_directories(loadDir);
+    {
+        std::ofstream packJson(loadDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Switch Stream Cap Test Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    const std::vector<uint8_t> fontNative(16U, 0xA1U);
+    const std::vector<uint8_t> ui512Native(16U, 0xB2U);
+    const std::vector<uint8_t> ui1024Native(16U, 0xC3U);
+    const std::vector<uint8_t> worldNative(16U, 0xD4U);
+    const uint64_t fontHash = AzaharCityHash64(fontNative);
+    const uint64_t ui512Hash = AzaharCityHash64(ui512Native);
+    const uint64_t ui1024Hash = AzaharCityHash64(ui1024Native);
+    const uint64_t worldHash = AzaharCityHash64(worldNative);
+
+    // Pure-alpha 8192x8192 font PNG (RGB=(0,0,0), alpha=200 -> classifies as R8Alpha on fmt=11).
+    {
+        std::vector<uint8_t> fontPixels(8192ULL * 8192ULL * 4U, 0U);
+        for (size_t i = 3U; i < fontPixels.size(); i += 4U) {
+            fontPixels[i] = 200U;
+        }
+        WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(1024U, 1024U, fontHash, 11U, 0U),
+                              8192U, 8192U, fontPixels);
+    }
+    // Full-color 8192x8192 RGBA8 PNG (distinct R/G/B so it stays Rgba8, 4 B/px).
+    const auto ui512Path = loadDir / MakeAzaharTextureFilename(512U, 512U, ui512Hash, 0U, 0U);
+    const auto ui1024Path = loadDir / MakeAzaharTextureFilename(1024U, 1024U, ui1024Hash, 0U, 0U);
+    {
+        std::vector<uint8_t> colorPixels(8192ULL * 8192ULL * 4U, 0U);
+        for (size_t i = 0U; i < colorPixels.size(); i += 4U) {
+            colorPixels[i + 0U] = 220U;
+            colorPixels[i + 1U] = 110U;
+            colorPixels[i + 2U] = 40U;
+            colorPixels[i + 3U] = 255U;
+        }
+        WriteAzaharTexturePng(ui512Path, 8192U, 8192U, colorPixels);
+        std::filesystem::copy_file(ui512Path, ui1024Path);
+    }
+    // Full-color 2048x2048 world PNG.
+    {
+        std::vector<uint8_t> worldPixels(2048ULL * 2048ULL * 4U, 0U);
+        for (size_t i = 0U; i < worldPixels.size(); i += 4U) {
+            worldPixels[i + 0U] = 80U;
+            worldPixels[i + 1U] = 190U;
+            worldPixels[i + 2U] = 60U;
+            worldPixels[i + 3U] = 255U;
+        }
+        WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(256U, 256U, worldHash, 0U, 0U),
+                              2048U, 2048U, worldPixels);
+    }
+
+    AzaharTexturePackRuntime runtime;
+    runtime.SetProactivePrewarmBudgetBytesForTest(0U);
+    runtime.SetEnforceSwitchTextureLimitsForTest(true);
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .CompactFormats = true,
+        .MaxWorldDimension = 2048U,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    runtime.WaitForPendingLoads();
+
+    // 1024x1024 A4 (fmt=11) 8192x8192 UI font -> 4096x4096 R8Alpha (16 MiB).
+    const auto fontRepl = runtime.ResolveAndMaybeDump({
+        .Width = 1024U,
+        .Height = 1024U,
+        .NativeFormat = 11U,
+        .MipLevel = 0U,
+        .NativeBytes = fontNative,
+        .UiTexture = true,
+    });
+    ASSERT_NE(fontRepl, nullptr);
+    EXPECT_EQ(fontRepl->Width, 4096U);
+    EXPECT_EQ(fontRepl->Height, 4096U);
+    EXPECT_EQ(fontRepl->Format, AzaharTexturePixelFormat::R8Alpha);
+    EXPECT_EQ(fontRepl->BasePixelSpan().size(), 16ULL << 20);
+
+    // 512x512 RGBA8 8192x8192 UI -> bounded to 2048x2048 Rgba8 (16 MiB).
+    const auto ui512Repl = runtime.ResolveAndMaybeDump({
+        .Width = 512U,
+        .Height = 512U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = ui512Native,
+        .UiTexture = true,
+    });
+    ASSERT_NE(ui512Repl, nullptr);
+    EXPECT_EQ(ui512Repl->Width, 2048U);
+    EXPECT_EQ(ui512Repl->Height, 2048U);
+    EXPECT_EQ(ui512Repl->Format, AzaharTexturePixelFormat::Rgba8);
+    EXPECT_EQ(ui512Repl->BasePixelSpan().size(), 16ULL << 20);
+
+    // 1024x1024 RGBA8 8192x8192 UI -> streamed to 4096, then bounded by UiKeepMaxBytes to 2048x2048 (16 MiB).
+    const auto ui1024Repl = runtime.ResolveAndMaybeDump({
+        .Width = 1024U,
+        .Height = 1024U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = ui1024Native,
+        .UiTexture = true,
+    });
+    ASSERT_NE(ui1024Repl, nullptr);
+    EXPECT_EQ(ui1024Repl->Width, 2048U);
+    EXPECT_EQ(ui1024Repl->Height, 2048U);
+    EXPECT_EQ(ui1024Repl->Format, AzaharTexturePixelFormat::Rgba8);
+    EXPECT_EQ(ui1024Repl->BasePixelSpan().size(), 16ULL << 20);
+
+    // 256x256 world 2048x2048 with hd_texture_max_dim=2048 -> stays full 2048x2048 (not halved to 1024).
+    const auto worldRepl = runtime.ResolveAndMaybeDump({
+        .Width = 256U,
+        .Height = 256U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = worldNative,
+        .UiTexture = false,
+    });
+    ASSERT_NE(worldRepl, nullptr);
+    EXPECT_EQ(worldRepl->Width, 2048U);
+    EXPECT_EQ(worldRepl->Height, 2048U);
+    EXPECT_EQ(worldRepl->Format, AzaharTexturePixelFormat::Rgba8);
+    EXPECT_EQ(worldRepl->BasePixelSpan().size(), 16ULL << 20);
 }
 
 TEST_F(Sm3dlAzaharTexturePackTest, ProactiveUiAndSmallTexturePredecodeRespectsBudget) {

@@ -2517,11 +2517,18 @@ bool DecodePngRgba8LibPngFile(const std::filesystem::path& path,
 }
 #endif
 
+#if defined(__SWITCH__)
+constexpr bool kDefaultEnforceSwitchTextureLimits = true;
+#else
+constexpr bool kDefaultEnforceSwitchTextureLimits = false;
+#endif
+
 std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false,
     uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U,
     bool compactFormats = false, uint64_t sourceId = 0U, uint8_t nativeFormat = 0xFFU,
-    std::span<const uint8_t> nativeBytes = {}, bool uiTexture = false, uint32_t maxWorldDimension = 0U) {
+    std::span<const uint8_t> nativeBytes = {}, bool uiTexture = false, uint32_t maxWorldDimension = 0U,
+    bool enforceSwitchLimits = kDefaultEnforceSwitchTextureLimits) {
     // 2D UI art and alpha/luminance atlases use opacity-correct filtering:
     // alpha-weighted box filters, plus colour bleed into fully transparent
     // texels, so HD UI keeps clean edges at every mip level. 3D textures keep
@@ -2546,22 +2553,18 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     int channels = 0;
     const uint32_t minWidth = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeWidth));
     const uint32_t minHeight = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeHeight));
-#if defined(__SWITCH__)
-    const AzaharSwitchTextureLimits switchLimits =
-        ResolveSwitchTexturePackLimits(uiTexture, nativeWidth, nativeHeight, maxWorldDimension);
-    const uint32_t kSwitchMaxDim = switchLimits.MaxDimension;
-    const uint64_t kSwitchMaxBytes = switchLimits.MaxBytes;
-    const uint32_t kStreamMaxDim = kSwitchMaxDim;
-#else
-    (void)maxWorldDimension;
-    constexpr uint32_t kStreamMaxDim = 0U;
-#endif
+    AzaharSwitchTextureLimits switchLimits{};
+    uint32_t streamMaxDim = 0U;
+    if (enforceSwitchLimits) {
+        switchLimits = ResolveSwitchTexturePackLimits(uiTexture, nativeWidth, nativeHeight, maxWorldDimension);
+        streamMaxDim = ComputeAzaharStreamMaxDim(switchLimits, uiTexture, nativeWidth, nativeHeight);
+    }
     std::shared_ptr<std::vector<uint8_t>> pixels;
     std::unique_ptr<stbi_uc, StbiImageDeleter> decoded;
     bool streamShiftApplied = false;
 #if defined(SM3DL_HAVE_LIBPNG)
     const bool decodedWithLibPng = DecodePngRgba8LibPngFile(
-        indexed.Path, kStreamMaxDim, downscaleShift, alphaAware, minWidth, minHeight,
+        indexed.Path, streamMaxDim, downscaleShift, alphaAware, minWidth, minHeight,
         width, height, streamShiftApplied, pixels);
 #else
     constexpr bool decodedWithLibPng = false;
@@ -2627,14 +2630,15 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         }
     }
 
-#if defined(__SWITCH__)
-    // Cap oversized HD pack PNG dimensions first (e.g. 4096x8192 -> 1024x2048)
-    // before compact format classification so pure-alpha / greyscale sheets
-    // keep sharper detail at 2x-4x lower VRAM and upload cost.
-    while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim) && curW >= 2U && curH >= 2U) {
-        downscaleHalfOnce();
+    if (enforceSwitchLimits && streamMaxDim != 0U) {
+        // Cap oversized HD pack PNG dimensions to streamMaxDim (respecting
+        // UiKeepScale up to 4096px for 2D UI/fonts) before compact format
+        // classification so pure-alpha / greyscale sheets keep sharper detail
+        // at 2x-4x lower VRAM and upload cost.
+        while ((curW > streamMaxDim || curH > streamMaxDim) && curW >= 2U && curH >= 2U) {
+            downscaleHalfOnce();
+        }
     }
-#endif
 
     if (!nativeBytes.empty() && IsAlphaAtlasNativeFormat(nativeFormat)) {
         uint8_t* hdPtr = decoded != nullptr ? decoded.get() : pixels->data();
@@ -2669,41 +2673,30 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
                              ? 4U
                              : (pixelFormat == AzaharTexturePixelFormat::Rg8LuminanceAlpha ? 2U : 1U);
 
-#if defined(__SWITCH__)
-    // 2D UI is magnified far more than world textures on a 1080p single
-    // screen (icon atlases reach ~4 output px per native texel), so UI keeps
-    // up to 4x native detail within a 16 MiB level-0 cap.
-    const uint64_t kSwitchUiMaxBytes = switchLimits.UiKeepMaxBytes;
-    const uint32_t kSwitchUiKeepScale = switchLimits.UiKeepScale;
-    const auto overByteCap = [&]() noexcept {
-        const uint64_t bytes = static_cast<uint64_t>(curW) * curH * bpp;
-        if (bytes <= kSwitchMaxBytes) {
-            return false;
-        }
-        if (uiTexture && bytes <= kSwitchUiMaxBytes &&
-            ((curW >> 1U) < minWidth * kSwitchUiKeepScale || (curH >> 1U) < minHeight * kSwitchUiKeepScale)) {
-            return false;
-        }
-        return true;
-    };
-    while (overByteCap() && curW >= 2U && curH >= 2U) {
-        if (pixelFormat == AzaharTexturePixelFormat::Rgba8) {
-            downscaleHalfOnce();
-        } else {
-            const uint32_t nextW = curW >> 1U;
-            const uint32_t nextH = curH >> 1U;
-            std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * bpp);
-            if (bpp == 1U) {
-                DownscaleR8Half(compactPixels->data(), curW, curH, down.data());
+    if (enforceSwitchLimits) {
+        // 2D UI is magnified far more than world textures on a 1080p single
+        // screen (icon/font atlases reach ~4 output px per native texel), so
+        // UI keeps up to 4x native detail within a 16 MiB level-0 cap using
+        // the compacted GPU pixel size (1 B/px R8Alpha, 2 B/px RG8, 4 B/px RGBA8).
+        while (ShouldDownscaleForSwitchByteCap(curW, curH, bpp, uiTexture, minWidth, minHeight, switchLimits) &&
+               curW >= 2U && curH >= 2U) {
+            if (pixelFormat == AzaharTexturePixelFormat::Rgba8) {
+                downscaleHalfOnce();
             } else {
-                downscaleRg8(compactPixels->data(), curW, curH, down.data());
+                const uint32_t nextW = curW >> 1U;
+                const uint32_t nextH = curH >> 1U;
+                std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * bpp);
+                if (bpp == 1U) {
+                    DownscaleR8Half(compactPixels->data(), curW, curH, down.data());
+                } else {
+                    downscaleRg8(compactPixels->data(), curW, curH, down.data());
+                }
+                *compactPixels = std::move(down);
+                curW = nextW;
+                curH = nextH;
             }
-            *compactPixels = std::move(down);
-            curW = nextW;
-            curH = nextH;
         }
     }
-#endif
     if (pixelFormat == AzaharTexturePixelFormat::Rgba8 && decoded != nullptr) {
         pixels = std::make_shared<std::vector<uint8_t>>(decoded.get(), decoded.get() + static_cast<size_t>(byteCount));
         decoded.reset();
@@ -4529,6 +4522,9 @@ class AzaharTexturePackRuntime::Impl {
         mProactiveBudgetBytes = budgetBytes;
         mWorkAvailable.notify_all();
     }
+    void SetEnforceSwitchTextureLimitsForTest(bool enabled) noexcept {
+        mEnforceSwitchLimits.store(enabled, std::memory_order_release);
+    }
     void WaitForProactivePrewarm() {
         std::unique_lock lock(mMutex);
         mIdle.wait(lock, [&] {
@@ -5057,7 +5053,8 @@ class AzaharTexturePackRuntime::Impl {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
                                                 job.DownscaleShift, job.NativeWidth, job.NativeHeight,
                                                 job.CompactFormats, job.SourceId, job.NativeFormat,
-                                                job.NativeBytes, job.UiTexture, job.MaxWorldDimension);
+                                                job.NativeBytes, job.UiTexture, job.MaxWorldDimension,
+                                                mEnforceSwitchLimits.load(std::memory_order_acquire));
             } catch (const std::exception&) {
                 replacement.reset();
             }
@@ -5118,7 +5115,8 @@ class AzaharTexturePackRuntime::Impl {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
                                                 job.DownscaleShift, job.NativeWidth, job.NativeHeight,
                                                 job.CompactFormats, job.SourceId, job.NativeFormat,
-                                                job.NativeBytes, job.UiTexture, job.MaxWorldDimension);
+                                                job.NativeBytes, job.UiTexture, job.MaxWorldDimension,
+                                                mEnforceSwitchLimits.load(std::memory_order_acquire));
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);
@@ -5813,6 +5811,7 @@ class AzaharTexturePackRuntime::Impl {
     std::unordered_map<uint64_t, uint64_t> mProactiveResidentSizes;
     uint64_t mProactiveResidentBytes = 0U;
     uint64_t mProactiveBudgetBytes = kAzaharProactivePrewarmBudgetBytes;
+    std::atomic<bool> mEnforceSwitchLimits{kDefaultEnforceSwitchTextureLimits};
     size_t mProactiveInFlight = 0U;
     std::atomic<size_t> mProactivePrewarmLoadedCount{0U};
     std::deque<DumpJob> mDumpJobs;
@@ -6014,6 +6013,10 @@ uint64_t AzaharTexturePackRuntime::ProactivePrewarmResidentBytes() const noexcep
 
 void AzaharTexturePackRuntime::SetProactivePrewarmBudgetBytesForTest(uint64_t budgetBytes) noexcept {
     mImpl->SetProactivePrewarmBudgetBytesForTest(budgetBytes);
+}
+
+void AzaharTexturePackRuntime::SetEnforceSwitchTextureLimitsForTest(bool enabled) noexcept {
+    mImpl->SetEnforceSwitchTextureLimitsForTest(enabled);
 }
 
 void AzaharTexturePackRuntime::WaitForProactivePrewarm() {

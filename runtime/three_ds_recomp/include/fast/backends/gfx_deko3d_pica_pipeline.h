@@ -20,6 +20,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -1210,13 +1211,18 @@ struct PicaScanoutPostParams {
     float BloomUvScaleV = 1.0F;    // contentBloomH / allocBloomH
     float BloomUvMaxU = 1.0F;      // (contentBloomW - 0.5) / allocBloomW (MinU = ScaleU - MaxU)
     float BloomUvMaxV = 1.0F;      // (contentBloomH - 0.5) / allocBloomH (MinV = ScaleV - MaxV)
-    // pica_post8: CPU-precomputed post-pass constants (fills the 256-byte UBO slot at zero extra cost).
+    // pica_post8: CPU-precomputed post-pass constants.
     float CasPeak = 0.0F;          // -1 / mix(8, 5, clamp(SharpenStrength, 0, 1))
     float GiInvBlackFade = 0.0F;   // 1 / max(GiBlackFade, 1/256)
     float AoFarInvSpan = 0.0F;     // AoFarFade > 0 ? 1 / max(AoFarFade * 0.6, 1e-6) : 0
     float AoFarLo = 0.0F;          // AoFarFade * 0.4
+    // pica_post9: Super-Wave 3 remaster extensions (all default 0 = off).
+    float GiContrast = 0.0F;       // Glamayre multiplicative GI + adaptive local contrast (0 = legacy additive)
+    float AoShine = 0.0F;          // convex ridge highlight pop from half-res AO .b channel (0 = off)
+    float CasFarFade = 0.0F;       // depth-attenuated CAS reduction on distant pixels [0, 1] (0 = off)
+    float CasFarRef = 0.0F;        // far depth reference e0 for CAS attenuation (default AoFar or 0.010)
 };
-static_assert(sizeof(PicaScanoutPostParams) == 256);
+static_assert(sizeof(PicaScanoutPostParams) == 272);
 
 // The PD80-style bloom stage of the default cinematic preset (BloomMix 0.377,
 // BloomLimit 0.28, GreyValue 0.333, BlurSigma 30 at BLOOM_QUALITY 2, i.e. 30
@@ -1351,6 +1357,17 @@ struct PicaPostTuning {
     // scenes; a bright title needs a higher one or the glow covers most
     // of the picture.
     float BloomThreshold = 0.0F;
+    // Super-Wave 3 4K parity tuning (all default 0 = off so existing presets stay identical):
+    // gicon [0, 2]: Glamayre multiplicative colored GI + adaptive local contrast (0 = legacy additive);
+    // aoshine [0, 2]: convex ridge highlight pop from half-res AO depth curvature;
+    // bloomadapt [0, 1]: PD80 scene-adaptive bloom threshold from 3x3 coarse scene luma;
+    // bloomwide [0, 1]: 1/16 wide atmospheric halo composite weight into Bloom[2];
+    // casfar [0, 1]: depth-attenuated CAS reduction on distant background pixels.
+    float GiContrast = 0.0F;
+    float AoShine = 0.0F;
+    float BloomAdapt = 0.0F;
+    float BloomWide = 0.0F;
+    float CasFarFade = 0.0F;
 };
 
 // Named looks for config/post_tune ("look=NAME", then any key overrides it,
@@ -1510,9 +1527,57 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
             tuning.LightroomStrength = v;
         } else if (key == "bloomth" && v >= 0.1F && v <= 0.95F) {
             tuning.BloomThreshold = v;
+        } else if (key == "gicon" && v <= 2.0F) {
+            tuning.GiContrast = v;
+        } else if (key == "aoshine" && v <= 2.0F) {
+            tuning.AoShine = v;
+        } else if (key == "bloomadapt" && v <= 1.0F) {
+            tuning.BloomAdapt = v;
+        } else if (key == "bloomwide" && v <= 1.0F) {
+            tuning.BloomWide = v;
+        } else if (key == "casfar" && v <= 1.0F) {
+            tuning.CasFarFade = v;
         }
     }
     return tuning;
+}
+
+// Formats a PicaPostTuning back into an ASCII key=value config/post_tune line
+// that round-trips cleanly through ParsePicaPostTuning.
+[[nodiscard]] inline std::string FormatPicaPostTuning(const PicaPostTuning& tuning) {
+    const float ev = tuning.Exposure > 0.0F ? std::log2(tuning.Exposure) : 0.0F;
+    char buf[512];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "ev=%.4g gamma=%.4g sat=%.4g vib=%.4g lift=%.4g cas=%.4g casmax=%.4g "
+        "bloom=%.4g lr=%.4g gi=%.4g gisat=%.4g gifade=%.4g "
+        "ao=%.4g aor=%.4g aok=%.4g aomax=%.4g aolight=%.4g aofar=%.4g "
+        "aodepth=%u aopairs=%u aoasym=%.4g debug=%u "
+        "gicon=%.4g aoshine=%.4g bloomadapt=%.4g bloomwide=%.4g casfar=%.4g",
+        static_cast<double>(ev), static_cast<double>(tuning.Gamma),
+        static_cast<double>(tuning.Saturation), static_cast<double>(tuning.Vibrance),
+        static_cast<double>(tuning.Lift), static_cast<double>(tuning.SharpenStrength),
+        static_cast<double>(tuning.SharpenLimit), static_cast<double>(tuning.BloomMix),
+        static_cast<double>(tuning.LightroomStrength), static_cast<double>(tuning.GiStrength),
+        static_cast<double>(tuning.GiSaturation), static_cast<double>(tuning.GiBlackFade),
+        static_cast<double>(tuning.Ao), static_cast<double>(tuning.AoRadius),
+        static_cast<double>(tuning.AoGain), static_cast<double>(tuning.AoMaxRelative),
+        static_cast<double>(tuning.AoLightReduce), static_cast<double>(tuning.AoFar),
+        tuning.AoDepthMode, tuning.AoPairs, static_cast<double>(tuning.AoAsym), tuning.Debug,
+        static_cast<double>(tuning.GiContrast), static_cast<double>(tuning.AoShine),
+        static_cast<double>(tuning.BloomAdapt), static_cast<double>(tuning.BloomWide),
+        static_cast<double>(tuning.CasFarFade));
+    std::string out = (n > 0 && static_cast<size_t>(n) < sizeof(buf)) ? std::string(buf, static_cast<size_t>(n))
+                                                                      : std::string();
+    if (tuning.BloomThreshold >= 0.1F && tuning.BloomThreshold <= 0.95F) {
+        char thBuf[32];
+        const int tn = std::snprintf(thBuf, sizeof(thBuf), " bloomth=%.4g",
+                                     static_cast<double>(tuning.BloomThreshold));
+        if (tn > 0 && static_cast<size_t>(tn) < sizeof(thBuf)) {
+            out.append(thBuf, static_cast<size_t>(tn));
+        }
+    }
+    return out;
 }
 
 // The small bloom image for a 3D target with contentWidth x contentHeight
@@ -1529,6 +1594,13 @@ struct PicaBloomPlan {
     float SigmaV = 0.0F;
     float Threshold = 0.0F;
     float Gain = 0.0F;
+    // Optional 1/16 wide atmospheric halo sub-rect and sigmas (in 1/16 texels).
+    uint32_t WideWidth = 0;
+    uint32_t WideHeight = 0;
+    uint32_t WideAllocWidth = 0;
+    uint32_t WideAllocHeight = 0;
+    float WideSigmaU = 0.0F;
+    float WideSigmaV = 0.0F;
 };
 
 [[nodiscard]] inline PicaBloomPlan PlanPicaBloom(uint32_t contentWidth, uint32_t contentHeight,
@@ -1554,6 +1626,12 @@ struct PicaBloomPlan {
     plan.Threshold = std::max(kPicaBloomSceneLuma, kPicaBloomLimit);
     // PS_BloomIn: (c - avg) / (1 - avg), then exposed by GreyValue / avg.
     plan.Gain = kPicaBloomGreyValue / plan.Threshold / (1.0F - plan.Threshold);
+    plan.WideAllocWidth = std::max<uint32_t>(1U, (plan.AllocWidth + 1U) / 2U);
+    plan.WideAllocHeight = std::max<uint32_t>(1U, (plan.AllocHeight + 1U) / 2U);
+    plan.WideWidth = std::min(std::max<uint32_t>(1U, (plan.Width + 1U) / 2U), plan.WideAllocWidth);
+    plan.WideHeight = std::min(std::max<uint32_t>(1U, (plan.Height + 1U) / 2U), plan.WideAllocHeight);
+    plan.WideSigmaU = std::clamp(plan.SigmaU * 1.15F, 2.0F, kPicaBloomMaxSigmaTexels);
+    plan.WideSigmaV = std::clamp(plan.SigmaV * 1.15F, 2.0F, kPicaBloomMaxSigmaTexels);
     return plan;
 }
 
@@ -1652,7 +1730,7 @@ struct PicaLightroomBands {
 // (either for PD80 bloom glow or for Fake GI shadow fill). When false, the
 // three bloom passes can be skipped without affecting grade/Lightroom/AO.
 [[nodiscard]] constexpr bool PicaPostNeedsBloomImage(const PicaPostTuning& tuning) noexcept {
-    return tuning.BloomMix > 0.0F || tuning.GiStrength > 0.0F;
+    return tuning.BloomMix > 0.0F || tuning.GiStrength > 0.0F || tuning.GiContrast > 0.0F;
 }
 
 // The remaster look. Grade = filmic tone-map stage (Exposure 0.11 EV,
@@ -1685,6 +1763,7 @@ struct PicaLightroomBands {
             params.GiSaturation = std::clamp(tuning.GiSaturation, 0.0F, 1.0F);
             params.GiBlackFade = tuning.GiBlackFade;
             params.GiInvBlackFade = 1.0F / std::max(tuning.GiBlackFade, 1.0F / 256.0F);
+            params.GiContrast = tuning.GiContrast;
             params.AoDebug = static_cast<float>(tuning.Debug);
             params.Lightroom = tuning.LightroomStrength > 0.0F ? 1.0F : 0.0F;
             const PicaLightroomBands bands = BuildPicaLightroomBands(tuning.LightroomStrength);
@@ -1703,10 +1782,12 @@ struct PicaLightroomBands {
 // per native pixel, over the allocated size). Off unless the grade is on.
 inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPostTuning& tuning, float stepU,
                                     float stepV) noexcept {
-    if (params.Grade == 0.0F || !(tuning.Ao > 0.0F) || !(stepU > 0.0F) || !(stepV > 0.0F)) {
+    if (params.Grade == 0.0F || (!(tuning.Ao > 0.0F) && !(tuning.AoShine > 0.0F)) ||
+        !(stepU > 0.0F) || !(stepV > 0.0F)) {
         return;
     }
     params.AoStrength = tuning.Ao;
+    params.AoShine = tuning.AoShine;
     params.AoGain = tuning.AoGain * kPicaAoGainScale;
     params.AoMaxRelative = tuning.AoMaxRelative;
     params.AoLightReduce = tuning.AoLightReduce;
@@ -1725,6 +1806,19 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
     params.AoFarLo = params.AoFarFade * 0.4F;
     params.AoFarInvSpan =
         params.AoFarFade > 0.0F ? (1.0F / std::max(params.AoFarFade * 0.6F, 1.0e-6F)) : 0.0F;
+}
+
+// Enables depth-attenuated CAS (casfar) when a real scene depth target is bound
+// at binding 2 (never called at scanout where no depth buffer is bound).
+inline void EnablePicaScanoutPostDepthCas(PicaScanoutPostParams& params, const PicaPostTuning& tuning) noexcept {
+    if (params.Grade == 0.0F || !(tuning.CasFarFade > 0.0F) || !(params.SharpenStrength > 0.0F) ||
+        tuning.AoDepthMode > 1U) {
+        return;
+    }
+    params.AoPivot = tuning.AoDepthMode == 0U ? 1.0F : 0.0F;
+    params.AoSign = tuning.AoDepthMode == 1U ? -1.0F : 1.0F;
+    params.CasFarFade = std::clamp(tuning.CasFarFade, 0.0F, 1.0F);
+    params.CasFarRef = tuning.AoFar > 0.0F ? tuning.AoFar : kPicaAoFarFade;
 }
 
 // CPU reference of the AO's distance fade in scanout_post_fsh.glsl (CreaseAo):
@@ -1851,7 +1945,7 @@ struct PicaAoPlan {
 // 112 bytes <= 256-byte UBO slot).
 struct PicaAoPassParams {
     PicaScanoutUvParams Uv;        // 0..47: pica_params, pica_offset, pica_clamp
-    float Reserved0 = 0.0F;        // 48: pica_ao0.x
+    float ComputeConvex = 0.0F;    // 48: pica_ao0.x (1: compute convex ridge exposure into .b)
     float AoGain = 0.0F;           // 52: pica_ao0.y
     float AoMaxRelative = 0.0F;    // 56: pica_ao0.z
     float Reserved1 = 0.0F;        // 60: pica_ao0.w
@@ -1896,6 +1990,7 @@ static_assert(sizeof(PicaAoPassParams) == 112 && sizeof(PicaAoPassParams) <= 256
     params.Uv.RcpTexU = rcpW;
     params.Uv.RcpTexV = rcpH;
 
+    params.ComputeConvex = tuning.AoShine > 0.0F ? 1.0F : 0.0F;
     params.AoGain = tuning.AoGain * kPicaAoGainScale;
     params.AoMaxRelative = tuning.AoMaxRelative;
     params.AoStepU = stepU;
@@ -1918,8 +2013,8 @@ static_assert(sizeof(PicaAoPassParams) == 112 && sizeof(PicaAoPassParams) <= 256
 // upsample parameters into the AoGain/AoStep/AoInvHalf slots (zero UBO growth).
 inline void SetPicaScanoutPostHalfResAo(PicaScanoutPostParams& params, const PicaAoPlan& plan,
                                         const PicaPostTuning& tuning) noexcept {
-    if (params.AoStrength <= 0.0F || plan.Width == 0U || plan.Height == 0U || plan.AllocWidth == 0U ||
-        plan.AllocHeight == 0U) {
+    if ((params.AoStrength <= 0.0F && params.AoShine <= 0.0F) || plan.Width == 0U || plan.Height == 0U ||
+        plan.AllocWidth == 0U || plan.AllocHeight == 0U) {
         return;
     }
     params.AoGain = PicaAoBilateralInvTolerance(tuning);
@@ -1998,13 +2093,16 @@ struct PicaBloomPassParams {
     float PassLoopCount = 0.0F;    // 8.0 for down pass (8 horizontal pairs); [0..12] active blur pairs
     float LiftMinusOne = 0.0F;     // Lift - 1.0 (down pass)
     float DownGainScale = 0.0F;    // Gain * (1/16) (down pass)
-    float Reserved1 = 0.0F;
+    float BloomAdapt = 0.0F;       // scene-adaptive threshold weight [0, 1] (down pass)
 };
 static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) <= 256);
 
-// pass 0: threshold + 1/8 downsample of the source content rect (identity
-// orientation, flip as the in-target post pass); 1: horizontal (U) blur;
-// 2: vertical (V) blur of the bloom image.
+// pass 0: threshold + 1/8 downsample of the source content rect;
+// pass 1: horizontal (U) blur of [0] -> [1];
+// pass 2: vertical (V) blur of [1] -> [2];
+// pass 3: wide 1/16 horizontal (U) blur + 2x downsample of [2] -> Wide[0];
+// pass 4: wide 1/16 vertical (V) blur of Wide[0] -> Wide[1];
+// pass 5: single-tap upscale read of Wide[1] -> [2] (blended via ConstAlpha).
 [[nodiscard]] inline PicaBloomPassParams BuildPicaBloomPassParams(const PicaScanoutUvParams& source, bool flip,
                                                                   const PicaBloomPlan& plan, int pass,
                                                                   const PicaPostTuning& tuning = {}) noexcept {
@@ -2025,14 +2123,20 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
         params.PassLoopCount = 8.0F;
         params.LiftMinusOne = grade.Lift - 1.0F;
         params.DownGainScale = plan.Gain * (1.0F / 16.0F);
+        params.BloomAdapt = std::clamp(tuning.BloomAdapt, 0.0F, 1.0F);
         return params;
     }
-    const uint32_t allocW = std::max<uint32_t>(1U, std::max(plan.AllocWidth, plan.Width));
-    const uint32_t allocH = std::max<uint32_t>(1U, std::max(plan.AllocHeight, plan.Height));
-    const float rcpW = 1.0F / static_cast<float>(allocW);
-    const float rcpH = 1.0F / static_cast<float>(allocH);
-    const float scaleU = static_cast<float>(std::max<uint32_t>(1U, plan.Width)) * rcpW;
-    const float scaleV = static_cast<float>(std::max<uint32_t>(1U, plan.Height)) * rcpH;
+    const bool readsWideTarget = (pass == 4 || pass == 5);
+    const uint32_t srcW = readsWideTarget ? plan.WideWidth : plan.Width;
+    const uint32_t srcH = readsWideTarget ? plan.WideHeight : plan.Height;
+    const uint32_t srcAllocW =
+        std::max<uint32_t>(1U, std::max(readsWideTarget ? plan.WideAllocWidth : plan.AllocWidth, srcW));
+    const uint32_t srcAllocH =
+        std::max<uint32_t>(1U, std::max(readsWideTarget ? plan.WideAllocHeight : plan.AllocHeight, srcH));
+    const float rcpW = 1.0F / static_cast<float>(srcAllocW);
+    const float rcpH = 1.0F / static_cast<float>(srcAllocH);
+    const float scaleU = static_cast<float>(std::max<uint32_t>(1U, srcW)) * rcpW;
+    const float scaleV = static_cast<float>(std::max<uint32_t>(1U, srcH)) * rcpH;
     params.Uv.Flip = flip ? 1.0F : 0.0F;
     params.Uv.Reserved = 1.0F;
     params.Uv.ScaleU = scaleU;
@@ -2043,9 +2147,28 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
     params.Uv.MaxV = std::max(params.Uv.MinV, scaleV - 0.5F * rcpH);
     params.Uv.RcpTexU = rcpW;
     params.Uv.RcpTexV = rcpH;
-    params.Sigma = pass == 1 ? plan.SigmaU : plan.SigmaV;
-    params.StepU = pass == 1 ? rcpW : 0.0F;
-    params.StepV = pass == 1 ? 0.0F : rcpH;
+    if (pass == 5) {
+        // Single bilinear centre tap from Wide[1] for hardware ConstAlpha composite into [2].
+        params.Sigma = 0.0F;
+        params.StepU = 0.0F;
+        params.StepV = 0.0F;
+        params.BlurCenterWeight = 1.0F;
+        params.PassLoopCount = 0.0F;
+        return params;
+    }
+    if (pass == 3) {
+        params.Sigma = plan.WideSigmaU;
+        params.StepU = 2.0F * rcpW; // 1 wide (1/16) texel == 2 bloom (1/8) texels
+        params.StepV = 0.0F;
+    } else if (pass == 4) {
+        params.Sigma = plan.WideSigmaV;
+        params.StepU = 0.0F;
+        params.StepV = rcpH;
+    } else {
+        params.Sigma = pass == 1 ? plan.SigmaU : plan.SigmaV;
+        params.StepU = pass == 1 ? rcpW : 0.0F;
+        params.StepV = pass == 1 ? 0.0F : rcpH;
+    }
     // Precompute exact normalized bilinear Gaussian tap offsets & weights on CPU.
     const double sigma = std::max(static_cast<double>(params.Sigma), 0.5);
     const double k = -0.5 / (sigma * sigma);
@@ -2076,6 +2199,89 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
         params.BlurTapWeight[i] = static_cast<float>(rawWeights[i] * invWsum);
     }
     return params;
+}
+
+// CPU references for Super-Wave 3 post-FX math (mirrors GLSL shaders).
+struct PicaBloomAdaptiveResult {
+    float Threshold = 0.0F;
+    float Gain = 0.0F;
+};
+
+[[nodiscard]] inline PicaBloomAdaptiveResult ComputePicaBloomAdaptiveParams(
+    float baseThreshold, float sceneMeanLuma, float bloomAdapt) noexcept {
+    const float baseGain = kPicaBloomGreyValue / std::max(baseThreshold * (1.0F - baseThreshold), 0.04F);
+    if (!(bloomAdapt > 0.0F)) {
+        return {baseThreshold, baseGain};
+    }
+    const float adapt = std::clamp(bloomAdapt, 0.0F, 1.0F);
+    const float adaptedTh = std::clamp(std::max(baseThreshold, sceneMeanLuma * 0.92F), 0.10F, 0.92F);
+    const float effTh = baseThreshold + (adaptedTh - baseThreshold) * adapt;
+    const float adaptedGain = kPicaBloomGreyValue / std::max(effTh * (1.0F - effTh), 0.04F);
+    const float effGain = baseGain + (adaptedGain - baseGain) * adapt;
+    return {effTh, effGain};
+}
+
+[[nodiscard]] inline float PicaAoPairConvexity(float d0, float da, float db, float pivot, float sign, float gain,
+                                               float maxRelative, float asymLimit = 0.0F) noexcept {
+    const float e0 = std::max(std::fabs(d0 - pivot), 1.0e-6F);
+    const float ra = (da - d0) * sign / e0;
+    const float rb = (db - d0) * sign / e0;
+    const float ridge = (ra + rb) * 0.5F;
+    const float gap = std::max(std::fabs(ra), std::fabs(rb));
+    const float lo = maxRelative * 0.5F;
+    float t = (gap - lo) / std::max(maxRelative - lo, 1.0e-6F);
+    t = std::clamp(t, 0.0F, 1.0F);
+    float range = 1.0F - t * t * (3.0F - 2.0F * t);
+    if (asymLimit > 0.0F) {
+        const float hi = std::max(ra, rb);
+        const float nlo = std::min(ra, rb);
+        const float step = hi - std::max(nlo, 0.0F);
+        const float alo = asymLimit * 0.5F;
+        float u = (step - alo) / std::max(asymLimit - alo, 1.0e-6F);
+        u = std::clamp(u, 0.0F, 1.0F);
+        range *= 1.0F - u * u * (3.0F - 2.0F * u);
+    }
+    return std::clamp(ridge * gain, 0.0F, 1.0F) * range;
+}
+
+[[nodiscard]] inline std::array<float, 3> PicaPostApplyGlamayreGi(
+    std::array<float, 3> color, std::array<float, 4> bloom, float giStrength, float giSat,
+    float giBlackFade, float giContrast) noexcept {
+    for (float& c : color) {
+        c = std::clamp(c, 0.0F, 1.0F);
+    }
+    const float luma = 0.299F * color[0] + 0.587F * color[1] + 0.114F * color[2];
+    const float localLuma = std::clamp(bloom[3], 0.0F, 1.0F);
+    const float ft = std::clamp(luma / std::max(giBlackFade, 1.0F / 256.0F), 0.0F, 1.0F);
+    const float fade = ft * ft * (3.0F - 2.0F * ft);
+    const float bloomMax = std::max(bloom[0], std::max(bloom[1], bloom[2]));
+    std::array<float, 3> bounceHue = {1.0F, 1.0F, 1.0F};
+    if (bloomMax > 1.0F / 256.0F) {
+        for (size_t i = 0U; i < 3U; ++i) {
+            bounceHue[i] = 1.0F + ((bloom[i] / bloomMax) - 1.0F) * giSat;
+        }
+    }
+    const float bounceAmt = giStrength * localLuma * (1.0F - luma) * fade;
+    const float contrastGain = std::clamp(1.0F + giContrast * (luma - localLuma) * 2.0F, 0.5F, 1.5F);
+    return {
+        std::clamp(color[0] * (contrastGain + bounceHue[0] * bounceAmt), 0.0F, 1.0F),
+        std::clamp(color[1] * (contrastGain + bounceHue[1] * bounceAmt), 0.0F, 1.0F),
+        std::clamp(color[2] * (contrastGain + bounceHue[2] * bounceAmt), 0.0F, 1.0F),
+    };
+}
+
+[[nodiscard]] inline float PicaCasFarScale(float d0, float pivot, float sign,
+                                           float casFarFade, float casFarRef) noexcept {
+    if (!(casFarFade > 0.0F)) {
+        return 1.0F;
+    }
+    const float e0 = std::fabs((d0 - pivot) * sign);
+    const float lo = casFarRef * 0.2F;
+    const float hi = casFarRef * 1.2F;
+    float t = (e0 - lo) / std::max(hi - lo, 1.0e-6F);
+    t = std::clamp(t, 0.0F, 1.0F);
+    const float nearW = t * t * (3.0F - 2.0F * t);
+    return 1.0F - std::clamp(casFarFade, 0.0F, 1.0F) * (1.0F - nearW);
 }
 
 // Uniform payload for tools/sm3dl/deko3d_scanout/scanout_fsh.glsl: scales [0,1]

@@ -193,9 +193,12 @@ struct PicaTargetStats {
 
 // Three non-aliasing RGBA16F bloom images per frame-in-flight slot:
 // [0] bright extract, [1] horizontal blur, [2] vertical blur final result.
+// Optional two non-aliasing 1/16 wide atmospheric halo images (Wide[0..1])
+// allocated lazily only when bloomwide > 0.
 struct PicaBloomImages {
     static constexpr size_t kImageCount = kPicaBloomImageCount;
     static constexpr size_t kResultIndex = kPicaBloomResultIndex;
+    static constexpr size_t kWideImageCount = kPicaBloomWideImageCount;
     DkMemBlock Memory[kImageCount] = {nullptr, nullptr, nullptr};
     DkImage Image[kImageCount]{};
     DkImageView View[kImageCount]{};
@@ -203,11 +206,23 @@ struct PicaBloomImages {
     uint32_t Width = 0;
     uint32_t Height = 0;
     uint64_t Bytes = 0;
+    DkMemBlock WideMemory[kWideImageCount] = {nullptr, nullptr};
+    DkImage WideImage[kWideImageCount]{};
+    DkImageView WideView[kWideImageCount]{};
+    uint32_t WideSlot[kWideImageCount] = {PicaResources::kMaxImages, PicaResources::kMaxImages};
+    uint32_t WideWidth = 0;
+    uint32_t WideHeight = 0;
+    uint64_t WideBytes = 0;
     [[nodiscard]] bool Ready(uint32_t width, uint32_t height) const noexcept {
         return Width == width && Height == height &&
                Memory[0] != nullptr && Memory[1] != nullptr && Memory[2] != nullptr &&
                Slot[0] < PicaResources::kMaxImages && Slot[1] < PicaResources::kMaxImages &&
                Slot[2] < PicaResources::kMaxImages;
+    }
+    [[nodiscard]] bool WideReady(uint32_t width, uint32_t height) const noexcept {
+        return WideWidth == width && WideHeight == height &&
+               WideMemory[0] != nullptr && WideMemory[1] != nullptr &&
+               WideSlot[0] < PicaResources::kMaxImages && WideSlot[1] < PicaResources::kMaxImages;
     }
     [[nodiscard]] uint32_t ResultSlot() const noexcept { return Slot[kResultIndex]; }
 };
@@ -244,6 +259,7 @@ class PicaTargets {
     // Image slot through which the post pass samples a depth target (kMaxImages: none free).
     uint32_t EnsureDepthSampleSlot(PicaDepthTarget& depth);
     bool EnsureBloom(uint32_t width, uint32_t height);
+    bool EnsureBloomWide(uint32_t width, uint32_t height);
     bool EnsureAo(uint32_t width, uint32_t height);
     // Pre-allocates at most one post-process GPU image (FXAA alt, bloom, or
     // half-res AO) per frame on lightweight splash frames before the first 3D
@@ -461,6 +477,8 @@ class PicaTargets {
     PicaTargetStats mStats{};
     std::array<PicaBloomImages, kFramesInFlight> mBloom{};
     bool EnsureBloomSlot(size_t frameSlot, uint32_t width, uint32_t height);
+    bool EnsureBloomWideSlot(size_t frameSlot, uint32_t width, uint32_t height);
+    void DestroyBloomWideSlot(size_t frameSlot, bool retire) noexcept;
     void DestroyBloomSlot(size_t frameSlot, bool retire) noexcept;
     void DestroyBloom(bool retire) noexcept;
     PicaAoImage mAo{};

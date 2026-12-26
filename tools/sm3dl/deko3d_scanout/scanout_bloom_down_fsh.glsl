@@ -24,7 +24,7 @@ layout(std140, binding = 0) uniform BloomParams {
     vec4 pica_bloom2;       // x: mid-tone lift k, yz: blur step (uv), w: blur centre weight (unused here)
     vec4 pica_blur_off[3];  // blur offsets (unused here)
     vec4 pica_blur_w[3];    // blur weights (unused here)
-    vec4 pica_bloom3;       // x: pair count (8.0), y: lift - 1.0, z: gain / 16.0, w: unused
+    vec4 pica_bloom3;       // x: pair count (8.0), y: lift - 1.0, z: gain / 16.0, w: scene-adaptive threshold weight [0..1]
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
@@ -54,6 +54,46 @@ void main() {
     float u1 = clamp(center.x - pica_clamp.z, pica_offset.z, pica_clamp.x);
     float u2 = clamp(center.x + pica_clamp.z, pica_offset.z, pica_clamp.x);
     float u3 = clamp(center.x + 3.0 * pica_clamp.z, pica_offset.z, pica_clamp.x);
+
+    // Optional PD80_02_Bloom.fx scene-adaptive threshold (bloomadapt > 0):
+    // sample a fixed 3x3 coarse grid across the active scene rect. Every pixel
+    // of the 1/8 bloom target hits the exact same 9 UVs (100% L1 texture cache
+    // hit, zero extra passes, deterministic on frame 1). Dark scenes keep the
+    // base threshold for radiant glow; bright sunlit scenes raise the threshold
+    // to prevent milky highlight washout.
+    float effThreshold = pica_bloom0.x;
+    float effGainScale = pica_bloom3.z;
+    if (pica_bloom3.w > 0.0) {
+        float adapt = clamp(pica_bloom3.w, 0.0, 1.0);
+        // Uniform-bounded 9-tap loop (3x3 coarse grid) avoids uam unrolling
+        // 9 copies of pow() + LiftStep, keeping the shader compact in L1 I-cache.
+        int coarseN = int(step(0.0, pica_bloom3.w)) * 9;
+        float coarseLuma = 0.0;
+        for (int i = 0; i < coarseN; ++i) {
+            int gy = i / 3;
+            int gx = i - gy * 3;
+            float su = (float(gx) + 0.5) * (1.0 / 3.0);
+            float sv = (float(gy) + 0.5) * (1.0 / 3.0);
+            float tu = clamp(su * pica_params.z + pica_offset.x, pica_offset.z, pica_clamp.x);
+            float tv = clamp(sv * pica_params.w + pica_offset.y, pica_offset.w, pica_clamp.y);
+            vec3 sc = texture(pica_source, vec2(tu, tv)).rgb;
+            if (pica_bloom0.w != 0.0) {
+                sc = clamp(sc * pica_bloom1.x, 0.0, 1.0);
+                if (pica_bloom1.y != 1.0) {
+                    sc = pow(sc, vec3(pica_bloom1.y));
+                }
+                if (pica_bloom2.x != 1.0) {
+                    sc = LiftStep(sc);
+                }
+            }
+            coarseLuma += dot(sc, vec3(0.299, 0.587, 0.114));
+        }
+        float sceneMeanLuma = coarseLuma * (1.0 / 9.0);
+        float adaptedTh = clamp(max(pica_bloom0.x, sceneMeanLuma * 0.92), 0.10, 0.92);
+        effThreshold = mix(pica_bloom0.x, adaptedTh, adapt);
+        float adaptedGainScale = (0.333 / 16.0) / max(effThreshold * (1.0 - effThreshold), 0.04);
+        effGainScale = mix(pica_bloom3.z, adaptedGainScale, adapt);
+    }
 
     int pairs = int(pica_bloom3.x);
     vec3 sum = vec3(0.0);
@@ -91,8 +131,8 @@ void main() {
 
         // Luma is linear: summing before dot halves DP3 ops across all 16 taps.
         lumaSum += dot(c0 + c1, vec3(0.299, 0.587, 0.114));
-        sum += max(c0 - vec3(pica_bloom0.x), vec3(0.0)) +
-               max(c1 - vec3(pica_bloom0.x), vec3(0.0));
+        sum += max(c0 - vec3(effThreshold), vec3(0.0)) +
+               max(c1 - vec3(effThreshold), vec3(0.0));
     }
-    pica_color = vec4(sum * pica_bloom3.z, lumaSum * (1.0 / 16.0));
+    pica_color = vec4(sum * effGainScale, lumaSum * (1.0 / 16.0));
 }

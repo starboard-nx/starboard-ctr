@@ -175,6 +175,11 @@ void main() {
     }
 
     vec4 resPm = ToPremul(E, alphaFloor);
+    float dEB = ColorDist(E, B, alphaFloor);
+    float dED = ColorDist(E, D, alphaFloor);
+    float dEF = ColorDist(E, F, alphaFloor);
+    float dEH = ColorDist(E, H, alphaFloor);
+    float maxBlendRatio = 0.0;
 
     // Blend bottom-right corner (z)
     if (blendResult.z != BLEND_NONE) {
@@ -197,8 +202,10 @@ void main() {
             direction.x += haveShallowLine ? 1.0 : 0.0;
             direction.y -= haveSteepLine ? 1.0 : 0.0;
         }
-        vec4 blendPix = mix(H, F, step(ColorDist(E, F, alphaFloor), ColorDist(E, H, alphaFloor)));
-        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), GetLeftRatio(pos, origin, direction, scale));
+        vec4 blendPix = mix(H, F, step(dEF, dEH));
+        float ratio = GetLeftRatio(pos, origin, direction, scale);
+        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), ratio);
+        maxBlendRatio = max(maxBlendRatio, ratio);
     }
 
     // Blend bottom-left corner (w)
@@ -222,8 +229,10 @@ void main() {
             direction.y += haveShallowLine ? 1.0 : 0.0;
             direction.x += haveSteepLine ? 1.0 : 0.0;
         }
-        vec4 blendPix = mix(H, D, step(ColorDist(E, D, alphaFloor), ColorDist(E, H, alphaFloor)));
-        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), GetLeftRatio(pos, origin, direction, scale));
+        vec4 blendPix = mix(H, D, step(dED, dEH));
+        float ratio = GetLeftRatio(pos, origin, direction, scale);
+        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), ratio);
+        maxBlendRatio = max(maxBlendRatio, ratio);
     }
 
     // Blend top-right corner (y)
@@ -247,8 +256,10 @@ void main() {
             direction.y -= haveShallowLine ? 1.0 : 0.0;
             direction.x -= haveSteepLine ? 1.0 : 0.0;
         }
-        vec4 blendPix = mix(F, B, step(ColorDist(E, B, alphaFloor), ColorDist(E, F, alphaFloor)));
-        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), GetLeftRatio(pos, origin, direction, scale));
+        vec4 blendPix = mix(F, B, step(dEB, dEF));
+        float ratio = GetLeftRatio(pos, origin, direction, scale);
+        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), ratio);
+        maxBlendRatio = max(maxBlendRatio, ratio);
     }
 
     // Blend top-left corner (x)
@@ -272,9 +283,36 @@ void main() {
             direction.x -= haveShallowLine ? 1.0 : 0.0;
             direction.y += haveSteepLine ? 1.0 : 0.0;
         }
-        vec4 blendPix = mix(D, B, step(ColorDist(E, B, alphaFloor), ColorDist(E, D, alphaFloor)));
-        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), GetLeftRatio(pos, origin, direction, scale));
+        vec4 blendPix = mix(D, B, step(dEB, dED));
+        float ratio = GetLeftRatio(pos, origin, direction, scale);
+        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), ratio);
+        maxBlendRatio = max(maxBlendRatio, ratio);
     }
+
+    // Hybrid adaptive xBRZ + smooth premultiplied bilinear (0 extra fetches):
+    // reuse the already-fetched A..I taps to compute exact continuous bilinear
+    // interpolation for low-contrast painted gradients while keeping full xBRZ
+    // sharpness on high-contrast outlines, blocks, bricks, pipes, and cutouts.
+    bool negX = pos.x < 0.0;
+    bool negY = pos.y < 0.0;
+    vec2 wBilin = abs(pos);
+    vec4 horizTap = negX ? D : F;
+    vec4 vertTap = negY ? B : H;
+    vec4 diagTap = negX ? (negY ? A : G) : (negY ? C : I);
+    vec4 bilinRow0 = mix(ToPremul(E, alphaFloor), ToPremul(horizTap, alphaFloor), wBilin.x);
+    vec4 bilinRow1 = mix(ToPremul(vertTap, alphaFloor), ToPremul(diagTap, alphaFloor), wBilin.x);
+    vec4 bilinPm = mix(bilinRow0, bilinRow1, wBilin.y);
+
+    float maxD = max(max(dEB, dED), max(dEF, dEH));
+    float maxAlphaD = (alphaFloor < 0.5)
+                          ? max(max(max(abs(E.a - B.a), abs(E.a - D.a)),
+                                    max(abs(E.a - F.a), abs(E.a - H.a))),
+                                abs(E.a - diagTap.a))
+                          : 0.0;
+    float contrast = max(maxD, maxAlphaD * 1.5);
+    float edgeWeight = max(smoothstep(0.08, 0.25, contrast),
+                           maxBlendRatio * smoothstep(0.04, 0.14, contrast));
+    resPm = mix(bilinPm, resPm, edgeWeight);
 
     vec4 res;
     if (alphaFloor > 0.5) {
