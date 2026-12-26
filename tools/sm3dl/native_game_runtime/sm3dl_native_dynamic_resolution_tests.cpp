@@ -494,6 +494,12 @@ void TestSampleSuppressionGuards() {
   CHECK(ShouldSuppressDynamicResolutionSample(false, true, nullptr, true, true));
   CHECK(ShouldSuppressDynamicResolutionSample(false, false, nullptr, false, true));
   CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "World5Castle", false, false));
+  // 2D-only loading cards / non-3D frames / active scene transitions or fades
+  // suppress DRS and depth_prepass=auto sampling so scale freezes before heavy 3D reveals.
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, "StageA", false, false, true));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, nullptr, true, false, true));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, false, nullptr, false, false, true));
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "StageA", false, false, false));
 
   // Case-insensitive pause mode marker helper.
   using Sm3dlNativeGame::IsPausedModeMarker;

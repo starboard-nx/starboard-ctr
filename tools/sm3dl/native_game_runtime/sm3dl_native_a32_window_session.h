@@ -558,6 +558,8 @@ private:
   uint32_t autoSaveThumbHeight = 0U;
   bool lastFrameSceneTransitionActive = false;
   bool lastFrameUpperFadeActive = false;
+  std::atomic<bool> sceneTransitionActiveForRender{false};
+  std::atomic<bool> upperFadeActiveForRender{false};
   bool lastFrameOpaqueBlackout = false;
   bool lastFrameOverlayModalOpen = false;
   uint32_t consecutiveZeroDrawRefreshes = 0U;

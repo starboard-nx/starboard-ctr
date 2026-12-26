@@ -460,6 +460,9 @@ struct State {
     std::string ActiveBootLanguageLabel = "English";
     std::string AutoLanguageCode = "en";
     std::string SelectedUiLanguageCode = "en";
+    bool CodePatchAvailable = false;
+    bool CodePatchActiveAtBoot = false;
+    std::string CodePatchLabel = "Code Patch";
     bool PauseGame = true;
     bool MiiEditorRequested = false;
     int MiiEditorPendingFrames = 0;

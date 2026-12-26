@@ -2627,6 +2627,24 @@ void DrawMenuImpl(State& state, float width, float height) {
                        ? "Adjust on-screen HUD size (docked mode)"
                        : "Adjust on-screen HUD size (handheld mode)";
         }
+        if (rows[selected].Key == "deko3d_msaa") {
+            if (rows[selected].Current == 5) {
+                note = "Hardware MSAA: 4x docked, 2x handheld (smooths 3D edges without blurring textures)";
+            } else if (rows[selected].Current == 6) {
+                note = "Hardware MSAA: 8x docked, 4x handheld (smooths 3D edges without blurring textures)";
+            } else {
+                note = "Hardware MSAA smooths 3D edges without blurring textures";
+            }
+        }
+        if (rows[selected].Key == "code_patch_enabled") {
+            if (rows[selected].Current != rows[selected].Configured) {
+                note = "Restart the game to apply code patch change";
+            } else {
+                note = rows[selected].Current == 1
+                           ? "Installed code patch is active (restart required to change)"
+                           : "Use installed code patch (requires restart)";
+            }
+        }
         if (rows[selected].Key == "language") {
             if (rows[selected].Current != rows[selected].Configured) {
                 note = "Restart the game to apply the new language";

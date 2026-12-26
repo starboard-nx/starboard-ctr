@@ -412,17 +412,19 @@ void NativeA32WindowSession::Setup() {
   hostConfig.PicaCompositionDomain = &picaCompositionDomain;
   hostConfig.PicaCompositionProvider = &picaCompositionTracker;
   const bool defaultDesktopSave = launch.SaveDataDirectory.empty();
+  const std::filesystem::path saveAnchorDir =
+      launch.VanillaGameDirectory.empty()
+          ? launch.A32ProcessManifestPath.parent_path()
+          : launch.VanillaGameDirectory;
   hostConfig.SaveDataDirectory = Sm3dlNativeGame::ResolveCtrTitleSaveDataDirectory(
       defaultDesktopSave
-          ? launch.A32ProcessManifestPath.parent_path() /
-                "sm3dl_native_savedata"
+          ? saveAnchorDir / "sm3dl_native_savedata"
           : launch.SaveDataDirectory,
       manifest->TitleId);
   if (defaultDesktopSave) {
     Sm3dlNativeGame::MigrateLegacyCtrSaveDataIfNeeded(
         hostConfig.SaveDataDirectory,
-        Sm3dlNativeGame::LegacyDesktopSaveDataDirectory(
-            launch.A32ProcessManifestPath.parent_path()));
+        Sm3dlNativeGame::LegacyDesktopSaveDataDirectory(saveAnchorDir));
   } else if (Sm3dlNativeGame::CtrLexicalDirectory(hostConfig.SaveDataDirectory) ==
              std::filesystem::path(Sm3dlNativeGame::kSm3dlSwitchSaveDataDirectory)) {
     Sm3dlNativeGame::MigrateLegacyCtrSaveDataIfNeeded(
@@ -455,6 +457,7 @@ void NativeA32WindowSession::Setup() {
     modOptions.BaseRomFsSize = hostConfig.RomFsImageSize;
     modOptions.ModsDirectory = modsRoot;
     modOptions.ModsConfigPath = modsConfigPath;
+    modOptions.BaseOverlayRomFsDirectory = launch.CodePatchRomFsDirectory;
     modOptions.BuildVirtualFiles = StarboardCtr::GetTitleHooks().BuildVirtualRomFsFiles;
     std::string modError;
     auto modResult = Sm3dlNativeGame::DiscoverAndBuildCtrMods(modOptions, &modError);
@@ -1736,6 +1739,8 @@ void NativeA32WindowSession::Setup() {
   Sm3dlNativeGame::SettingsMenuRuntime::SetControlConfigRuntime(
       controlConfigRuntime);
   Sm3dlNativeGame::SettingsMenuRuntime::SetSavestateLibrary(savestateLibrary);
+  Sm3dlNativeGame::SettingsMenuRuntime::SetCodePatchContext(
+      launch.CodePatchAvailable, launch.CodePatchActive, launch.CodePatchLabel);
   Sm3dlNativeGame::SettingsMenuRuntime::Init(manifest->RomFsImagePath,
                                              manifest->RomFsImageOffset,
                                              manifest->RomFsImageSize);

@@ -5,6 +5,7 @@
 #include "sm3dl_switch_loading_screen.h"
 #endif
 
+#include "ctr_code_patch_loader.h"
 #include "ctr_game_font.h"
 #include "ctr_layout_image.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
@@ -888,6 +889,31 @@ std::vector<Row> MakeRows() {
         const bool fxaaOn = !fxaaText.has_value() || fxaaText->empty() || (*fxaaText)[0] != '0';
         rows.push_back(OnOff("fxaa", "Anti-aliasing (FXAA)", Applies::Now, fxaaOn, Ab::kFxaa, std::string("0")));
 
+        // Hardware MSAA on Deko3D (Default / Off / 2x / 4x / 8x / Auto / Ultra).
+        // Default deletes config/deko3d_msaa so the title's DefaultDeko3dMsaa applies;
+        // explicit choices apply live on the next frame via SetLiveDeko3dMsaaModeOverride.
+        {
+            Row msaaRow;
+            msaaRow.Key = msaaRow.File = "deko3d_msaa";
+            msaaRow.Label = "Hardware MSAA";
+            msaaRow.When = Applies::Now;
+            msaaRow.Values = {
+                {"Default", Deko3dMsaaFileTextForMenuIndex(0), 0U},
+                {"Off", Deko3dMsaaFileTextForMenuIndex(1), 0U},
+                {"2x", Deko3dMsaaFileTextForMenuIndex(2), 0U},
+                {"4x", Deko3dMsaaFileTextForMenuIndex(3), 0U},
+                {"8x", Deko3dMsaaFileTextForMenuIndex(4), 0U},
+                {"Auto", Deko3dMsaaFileTextForMenuIndex(5), 0U},
+                {"Ultra", Deko3dMsaaFileTextForMenuIndex(6), 0U},
+            };
+            const auto msaaText = ReadSetting("deko3d_msaa", "SM3DL_DEKO3D_MSAA");
+            const int msaaIdx = ParseDeko3dMsaaMenuIndex(
+                msaaText.has_value() ? std::optional<std::string_view>(*msaaText) : std::nullopt);
+            msaaRow.Configured = msaaRow.Current = msaaIdx;
+            msaaRow.DefaultValue = 0;
+            rows.push_back(std::move(msaaRow));
+        }
+
         // 3D-only remaster post pass: contrast-adaptive sharpening and a filmic
         // grade under the HUD (on by default: no file = on, 0 = off; matches
         // Deko3D mGrade = true so OTA upgraders stay in sync).
@@ -1716,6 +1742,23 @@ std::vector<Row> MakeRows() {
             rows.push_back(std::move(row));
         }
     }
+    if (Get().CodePatchAvailable) {
+        Row row;
+        row.Key = row.File = "code_patch_enabled";
+        row.Label = Get().CodePatchLabel.empty() ? "Code Patch" : Get().CodePatchLabel;
+        row.When = Applies::NextStart;
+        row.Values = {
+            {"Off", std::nullopt, 0U},
+            {"On", std::string("1"), 0U},
+        };
+        const auto text = ReadSetting("code_patch_enabled", "SM3DL_CODE_PATCH_ENABLED");
+        const bool enabled = ParseCodePatchEnabledConfig(
+            text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt);
+        row.Configured = Get().CodePatchActiveAtBoot ? 1 : 0;
+        row.Current = enabled ? 1 : 0;
+        row.DefaultValue = 0;
+        rows.push_back(std::move(row));
+    }
     {
         Row row;
         row.Key = row.File = "mii";
@@ -1842,6 +1885,7 @@ std::vector<Row> MakeRows() {
 #endif
 #endif
     placeProfile.HasMultiLanguage = Get().AvailableLanguages.size() > 1U;
+    placeProfile.HasCodePatch = Get().CodePatchAvailable;
     placeProfile.GatewayCheatCount = gw.Entries().size();
     placeProfile.GatewayCheatMismatch = gw.Entries().empty() && gw.Discovery().MismatchedTitleIdFiles > 0U;
 
@@ -3151,6 +3195,10 @@ void Apply(State& state, const Change& change) {
         row.Key == "ui_upscale") {
         BumpLiveDisplayRevision(state);
     }
+    if (row.Key == "deko3d_msaa") {
+        Fast::Deko3d::SetLiveDeko3dMsaaModeOverride(Deko3dMsaaOverrideForMenuIndex(row.Current));
+        BumpLiveDisplayRevision(state);
+    }
     if (row.Key == "hd_textures") {
         const uint8_t shift = (row.Current == 1) ? 1U : 0U;
         state.HdTextureScaleShift = shift;
@@ -3470,6 +3518,13 @@ void SetGameLanguageContext(std::vector<GameLanguage> available,
     } else {
         state.SelectedUiLanguageCode = state.ActiveBootLanguageCode;
     }
+}
+
+void SetCodePatchContext(bool available, bool activeAtBoot, std::string label) {
+    State& state = Get();
+    state.CodePatchAvailable = available;
+    state.CodePatchActiveAtBoot = available && activeAtBoot;
+    state.CodePatchLabel = label.empty() ? std::string("Code Patch") : std::move(label);
 }
 
 void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart, uint32_t codeEnd) {

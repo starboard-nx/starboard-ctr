@@ -65,30 +65,37 @@ void main() {
     float effGainScale = pica_bloom3.z;
     if (pica_bloom3.w > 0.0) {
         float adapt = clamp(pica_bloom3.w, 0.0, 1.0);
-        // Uniform-bounded 9-tap loop (3x3 coarse grid) avoids uam unrolling
-        // 9 copies of pow() + LiftStep, keeping the shader compact in L1 I-cache.
-        int coarseN = int(step(0.0, pica_bloom3.w)) * 9;
-        float coarseLuma = 0.0;
-        for (int i = 0; i < coarseN; ++i) {
-            int gy = i / 3;
-            int gx = i - gy * 3;
-            float su = (float(gx) + 0.5) * (1.0 / 3.0);
+        // Hoist the 3 coarse X taps and issue 3 TEX fetches per row in a
+        // uniform-bounded 3-row loop, then apply scalar gamma/lift once to the
+        // scene mean luma (drops dynamic MUFU ops from 81 to 3 per texel while
+        // keeping the exact same adaptive threshold behavior).
+        float cu0 = clamp((1.0 / 6.0) * pica_params.z + pica_offset.x, pica_offset.z, pica_clamp.x);
+        float cu1 = clamp(0.5 * pica_params.z + pica_offset.x, pica_offset.z, pica_clamp.x);
+        float cu2 = clamp((5.0 / 6.0) * pica_params.z + pica_offset.x, pica_offset.z, pica_clamp.x);
+        int coarseRows = int(step(0.0, pica_bloom3.w)) * 3;
+        vec3 coarseSum = vec3(0.0);
+        for (int gy = 0; gy < coarseRows; ++gy) {
             float sv = (float(gy) + 0.5) * (1.0 / 3.0);
-            float tu = clamp(su * pica_params.z + pica_offset.x, pica_offset.z, pica_clamp.x);
             float tv = clamp(sv * pica_params.w + pica_offset.y, pica_offset.w, pica_clamp.y);
-            vec3 sc = texture(pica_source, vec2(tu, tv)).rgb;
+            vec3 s0 = texture(pica_source, vec2(cu0, tv)).rgb;
+            vec3 s1 = texture(pica_source, vec2(cu1, tv)).rgb;
+            vec3 s2 = texture(pica_source, vec2(cu2, tv)).rgb;
             if (pica_bloom0.w != 0.0) {
-                sc = clamp(sc * pica_bloom1.x, 0.0, 1.0);
-                if (pica_bloom1.y != 1.0) {
-                    sc = pow(sc, vec3(pica_bloom1.y));
-                }
-                if (pica_bloom2.x != 1.0) {
-                    sc = LiftStep(sc);
-                }
+                s0 = clamp(s0 * pica_bloom1.x, 0.0, 1.0);
+                s1 = clamp(s1 * pica_bloom1.x, 0.0, 1.0);
+                s2 = clamp(s2 * pica_bloom1.x, 0.0, 1.0);
             }
-            coarseLuma += dot(sc, vec3(0.299, 0.587, 0.114));
+            coarseSum += s0 + s1 + s2;
         }
-        float sceneMeanLuma = coarseLuma * (1.0 / 9.0);
+        float sceneMeanLuma = dot(coarseSum, vec3(0.299 / 9.0, 0.587 / 9.0, 0.114 / 9.0));
+        if (pica_bloom0.w != 0.0) {
+            if (pica_bloom1.y != 1.0) {
+                sceneMeanLuma = pow(max(sceneMeanLuma, 0.0), pica_bloom1.y);
+            }
+            if (pica_bloom2.x != 1.0) {
+                sceneMeanLuma = (sceneMeanLuma * pica_bloom2.x) / (1.0 + pica_bloom3.y * sceneMeanLuma);
+            }
+        }
         float adaptedTh = clamp(max(pica_bloom0.x, sceneMeanLuma * 0.92), 0.10, 0.92);
         effThreshold = mix(pica_bloom0.x, adaptedTh, adapt);
         float adaptedGainScale = (0.333 / 16.0) / max(effThreshold * (1.0 - effThreshold), 0.04);

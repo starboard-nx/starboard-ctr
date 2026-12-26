@@ -2654,9 +2654,25 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         (void)BleedTransparentRgba8(rgbaPtr, curW, curH, 4U);
     }
 
+    const auto& ctHooks = GetTextureColorTransformHooks();
+    bool wantColorTransform = false;
+    uint64_t ctNativeHash = 0U;
+    uint64_t ctLegacyHash = 0U;
+    uint64_t ctAppliedRevision = 0U;
+    if (ctHooks.ShouldTransform() && (!ctHooks.NeedsLegacyHash || !indexed.UseNewHash)) {
+        const uint64_t candNative = indexed.UseNewHash ? hash : 0U;
+        const uint64_t candLegacy = indexed.UseNewHash ? 0U : hash;
+        if (ctHooks.MatchesTexture(candNative, candLegacy)) {
+            wantColorTransform = true;
+            ctNativeHash = candNative;
+            ctLegacyHash = candLegacy;
+            ctAppliedRevision = ctHooks.Revision();
+        }
+    }
+
     AzaharTexturePixelFormat pixelFormat = AzaharTexturePixelFormat::Rgba8;
     std::shared_ptr<std::vector<uint8_t>> compactPixels;
-    if (compactFormats) {
+    if (compactFormats && !wantColorTransform) {
         const size_t curRgbaBytes = static_cast<size_t>(curW) * curH * 4U;
         const uint8_t* rgbaPtr = decoded != nullptr ? decoded.get() : pixels->data();
         pixelFormat = ClassifyRgba8CompactFormat(
@@ -2715,6 +2731,14 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         }
     }
 
+    bool colorTransformApplied = false;
+    uint64_t colorTransformRevision = 0U;
+    if (wantColorTransform && pixelFormat == AzaharTexturePixelFormat::Rgba8 && pixels != nullptr) {
+        ctHooks.TransformRgba8(ctNativeHash, ctLegacyHash, curW, curH, pixels->data());
+        colorTransformApplied = true;
+        colorTransformRevision = ctAppliedRevision;
+    }
+
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
     std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
     // 2D UI textures are sampled near 1:1 with level-0 transparent-edge bleed;
@@ -2769,6 +2793,8 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     replacement->GenerateMipmaps = generateMipmaps;
     replacement->CompactFormats = compactFormats;
     replacement->UiTexture = uiTexture;
+    replacement->ColorTransformApplied = colorTransformApplied;
+    replacement->ColorTransformRevision = colorTransformRevision;
     replacement->Rgba8 = std::move(pixels);
     replacement->ExtraMipsRgba8 = std::move(extraMips);
     replacement->CompactPixels = std::move(compactPixels);
@@ -4066,10 +4092,13 @@ class AzaharTexturePackRuntime::Impl {
             return {AzaharTextureResolveState::Unchanged, lookupHash, nullptr, true, chosenUseNewHash};
         }
         const auto cached = mReplacementCache.find(lookupHash);
-        if ((cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
-             cached->second->UseNewHash != chosenUseNewHash ||
-             cached->second->SourcePath != chosenTexture.Path ||
-             (request.UiTexture && !cached->second->UiTexture)) &&
+        const bool cachedStale =
+            cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
+            cached->second->UseNewHash != chosenUseNewHash ||
+            cached->second->SourcePath != chosenTexture.Path ||
+            (request.UiTexture && !cached->second->UiTexture) ||
+            IsReplacementColorTransformStale(*cached->second);
+        if (cachedStale &&
             !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
             mPendingLoadGenerations.emplace(lookupHash, PendingLoadInfo{mGeneration, chosenUseNewHash});
             LoadJob job;
@@ -4210,9 +4239,12 @@ class AzaharTexturePackRuntime::Impl {
             mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch, /*uiTexture=*/false,
             mConfiguration.MaxWorldDimension);
         const auto cached = mReplacementCache.find(lookupHash);
-        if ((cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
-             cached->second->UseNewHash != chosenUseNewHash ||
-             cached->second->SourcePath != chosenTexture.Path) &&
+        const bool cachedStale =
+            cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
+            cached->second->UseNewHash != chosenUseNewHash ||
+            cached->second->SourcePath != chosenTexture.Path ||
+            IsReplacementColorTransformStale(*cached->second);
+        if (cachedStale &&
             !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
             mPendingLoadGenerations.emplace(lookupHash, PendingLoadInfo{mGeneration, chosenUseNewHash});
             LoadJob job;
@@ -4480,9 +4512,10 @@ class AzaharTexturePackRuntime::Impl {
     bool PreferSyncUiPackDecode() const noexcept {
         return mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
     }
-    void SetSceneTransitionSync(bool enabled, bool allowBlockingWait) noexcept {
+    void SetSceneTransitionSync(bool enabled, bool allowBlockingWait, bool allowUploadBoost) noexcept {
         const bool prev = mSceneTransitionSyncAtomic.exchange(enabled, std::memory_order_acq_rel);
         mSceneTransitionBlockingWaitAtomic.store(enabled && allowBlockingWait, std::memory_order_release);
+        mSceneTransitionUploadBoostAtomic.store(enabled && allowUploadBoost, std::memory_order_release);
         if (enabled && !prev) {
             std::scoped_lock lock(mMutex);
             mWorkAvailable.notify_all();
@@ -4493,6 +4526,9 @@ class AzaharTexturePackRuntime::Impl {
     }
     bool SceneTransitionBlockingWait() const noexcept {
         return mSceneTransitionBlockingWaitAtomic.load(std::memory_order_acquire);
+    }
+    bool SceneTransitionUploadBoost() const noexcept {
+        return mSceneTransitionUploadBoostAtomic.load(std::memory_order_acquire);
     }
     void SetTransitionCurtainDrainActive(bool active) noexcept {
         const bool prev = mTransitionCurtainDrainAtomic.exchange(active, std::memory_order_acq_rel);
@@ -4654,6 +4690,14 @@ class AzaharTexturePackRuntime::Impl {
         return std::nullopt;
     }
 
+    static bool IsReplacementColorTransformStale(const AzaharTextureReplacement& replacement) noexcept {
+        if (!replacement.ColorTransformApplied) {
+            return false;
+        }
+        const auto& ct = GetTextureColorTransformHooks();
+        return !ct.ShouldTransform() || ct.Revision() != replacement.ColorTransformRevision;
+    }
+
     AzaharTextureResolveResult PollLocked(uint64_t hash) const {
         if (!mConfigured || !mConfiguration.LoadCustomTextures) return {};
         if (const auto pending = mPendingLoadGenerations.find(hash); pending != mPendingLoadGenerations.end()) {
@@ -4663,12 +4707,15 @@ class AzaharTexturePackRuntime::Impl {
             // native texture never flashes while the upgrade decodes.
             if (const auto cached = mReplacementCache.find(hash);
                 cached != mReplacementCache.end() && cached->second != nullptr &&
-                cached->second->Generation == mGeneration) {
+                cached->second->Generation == mGeneration &&
+                !IsReplacementColorTransformStale(*cached->second)) {
                 return {AzaharTextureResolveState::Ready, hash, cached->second, true, cached->second->UseNewHash, true};
             }
             return {AzaharTextureResolveState::Pending, hash, nullptr, mIndexReady, pending->second.UseNewHash, false};
         }
-        if (const auto cached = mReplacementCache.find(hash); cached != mReplacementCache.end())
+        if (const auto cached = mReplacementCache.find(hash);
+            cached != mReplacementCache.end() && cached->second != nullptr &&
+            !IsReplacementColorTransformStale(*cached->second))
             return {AzaharTextureResolveState::Ready, hash, cached->second, true, cached->second->UseNewHash, false};
         if (const auto failed = mFailedLoadHashes.find(hash); failed != mFailedLoadHashes.end())
             return {AzaharTextureResolveState::Failed, hash, nullptr, true, failed->second, false};
@@ -5767,6 +5814,7 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
     std::atomic<bool> mSceneTransitionSyncAtomic{false};
     std::atomic<bool> mSceneTransitionBlockingWaitAtomic{false};
+    std::atomic<bool> mSceneTransitionUploadBoostAtomic{false};
     std::atomic<bool> mTransitionCurtainDrainAtomic{false};
     mutable std::atomic<uint32_t> mSyncWaiters{0U};
     std::atomic<bool> mHasHashAliasesAtomic{false};
@@ -5853,8 +5901,9 @@ bool AzaharTexturePackRuntime::PreferSyncUiPackDecode() const noexcept {
     return mImpl->PreferSyncUiPackDecode();
 }
 
-void AzaharTexturePackRuntime::SetSceneTransitionSync(bool enabled, bool allowBlockingWait) noexcept {
-    mImpl->SetSceneTransitionSync(enabled, allowBlockingWait);
+void AzaharTexturePackRuntime::SetSceneTransitionSync(bool enabled, bool allowBlockingWait,
+                                                      bool allowUploadBoost) noexcept {
+    mImpl->SetSceneTransitionSync(enabled, allowBlockingWait, allowUploadBoost);
 }
 
 bool AzaharTexturePackRuntime::SceneTransitionSync() const noexcept {
@@ -5863,6 +5912,10 @@ bool AzaharTexturePackRuntime::SceneTransitionSync() const noexcept {
 
 bool AzaharTexturePackRuntime::SceneTransitionBlockingWait() const noexcept {
     return mImpl->SceneTransitionBlockingWait();
+}
+
+bool AzaharTexturePackRuntime::SceneTransitionUploadBoost() const noexcept {
+    return mImpl->SceneTransitionUploadBoost();
 }
 
 void AzaharTexturePackRuntime::SetTransitionCurtainDrainActive(bool active) noexcept {

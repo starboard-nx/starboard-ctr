@@ -231,6 +231,9 @@ void SetGameLanguageContext(std::vector<GameLanguage> available,
                             std::string activeBootLabel,
                             std::string activeUiCode = {},
                             std::string autoUiCode = {});
+// Configures optional side-by-side code patch availability and active boot state
+// before Init() so System exposes the toggle ONLY when a code patch is installed.
+void SetCodePatchContext(bool available, bool activeAtBoot, std::string label = {});
 
 // Switch-themed modal chrome and corner minimap bezel for dual-screen titles
 // using CtrTitleProfile::OverlayStyledModalChrome.

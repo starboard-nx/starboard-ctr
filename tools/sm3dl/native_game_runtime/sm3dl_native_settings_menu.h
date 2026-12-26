@@ -1896,6 +1896,82 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
     (void)menu.SetRowDisabled("hud_overlay", hudHidden);
 }
 
+// Pure helpers for the Hardware MSAA row (`config/deko3d_msaa`):
+//   0 = Default (delete override file -> uses title's DefaultDeko3dMsaa)
+//   1 = Off     ("0")
+//   2 = 2x      ("2")
+//   3 = 4x      ("4")
+//   4 = 8x      ("8")
+//   5 = Auto    ("1": 4x docked / 2x handheld)
+//   6 = Ultra   ("9": 8x docked / 4x handheld)
+[[nodiscard]] inline int ParseDeko3dMsaaMenuIndex(
+    std::optional<std::string_view> content) noexcept {
+    if (!content.has_value()) {
+        return 0; // Default
+    }
+    std::string_view sv = *content;
+    const size_t nl = sv.find_first_of("\r\n");
+    if (nl != std::string_view::npos) {
+        sv = sv.substr(0U, nl);
+    }
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1U);
+    }
+    if (sv.empty()) {
+        return 5; // Auto (empty file matches ParseDeko3dMsaaConfig)
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (sv.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = sv[i];
+            const char lower =
+                (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (is("0") || is("off") || is("false") || is("none") || is("1x")) return 1;
+    if (is("2") || is("2x")) return 2;
+    if (is("4") || is("4x")) return 3;
+    if (is("8") || is("8x")) return 4;
+    if (is("1") || is("auto") || is("on")) return 5;
+    if (is("9") || is("ultra") || is("auto-ultra") || is("auto_ultra")) return 6;
+    return 0;
+}
+
+[[nodiscard]] constexpr int8_t Deko3dMsaaOverrideForMenuIndex(int index) noexcept {
+    switch (index) {
+    case 0: return -2; // kDeko3dLiveMsaaOverrideUseTitleDefault
+    case 1: return 0;  // Off
+    case 2: return 2;  // 2x
+    case 3: return 4;  // 4x
+    case 4: return 8;  // 8x
+    case 5: return 1;  // Auto (4x docked / 2x handheld)
+    case 6: return 9;  // Ultra (8x docked / 4x handheld)
+    default: return -2;
+    }
+}
+
+[[nodiscard]] inline std::optional<std::string> Deko3dMsaaFileTextForMenuIndex(int index) {
+    switch (index) {
+    case 0: return std::nullopt;
+    case 1: return std::string("0");
+    case 2: return std::string("2");
+    case 3: return std::string("4");
+    case 4: return std::string("8");
+    case 5: return std::string("1");
+    case 6: return std::string("9");
+    default: return std::nullopt;
+    }
+}
+
 // Collects short English tokens for the Graphics sub-page live parent summary
 // (e.g. {"FXAA", "Grade", "Bloom"} or {"2D upscale"} or {"Off"}).
 [[nodiscard]] inline std::vector<std::string> CollectGraphicsSummaryTokens(const Menu& menu) {
@@ -1905,11 +1981,14 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
     };
     std::vector<std::string> tokens;
     const bool fxaa = isOn("fxaa");
+    const Row* msaaRow = menu.Find("deko3d_msaa");
+    const bool msaa = msaaRow != nullptr && !msaaRow->Hidden && msaaRow->Current >= 2;
     const bool grade = isOn("post_grade");
     const bool bloom = grade && isOn("post_bloom");
     const bool ao = grade && isOn("post_ao");
     const bool uiUp = isOn("ui_upscale");
     if (fxaa) tokens.emplace_back("FXAA");
+    if (msaa) tokens.emplace_back("MSAA");
     if (grade) tokens.emplace_back("Grade");
     if (bloom) tokens.emplace_back("Bloom");
     if (ao) tokens.emplace_back("AO");
@@ -2068,6 +2147,7 @@ struct StandardPlacementProfile {
     bool HasSwitchMiiEditor = false;
     bool HasSwitchUpdater = false;
     bool HasMultiLanguage = false;
+    bool HasCodePatch = false;
     size_t GatewayCheatCount = 0U;
     bool GatewayCheatMismatch = false;
 };
@@ -2103,8 +2183,10 @@ struct StandardPlacementProfile {
     pushTitleRowsForCategory("Display");
     placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
 
-    // --- Display > Graphics sub-page (5-6 rows, 100% individually customisable, zero scrollbar) ---
+    // --- Display > Graphics sub-page (6-7 rows, 100% individually customisable, zero scrollbar) ---
     placements.push_back({"fxaa", "Display", "Smooth jagged 3D edges with fast anti-aliasing", "graphics"});
+    placements.push_back({"deko3d_msaa", "Display",
+                          "Hardware MSAA smooths 3D edges without blurring textures", "graphics"});
     placements.push_back({"post_grade", "Display", "Sharper, richer filmic 3D image", "graphics"});
     placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D light (with Remaster grading)", "graphics"});
     placements.push_back({"post_ao", "Display", "Contact shadows in 3D corners (with Remaster grading)", "graphics"});
@@ -2203,6 +2285,10 @@ struct StandardPlacementProfile {
     // --- System (2-5 top-level rows + Updates sub-page, zero scrollbar) ---
     if (p.HasMultiLanguage) {
         placements.push_back({"language", "System", "Game language (applies on next launch)"});
+    }
+    if (p.HasCodePatch) {
+        placements.push_back({"code_patch_enabled", "System",
+                              "Use installed code patch (requires restart)"});
     }
     if (p.ShowSystemMii) {
         placements.push_back({"mii", "System", ""});

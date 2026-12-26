@@ -35,6 +35,13 @@ inline bool ParseSm3dlUiProfile(const std::string& text, Sm3dlUiProfile* out) no
 struct Sm3dlNativeGameLaunch {
     Args Host;
     std::filesystem::path A32ProcessManifestPath;
+    // Base vanilla <gameDir> (preserved when A32ProcessManifestPath points to
+    // <gameDir>/patches/code_patch/<manifest> so romfs.bin and save paths stay anchored).
+    std::filesystem::path VanillaGameDirectory;
+    bool CodePatchAvailable = false;
+    bool CodePatchActive = false;
+    std::string CodePatchLabel;
+    std::filesystem::path CodePatchRomFsDirectory;
     std::filesystem::path ControlConfigPath;
     std::filesystem::path SaveDataDirectory;
     std::filesystem::path AudioPcmDumpPath;

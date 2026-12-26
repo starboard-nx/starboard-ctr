@@ -1087,7 +1087,8 @@ bool NativeA32WindowSession::RunFrame() {
       auto &packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
       const bool curtainHoldingPre = transitionCurtainDrain.Holding();
       Fast::SetDeko3dOpaqueBlackoutActive(
-          solidBlackoutActive || curtainHoldingPre);
+          solidBlackoutActive || curtainHoldingPre ||
+          titleOverlayLastResult.OpaqueFullscreen);
       lastFrameOpaqueBlackout =
           solidBlackoutActive || curtainHoldingPre;
       const Fast::Deko3d::SceneTransitionSyncSignals signals{
@@ -1103,9 +1104,15 @@ bool NativeA32WindowSession::RunFrame() {
           sceneTransitionSyncTracker.Observe(signals) || curtainHoldingPre;
       lastFrameSceneTransitionActive = sceneTransitionSync;
       lastFrameUpperFadeActive = upperFadeActive || curtainHoldingPre;
+      sceneTransitionActiveForRender.store(lastFrameSceneTransitionActive,
+                                           std::memory_order_release);
+      upperFadeActiveForRender.store(lastFrameUpperFadeActive,
+                                     std::memory_order_release);
       packRuntime.SetSceneTransitionSync(
           sceneTransitionSync,
-          !curtainHoldingPre && sceneTransitionSyncTracker.BlockingWaitActive());
+          !curtainHoldingPre && sceneTransitionSyncTracker.BlockingWaitActive(),
+          sceneTransitionSyncTracker.HiddenTransitionActive() ||
+              curtainHoldingPre);
     }
     if (inGameplayAutoPhase && widescreenFilterStorage.has_value()) {
       const int autoIdx = widescreenFilterStorage->ActiveAutoModeIndex();
@@ -2158,6 +2165,8 @@ bool NativeA32WindowSession::RunFrame() {
     titleOverlayPrevDpadHeld = overlayDpadHeld;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
     titleOverlayLastResult = overlayResult;
+    Fast::SetDeko3dOpaqueBlackoutActive(
+        lastFrameOpaqueBlackout || titleOverlayLastResult.OpaqueFullscreen);
     if (overlayResult.SoundEffect != StarboardCtr::UiSfxEvent::None) {
       StarboardCtr::TriggerUiSfx(overlayResult.SoundEffect);
     }
@@ -2204,6 +2213,7 @@ bool NativeA32WindowSession::RunFrame() {
     }
   } else {
     titleOverlayLastResult = {};
+    Fast::SetDeko3dOpaqueBlackoutActive(lastFrameOpaqueBlackout);
   }
   const auto &cutsceneSkipProvider = StarboardCtr::GetTitleHooks().CutsceneSkip;
   if (cutsceneSkipProvider.Enabled()) {
@@ -3003,7 +3013,16 @@ bool NativeA32WindowSession::RunFrame() {
             hostFrameGuestDeadline.has_value(),
             hostFrameGuestDeadline.has_value() &&
                 std::chrono::steady_clock::now() >= *hostFrameGuestDeadline);
-    if (breakCatchupForDeadline) {
+    // In 30 Hz pair mode, if refresh 0 already completed a step (1-VBlank
+    // parity slip from a ~33.0 ms guest timer vs 33.33 ms host VBlanks), stop
+    // after refresh 0 instead of starting the non-step half of step N+1.
+    const bool breakPairEarlyStep =
+        advanceGuest && !guestRefreshInterrupted && !continuedGuestRefresh &&
+        pairPlan.Active && pairCadence.InPairMode() &&
+        guestRefreshIndex == 0U && guestRefreshesRunThisPass == 1U &&
+        stepsCompletedThisPass == 1U && lastRefreshCompletedStep &&
+        guestRefreshIndex + 1U < guestRefreshIterations;
+    if (breakCatchupForDeadline || breakPairEarlyStep) {
       presentHostFrame = true;
     }
     // Deferred DSP frames go into the renderer wait when there is one
@@ -3106,7 +3125,7 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
 #endif
-    if (breakCatchupForDeadline) {
+    if (breakCatchupForDeadline || breakPairEarlyStep) {
       break;
     }
   }
@@ -3514,16 +3533,23 @@ bool NativeA32WindowSession::RunFrame() {
     lastFrameTransitionCurtainAlpha = curtainState.CurtainAlpha;
     packRuntime.SetTransitionCurtainDrainActive(curtainState.DrainBoostActive);
     Fast::SetDeko3dOpaqueBlackoutActive(
-        solidBlackoutNow || curtainState.HoldBlackCurtain);
+        solidBlackoutNow || curtainState.HoldBlackCurtain ||
+        titleOverlayLastResult.OpaqueFullscreen);
     lastFrameOpaqueBlackout =
         solidBlackoutNow || curtainState.HoldBlackCurtain;
     const bool sceneTransitionSyncPost =
         sceneTransitionSyncTracker.Active() || curtainState.DrainBoostActive;
     lastFrameSceneTransitionActive = sceneTransitionSyncPost;
     lastFrameUpperFadeActive = upperFadeActiveNow || curtainState.HoldBlackCurtain;
+    sceneTransitionActiveForRender.store(lastFrameSceneTransitionActive,
+                                         std::memory_order_release);
+    upperFadeActiveForRender.store(lastFrameUpperFadeActive,
+                                   std::memory_order_release);
     packRuntime.SetSceneTransitionSync(
         sceneTransitionSyncPost,
-        !curtainState.HoldBlackCurtain && sceneTransitionSyncTracker.BlockingWaitActive());
+        !curtainState.HoldBlackCurtain && sceneTransitionSyncTracker.BlockingWaitActive(),
+        sceneTransitionSyncTracker.HiddenTransitionActive() ||
+            curtainState.DrainBoostActive);
   }
   // Recompute and draw button hints AFTER PresentVisualFrame so they match the
   // guest frame just submitted (zero 1-guest-frame lag during wipes/fades).

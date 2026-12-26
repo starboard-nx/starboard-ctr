@@ -3586,14 +3586,17 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const bool uiSyncTransition =
-            packRuntime.PreferSyncUiPackDecode() || packRuntime.SceneTransitionSync();
+            (packRuntime.PreferSyncUiPackDecode() && is2dUi) ||
+            packRuntime.SceneTransitionUploadBoost() ||
+            packRuntime.TransitionCurtainDrainActive();
         if (ShouldDeferOptionalTextureUpload(/*boosted=*/uiSyncTransition, mNativeTexCreateNsThisFrame,
                                              mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
             mOptionalUploadDeferredThisFrame = true;
             return 0U;
         }
         if (!AllowsReplacementTextureUpload(mReplacementBytesThisFrame + mUpscaleBytesThisFrame, readyBytes,
-                                            kUpscaleBytesPerFrame, mReplacementUploadNsThisFrame,
+                                            kUpscaleBytesPerFrame,
+                                            mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame,
                                             EffectiveReplacementUploadBudgetNs(false))) {
             return 0U;
         }
@@ -4142,37 +4145,50 @@ DkResHandle PicaResources::UploadReplacement(
     const bool livePreviewBoosted = TexturePackLivePreviewBoost();
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool curtainDrain = !livePreviewBoosted && packRuntime.TransitionCurtainDrainActive();
-    const bool transitionSync = !livePreviewBoosted && (packRuntime.SceneTransitionSync() || curtainDrain);
-    const bool transitionBlockingWait = !curtainDrain && packRuntime.SceneTransitionBlockingWait();
+    const bool transitionUploadBoost = !livePreviewBoosted && (packRuntime.SceneTransitionUploadBoost() || curtainDrain);
     const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-    const bool bypassUploadCap =
-        livePreviewBoosted || preferSyncPack || is2dUi;
-    const bool boosted = bypassUploadCap || transitionSync;
+    const bool preferSyncUi = preferSyncPack && is2dUi;
+    const bool bypassUploadCapBase =
+        ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, srcBaseBytes);
+    const bool boostedBase = bypassUploadCapBase || transitionUploadBoost;
     const uint64_t replacementBytesPerFrame =
         livePreviewBoosted
             ? kBoostedReplacementBytesPerFrame
             : (curtainDrain
                    ? kTransitionCurtainDrainPackBytesPerFrame
-                   : (transitionSync ? kTransitionSyncPackBytesPerFrame
-                                     : (preferSyncPack ? kPreferSyncUiPackBytesPerFrame
-                                                       : kNormalReplacementBytesPerFrame)));
+                   : (transitionUploadBoost ? kTransitionSyncPackBytesPerFrame
+                                            : (preferSyncUi ? kPreferSyncUiPackBytesPerFrame
+                                                            : kNormalReplacementBytesPerFrame)));
     const uint64_t replacementUploadBudgetNs =
         livePreviewBoosted
             ? kBoostedReplacementUploadBudgetNs
             : (curtainDrain
                    ? kTransitionCurtainDrainPackUploadBudgetNs
-                   : (transitionSync ? kTransitionSyncPackUploadBudgetNs
-                                     : (preferSyncPack ? kPreferSyncUiPackUploadBudgetNs
-                                                       : kNormalReplacementUploadBudgetNs)));
+                   : (transitionUploadBoost ? kTransitionSyncPackUploadBudgetNs
+                                            : (preferSyncUi ? kPreferSyncUiPackUploadBudgetNs
+                                                            : kNormalReplacementUploadBudgetNs)));
     const uint64_t usedBytesThisFrame =
-        boosted ? mReplacementBytesThisFrame : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
-    // Already-decoded HD pack replacements are never deferred behind optional
-    // native/geometry bursts; in Title/File Select/Menus, 2D UI, opaque
-    // transitions, or live preview they also bypass tight per-frame upload caps
-    // so native low-res art never flashes before installed HD packs appear.
-    if (!bypassUploadCap &&
+        boostedBase ? mReplacementBytesThisFrame : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
+    // Account for mandatory native texture creation time on this frame so
+    // optional HD replacement bursts never stack on top of heavy native decode
+    // frames during seamless area crossings; cap consecutive deferrals for
+    // guaranteed forward progress.
+    const bool starvationRescue =
+        mConsecutiveOptionalDeferFrames >= kMaxConsecutiveOptionalUploadDefers &&
+        mReplacementBytesThisFrame == 0U && mReplacementUploadNsThisFrame == 0U;
+    const uint64_t usedUploadNsThisFrame =
+        starvationRescue ? mReplacementUploadNsThisFrame
+                         : (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame);
+    if (!bypassUploadCapBase &&
+        ShouldDeferOptionalTextureUpload(/*boosted=*/transitionUploadBoost, mNativeTexCreateNsThisFrame,
+                                         mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
+        mOptionalUploadDeferredThisFrame = true;
+        NoteReplacementUploadDeferredThisFrame();
+        return 0U;
+    }
+    if (!bypassUploadCapBase &&
         !AllowsReplacementTextureUpload(usedBytesThisFrame, srcBaseBytes, replacementBytesPerFrame,
-                                        mReplacementUploadNsThisFrame, replacementUploadBudgetNs)) {
+                                        usedUploadNsThisFrame, replacementUploadBudgetNs)) {
         NoteReplacementUploadDeferredThisFrame();
         return 0U;
     }
@@ -4196,12 +4212,22 @@ DkResHandle PicaResources::UploadReplacement(
     }
 
     const bool applyColorTransform = ctMatch.Matched && ct.ShouldTransform();
+    const bool preTransformedByWorker =
+        replacement.ColorTransformApplied && applyColorTransform &&
+        replacement.ColorTransformRevision == ct.Revision();
+    if (replacement.ColorTransformApplied && !preTransformedByWorker) {
+        // Color transform setting changed while this pre-transformed decode was
+        // in flight: retire the stale entry so the worker re-decodes cleanly.
+        packRuntime.RetireReplacement(replacement.NativeHash, std::move(replacementPtr));
+        return 0U;
+    }
+    const bool runRenderThreadColorTransform = applyColorTransform && !preTransformedByWorker;
     const PicaWrap wrapS = MapPicaWrap(view.NativeWrapS);
     const PicaWrap wrapT = MapPicaWrap(view.NativeWrapT);
     const bool nonZeroBorder =
         (wrapS == PicaWrap::ClampToBorder || wrapT == PicaWrap::ClampToBorder) && view.BorderColor != 0U;
     const bool expandToRgba8 = (replacement.Format != ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8) &&
-                               (applyColorTransform || nonZeroBorder);
+                               (runRenderThreadColorTransform || nonZeroBorder);
 
     DkImageFormat dkFormat = DkImageFormat_RGBA8_Unorm;
     uint32_t uploadBpp = 4U;
@@ -4267,9 +4293,15 @@ DkResHandle PicaResources::UploadReplacement(
             }
         }
     }
+    const bool bypassUploadCap =
+        ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, stagingBytes);
+    const uint64_t usedBytesFull =
+        (bypassUploadCap || transitionUploadBoost)
+            ? mReplacementBytesThisFrame
+            : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
     if (!bypassUploadCap &&
-        !AllowsReplacementTextureUpload(usedBytesThisFrame, stagingBytes, replacementBytesPerFrame,
-                                        mReplacementUploadNsThisFrame, replacementUploadBudgetNs)) {
+        !AllowsReplacementTextureUpload(usedBytesFull, stagingBytes, replacementBytesPerFrame,
+                                        usedUploadNsThisFrame, replacementUploadBudgetNs)) {
         NoteReplacementUploadDeferredThisFrame();
         return 0U; // the native texture is drawn this frame; the next frames upload it
     }
@@ -4318,7 +4350,7 @@ DkResHandle PicaResources::UploadReplacement(
     }
     auto* stagingBytesPtr = static_cast<uint8_t*>(stagingCpu);
     texture.ColorTransformMatched = ctMatch.Matched;
-    if (applyColorTransform) {
+    if (runRenderThreadColorTransform) {
         auto& prevMip = mColorTransformScratchA;
         auto& nextMip = mColorTransformScratchB;
         prevMip.resize(mips[0].Bytes);

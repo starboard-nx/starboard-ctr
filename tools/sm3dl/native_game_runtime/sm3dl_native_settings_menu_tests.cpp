@@ -4343,6 +4343,133 @@ int main() {
         Require(menu.Open(), "p2 shortcut: P2 complete ZL+ZR+Minus opens Settings");
     }
 
+    // Hardware MSAA (config/deko3d_msaa) & Code Patch (config/code_patch_enabled)
+    // setting round-trip, summary tokens, placement visibility, and zero-overflow checks.
+    {
+        // 1. Hardware MSAA parser / file-text / live-override round-trip across all 7 modes.
+        Require(ParseDeko3dMsaaMenuIndex(std::nullopt) == 0 &&
+                    !Deko3dMsaaFileTextForMenuIndex(0).has_value() &&
+                    Deko3dMsaaOverrideForMenuIndex(0) == -2,
+                "deko3d_msaa Default deletes override file and restores title default");
+        constexpr std::array<std::pair<const char*, int>, 11> kMsaaCases{{
+            {"0", 1}, {"off", 1}, {"2", 2}, {"2x", 2}, {"4", 3}, {"4x", 3},
+            {"8", 4}, {"8x", 4}, {"1", 5}, {"auto", 5}, {"9", 6},
+        }};
+        for (const auto& [text, expectedIdx] : kMsaaCases) {
+            Require(ParseDeko3dMsaaMenuIndex(std::string_view(text)) == expectedIdx,
+                    "ParseDeko3dMsaaMenuIndex parses valid config tokens");
+        }
+        Require(ParseDeko3dMsaaMenuIndex(std::string_view("ultra")) == 6 &&
+                    ParseDeko3dMsaaMenuIndex(std::string_view("")) == 5 &&
+                    ParseDeko3dMsaaMenuIndex(std::string_view("bogus")) == 0,
+                "ParseDeko3dMsaaMenuIndex handles ultra, empty-file auto, and fallback default");
+        for (int idx = 0; idx <= 6; ++idx) {
+            const auto fileText = Deko3dMsaaFileTextForMenuIndex(idx);
+            const int roundTrip = ParseDeko3dMsaaMenuIndex(
+                fileText.has_value() ? std::optional<std::string_view>(*fileText) : std::nullopt);
+            Require(roundTrip == idx, "deko3d_msaa menu index round-trips cleanly via config file text");
+        }
+        Require(Deko3dMsaaOverrideForMenuIndex(1) == 0 &&
+                    Deko3dMsaaOverrideForMenuIndex(2) == 2 &&
+                    Deko3dMsaaOverrideForMenuIndex(3) == 4 &&
+                    Deko3dMsaaOverrideForMenuIndex(4) == 8 &&
+                    Deko3dMsaaOverrideForMenuIndex(5) == 1 &&
+                    Deko3dMsaaOverrideForMenuIndex(6) == 9,
+                "Deko3dMsaaOverrideForMenuIndex maps all explicit MSAA modes accurately");
+
+        // 2. Placement & zero-overflow verification with BOTH Hardware MSAA in Display > Graphics
+        //    and optional Code Patch in System (hidden when HasCodePatch=false, shown when true).
+        auto makeRowSet = [](bool includeCodePatch) {
+            std::vector<Row> rows;
+            rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
+            auto mkBool = [](std::string key, std::string label) {
+                Row r;
+                r.Key = r.File = std::move(key);
+                r.Label = std::move(label);
+                r.Values = {{"off", std::nullopt, 0U}, {"on", std::string("1"), 0U}};
+                r.Configured = r.Current = 0;
+                r.DefaultValue = 0;
+                return r;
+            };
+            rows.push_back(mkBool("fxaa", "Anti-aliasing (FXAA)"));
+            {
+                Row msaa;
+                msaa.Key = msaa.File = "deko3d_msaa";
+                msaa.Label = "Hardware MSAA";
+                msaa.When = Applies::Now;
+                msaa.Values = {
+                    {"Default", std::nullopt, 0U}, {"Off", std::string("0"), 0U},
+                    {"2x", std::string("2"), 0U},  {"4x", std::string("4"), 0U},
+                    {"8x", std::string("8"), 0U},  {"Auto", std::string("1"), 0U},
+                    {"Ultra", std::string("9"), 0U},
+                };
+                msaa.Configured = msaa.Current = 0;
+                msaa.DefaultValue = 0;
+                rows.push_back(std::move(msaa));
+            }
+            rows.push_back(mkBool("post_grade", "Remaster grading"));
+            rows.push_back(mkBool("post_bloom", "Bloom"));
+            rows.push_back(mkBool("post_ao", "Ambient occlusion"));
+            rows.push_back(mkBool("ui_upscale", "2D artwork upscale"));
+            rows.push_back(mkBool("distance_fog", "Distance fog"));
+            rows.push_back(mkBool("language", "Language"));
+            if (includeCodePatch) {
+                Row cp;
+                cp.Key = cp.File = "code_patch_enabled";
+                cp.Label = "Code Patch";
+                cp.When = Applies::NextStart;
+                cp.Values = {{"Off", std::nullopt, 0U}, {"On", std::string("1"), 0U}};
+                cp.Configured = cp.Current = 0;
+                cp.DefaultValue = 0;
+                rows.push_back(std::move(cp));
+            }
+            rows.push_back(mkBool("reset_all_settings", "Reset all settings"));
+            return rows;
+        };
+
+        // Without code patch: Graphics has 7 rows (fits 8-slot card), System has NO code_patch_enabled.
+        {
+            StandardPlacementProfile prof{};
+            prof.ShowDistanceFogSetting = true;
+            prof.HasMultiLanguage = true;
+            prof.HasCodePatch = false;
+            std::vector<TitleRowPlacement> titleRows;
+            Menu menu(ApplyRowPlacements(makeRowSet(false), BuildStandardRowPlacements(prof, titleRows), false));
+            Require(menu.Find("deko3d_msaa") != nullptr &&
+                        menu.Find("deko3d_msaa")->Category == "Display" &&
+                        menu.Find("deko3d_msaa")->SubPage == "graphics",
+                    "deko3d_msaa placed cleanly inside Display > Graphics");
+            Require(menu.Find("code_patch_enabled") == nullptr,
+                    "code_patch_enabled omitted when HasCodePatch is false");
+            Require(FormatGraphicsSubPageSummary(menu) == "Off",
+                    "deko3d_msaa Default does not clutter Graphics summary when other effects off");
+            (void)menu.SetRowValue("deko3d_msaa", 3); // 4x
+            Require(FormatGraphicsSubPageSummary(menu) == "MSAA",
+                    "explicit deko3d_msaa (2x..Ultra) reports MSAA in Graphics summary");
+            const auto layout720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 7U);
+            Require(!layout720.Scrollable, "Display > Graphics with 7 rows fits with zero scrollbar at 720p");
+        }
+        // With code patch installed: System exposes code_patch_enabled cleanly with Off/On persistence.
+        {
+            StandardPlacementProfile prof{};
+            prof.ShowDistanceFogSetting = true;
+            prof.HasMultiLanguage = true;
+            prof.HasCodePatch = true;
+            std::vector<TitleRowPlacement> titleRows;
+            Menu menu(ApplyRowPlacements(makeRowSet(true), BuildStandardRowPlacements(prof, titleRows), false));
+            const Row* cp = menu.Find("code_patch_enabled");
+            Require(cp != nullptr && !cp->Hidden && cp->Category == "System" &&
+                        cp->SubPage.empty() && cp->When == Applies::NextStart,
+                    "code_patch_enabled appears under System with NextStart when HasCodePatch is true");
+            Require(!menu.FileText(static_cast<size_t>(cp - menu.Rows().data())).has_value(),
+                    "code_patch_enabled Off removes config/code_patch_enabled");
+            (void)menu.SetRowValue("code_patch_enabled", 1);
+            const auto onText = menu.FileText(static_cast<size_t>(cp - menu.Rows().data()));
+            Require(onText.has_value() && *onText == "1",
+                    "code_patch_enabled On writes '1' to config/code_patch_enabled");
+        }
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

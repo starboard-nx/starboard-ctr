@@ -1199,9 +1199,11 @@ void Device::RecordPendingAsyncThumbnailIfRequested() {
     const DkImageView& srcView = mMailbox ? mMailboxViews[static_cast<size_t>(mWindowSlot)]
                                           : mSwapchainViews[static_cast<size_t>(mWindowSlot)];
     // Order prior window rendering before linear 2D downsample (2D engine on
-    // Subch 3 requires DkBarrier_Full + Image | L2Cache, not Fragments), then
+    // Subch 3 requires a standalone pre-WFI DkBarrier_Full before L2Cache
+    // invalidation on Maxwell, matching ReadWindowRgb8/ReadImageRgba8), then
     // copy the tiny 240x135 image into CPU-readable staging and signal
     // mThumbFence in the active frame's command list (zero dkQueueWaitIdle).
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
     dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     mRenderTargetDirty = false;
     mCompressedTargetDirty = false;
@@ -1209,6 +1211,7 @@ void Device::RecordPendingAsyncThumbnailIfRequested() {
     const DkImageRect dstRect{0U, 0U, 0U, kDeko3dAsyncThumbWidth, kDeko3dAsyncThumbHeight, 1U};
     dkCmdBufBlitImage(mCmd, &srcView, &srcRect, &mThumbImageView, &dstRect,
                       DkBlitFlag_FilterLinear, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
     dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     const DkCopyBuf dstBuf{dkMemBlockGetGpuAddr(mThumbStaging), 0U, 0U};
     dkCmdBufCopyImageToBuffer(mCmd, &mThumbImageView, &dstRect, &dstBuf, 0U);

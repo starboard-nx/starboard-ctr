@@ -1270,5 +1270,74 @@ void RunNativeFrameRateTests() {
                 throw std::runtime_error("PlanSteadyPacedRefreshes must only activate for 60/30 Hz");
             }
         }
+
+        // 33.0 ms guest step timer vs 16.667 ms host VBlank drift in pair mode:
+        // Across 50 steps (99 VBlanks), the ~0.333 ms/step drift causes refresh 0
+        // to complete a step once every ~50 steps. Breaking the refresh loop after
+        // refresh 0 and accepting that isolated 1-refresh slip whole step keeps
+        // pairPass == true on ALL 50/50 steps with 0 cadence collapses and 0 vb=3 spikes.
+        {
+            Sm3dlNativeGame::NativePairCadenceController driftCtrl;
+            // Enter pair mode on an even-parity slow step.
+            if (!driftCtrl.DecidePairPass(true, 2U, true, 1U, true, 22.0) || !driftCtrl.InPairMode()) {
+                throw std::runtime_error("drift simulation failed to enter pair mode");
+            }
+            constexpr double kVblankMs = 1000.0 / 60.0;
+            constexpr double kGuestStepMs = 33.0;
+            double guestTimerMs = 0.0;
+            uint32_t slipSteps = 0U;
+            uint32_t totalVblanksConsumed = 0U;
+            // Run 101 steps (200 VBlanks, crossing 2 full 33.0ms parity-slip cycles
+            // at steps 49 and 99, ending on a normal 2-refresh step 100).
+            for (int stepIdx = 0; stepIdx < 101; ++stepIdx) {
+                const auto plan = driftCtrl.PlanRefresh(true, 2.0, 0.5);
+                if (!plan.Active || plan.Due != 2U) {
+                    throw std::runtime_error("pair cadence collapsed during 33.0ms drift at step " +
+                                             std::to_string(stepIdx));
+                }
+                driftCtrl.ConsumePlannedOverride();
+                uint32_t refreshesRun = 0U;
+                uint32_t stepsDone = 0U;
+                bool lastCompleted = false;
+                for (uint32_t r = 0U; r < plan.Due; ++r) {
+                    ++refreshesRun;
+                    ++totalVblanksConsumed;
+                    guestTimerMs += kVblankMs;
+                    const bool completed = (guestTimerMs + 1.0e-6 >= kGuestStepMs);
+                    if (completed) {
+                        guestTimerMs -= kGuestStepMs;
+                        ++stepsDone;
+                    }
+                    lastCompleted = completed;
+                    // Mirrors breakPairEarlyStep in the runtime refresh loop.
+                    if (driftCtrl.InPairMode() && r == 0U && refreshesRun == 1U &&
+                        stepsDone == 1U && lastCompleted && r + 1U < plan.Due) {
+                        ++slipSteps;
+                        break;
+                    }
+                }
+                const double workMs = (refreshesRun == 1U) ? 14.0 : 21.0;
+                const bool pairPass = driftCtrl.DecidePairPass(
+                    true, refreshesRun, stepsDone > 0U, stepsDone, lastCompleted, workMs);
+                if (!pairPass || !driftCtrl.InPairMode()) {
+                    throw std::runtime_error("33.0ms drift broke pairPass at step " +
+                                             std::to_string(stepIdx));
+                }
+                if (stepsDone != 1U) {
+                    throw std::runtime_error("33.0ms drift ran unexpected step count at step " +
+                                             std::to_string(stepIdx));
+                }
+            }
+            if (slipSteps != 2U || totalVblanksConsumed != 200U) {
+                throw std::runtime_error("33.0ms drift simulation expected 2 slip steps over 200 VBlanks");
+            }
+            // Two consecutive 1-refresh steps (genuine 60 Hz screen) must exit pair mode cleanly.
+            if (!driftCtrl.DecidePairPass(true, 1U, true, 1U, true, 14.0) || !driftCtrl.InPairMode()) {
+                throw std::runtime_error("first isolated 1-refresh slip step should stay in pair mode");
+            }
+            if (driftCtrl.DecidePairPass(true, 1U, true, 1U, true, 14.0) || driftCtrl.InPairMode()) {
+                throw std::runtime_error("two consecutive 1-refresh steps must exit pair mode for 60 Hz");
+            }
+        }
     }
 }

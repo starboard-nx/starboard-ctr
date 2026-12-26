@@ -255,7 +255,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void FlushPicaInvalidations();
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
                         const Deko3d::PicaOutputMergerPlan& merger,
-                        Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
+                        Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth, bool anyCopyReference,
                         bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
                         bool noColorShader = false, bool repaintsPassedScene = false);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);

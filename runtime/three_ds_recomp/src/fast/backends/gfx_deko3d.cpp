@@ -250,8 +250,11 @@ void GfxRenderingAPIDeko3d::OnResize() {
                 ((remaster.Ao && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F)) ||
                  (mPostTuning.CasFarFade > 0.0F && mPostTuning.SharpenStrength > 0.0F &&
                   mPostTuning.AoDepthMode <= 1U));
+            const uint8_t activeMsaaMode = Deko3d::EffectiveDeko3dMsaaMode(
+                mMsaaConfigMode, Deko3d::DefaultDeko3dMsaaMode(),
+                Deko3d::LiveDeko3dMsaaModeOverride());
             (void)mTargets.SetMsaaSamples(
-                Deko3d::ResolveDeko3dMsaaSamples(mMsaaConfigMode, docked, depthSampling));
+                Deko3d::ResolveDeko3dMsaaSamples(activeMsaaMode, docked, depthSampling));
         }
         mResources.SetDocked(docked);
         mAllowMissingSourceAfterReset = true;
@@ -318,8 +321,11 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
         mResources.BeginFrame(mResourcesFrame);
         mTargets.BeginFrame(mResourcesFrame);
+        const uint8_t activeMsaaMode = Deko3d::EffectiveDeko3dMsaaMode(
+            mMsaaConfigMode, Deko3d::DefaultDeko3dMsaaMode(),
+            Deko3d::LiveDeko3dMsaaModeOverride());
         (void)mTargets.SetMsaaSamples(
-            Deko3d::ResolveDeko3dMsaaSamples(mMsaaConfigMode, mLastDocked, FrameDepthSamplingNeeded()));
+            Deko3d::ResolveDeko3dMsaaSamples(activeMsaaMode, mLastDocked, FrameDepthSamplingNeeded()));
         mShaders.NotifyHostFrame(mResourcesFrame);
         if (!mResources.ToppedUpWarmSlabThisFrame()) {
             const bool wantPost =

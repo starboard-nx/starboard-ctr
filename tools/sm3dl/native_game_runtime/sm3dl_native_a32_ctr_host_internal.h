@@ -908,7 +908,8 @@ struct CtrRomFsBlockCache {
     static constexpr size_t kPrefetchLeadBlocks = 2U;
     static constexpr size_t kPrefetchRunBlocks = 2U;
 #endif
-    static constexpr size_t kMaxCoalescedBlocks = 16U; // up to 1 MiB per coalesced read
+    static constexpr size_t kMaxCoalescedBlocks = 16U; // up to 1 MiB per coalesced sync read
+    static constexpr size_t kMaxWarmChunkBlocks = 2U;  // cap background warm chunks to 128 KiB so live reads never stall behind 1 MiB microSD transfers
     static constexpr size_t kSequentialStreamSlots = 16U;
 
     explicit CtrRomFsBlockCache(std::filesystem::path path)
@@ -1079,12 +1080,12 @@ struct CtrRomFsBlockCache {
                 while (block <= lastBlock && BlockIndexToSlot.contains(block)) {
                     ++block;
                 }
-                while (runCount < kMaxCoalescedBlocks && block + runCount <= lastBlock &&
+                while (runCount < kMaxWarmChunkBlocks && block + runCount <= lastBlock &&
                        !BlockIndexToSlot.contains(block + runCount)) {
                     ++runCount;
                 }
                 if (runCount > 0U && runCount < kMinMissReadBlocks) {
-                    const size_t minRun = std::min(kMinMissReadBlocks, kMaxCoalescedBlocks);
+                    const size_t minRun = std::min(kMinMissReadBlocks, kMaxWarmChunkBlocks);
                     while (runCount < minRun && block + runCount < totalFileBlocks &&
                            !BlockIndexToSlot.contains(block + runCount)) {
                         ++runCount;

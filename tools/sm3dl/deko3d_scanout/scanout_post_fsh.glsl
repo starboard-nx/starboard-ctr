@@ -219,14 +219,7 @@ void main() {
     // baseUv is already inside [minUv, maxUv]: no second clamp.
     vec4 rgbaM = texture(pica_scanout, baseUv);
     vec3 color = rgbaM.rgb;
-    bool haveDepth = false;
-    float centerDepth = 1.0;
-    float centerE0 = 1.0;
-    if (pica_post9.z > 0.0 && pica_post0.y > 0.0) {
-        centerDepth = texture(pica_depth, baseUv).r;
-        centerE0 = abs((centerDepth - pica_post5.z) * pica_post5.w);
-        haveDepth = true;
-    }
+    float centerDepth = -1.0;
     // Skip all 4 cardinal fetches when FXAA, MSAA edge-only AA, and CAS sharpening are all off.
     // Directional 1-axis clamps replace 16 MIN/MAX ops with 4, and all 4 cardinal
     // TEXes issue back-to-back for latency hiding.
@@ -266,55 +259,68 @@ void main() {
                 kMax = lumaMax;
             }
         }
-        if (edge && pica_post0.x != 0.0) {
+        bool doFxaa = edge && pica_post0.x != 0.0;
+        bool doEdgeAa = edge && wantEdgeAa;
+        // Compute CAS delta first and then extract scalar projections for edgeaa
+        // before the diagonal fetches so the 4 cardinal RGB vectors (12 GPRs) die
+        // early without overlapping CasRgb temporaries, lowering peak GPRs on
+        // Tegra X1 from 44 (62.5% occ) to 39 (75.0% occ) and fitting the binary
+        // strictly inside Maxwell's 12 KB L1 I-cache.
+        vec3 casDelta = vec3(0.0);
+        if (!doFxaa && pica_post0.y > 0.0) {
+            casDelta = CasRgb(color, cN, cS, cW, cE);
+        }
+        float kM = 0.0;
+        float kN = 0.0;
+        float kS = 0.0;
+        float kW = 0.0;
+        float kE = 0.0;
+        if (doEdgeAa) {
+            kM = dot(color, edgeWeights);
+            kN = dot(cN, edgeWeights);
+            kS = dot(cS, edgeWeights);
+            kW = dot(cW, edgeWeights);
+            kE = dot(cE, edgeWeights);
+        }
+        if (doFxaa || doEdgeAa) {
             vec2 uvNW = max(baseUv - pica_clamp.zw, pica_offset.zw);
             vec2 uvSE = min(baseUv + pica_clamp.zw, pica_clamp.xy);
             float kNW = dot(texture(pica_scanout, uvNW).rgb, edgeWeights);
             float kNE = dot(texture(pica_scanout, vec2(uvSE.x, uvNW.y)).rgb, edgeWeights);
             float kSW = dot(texture(pica_scanout, vec2(uvNW.x, uvSE.y)).rgb, edgeWeights);
             float kSE = dot(texture(pica_scanout, uvSE).rgb, edgeWeights);
-            vec2 dir;
-            dir.x = -((kNW + kNE) - (kSW + kSE));
-            dir.y =  ((kNW + kSW) - (kNE + kSE));
-            float dirReduce = max((kNW + kNE + kSW + kSE) * (0.25 * 0.125), 1.0 / 128.0);
-            float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
-            dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * pica_clamp.zw;
-            vec3 rgbA = 0.5 * (
-                SampleClamped(baseUv + dir * (1.0 / 3.0 - 0.5)).rgb +
-                SampleClamped(baseUv + dir * (2.0 / 3.0 - 0.5)).rgb
-            );
-            vec3 rgbB = rgbA * 0.5 + 0.25 * (
-                SampleClamped(baseUv + dir * -0.5).rgb +
-                SampleClamped(baseUv + dir *  0.5).rgb
-            );
-            float kB = dot(rgbB, edgeWeights);
-            float rangeMin = min(kMin, min(min(kNW, kNE), min(kSW, kSE)));
-            float rangeMax = max(kMax, max(max(kNW, kNE), max(kSW, kSE)));
-            color = (kB < rangeMin || kB > rangeMax) ? rgbA : rgbB;
-        } else {
-            float silhouetteMask = 0.0;
-            if (edge && wantEdgeAa) {
+            if (doFxaa) {
+                float kTop = kNW + kNE;
+                float kBot = kSW + kSE;
+                vec2 dir = vec2(kBot - kTop, (kNW + kSW) - (kNE + kSE));
+                float dirReduce = max((kTop + kBot) * (0.25 * 0.125), 1.0 / 128.0);
+                float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+                dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * pica_clamp.zw;
+                vec2 dir6 = dir * (1.0 / 6.0);
+                vec2 dir2 = dir * 0.5;
+                vec3 rgbA = 0.5 * (
+                    SampleClamped(baseUv - dir6).rgb +
+                    SampleClamped(baseUv + dir6).rgb
+                );
+                vec3 rgbB = rgbA * 0.5 + 0.25 * (
+                    SampleClamped(baseUv - dir2).rgb +
+                    SampleClamped(baseUv + dir2).rgb
+                );
+                float kB = dot(rgbB, edgeWeights);
+                float rangeMin = min(kMin, min(min(kNW, kNE), min(kSW, kSE)));
+                float rangeMax = max(kMax, max(max(kNW, kNE), max(kSW, kSE)));
+                color = (kB < rangeMin || kB > rangeMax) ? rgbA : rgbB;
+            } else {
                 // Pure Edge-Only Silhouette Post-AA (subpix = 0.0):
                 // Walks the coherent tangent span along 4x/8x MSAA silhouette edges
                 // without applying any 3x3 lowpass subpixel blur, leaving isolated
                 // 1-pixel interior texture details 100% untouched.
-                float kM = dot(color, edgeWeights);
-                float kN = dot(cN, edgeWeights);
-                float kS = dot(cS, edgeWeights);
-                float kW = dot(cW, edgeWeights);
-                float kE = dot(cE, edgeWeights);
-                vec2 uvNW = max(baseUv - pica_clamp.zw, pica_offset.zw);
-                vec2 uvSE = min(baseUv + pica_clamp.zw, pica_clamp.xy);
-                float kNW = dot(texture(pica_scanout, uvNW).rgb, edgeWeights);
-                float kNE = dot(texture(pica_scanout, vec2(uvSE.x, uvNW.y)).rgb, edgeWeights);
-                float kSW = dot(texture(pica_scanout, vec2(uvNW.x, uvSE.y)).rgb, edgeWeights);
-                float kSE = dot(texture(pica_scanout, uvSE).rgb, edgeWeights);
-                float edgeVert = abs(0.25 * kNW - 0.5 * kN + 0.25 * kNE) +
-                                 abs(0.5 * kW - kM + 0.5 * kE) +
-                                 abs(0.25 * kSW - 0.5 * kS + 0.25 * kSE);
-                float edgeHorz = abs(0.25 * kNW - 0.5 * kW + 0.25 * kSW) +
-                                 abs(0.5 * kN - kM + 0.5 * kS) +
-                                 abs(0.25 * kNE - 0.5 * kE + 0.25 * kSE);
+                float edgeVert = abs(kNW - 2.0 * kN + kNE) +
+                                 abs(2.0 * kW - 4.0 * kM + 2.0 * kE) +
+                                 abs(kSW - 2.0 * kS + kSE);
+                float edgeHorz = abs(kNW - 2.0 * kW + kSW) +
+                                 abs(2.0 * kN - 4.0 * kM + 2.0 * kS) +
+                                 abs(kNE - 2.0 * kE + kSE);
                 bool isHorz = edgeHorz >= edgeVert;
                 float kNeg = isHorz ? kN : kW;
                 float kPos = isHorz ? kS : kE;
@@ -327,14 +333,18 @@ void main() {
                                          : vec2(steepNeg ? -pica_clamp.z : pica_clamp.z, 0.0);
                 vec2 tangentStep = isHorz ? vec2(pica_clamp.z, 0.0) : vec2(0.0, pica_clamp.w);
                 vec2 edgeMidUv = baseUv + normalStep * 0.5;
-                float dstN = 1.0;
-                float dstP = 1.0;
-                float endN = dot(SampleClamped(edgeMidUv - tangentStep).rgb, edgeWeights) - kLocalAvg;
-                float endP = dot(SampleClamped(edgeMidUv + tangentStep).rgb, edgeWeights) - kLocalAvg;
-                bool doneN = abs(endN) >= gradScaled;
-                bool doneP = abs(endP) >= gradScaled;
-                for (int stepIdx = 0; stepIdx < 4; ++stepIdx) {
-                    float inc = (stepIdx < 2) ? 1.0 : ((stepIdx == 2) ? 1.5 : 2.0);
+                float dstN = 0.0;
+                float dstP = 0.0;
+                float endN = 0.0;
+                float endP = 0.0;
+                bool doneN = false;
+                bool doneP = false;
+                // Uniform-bounded 5-step span walk folds the initial +/-1 step
+                // into the loop (avoiding uam unrolling 10 TEX blocks) and breaks
+                // early as soon as both span ends are found.
+                int maxEdgeSteps = int(step(0.0, pica_post10.x)) * 5;
+                for (int stepIdx = 0; stepIdx < maxEdgeSteps; ++stepIdx) {
+                    float inc = (stepIdx < 3) ? 1.0 : ((stepIdx == 3) ? 1.5 : 2.0);
                     if (!doneN) {
                         dstN += inc;
                         endN = dot(SampleClamped(edgeMidUv - tangentStep * dstN).rgb, edgeWeights) - kLocalAvg;
@@ -344,6 +354,9 @@ void main() {
                         dstP += inc;
                         endP = dot(SampleClamped(edgeMidUv + tangentStep * dstP).rgb, edgeWeights) - kLocalAvg;
                         doneP = abs(endP) >= gradScaled;
+                    }
+                    if (doneN && doneP) {
+                        break;
                     }
                 }
                 float spanLen = dstN + dstP;
@@ -355,20 +368,19 @@ void main() {
                     color = SampleClamped(baseUv + normalStep * (pixelOffset * pica_post10.x)).rgb;
                 }
                 if (spanLen >= 3.0 && (goodSpan || pixelOffset > 0.0)) {
-                    silhouetteMask = pica_post10.x;
+                    casDelta *= (1.0 - pica_post10.x);
                 }
             }
-            if (pica_post0.y > 0.0) {
-                vec3 casDelta = CasRgb(color, cN, cS, cW, cE);
-                if (pica_post9.z > 0.0) {
-                    float nearW = smoothstep(pica_post9.w * 0.2, pica_post9.w * 1.2, centerE0);
-                    casDelta *= (1.0 - pica_post9.z * (1.0 - nearW));
-                }
-                if (silhouetteMask > 0.0) {
-                    casDelta *= (1.0 - silhouetteMask);
-                }
-                color += casDelta;
+        }
+        if (!doFxaa && pica_post0.y > 0.0) {
+            if (pica_post9.z > 0.0) {
+                centerDepth = texture(pica_depth, baseUv).r;
+                float centerE0 = abs((centerDepth - pica_post5.z) * pica_post5.w);
+                float nt = clamp(centerE0 / max(pica_post9.w, 1.0e-6) - 0.2, 0.0, 1.0);
+                float nearW = nt * nt * (3.0 - 2.0 * nt);
+                casDelta *= (1.0 - pica_post9.z * (1.0 - nearW));
             }
+            color += casDelta;
         }
     }
     if (pica_post0.w != 0.0) {
@@ -419,7 +431,7 @@ void main() {
             }
         }
         if (wantAoPass) {
-            float d0 = haveDepth ? centerDepth : texture(pica_depth, baseUv).r;
+            float d0 = (centerDepth >= 0.0) ? centerDepth : texture(pica_depth, baseUv).r;
             if (pica_post3.w == 2.0) {
                 debugOverride = true;
                 debugRgb = vec3(d0, fract(d0 * 32.0), clamp(abs(d0 - pica_post5.z) * 16.0, 0.0, 1.0));

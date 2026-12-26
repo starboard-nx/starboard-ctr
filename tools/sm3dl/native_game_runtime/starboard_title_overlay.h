@@ -216,6 +216,11 @@ struct TitleOverlayInputResult {
     // Optional host UI sound effect triggered by this overlay input step
     // (e.g. Open, Close, Cursor, Tab, Confirm, Cancel, Equip).
     UiSfxEvent SoundEffect = UiSfxEvent::None;
+    // True when the overlay covers 100% of the viewport with an opaque
+    // fullscreen surface (e.g. a full-screen pause/inventory/map screen),
+    // letting the backend skip hidden 3D Bloom/AO/Post passes underneath
+    // with zero visual loss.
+    bool OpaqueFullscreen = false;
 };
 
 // The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the

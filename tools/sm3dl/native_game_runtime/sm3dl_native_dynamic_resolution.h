@@ -140,16 +140,18 @@ inline constexpr float kDynamicResolutionDefaultSteps = 3.0F;
 
 // Suppresses dynamic resolution sampling while FastLoad GPU throttling (76.8 MHz)
 // or its post-release clock-ramp grace window is active, while paused (Settings
-// overlay, Title overlay, native Pause/MapPause, upper pause/dim scrim) or
-// during pause-resume / post-auto-save grace frames, or during stage=none
-// loading screens on titles that publish CurrentStageName. Active 3D non-stage
-// scenes (such as World Map where CurrentStageName is null) must NOT be
-// suppressed, otherwise DRS stays frozen at MaxScale and drops interpolation.
+// overlay, Title overlay, native Pause/MapPause, upper pause/dim scrim), during
+// pause-resume / post-auto-save grace frames, during non-3D 2D loading/title
+// cards or active scene transitions/fades, or during stage=none loading screens
+// on titles that publish CurrentStageName. Active 3D non-stage scenes (such as
+// World Map where CurrentStageName is null) must NOT be suppressed, otherwise
+// DRS stays frozen at MaxScale and drops interpolation.
 [[nodiscard]] inline bool ShouldSuppressDynamicResolutionSample(
     bool fastLoadActive, bool hasStageNameHook, const char *stageName,
     bool activeNonStageScene = false,
-    bool pausedOrAutoSaveActive = false) noexcept {
-  if (fastLoadActive || pausedOrAutoSaveActive)
+    bool pausedOrAutoSaveActive = false,
+    bool non3dOrTransitionActive = false) noexcept {
+  if (fastLoadActive || pausedOrAutoSaveActive || non3dOrTransitionActive)
     return true;
   if (hasStageNameHook && !activeNonStageScene &&
       (stageName == nullptr || stageName[0] == '\0'))

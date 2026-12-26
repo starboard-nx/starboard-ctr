@@ -447,6 +447,8 @@ class PicaTargets {
         DkImage Image{};
         DkImageView View{};
         uint32_t ImageSlot = PicaResources::kMaxImages;
+        bool OpaqueAlpha = false;
+        uint32_t AllocationBytes = 0U;
         PicaRawCopy::CopySurfaceMeta Meta;
         std::vector<uint8_t> MaterializedNativeBytes;
     };
@@ -455,9 +457,25 @@ class PicaTargets {
         DkImage Image{};
         DkImageView View{};
         uint32_t ImageSlot = PicaResources::kMaxImages;
+        uint32_t ImageWidth = 0U;
+        uint32_t ImageHeight = 0U;
+        bool OpaqueAlpha = false;
+        uint32_t AllocationBytes = 0U;
+        bool CleanBackground = false;
+        bool CleanBackgroundOpaqueAlpha = false;
+        uint32_t WrittenMinX = 0U;
+        uint32_t WrittenMinY = 0U;
+        uint32_t WrittenMaxX = 0U;
+        uint32_t WrittenMaxY = 0U;
         uint64_t LastUsedFrame = 0;
         bool Unprocessed3d = false;
         std::vector<uint64_t> ProducerIdentities;
+    };
+    struct PooledCopyImage {
+        PicaResources::ImageSlabBlock Allocation;
+        DkImage Image{};
+        uint32_t ImageSlot = PicaResources::kMaxImages;
+        PicaCopyImagePoolMeta Meta{};
     };
     struct PicaDirectRttSnapshot {
         PicaResources::ImageSlabBlock Allocation;
@@ -481,6 +499,11 @@ class PicaTargets {
     void RetireCopySurface(uint64_t identity);
     void RegisterCopyProducer(const PicaRawCopy::ProducerKey& key, uint64_t identity);
     void ReclaimRetiredCopies();
+    bool AcquireCopyImage(uint32_t width, uint32_t height, bool opaqueAlpha, const char* label,
+                          PicaResources::ImageSlabBlock& allocOut, DkImage& imageOut, uint32_t& slotOut,
+                          uint32_t& bytesOut, PicaCopyImagePoolMeta* reusedMetaOut = nullptr);
+    void ReleaseCopyImageToPool(const PicaResources::ImageSlabBlock& alloc, const DkImage& image,
+                                uint32_t slot, const PicaCopyImagePoolMeta& meta);
     void InvalidateTargetL1() noexcept {
         mLastTargetValid = false;
         mLastTarget = nullptr;
@@ -527,6 +550,8 @@ class PicaTargets {
     uint64_t mColorAddressFilter = 0U;
     Renderer3ds::PicaTextureCopyPins mCopyPins;
     std::vector<Retired> mRetired;
+    std::vector<PooledCopyImage> mCopyImagePool;
+    uint64_t mCopyImagePoolBytes = 0U;
     PicaTargetStats mStats{};
     std::array<PicaBloomImages, kFramesInFlight> mBloom{};
     bool EnsureBloomSlot(size_t frameSlot, uint32_t width, uint32_t height);

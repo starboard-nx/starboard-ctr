@@ -38,12 +38,17 @@ void main() {
     vec2 base = clamp(uv * pica_params.zw + pica_offset.xy, pica_offset.zw, pica_clamp.xy);
     float pairs = pica_bloom3.x;
 
-    vec4 sum = texture(pica_source, base) * pica_bloom2.w;
-    // Nested uniform branches stop immediately at the 3-sigma pair count (6-7 at
-    // 720p/1080p) without testing higher pairs, and static component reads avoid
-    // uam's dynamic uniform-array indexing quirk.
+    vec4 sum;
+    // Nested uniform branches stop immediately at the active bilinear pair
+    // count without testing higher pairs, and static component reads avoid
+    // uam's dynamic uniform-array indexing quirk. When BuildPicaBloomPassParams
+    // folds the center texel into pair 0 (pica_bloom2.w == 0), skip the
+    // separate center fetch completely.
     if (pairs >= 1.0) {
-        sum += TapPair(base, pica_blur_off[0].x, pica_blur_w[0].x);
+        sum = TapPair(base, pica_blur_off[0].x, pica_blur_w[0].x);
+        if (pica_bloom2.w > 0.0) {
+            sum += texture(pica_source, base) * pica_bloom2.w;
+        }
         if (pairs >= 2.0) {
             sum += TapPair(base, pica_blur_off[0].y, pica_blur_w[0].y);
             if (pairs >= 3.0) {
@@ -77,6 +82,8 @@ void main() {
                 }
             }
         }
+    } else {
+        sum = texture(pica_source, base) * pica_bloom2.w;
     }
     pica_color = sum;
 }

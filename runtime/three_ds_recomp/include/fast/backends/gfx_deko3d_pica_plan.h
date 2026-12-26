@@ -1680,9 +1680,11 @@ struct PicaPostFxBarrierPlan {
 
 // Skip full-res AO, Bloom, and FXAA/Post/Grade passes during verified solid
 // opaque screen blackouts (fade covers with >= 99% opacity or non-blended solid
-// covers), avoiding wasted post-FX passes + barriers when no 3D pixels are visible.
-[[nodiscard]] constexpr bool ShouldSkipBlackoutPostEffects(bool solidBlackoutActive) noexcept {
-    return solidBlackoutActive;
+// covers) or opaque fullscreen overlays covering 100% of the viewport, avoiding
+// wasted post-FX passes + barriers when no 3D pixels are visible.
+[[nodiscard]] constexpr bool ShouldSkipBlackoutPostEffects(bool solidBlackoutActive,
+                                                           bool opaqueFullscreenOverlay = false) noexcept {
+    return solidBlackoutActive || opaqueFullscreenOverlay;
 }
 
 // Exact color-fill deduplication: if a colour target was already cleared to the
@@ -2522,13 +2524,32 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
     if (transitionBlockingWait) {
         return RemainingTransitionSyncPackWaitBudgetMs(usedWaitNsThisFrame);
     }
-    if (preferSyncPack) {
+    if (preferSyncPack && is2dUi) {
         return RemainingSyncPackWaitBudgetMs(usedWaitNsThisFrame);
     }
     if (is2dUi) {
         return RemainingLive2dUiPackWaitBudgetMs(usedWaitNsThisFrame);
     }
     return kLiveFrameSyncPackWaitBudgetMs;
+}
+
+// Small live 2D UI replacements (<= 1 MiB) upload immediately without flashing;
+// larger 4-8 MiB non-curtain 2D atlases and all live 3D world textures pace
+// cleanly under the per-frame upload budget so live frames stay under 16.67 ms.
+inline constexpr uint64_t kSmallLive2dUiBypassMaxBytes = 1ULL << 20;
+
+[[nodiscard]] constexpr bool ShouldBypassReplacementUploadCap(bool livePreviewBoosted,
+                                                              bool preferSyncPack,
+                                                              bool curtainDrain,
+                                                              bool is2dUi,
+                                                              uint64_t uploadBytes) noexcept {
+    if (livePreviewBoosted) {
+        return true;
+    }
+    if (!is2dUi) {
+        return false;
+    }
+    return preferSyncPack || curtainDrain || uploadBytes <= kSmallLive2dUiBypassMaxBytes;
 }
 
 [[nodiscard]] constexpr uint64_t RemainingTransitionShaderWaitNs(uint64_t spentNs) noexcept {
@@ -2570,7 +2591,11 @@ class SceneTransitionSyncTracker {
         // loading phase (at most kMaxBlockingFramesPerTransition consecutive
         // frames at <= 16 ms each) so multi-frame cutscene fades never stall
         // VSync or starve DSP audio while async transition draining continues.
+        // Likewise, only boost per-frame GPU upload caps while hidden behind an
+        // opaque fade or loading phase (never on live visible seamless area
+        // crossings where tripling upload caps causes frame hitches).
         const bool blockingSignal = signals.UpperFadeActive || signals.LoadingPhase;
+        mHiddenTransitionActive = blockingSignal;
         if (blockingSignal) {
             if (!mPrevBlockingSignal) {
                 mBlockingWaitFramesUsed = 0U;
@@ -2595,9 +2620,11 @@ class SceneTransitionSyncTracker {
         mBlockingWaitFramesUsed = 0U;
         mPrevBlockingSignal = false;
         mBlockingWaitActive = false;
+        mHiddenTransitionActive = false;
     }
     [[nodiscard]] bool Active() const noexcept { return mHoldFrames > 0U; }
     [[nodiscard]] bool BlockingWaitActive() const noexcept { return mBlockingWaitActive; }
+    [[nodiscard]] bool HiddenTransitionActive() const noexcept { return mHiddenTransitionActive; }
     [[nodiscard]] uint32_t RemainingHoldFrames() const noexcept { return mHoldFrames; }
 
   private:
@@ -2605,6 +2632,7 @@ class SceneTransitionSyncTracker {
     uint32_t mBlockingWaitFramesUsed = 0U;
     bool mPrevBlockingSignal = false;
     bool mBlockingWaitActive = false;
+    bool mHiddenTransitionActive = false;
 };
 
 // Smooth 60 FPS black-curtain hold for draining pending HD texture-pack decodes
@@ -3712,6 +3740,25 @@ inline constexpr uint8_t kDeko3dMsaaModeAutoUltra = 9U;
     return fallback;
 }
 
+// Live runtime override sentinel values for Deko3D hardware MSAA:
+//   -1 = untouched since boot (use bootConfigMode resolved from config/deko3d_msaa)
+//   -2 = player chose "Default" in Settings (use titleDefaultMode live)
+//  >=0 = explicit mode chosen in Settings (0=off, 1=auto, 2=2x, 4=4x, 8=8x, 9=ultra)
+inline constexpr int8_t kDeko3dLiveMsaaOverrideUnset = -1;
+inline constexpr int8_t kDeko3dLiveMsaaOverrideUseTitleDefault = -2;
+
+[[nodiscard]] constexpr uint8_t EffectiveDeko3dMsaaMode(uint8_t bootConfigMode,
+                                                        uint8_t titleDefaultMode,
+                                                        int8_t liveOverride) noexcept {
+    if (liveOverride >= 0) {
+        return SanitizeDeko3dMsaaMode(static_cast<uint8_t>(liveOverride));
+    }
+    if (liveOverride == kDeko3dLiveMsaaOverrideUseTitleDefault) {
+        return SanitizeDeko3dMsaaMode(titleDefaultMode);
+    }
+    return SanitizeDeko3dMsaaMode(bootConfigMode);
+}
+
 // Resolves the active hardware MSAA sample count (0 = off / 1x, 2 = DkMsMode_2x,
 // 4 = DkMsMode_4x, 8 = DkMsMode_8x) for primary top-screen 3D render targets.
 // Hardware 2DMS -> 2D depth resolve allows MSAA to stay active simultaneously
@@ -3787,6 +3834,52 @@ constexpr void PicaTargetMsaaNoteClearOrDraw(PicaTargetMsaaState& state, bool wr
 
 constexpr void PicaTargetMsaaRearm(PicaTargetMsaaState& state) noexcept {
     state.Active = state.Samples > 1U;
+}
+
+// ---- reusable copy-surface & derived-copy GPU image pool policy ------------
+
+inline constexpr size_t kPicaCopyImagePoolMaxEntries = 24U;
+inline constexpr uint64_t kPicaCopyImagePoolMaxBytes = 32ULL << 20;
+inline constexpr uint64_t kPicaCopyImagePoolIdleFrames = 120U;
+
+struct PicaCopyImagePoolMeta {
+    uint32_t Width = 0U;
+    uint32_t Height = 0U;
+    bool OpaqueAlpha = false;
+    uint32_t Bytes = 0U;
+    uint64_t RetiredFrame = 0U;
+    // True when pixels outside [WrittenMinX..WrittenMaxX) x [WrittenMinY..WrittenMaxY)
+    // are guaranteed to still hold the initial zero-colour / CleanBackgroundOpaqueAlpha
+    // clear from a previous derived-copy clear pass.
+    bool CleanBackground = false;
+    bool CleanBackgroundOpaqueAlpha = false;
+    uint32_t WrittenMinX = 0U;
+    uint32_t WrittenMinY = 0U;
+    uint32_t WrittenMaxX = 0U;
+    uint32_t WrittenMaxY = 0U;
+};
+
+[[nodiscard]] constexpr bool CanReusePooledCopyImage(const PicaCopyImagePoolMeta& entry, uint32_t width,
+                                                     uint32_t height, bool opaqueAlpha, uint64_t currentFrame,
+                                                     uint64_t framesInFlight) noexcept {
+    return entry.Width == width && entry.Height == height && entry.OpaqueAlpha == opaqueAlpha &&
+           entry.RetiredFrame + framesInFlight <= currentFrame;
+}
+
+[[nodiscard]] constexpr bool CanSkipPooledDerivedCopyClear(const PicaCopyImagePoolMeta& entry, bool opaqueAlpha,
+                                                           bool singleSolidRegion, uint32_t writeMinX,
+                                                           uint32_t writeMinY, uint32_t writeMaxX,
+                                                           uint32_t writeMaxY) noexcept {
+    return entry.CleanBackground && entry.CleanBackgroundOpaqueAlpha == opaqueAlpha && singleSolidRegion &&
+           writeMaxX > writeMinX && writeMaxY > writeMinY &&
+           writeMinX <= entry.WrittenMinX && writeMinY <= entry.WrittenMinY &&
+           writeMaxX >= entry.WrittenMaxX && writeMaxY >= entry.WrittenMaxY;
+}
+
+[[nodiscard]] constexpr bool ShouldAgeOutPooledCopyImage(const PicaCopyImagePoolMeta& entry, uint64_t currentFrame,
+                                                         uint64_t framesInFlight) noexcept {
+    return entry.RetiredFrame + framesInFlight <= currentFrame &&
+           entry.RetiredFrame + kPicaCopyImagePoolIdleFrames < currentFrame;
 }
 
 } // namespace Fast::Deko3d

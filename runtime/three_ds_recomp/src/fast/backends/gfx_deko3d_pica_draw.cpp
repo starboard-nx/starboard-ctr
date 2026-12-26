@@ -975,8 +975,11 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         ++mCounters.PicaDrawsSkipped;
         return true;
     }
+    const bool needDepthTarget = Deko3d::ShouldAllocatePicaDepthTarget(
+        draw.DepthOnly, draw.DepthTestEnabled, draw.DepthWriteEnabled, draw.Stencil.Enabled);
     bool depthCreated = false;
-    PicaDepthTarget* depth = mTargets.GetDepth(depthKey, &depthCreated);
+    PicaDepthTarget* depth =
+        needDepthTarget ? mTargets.GetDepth(depthKey, &depthCreated) : mTargets.FindDepth(depthKey);
     if (depthCreated) {
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
@@ -985,11 +988,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         mDrawState.MultisampleValid = false;
         mDrawState.ScissorValid = false;
     }
-    if (depth == nullptr) {
+    if (needDepthTarget && depth == nullptr) {
         ++mCounters.PicaDrawsSkipped;
         return true;
     }
-    target->LastDepthKey = depthKey;
+    if (depth != nullptr) {
+        target->LastDepthKey = depthKey;
+    }
     if (target->DynamicEligible && target->ScaleSerial != PicaGlDynamicScale::gState.FrameSerial) {
         if (target->PendingDirectSnapshot.has_value()) [[unlikely]] {
             PreservePicaDirectSnapshot(*target);
@@ -1020,28 +1025,30 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     if (target->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
         ApplyPendingPicaColorFills(colorKey, *target);
     }
-    depth->ActiveWidth = target->Extent.Width;
-    depth->ActiveHeight = target->Extent.Height;
-    if (depth->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
-        ApplyPendingPicaDepthFills(depthKey, *depth);
-    }
-    // If DRS grew after an earlier active-extent depth clear (e.g. an eager
-    // SubmitPicaMemoryFill before DRS changed), extend the clear over the newly
-    // exposed depth pixels so grown borders never read stale Z/S values.
-    if (depth->DepthClearValid &&
-        (depth->DepthClearWidth < target->Extent.Width || depth->DepthClearHeight < target->Extent.Height)) {
-        const uint32_t clearW = std::min(target->Extent.Width, depth->Alloc.Width);
-        const uint32_t clearH = std::min(target->Extent.Height, depth->Alloc.Height);
-        BindPicaDepthOnly(*depth, depth->MsaaSamples > 1U && depth->MsaaMemory != nullptr);
-        DkCmdBuf clearCmd = mDevice.Cmd();
-        const DkScissor clearScissor = {0, 0, clearW, clearH};
-        dkCmdBufSetScissors(clearCmd, 0, &clearScissor, 1);
-        mDrawState.ScissorValid = false;
-        dkCmdBufClearDepthStencil(clearCmd, true, depth->DepthClearDepth, depth->DepthClearStencilMask,
-                                  depth->DepthClearStencil);
-        mDevice.NoteRenderTargetWrite();
-        depth->DepthClearWidth = clearW;
-        depth->DepthClearHeight = clearH;
+    if (depth != nullptr) {
+        depth->ActiveWidth = target->Extent.Width;
+        depth->ActiveHeight = target->Extent.Height;
+        if (depth->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
+            ApplyPendingPicaDepthFills(depthKey, *depth);
+        }
+        // If DRS grew after an earlier active-extent depth clear (e.g. an eager
+        // SubmitPicaMemoryFill before DRS changed), extend the clear over the newly
+        // exposed depth pixels so grown borders never read stale Z/S values.
+        if (depth->DepthClearValid &&
+            (depth->DepthClearWidth < target->Extent.Width || depth->DepthClearHeight < target->Extent.Height)) {
+            const uint32_t clearW = std::min(target->Extent.Width, depth->Alloc.Width);
+            const uint32_t clearH = std::min(target->Extent.Height, depth->Alloc.Height);
+            BindPicaDepthOnly(*depth, depth->MsaaSamples > 1U && depth->MsaaMemory != nullptr);
+            DkCmdBuf clearCmd = mDevice.Cmd();
+            const DkScissor clearScissor = {0, 0, clearW, clearH};
+            dkCmdBufSetScissors(clearCmd, 0, &clearScissor, 1);
+            mDrawState.ScissorValid = false;
+            dkCmdBufClearDepthStencil(clearCmd, true, depth->DepthClearDepth, depth->DepthClearStencilMask,
+                                      depth->DepthClearStencil);
+            mDevice.NoteRenderTargetWrite();
+            depth->DepthClearWidth = clearW;
+            depth->DepthClearHeight = clearH;
+        }
     }
     if (draw.FragmentOperationMode == 3U) {
         // Shadow2D producer: writes an R32UI image through image stores,
@@ -1212,12 +1219,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     // The 3D-only post pass (FXAA / remaster grade) runs on the top-screen
     // target: portrait on most titles; a widescreen-widened target is the top
     // screen by construction even when it is landscape (e.g. a 2x horizontal
-    // AA buffer, native 512x400 -> 2304x1920 docked).
-    const bool needFxaaClass =
-        !draw.DepthOnly && draw.ColorWriteMask != 0U &&
-        (target->Extent.Height > target->Extent.Width || target->Extent.Wide) &&
-        (!target->Saw3dDrawSinceClear || (!target->FxaaAppliedSinceClear && FramePostPassActive()) ||
-         target->MsaaActive);
+    // AA buffer, native 512x400 -> 2304x1920 docked). Dedicated secondary
+    // lower-screen targets never run a 2nd full Bloom/AO/Post pass.
+    const bool needFxaaClass = Deko3d::PicaDrawNeedsFxaaClass(
+        target->SecondaryLowerScreen, draw.DepthOnly, draw.ColorWriteMask,
+        target->Extent.Width, target->Extent.Height, target->Extent.Wide,
+        target->Saw3dDrawSinceClear, target->FxaaAppliedSinceClear,
+        FramePostPassActive(), target->MsaaActive);
     bool is2dUi = false;
     const size_t fragmentUsedBytes =
         uberPlan.DisableFragmentUniformTrim ? PicaGlUniformTrim::kAll : program.FragmentUsedBytes;
@@ -1237,7 +1245,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
-    if (RecordPicaDraw(draw, program, merger, *target, *depth, anyCopyReference, copySourceUnprocessed3d,
+    if (RecordPicaDraw(draw, program, merger, *target, depth, anyCopyReference, copySourceUnprocessed3d,
                        needFxaaClass, is2dUi, noColorShader, repaintScene)) {
         ++mCounters.PicaDrawsIssued;
     }
@@ -1251,7 +1259,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
 
 bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
                                            const Deko3d::PicaOutputMergerPlan& merger,
-                                           PicaTarget& target, PicaDepthTarget& depth, bool anyCopyReference,
+                                           PicaTarget& target, PicaDepthTarget* depth, bool anyCopyReference,
                                            bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
                                            bool noColorShader, bool repaintsPassedScene) {
     // Compute viewport and scissor up front so zero-area draws return before
@@ -1479,7 +1487,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 PicaDepthTarget* sceneDepth =
                     (mBoundTarget == &target && mBoundDepth != nullptr)
                         ? const_cast<PicaDepthTarget*>(static_cast<const PicaDepthTarget*>(mBoundDepth))
-                        : &depth;
+                        : (depth != nullptr ? depth
+                           : (target.LastDepthKey.has_value() ? mTargets.FindDepth(*target.LastDepthKey) : nullptr));
                 ApplyTargetFxaa(target, sceneDepth);
             }
         }
@@ -1495,12 +1504,12 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     const bool depthStencilInert =
         !draw.DepthWriteEnabled && !draw.Stencil.Enabled &&
         (!draw.DepthTestEnabled || draw.DepthCompare == Renderer3ds::PicaCompareFunction::Always);
-    if (depthStencilInert && (mBoundTarget != &target || mBoundDepth == nullptr)) {
+    if (depth == nullptr || (depthStencilInert && (mBoundTarget != &target || mBoundDepth == nullptr))) {
         BindPicaTarget(target, nullptr);
     } else {
-        BindPicaTarget(target, &depth);
+        BindPicaTarget(target, depth);
         if (!depthStencilInert) {
-            depth.DepthClearValid = false;
+            depth->DepthClearValid = false;
         }
     }
     if (merger.ColorMask != 0U) {
@@ -1667,7 +1676,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     mDrawState.OutputMergerValid = true;
     mDevice.Checkpoint("draw.blend");
 
-    const bool depthTestEnable = draw.DepthTestEnabled || draw.DepthWriteEnabled;
+    const bool depthTestEnable = (depth != nullptr) && (draw.DepthTestEnabled || draw.DepthWriteEnabled);
     const uint8_t depthCompare = draw.DepthTestEnabled ? DekoCompareOp(draw.DepthCompare) : 8U;
     uint64_t depthStencilKey =
         (depthTestEnable ? 1ULL : 0ULL) | (draw.DepthWriteEnabled ? 2ULL : 0ULL) |
@@ -2309,8 +2318,17 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // the HUD split that runs the 3D-only remaster pass, and the scanout's
     // would pop in and out as the HUD shows and hides. Run the HUD-split pass
     // here while the scene's depth is still bound (config/post_nohud "0": off).
-    if (mPostNoHud && source->Saw3dDrawSinceClear && !source->FxaaAppliedSinceClear &&
-        transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && FramePostPassActive()) {
+    // Never run this pass on dedicated secondary lower-screen targets (even on
+    // their very first lower-screen transfer before SecondaryLowerScreen latches).
+    const bool promotedToPrimaryTop =
+        transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && plan.OutputHeight > 320U;
+    const bool secondaryLowerNow =
+        !promotedToPrimaryTop &&
+        (source->SecondaryLowerScreen ||
+         (!source->HasPrimaryTopTransfer && plan.OutputHeight <= 320U && key->Height > plan.OutputHeight));
+    if (Deko3d::PicaTransferNeedsNoHudPostPass(
+            mPostNoHud, secondaryLowerNow, source->Saw3dDrawSinceClear, source->FxaaAppliedSinceClear,
+            transfer.PresentationMode == GfxNativePicaPresentationMode::Replace, FramePostPassActive())) {
         if (source->PendingDirectSnapshot.has_value()) [[unlikely]] {
             PreservePicaDirectSnapshot(*source);
         }
@@ -2360,13 +2378,11 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         source->DynamicEligible = false;
         mTargets.ReleaseTargetMsaa(*source);
     }
-    if (source->SecondaryLowerScreen && transfer.Present) {
-        const bool compactView =
-            transfer.PresentationMode != GfxNativePicaPresentationMode::CenteredOverlay &&
-            (!std::isfinite(transfer.PresentRectHeight) || transfer.PresentRectHeight <= 0.0F ||
-             transfer.PresentRectHeight < 0.45F);
-        source->SecondaryDesiredScale =
-            compactView ? std::min<float>(source->Alloc.Scale, 2.0F) : source->Alloc.Scale;
+    if (source->SecondaryLowerScreen) {
+        source->SecondaryDesiredScale = Deko3d::ResolvePicaSecondaryLowerScale(
+            source->Alloc.Scale, transfer.Present,
+            transfer.PresentationMode == GfxNativePicaPresentationMode::CenteredOverlay,
+            transfer.PresentRectHeight);
     }
     const bool allowSubRectDirect =
         source->SecondaryLowerScreen && !source->HasPrimaryTopTransfer;

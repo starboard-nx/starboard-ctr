@@ -1415,6 +1415,63 @@ void TestPredecodeBurstAndIncrementalPromptness() {
             cache.Forget(key);
         }
     }
+
+    // 5. Consumer-built deferred draws (when the render thread resolves Pending
+    // slots before the plan worker builds them, e.g. cold 3D first frame) must
+    // enqueue textures to the builder's PredecodeRunner so native textures
+    // decode concurrently off the render thread with zero predecode_miss.
+    {
+        constexpr size_t kDraws = 16U;
+        constexpr uint64_t kHashBase = 0x9500000000000000ULL;
+        Sm3dlPicaVulkanShaderSourceCache shaderCache;
+        Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+        builder.SetPredecodeTextures(true);
+        // Deferred enabled, plan worker disabled: every slot builds on consumer Resolve().
+        builder.Configure(true, false);
+
+        const size_t beforeEntries = cache.Snapshot().Entries;
+        std::vector<Sm3dlPicaDrawSubmission> subs;
+        subs.reserve(kDraws);
+        for (size_t i = 0; i < kDraws; ++i) {
+            subs.push_back(makeTexturedSub(5800U + i, kHashBase + i,
+                                           static_cast<uint8_t>(0x30U + i)));
+        }
+        auto batch = builder.BeginBatch(subs);
+        Sm3dlPicaVisualFrameAccumulator acc;
+        for (size_t i = 0; i < kDraws; ++i) {
+            acc.Append(builder.MakeDeferredPlan(batch, i));
+        }
+        builder.Publish(std::move(batch));
+
+        Sm3dlPicaDisplayTransferSubmission top{};
+        top.CompletionId = 5801U;
+        top.AfterDrawSubmissionId = 5800U + kDraws;
+        top.InputPhysicalAddress = 0x1F000000U;
+        top.OutputPhysicalAddress = 0x1E000000U;
+        auto frames = acc.FinishFrames(top, {});
+        Require(frames.size() == 1U, "consumer predecode expected one frame");
+        std::string error;
+        Require(ResolveSm3dlPicaDeferredVisualFrame(frames[0], &error), error);
+        Require(builder.Stats().ConsumerBuilds == kDraws &&
+                    builder.Stats().WorkerBuilds == 0U,
+                "consumer predecode test expected all draws built on consumer");
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (cache.Snapshot().Entries < beforeEntries + kDraws &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(cache.Snapshot().Entries >= beforeEntries + kDraws,
+                "consumer Resolve() did not populate SharedPicaPredecodeCache via PredecodeRunner");
+        for (size_t i = 0; i < kDraws; ++i) {
+            const Fast::Sm3dl::PicaPredecodeKey key{
+                kHashBase + i, 16U, 16U, 0U, 1U};
+            Require(cache.Take(key) != nullptr,
+                    "consumer-resolved texture missing from SharedPicaPredecodeCache");
+        }
+        builder.StopWorker();
+    }
 }
 
 void TestMultiBatchLeadingSwapAndHudLinearPreservation() {

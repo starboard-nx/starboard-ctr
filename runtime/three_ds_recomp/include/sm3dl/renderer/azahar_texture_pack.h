@@ -219,6 +219,11 @@ struct AzaharTextureReplacement {
     bool CompactFormats = false;
     // Decoded with the 2D UI policy (see AzaharTextureRequest::UiTexture).
     bool UiTexture = false;
+    // True when TextureColorTransformHooks::TransformRgba8 (and downstream
+    // mipmap generation) was already applied off-thread by the decode worker
+    // at ColorTransformRevision, so backends upload directly with zero stall.
+    bool ColorTransformApplied = false;
+    uint64_t ColorTransformRevision = 0U;
     AzaharTexturePixelFormat Format = AzaharTexturePixelFormat::Rgba8;
     std::shared_ptr<const std::vector<uint8_t>> Rgba8;
     // Optional pre-generated mip levels 1..N-1 (level 0 is Rgba8).
@@ -565,10 +570,15 @@ class AzaharTexturePackRuntime final {
     // Hints that a scene/room transition (fade, RomFS load burst, stage change)
     // is active so newly loaded 3D and UI pack textures drain rapidly without
     // polluting pack_boot_prewarm.txt. allowBlockingWait is true only while the
-    // screen is hidden behind an opaque fade or loading phase.
-    void SetSceneTransitionSync(bool enabled, bool allowBlockingWait = false) noexcept;
+    // screen is hidden behind an opaque fade or loading phase; allowUploadBoost
+    // expands per-frame GPU upload budgets strictly during hidden transitions
+    // (UpperFadeActive / LoadingPhase / curtain drain) rather than live visible
+    // seamless area crossings.
+    void SetSceneTransitionSync(bool enabled, bool allowBlockingWait = false,
+                                bool allowUploadBoost = false) noexcept;
     [[nodiscard]] bool SceneTransitionSync() const noexcept;
     [[nodiscard]] bool SceneTransitionBlockingWait() const noexcept;
+    [[nodiscard]] bool SceneTransitionUploadBoost() const noexcept;
     // Hints that the presentation black-curtain drain is actively holding the
     // reveal so the GPU upload budget expands to 8 ms/frame and the 3rd
     // auxiliary Switch decode worker assists on-demand loads.

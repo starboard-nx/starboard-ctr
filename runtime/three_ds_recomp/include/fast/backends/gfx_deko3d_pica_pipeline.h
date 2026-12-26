@@ -1707,6 +1707,55 @@ inline void ReleasePicaGroupBytes(uint64_t& live, uint64_t& owned) noexcept {
     return saw3dSinceClear && !settledSinceClear && passActive;
 }
 
+// Pure classifier for whether a draw into a PICA colour target participates in
+// 3D-only post-FX / FXAA tracking. Dedicated secondary lower-screen targets
+// never run a second full-resolution Bloom/AO/Post pass.
+[[nodiscard]] constexpr bool PicaDrawNeedsFxaaClass(bool secondaryLowerScreen, bool depthOnly,
+                                                    uint8_t colorWriteMask, uint32_t extentWidth,
+                                                    uint32_t extentHeight, bool extentWide,
+                                                    bool saw3dSinceClear, bool fxaaAppliedSinceClear,
+                                                    bool framePostPassActive, bool msaaActive) noexcept {
+    return !secondaryLowerScreen && !depthOnly && colorWriteMask != 0U &&
+           (extentHeight > extentWidth || extentWide) &&
+           (!saw3dSinceClear || (!fxaaAppliedSinceClear && framePostPassActive) || msaaActive);
+}
+
+// Pure gate for the HUD-less transfer post pass (config/post_nohud): never
+// triggers a second full Bloom/AO/Post pass on dedicated secondary lower-screen
+// targets (including their first lower-screen transfer before the flag latches).
+[[nodiscard]] constexpr bool PicaTransferNeedsNoHudPostPass(bool postNoHud, bool secondaryLowerScreen,
+                                                            bool saw3dSinceClear, bool fxaaAppliedSinceClear,
+                                                            bool isReplacePresentation,
+                                                            bool framePostPassActive) noexcept {
+    return postNoHud && !secondaryLowerScreen && saw3dSinceClear && !fxaaAppliedSinceClear &&
+           isReplacePresentation && framePostPassActive;
+}
+
+// Desired internal resolution scale for a dedicated secondary lower-screen
+// target: capped <= 2.0x while hidden (!present) or shown in a compact PiP /
+// corner panel (< 45% viewport height), and restored to full Alloc.Scale only
+// when actively presented as a large or centered overlay.
+[[nodiscard]] inline float ResolvePicaSecondaryLowerScale(float allocScale, bool present,
+                                                          bool isCenteredOverlay,
+                                                          float presentRectHeight) noexcept {
+    if (!present) {
+        return std::min<float>(allocScale, 2.0F);
+    }
+    const bool compactView =
+        !isCenteredOverlay &&
+        (!std::isfinite(presentRectHeight) || presentRectHeight <= 0.0F || presentRectHeight < 0.45F);
+    return compactView ? std::min<float>(allocScale, 2.0F) : allocScale;
+}
+
+// Skip lazy Z24S8 depth-target allocation (~8.19 MiB at docked 4.5x) on draws
+// that neither test nor write depth/stencil (e.g. depth-disabled fullscreen
+// bounce / post-process / 2D passes).
+[[nodiscard]] constexpr bool ShouldAllocatePicaDepthTarget(bool depthOnly, bool depthTestEnabled,
+                                                           bool depthWriteEnabled,
+                                                           bool stencilEnabled) noexcept {
+    return depthOnly || depthTestEnabled || depthWriteEnabled || stencilEnabled;
+}
+
 // The 7-band Lightroom palette of the default cinematic look: per-band hue
 // controls and saturation controls (exposures are all 0).
 inline constexpr float kPicaLightroomHueShift[7] = {0.05F, -0.019F, -0.10F, 0.0F, 0.0F, -0.25F, 0.0F};
@@ -2197,30 +2246,38 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
         params.StepU = pass == 1 ? rcpW : 0.0F;
         params.StepV = pass == 1 ? 0.0F : rcpH;
     }
-    // Precompute exact normalized bilinear Gaussian tap offsets & weights on CPU.
+    // Precompute exact normalized center-merged bilinear Gaussian tap offsets
+    // and weights on CPU: pair 0 merges half of the center tap (0.5 * w0) with
+    // +/-1 at offset w1 / (0.5 + w1), and each subsequent pair i merges
+    // (2i, 2i+1). Eliminates the separate center TEX fetch on all blur passes
+    // (BlurCenterWeight = 0.0) while matching the 3-sigma Gaussian within
+    // < 0.009 L1 across 720p, 1080p, and wide halo sigma ranges.
     const double sigma = std::max(static_cast<double>(params.Sigma), 0.5);
     const double k = -0.5 / (sigma * sigma);
-    const double maxRadius = sigma * 3.0 + 1.0;
+    const double maxRadius = sigma * 2.75;
     double rawWeights[12] = {};
     double rawOffsets[12] = {};
-    double wsum = 1.0;
-    int pairCount = 0;
-    for (int i = 0; i < 12; ++i) {
-        const double o1 = static_cast<double>(2 * i + 1);
+    const double w1 = std::exp(1.0 * k);
+    rawWeights[0] = 0.5 + w1;
+    rawOffsets[0] = w1 / rawWeights[0];
+    double wsum = 2.0 * rawWeights[0];
+    int pairCount = 1;
+    for (int i = 1; i < 12; ++i) {
+        const double o1 = static_cast<double>(2 * i);
         if (o1 > maxRadius) {
             break;
         }
         const double o2 = o1 + 1.0;
-        const double w1 = std::exp(o1 * o1 * k);
-        const double w2 = std::exp(o2 * o2 * k);
-        const double w = w1 + w2;
+        const double wa = std::exp(o1 * o1 * k);
+        const double wb = std::exp(o2 * o2 * k);
+        const double w = wa + wb;
         rawWeights[i] = w;
-        rawOffsets[i] = (o1 * w1 + o2 * w2) / w;
+        rawOffsets[i] = (o1 * wa + o2 * wb) / w;
         wsum += 2.0 * w;
         pairCount = i + 1;
     }
     const double invWsum = 1.0 / wsum;
-    params.BlurCenterWeight = static_cast<float>(invWsum);
+    params.BlurCenterWeight = 0.0F;
     params.PassLoopCount = static_cast<float>(pairCount);
     for (int i = 0; i < pairCount; ++i) {
         params.BlurTapOffset[i] = static_cast<float>(rawOffsets[i]);

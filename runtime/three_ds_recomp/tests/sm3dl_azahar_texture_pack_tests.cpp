@@ -3875,3 +3875,98 @@ TEST_F(Sm3dlAzaharTexturePackTest, SetBootPrewarmSeedsAfterRebuildEnqueuesAndDec
     EXPECT_EQ(prewarmTotal, 2U);
     EXPECT_EQ(prewarmDone, 2U);
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, WorkerPreAppliesColorTransformBeforeMipsAndInvalidatesOnRevisionChange) {
+    using namespace Sm3dl::Renderer;
+
+    static uint64_t gRevision = 1U;
+    static uint64_t gTargetHash = 0U;
+    struct RestoreGuard {
+        ~RestoreGuard() { SetTextureColorTransformHooks({}); }
+    } restore;
+
+    const auto loadDir = Root / "worker_ct_pack";
+    std::filesystem::create_directories(loadDir);
+    {
+        std::ofstream packJson(loadDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    const std::vector<uint8_t> nativeBytes(16U * 16U * 4U, 0x3AU);
+    const uint64_t hash = AzaharCityHash64(nativeBytes);
+    gTargetHash = hash;
+    gRevision = 11U;
+
+    std::vector<uint8_t> srcRgba(32U * 32U * 4U, 0U);
+    for (size_t i = 0U; i < srcRgba.size(); i += 4U) {
+        srcRgba[i + 0U] = 40U;
+        srcRgba[i + 1U] = 80U;
+        srcRgba[i + 2U] = 120U;
+        srcRgba[i + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hash, 0U, 0U), 32U, 32U, srcRgba);
+
+    SetTextureColorTransformHooks({
+        .Revision = []() noexcept -> uint64_t { return gRevision; },
+        .MatchesTexture = [](uint64_t newHash, uint64_t) noexcept -> bool { return newHash == gTargetHash; },
+        .TransformRgba8 = [](uint64_t, uint64_t, uint32_t w, uint32_t h, uint8_t* rgba) noexcept {
+            const uint8_t add = (gRevision == 11U) ? 100U : 180U;
+            for (size_t i = 0U; i < static_cast<size_t>(w) * h * 4U; i += 4U) {
+                rgba[i + 0U] = static_cast<uint8_t>(rgba[i + 0U] + add);
+            }
+        },
+        .NeedsLegacyHash = false,
+    });
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    rt.WaitForPendingLoads();
+
+    // Verify SceneTransitionUploadBoost tracks the explicit allowUploadBoost flag.
+    rt.SetSceneTransitionSync(true, false, false);
+    EXPECT_TRUE(rt.SceneTransitionSync());
+    EXPECT_FALSE(rt.SceneTransitionUploadBoost());
+    rt.SetSceneTransitionSync(true, false, true);
+    EXPECT_TRUE(rt.SceneTransitionUploadBoost());
+    rt.SetSceneTransitionSync(false, false, false);
+    EXPECT_FALSE(rt.SceneTransitionUploadBoost());
+
+    // First decode under revision 11: worker pre-applies color transform before mip generation.
+    const AzaharTextureRequest req{
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeBytes, .SyncWaitMs = 0U,
+    };
+    const auto queued1 = rt.ResolveOrQueue(req);
+    EXPECT_EQ(queued1.State, AzaharTextureResolveState::Pending);
+    rt.WaitForPendingLoads();
+    const auto ready1 = rt.PollQueued(hash);
+    ASSERT_EQ(ready1.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(ready1.Replacement, nullptr);
+    EXPECT_TRUE(ready1.Replacement->ColorTransformApplied);
+    EXPECT_EQ(ready1.Replacement->ColorTransformRevision, 11U);
+    ASSERT_NE(ready1.Replacement->Rgba8, nullptr);
+    EXPECT_EQ((*ready1.Replacement->Rgba8)[0], 140U);
+    ASSERT_NE(ready1.Replacement->ExtraMipsRgba8, nullptr);
+    ASSERT_FALSE(ready1.Replacement->ExtraMipsRgba8->empty());
+    EXPECT_EQ((*ready1.Replacement->ExtraMipsRgba8)[0][0], 140U);
+
+    // Bump revision to 12: stale cached entry must not be returned; re-decode applies revision 12.
+    gRevision = 12U;
+    EXPECT_EQ(rt.PollQueued(hash).State, AzaharTextureResolveState::Missing);
+    const auto queued2 = rt.ResolveOrQueue(req);
+    EXPECT_EQ(queued2.State, AzaharTextureResolveState::Pending);
+    rt.WaitForPendingLoads();
+    const auto ready2 = rt.PollQueued(hash);
+    ASSERT_EQ(ready2.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(ready2.Replacement, nullptr);
+    EXPECT_TRUE(ready2.Replacement->ColorTransformApplied);
+    EXPECT_EQ(ready2.Replacement->ColorTransformRevision, 12U);
+    EXPECT_EQ((*ready2.Replacement->Rgba8)[0], 220U);
+    ASSERT_NE(ready2.Replacement->ExtraMipsRgba8, nullptr);
+    EXPECT_EQ((*ready2.Replacement->ExtraMipsRgba8)[0][0], 220U);
+}

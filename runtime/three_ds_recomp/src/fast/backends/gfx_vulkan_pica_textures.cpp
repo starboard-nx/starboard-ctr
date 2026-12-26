@@ -610,7 +610,10 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                             resolved.UseNewHash ? resolved.NativeHash : 0U);
                         if (ctMatch.Matched) {
                             replacementColorMatched = true;
-                            if (ct.ShouldTransform()) {
+                            const bool alreadyPreTransformed =
+                                resolved.Replacement->ColorTransformApplied &&
+                                resolved.Replacement->ColorTransformRevision == ct.Revision();
+                            if (ct.ShouldTransform() && !alreadyPreTransformed) {
                                 const size_t expectedBytes =
                                     static_cast<size_t>(resolved.Replacement->Width) *
                                     resolved.Replacement->Height * 4U;
@@ -830,7 +833,10 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                                 : 0U);
                         if (ctMatch.Matched) {
                             replacementColorMatched = true;
-                            if (ct.ShouldTransform()) {
+                            const bool alreadyPreTransformed =
+                                replacementResult.Replacement->ColorTransformApplied &&
+                                replacementResult.Replacement->ColorTransformRevision == ct.Revision();
+                            if (ct.ShouldTransform() && !alreadyPreTransformed) {
                                 const size_t expectedBytes =
                                     static_cast<size_t>(
                                         replacementResult.Replacement->Width) *

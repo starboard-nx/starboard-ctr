@@ -26,6 +26,7 @@
 #if defined(__ANDROID__)
 #include "android_host.h"
 #endif
+#include "ctr_code_patch_loader.h"
 #include "sm3dl_native_game_bootstrap.h"
 #include "sm3dl_native_game_launch_profile.h"
 #include "sm3dl_product_info.h"
@@ -593,6 +594,45 @@ int main(int argc, char** argv) {
         launch.ControlConfig = Sm3dlNativeGame::NativeControlPreset(
             Sm3dlNativeGame::NativeControlProfile::Controller);
         std::string defaultProcessManifest = titleId.SwitchProcessManifestPath();
+        std::filesystem::path codePatchSelectedPlugin;
+        {
+            std::optional<std::string> patchCfgText;
+            if (Sm3dlNativeGame::SwitchBootConfigFilePresent("code_patch_enabled")) {
+                if (std::ifstream f(titleId.SwitchConfigPath("code_patch_enabled")); f) {
+                    std::string line;
+                    std::getline(f, line);
+                    patchCfgText = std::move(line);
+                }
+            }
+            const bool patchEnabled = Sm3dlNativeGame::ParseCodePatchEnabledConfig(
+                patchCfgText.has_value() ? std::optional<std::string_view>(*patchCfgText) : std::nullopt);
+            const auto patchPlan = Sm3dlNativeGame::ResolveCtrCodePatchPlan({
+                .VanillaGameDir = std::filesystem::path(titleId.SwitchPath("game")),
+                .ManifestFilename = titleId.ProcessManifestFilename,
+                .PluginFilename = titleId.PluginFilename,
+                .ConfigEnabled = patchEnabled,
+                .RequirePluginFile = true,
+            });
+            launch.VanillaGameDirectory = patchPlan.BaseGameDir;
+            launch.CodePatchAvailable = patchPlan.Available;
+            launch.CodePatchActive = patchPlan.Active;
+            launch.CodePatchLabel = Sm3dlNativeGame::ResolveCodePatchSettingLabel(
+                titleId.CodePatchSettingLabel, patchPlan.PatchName);
+            launch.CodePatchRomFsDirectory = patchPlan.CompanionRomFsDir;
+            if (patchPlan.Active) {
+                defaultProcessManifest = patchPlan.ManifestPath.string();
+                codePatchSelectedPlugin = patchPlan.PluginPath;
+                std::fprintf(stderr,
+                             "SM3DL_CODE_PATCH active=1 available=1 manifest=%s plugin=%s romfs=%s\n",
+                             patchPlan.ManifestPath.string().c_str(),
+                             patchPlan.PluginPath.string().c_str(),
+                             patchPlan.CompanionRomFsDir.empty()
+                                 ? "(none)"
+                                 : patchPlan.CompanionRomFsDir.string().c_str());
+            } else if (patchPlan.Available) {
+                std::fprintf(stderr, "SM3DL_CODE_PATCH active=0 available=1 (vanilla)\n");
+            }
+        }
         std::string defaultResourceRoot = titleId.SwitchPath("resources.o2r");
         std::string defaultSaveData = titleId.SwitchPath("savedata");
         std::string defaultUiProfile(titleId.UiProfile);
@@ -690,6 +730,12 @@ int main(int argc, char** argv) {
                 runtimeArguments.push_back(argv[index]);
             }
         }
+#if defined(__SWITCH__)
+        if (!pluginSelected && !codePatchSelectedPlugin.empty()) {
+            Sm3dlNativeGame::ConfigureTitlePlugin(codePatchSelectedPlugin);
+            pluginSelected = true;
+        }
+#endif
         argc = static_cast<int>(runtimeArguments.size());
         argv = runtimeArguments.data();
 #endif
@@ -697,6 +743,49 @@ int main(int argc, char** argv) {
             PrintSm3dlNativeGameUsage();
             return 2;
         }
+#if !defined(__SWITCH__)
+        if (!launch.CodePatchAvailable && !launch.A32ProcessManifestPath.empty()) {
+            std::optional<std::string> envText;
+            if (const char* envVal = std::getenv("SM3DL_CODE_PATCH_ENABLED"); envVal != nullptr) {
+                envText = std::string(envVal);
+            }
+            const bool patchEnabled = Sm3dlNativeGame::ParseCodePatchEnabledConfig(
+                envText.has_value() ? std::optional<std::string_view>(*envText) : std::nullopt);
+            const auto& activeTitleId = StarboardCtr::GetTitleIdentity();
+#if defined(_WIN32)
+            const std::string_view activePluginName = activeTitleId.WindowsPluginFilename;
+#else
+            const std::string_view activePluginName = activeTitleId.PluginFilename;
+#endif
+#if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
+            constexpr bool kRequirePatchPlugin = true;
+#else
+            constexpr bool kRequirePatchPlugin = false;
+#endif
+            const auto patchPlan = Sm3dlNativeGame::ResolveCtrCodePatchPlan({
+                .VanillaGameDir = launch.A32ProcessManifestPath.parent_path(),
+                .ManifestFilename = launch.A32ProcessManifestPath.filename().string(),
+                .PluginFilename = activePluginName,
+                .ConfigEnabled = patchEnabled,
+                .RequirePluginFile = kRequirePatchPlugin,
+            });
+            launch.VanillaGameDirectory = patchPlan.BaseGameDir;
+            launch.CodePatchAvailable = patchPlan.Available;
+            launch.CodePatchActive = patchPlan.Active;
+            launch.CodePatchLabel = Sm3dlNativeGame::ResolveCodePatchSettingLabel(
+                activeTitleId.CodePatchSettingLabel, patchPlan.PatchName);
+            launch.CodePatchRomFsDirectory = patchPlan.CompanionRomFsDir;
+            if (patchPlan.Active) {
+                launch.A32ProcessManifestPath = patchPlan.ManifestPath;
+#if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
+                if (!pluginSelected && !patchPlan.PluginPath.empty()) {
+                    Sm3dlNativeGame::ConfigureTitlePlugin(patchPlan.PluginPath);
+                    pluginSelected = true;
+                }
+#endif
+            }
+        }
+#endif
 
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
 #if defined(__SWITCH__)
@@ -1029,12 +1118,14 @@ int main(int argc, char** argv) {
         Fast::Deko3dBeginPrefetchShaderPack();
         Fast::Deko3dBeginEarlyTexturePackInit();
         {
-            const std::filesystem::path gameDir =
+            const std::filesystem::path manifestDir =
                 launch.A32ProcessManifestPath.empty()
                     ? std::filesystem::path(titleId.SwitchPath("game"))
                     : launch.A32ProcessManifestPath.parent_path();
-            const std::filesystem::path romfsPath = gameDir / "romfs.bin";
-            const std::filesystem::path codeBinPath = gameDir / "code.bin";
+            const std::filesystem::path baseGameDir =
+                launch.VanillaGameDirectory.empty() ? manifestDir : launch.VanillaGameDirectory;
+            const std::filesystem::path romfsPath = baseGameDir / "romfs.bin";
+            const std::filesystem::path codeBinPath = manifestDir / "code.bin";
             if (!Sm3dlNativeGame::RunSwitchShaderPrecompileIfNeeded(
                     std::filesystem::path(std::string(titleId.SwitchRootDir)),
                     romfsPath, codeBinPath)) {

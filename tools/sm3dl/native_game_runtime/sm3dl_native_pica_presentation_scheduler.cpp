@@ -777,6 +777,10 @@ GpuVariantTuner &DepthPrepassTuner() {
 // Whether the last presented picture was drawn with depth-only copies (the
 // tag its GPU time comes back with). Render thread.
 std::atomic<bool> gLastPictureUsedDepthPrepass{false};
+// Whether the last presented picture contained any 3D / depth-tested draws
+// (false on pure 2D loading cards / splash screens so DRS and depth_prepass=auto
+// freeze instead of ramping up right before a heavy 3D scene reveal).
+std::atomic<bool> gLastPictureHad3dDraws{false};
 
 #if defined(__SWITCH__)
 // Suppress DepthPrepassTuner observations while shader compilation or
@@ -1114,6 +1118,23 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   }
   if (presentation) {
     gLastPictureUsedDepthPrepass.store(!mDepthPrepassDraws.empty(), std::memory_order_relaxed);
+    bool had3dDraws = false;
+    for (size_t index = 0U; index < sample.Draws.size(); ++index) {
+      if (skipDraw(index) || sample.Draws[index].BasePlan == nullptr) {
+        continue;
+      }
+      const auto &plan = *sample.Draws[index].BasePlan;
+      const auto layer = plan.Composition.Layer;
+      const auto &depth = plan.State.OutputMerger.Depth;
+      if (layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+          layer == Sm3dlPicaCompositionLayer::TransparentWorld ||
+          layer == Sm3dlPicaCompositionLayer::Atmosphere ||
+          (depth.TestEnabled && depth.Compare != Sm3dlPicaCompareFunction::Always)) {
+        had3dDraws = true;
+        break;
+      }
+    }
+    gLastPictureHad3dDraws.store(had3dDraws, std::memory_order_relaxed);
   }
 #if defined(__SWITCH__)
   struct ShaderCompileActivityGuard {
@@ -2120,6 +2141,10 @@ Sm3dlPicaPresentationScheduler::MakeSnapshotTarget(
 
 bool Sm3dlPicaLastPictureUsedDepthPrepass() noexcept {
   return gLastPictureUsedDepthPrepass.load(std::memory_order_relaxed);
+}
+
+bool Sm3dlPicaLastPictureHad3dDraws() noexcept {
+  return gLastPictureHad3dDraws.load(std::memory_order_relaxed);
 }
 
 // The tuner belongs to the render thread; the perf line is written by the

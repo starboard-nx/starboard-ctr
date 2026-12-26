@@ -3577,6 +3577,22 @@ void TestRomFsCoalescedBlockReadsAndZeroCopy() {
         Require(!syncColdCache->PlanPostMissPrefetch(smallRead.size(), postOff, postSize),
                 "PlanPostMissPrefetch should return false once next block is already cached");
 
+        // Background Warm() must cap each individual card read to kMaxWarmChunkBlocks
+        // (2 blocks = 128 KiB) so live synchronous reads never stall behind a 1 MiB warm read.
+        static_assert(CtrRomFsBlockCache::kMaxWarmChunkBlocks == 2U,
+                      "Warm chunk cap must be 2 blocks (128 KiB)");
+        CtrRomFsBlockCache warmChunkCache(romfsPath);
+        constexpr size_t kWarmSpan = 8U * CtrRomFsBlockCache::kBlockBytes; // 512 KiB
+        Require(warmChunkCache.Warm(0U, kWarmSpan), "512 KiB chunked Warm() failed");
+        Require(warmChunkCache.CachedBlockCount() == 8U &&
+                    warmChunkCache.StreamReadCallCount() == 4U,
+                "512 KiB Warm() must split into 4 <= 128 KiB reads");
+        std::vector<uint8_t> warmVerify(kWarmSpan, 0U);
+        Require(warmChunkCache.Read(0U, warmVerify) &&
+                    std::equal(warmVerify.begin(), warmVerify.end(), image.begin()) &&
+                    warmChunkCache.StreamReadCallCount() == 4U,
+                "chunked Warm() cached bytes mismatch or missed RAM cache");
+
         // Past-EOF non-zero read must fail cleanly; zero-length reads at/past EOF succeed.
         std::array<uint8_t, 16> oobBuf{};
         Require(!cache.Read(kTotalSize - 4U, oobBuf),

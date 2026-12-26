@@ -1,3 +1,4 @@
+#include "ctr_code_patch_loader.h"
 #include "ctr_layered_romfs.h"
 #include "sm3dl_native_a32_ctr_host_internal.h"
 
@@ -1308,6 +1309,162 @@ void TestLazyVirtualRomFsSequentialPrefetchGroup() {
             "Subsequent reads hit prefetched cache without regenerating");
 }
 
+void TestDualPayloadCodePatchPlannerAndRomFsPrecedence() {
+    using namespace Sm3dlNativeGame;
+    TempDirGuard tmp("code_patch_dual_payload");
+    const std::filesystem::path gameDir = tmp.Path / "game";
+    const std::filesystem::path patchDir = gameDir / "patches" / "code_patch";
+    const std::filesystem::path patchRomFsDir = patchDir / "romfs";
+    const std::filesystem::path modsDir = tmp.Path / "mods";
+    std::filesystem::create_directories(gameDir);
+    std::filesystem::create_directories(modsDir);
+
+    // 1. Config parser edge cases.
+    Require(!ParseCodePatchEnabledConfig(std::nullopt), "missing code_patch_enabled defaults off");
+    Require(!ParseCodePatchEnabledConfig(""), "empty code_patch_enabled defaults off");
+    Require(!ParseCodePatchEnabledConfig("0\n"), "0 disables code patch");
+    Require(!ParseCodePatchEnabledConfig("false"), "false disables code patch");
+    Require(!ParseCodePatchEnabledConfig("off"), "off disables code patch");
+    Require(ParseCodePatchEnabledConfig("1"), "1 enables code patch");
+    Require(ParseCodePatchEnabledConfig(" 1 \r\n"), "whitespace-trimmed 1 enables code patch");
+    Require(ParseCodePatchEnabledConfig("TRUE"), "case-insensitive true enables code patch");
+    Require(ParseCodePatchEnabledConfig("on"), "on enables code patch");
+
+    // 2. Label resolution precedence.
+    Require(ResolveCodePatchSettingLabel("Code Patch", "") == "Code Patch",
+            "default label without patch.json falls back to Code Patch");
+    Require(ResolveCodePatchSettingLabel("Code Patch", "Custom Enhancement") == "Custom Enhancement",
+            "default label adopts patch.json name when present");
+    Require(ResolveCodePatchSettingLabel("Title Override Label", "Custom Enhancement") == "Title Override Label",
+            "explicit non-default TitleIdentity label overrides patch.json name");
+
+    const std::string manifestName = "title_native_process_manifest.json";
+    const std::string pluginName = "title_aot.so";
+    const std::vector<uint8_t> dummyManifest{'{', '}'};
+    const std::vector<uint8_t> dummyPlugin{'E', 'L', 'F'};
+    const std::vector<uint8_t> dummyCode{0x01U, 0x02U};
+    WriteBytes(gameDir / manifestName, dummyManifest);
+    WriteBytes(gameDir / pluginName, dummyPlugin);
+    WriteBytes(gameDir / "code.bin", dummyCode);
+
+    // 3. Unavailable (no patches/code_patch directory): always resolves Vanilla even if config enabled.
+    {
+        const auto plan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = true,
+            .RequirePluginFile = true,
+        });
+        Require(!plan.Available && !plan.Active, "unavailable patch slot stays inactive");
+        Require(plan.ManifestPath == gameDir / manifestName &&
+                    plan.PluginPath == gameDir / pluginName &&
+                    plan.CodeBinPath == gameDir / "code.bin" &&
+                    plan.CompanionRomFsDir.empty(),
+                "unavailable patch slot resolves vanilla paths");
+    }
+
+    // 4. Incomplete patch slot (manifest present, plugin missing): stays unavailable.
+    std::filesystem::create_directories(patchDir);
+    WriteBytes(patchDir / manifestName, dummyManifest);
+    {
+        const auto plan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = true,
+            .RequirePluginFile = true,
+        });
+        Require(!plan.Available && !plan.Active, "patch slot missing plugin stays unavailable");
+    }
+
+    // 5. Complete patch slot + patch.json + companion romfs/.
+    const std::vector<uint8_t> patchPluginBytes{'E', 'L', 'F', '2'};
+    const std::vector<uint8_t> patchCodeBytes{0xAAU, 0xBBU};
+    const std::vector<uint8_t> patchSharedBytes{0x22U, 0x22U, 0x22U, 0x22U};
+    const std::vector<uint8_t> patchOnlyBytes{0x33U, 0x33U, 0x33U, 0x33U};
+    WriteBytes(patchDir / pluginName, patchPluginBytes);
+    WriteBytes(patchDir / "code.bin", patchCodeBytes);
+    {
+        std::ofstream meta(patchDir / "patch.json");
+        meta << R"({"name":"Example Patch","variant":"hd_hud","has_romfs":true})";
+    }
+    std::filesystem::create_directories(patchRomFsDir / "data");
+    WriteBytes(patchRomFsDir / "data" / "shared.bin", patchSharedBytes);
+    WriteBytes(patchRomFsDir / "data" / "patch_only.bin", patchOnlyBytes);
+
+    // 5a. Available + disabled -> Available=true, Active=false, vanilla paths, no companion RomFS.
+    {
+        const auto plan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = false,
+            .RequirePluginFile = true,
+        });
+        Require(plan.Available && !plan.Active, "available+disabled exposes toggle but boots vanilla");
+        Require(plan.PatchName == "Example Patch" && plan.PatchVariant == "hd_hud" && plan.HasRomFsFlag,
+                "patch.json metadata parsed cleanly");
+        Require(plan.ManifestPath == gameDir / manifestName &&
+                    plan.PluginPath == gameDir / pluginName &&
+                    plan.CodeBinPath == gameDir / "code.bin" &&
+                    plan.CompanionRomFsDir.empty(),
+                "available+disabled keeps vanilla manifest/plugin/code and skips companion RomFS");
+    }
+
+    // 5b. Available + enabled -> Active=true, patch manifest/plugin/code, companion RomFS dir populated.
+    const auto activePlan = ResolveCtrCodePatchPlan({
+        .VanillaGameDir = gameDir,
+        .ManifestFilename = manifestName,
+        .PluginFilename = pluginName,
+        .ConfigEnabled = true,
+        .RequirePluginFile = true,
+    });
+    Require(activePlan.Available && activePlan.Active, "available+enabled activates patch slot");
+    Require(activePlan.BaseGameDir == gameDir &&
+                activePlan.ManifestPath == patchDir / manifestName &&
+                activePlan.PluginPath == patchDir / pluginName &&
+                activePlan.CodeBinPath == patchDir / "code.bin" &&
+                activePlan.CompanionRomFsDir == patchRomFsDir,
+            "available+enabled routes manifest/plugin/code/romfs to patches/code_patch/");
+
+    // 6. End-to-end CtrLayeredRomFs precedence:
+    //    Base romfs.bin < patches/code_patch/romfs/ < user mods/.
+    SyntheticRomFsBuilder baseBuilder;
+    baseBuilder.AddFile("data/base_only.bin", {0x11U, 0x11U, 0x11U, 0x11U});
+    baseBuilder.AddFile("data/shared.bin", {0x10U, 0x10U, 0x10U, 0x10U});
+    baseBuilder.AddFile("data/patch_only.bin", {0x12U, 0x12U, 0x12U, 0x12U});
+    const std::filesystem::path baseImg = gameDir / "romfs.bin";
+    WriteBytes(baseImg, baseBuilder.Build(/*wrapIvfc=*/true));
+
+    // User mod overrides data/shared.bin with 0x44, leaving data/patch_only.bin to the code patch!
+    std::filesystem::create_directories(modsDir / "user_mod" / "romfs" / "data");
+    const std::vector<uint8_t> userSharedBytes{0x44U, 0x44U, 0x44U, 0x44U};
+    WriteBytes(modsDir / "user_mod" / "romfs" / "data" / "shared.bin", userSharedBytes);
+
+    CtrLayeredRomFsBuildOptions opts{};
+    opts.BaseRomFsPath = baseImg;
+    opts.ModsDirectory = modsDir;
+    opts.BaseOverlayRomFsDirectory = activePlan.CompanionRomFsDir;
+    std::string err;
+    const auto discovered = DiscoverAndBuildCtrMods(opts, &err);
+    Require(discovered.RomFs != nullptr && err.empty(),
+            "DiscoverAndBuildCtrMods builds layered RomFS with companion code patch overlay");
+    Require(discovered.ActiveModNames.size() == 1U && discovered.ActiveModNames[0] == "user_mod",
+            "companion code patch overlay stays out of user ActiveModNames");
+
+    Level3RomFsVerifier verifier(*discovered.RomFs);
+    const auto baseOnly = verifier.ReadVerified("data/base_only.bin");
+    const auto patchOnly = verifier.ReadVerified("data/patch_only.bin");
+    const auto shared = verifier.ReadVerified("data/shared.bin");
+    Require(baseOnly.has_value() && (*baseOnly)[0] == 0x11U,
+            "unmodified file served from base romfs.bin");
+    Require(patchOnly.has_value() && (*patchOnly)[0] == 0x33U,
+            "code patch companion RomFS overrides base romfs.bin");
+    Require(shared.has_value() && (*shared)[0] == 0x44U,
+            "user mods/ strictly override code patch companion RomFS");
+}
+
 } // namespace
 
 int main() {
@@ -1321,6 +1478,7 @@ int main() {
     TestBaseRomFsUsesCachedCoalescedBacking();
     TestLazyVirtualRomFsAsyncWarmAndCache();
     TestLazyVirtualRomFsSequentialPrefetchGroup();
+    TestDualPayloadCodePatchPlannerAndRomFsPrecedence();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);

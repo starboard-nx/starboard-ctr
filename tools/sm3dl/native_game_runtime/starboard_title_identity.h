@@ -27,6 +27,9 @@ struct TitleIdentity {
     std::string_view PluginFilename = "sm3dl_title_aot.so";
     std::string_view WindowsPluginFilename = "sm3dl_title_aot.dll";
     std::string_view ProcessManifestFilename = "sm3dl_native_process_manifest.json";
+    // Display label for the optional side-by-side code patch toggle in Settings
+    // (shown only when game/patches/code_patch/ is installed).
+    std::string_view CodePatchSettingLabel = "Code Patch";
     std::string_view DefaultUpdaterManifestUrl =
         "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json";
     // Optional explicit pre-release OTA manifest URL. When empty, Starboard

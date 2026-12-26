@@ -154,6 +154,9 @@ class Sm3dlPicaDeferredPlanBuilder final {
                                                  std::string*);
     friend class DeferredPlanResolver;
 
+    struct PredecodeJob;
+    class PredecodeRunner;
+
     // Outlives the builder: a batch may be released by the last frame that
     // holds one of its placeholders, on any thread.
     struct BatchPool {
@@ -168,6 +171,9 @@ class Sm3dlPicaDeferredPlanBuilder final {
     };
 
     static void EnsureBatchPlanStorageLocked(Sm3dlPicaDeferredPlanBatch& batch);
+    static void CollectPredecodeJobs(const Sm3dlPicaVulkanDrawPlan& plan,
+                                     std::vector<PredecodeJob>& jobs);
+    static void RunPredecodeJob(const PredecodeJob& job);
     using DiscardResourceList = std::vector<decltype(Sm3dlPicaDrawSubmission::Resources)>;
 
     // Builds a pending slot without per-draw clock calls; returns true if the
@@ -182,6 +188,7 @@ class Sm3dlPicaDeferredPlanBuilder final {
                    std::atomic<uint64_t>& waits,
                    std::atomic<uint64_t>& nanoseconds,
                    bool isConsumer = false);
+    void EnqueuePredecodeJobs(std::vector<PredecodeJob>& jobs);
     void WorkerLoop();
 
     Sm3dlPicaVulkanShaderSourceCache& mShaderCache;
@@ -199,6 +206,7 @@ class Sm3dlPicaDeferredPlanBuilder final {
     bool mStop = false;
     // Mirror of mStop the worker polls between slots without a lock.
     std::atomic<bool> mStopRequested{false};
+    std::unique_ptr<PredecodeRunner> mPredecodeRunner;
     std::thread mThread;
     std::atomic<uint64_t> mDeferredDraws{0};
     std::atomic<uint64_t> mWorkerBuilds{0};

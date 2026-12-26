@@ -1331,8 +1331,26 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
     if (error != nullptr) {
         error->clear();
     }
-    if (enabledMods.empty() && options.BuildVirtualFiles == nullptr) {
+    std::error_code baseOverlayEc;
+    const bool hasBaseOverlay =
+        !options.BaseOverlayRomFsDirectory.empty() &&
+        std::filesystem::is_directory(options.BaseOverlayRomFsDirectory, baseOverlayEc) &&
+        !baseOverlayEc;
+    if (enabledMods.empty() && !hasBaseOverlay && options.BuildVirtualFiles == nullptr) {
         return nullptr;
+    }
+
+    std::vector<CtrModDescriptor> combinedMods;
+    const std::vector<CtrModDescriptor>* effectiveMods = &enabledMods;
+    if (hasBaseOverlay) {
+        combinedMods.reserve(enabledMods.size() + 1U);
+        CtrModDescriptor patchOverlay;
+        patchOverlay.Name = "__code_patch_romfs__";
+        patchOverlay.RootDirectory = options.BaseOverlayRomFsDirectory.parent_path();
+        patchOverlay.RomFsDirectory = options.BaseOverlayRomFsDirectory;
+        combinedMods.push_back(std::move(patchOverlay));
+        combinedMods.insert(combinedMods.end(), enabledMods.begin(), enabledMods.end());
+        effectiveMods = &combinedMods;
     }
 
     // Phase 1: Scan all enabled mods' romfs/ and exefs/ files and build fingerprint.
@@ -1343,12 +1361,12 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
     };
 
     std::vector<ScannedMod> scannedMods;
-    scannedMods.reserve(enabledMods.size());
+    scannedMods.reserve(effectiveMods->size());
     Fnv1a64Hasher hasher;
     hasher.UpdateString("CTR_LAYERED_ROMFS_V1");
     bool hasAnyRomFsEntry = false;
 
-    for (const auto& mod : enabledMods) {
+    for (const auto& mod : *effectiveMods) {
         ScannedMod scanned;
         scanned.Descriptor = &mod;
         CollectModSubtreeFiles(mod.RomFsDirectory, scanned.RomFsEntries);

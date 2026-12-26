@@ -108,6 +108,7 @@ public:
             mExitPending = false;
             mInPairMode = false;
             mFastStreak = 0U;
+            mConsecutivePairSlipSteps = 0U;
         }
     }
 
@@ -152,15 +153,29 @@ public:
                 }
             }
         }
-        const bool evenWholeStep =
-            guestRefreshesRun == 2U && hostFrameCompletedStep &&
+        // A 30 Hz guest whose internal timer ticks slightly faster than 2 host
+        // VBlanks (e.g. 33.0 ms vs 33.33 ms) slips parity by 1 VBlank roughly
+        // once every 50 steps: refresh 0 completes step N instead of refresh 1.
+        // The refresh loop stops after refresh 0 (never starting step N+1's
+        // non-step half), and we accept that single isolated 1-refresh step as
+        // a clean whole step so pair mode stays locked with zero cadence
+        // collapse. Two consecutive 1-refresh steps indicate a genuine 60 Hz
+        // screen and exit pair mode cleanly.
+        const bool pairSlipWholeStep =
+            mInPairMode && !mExitPending && mConsecutivePairSlipSteps == 0U &&
+            guestRefreshesRun == 1U && hostFrameCompletedStep &&
             stepsCompletedThisPass == 1U && lastRefreshCompletedStep;
+        const bool evenWholeStep =
+            (guestRefreshesRun == 2U && hostFrameCompletedStep &&
+             stepsCompletedThisPass == 1U && lastRefreshCompletedStep) ||
+            pairSlipWholeStep;
         if (!evenWholeStep) {
             const bool wasInPairMode = mInPairMode;
             const bool wasExitPending = mExitPending;
             mInPairMode = false;
             mExitPending = false;
             mFastStreak = 0U;
+            mConsecutivePairSlipSteps = 0U;
             // Proactive slow-step entry: in 30 Hz single mode, the two refreshes
             // of a step run in separate 16.67 ms host frames, so only enter pair
             // mode when the step-completing refresh itself threatens 16.67 ms
@@ -198,16 +213,23 @@ public:
             return false;
         }
         mSlowStreak = 0U;
+        if (pairSlipWholeStep) {
+            ++mConsecutivePairSlipSteps;
+        } else {
+            mConsecutivePairSlipSteps = 0U;
+        }
         if (mInPairMode) {
-            if (passStepWorkMs <= mConfig.FastStepMs) {
-                ++mFastStreak;
-            } else {
-                mFastStreak = 0U;
-            }
-            if (mFastStreak >= mConfig.FastStreakToExit) {
-                mExitPending = true;
-                mFastStreak = 0U;
-                return false;
+            if (!pairSlipWholeStep) {
+                if (passStepWorkMs <= mConfig.FastStepMs) {
+                    ++mFastStreak;
+                } else {
+                    mFastStreak = 0U;
+                }
+                if (mFastStreak >= mConfig.FastStreakToExit) {
+                    mExitPending = true;
+                    mFastStreak = 0U;
+                    return false;
+                }
             }
             return true;
         }
@@ -222,6 +244,7 @@ public:
         mExitPending = false;
         mFastStreak = 0U;
         mSlowStreak = 0U;
+        mConsecutivePairSlipSteps = 0U;
         mNextRefreshCompletesStep = false;
         mConsecutiveNonStepRefreshes = 0U;
         mPendingSingleStepHasNonStep = false;
@@ -242,6 +265,7 @@ private:
     bool mExitPending = false;
     uint32_t mFastStreak = 0U;
     uint32_t mSlowStreak = 0U;
+    uint32_t mConsecutivePairSlipSteps = 0U;
     bool mNextRefreshCompletesStep = false;
     uint32_t mConsecutiveNonStepRefreshes = 0U;
     bool mPendingSingleStepHasNonStep = false;

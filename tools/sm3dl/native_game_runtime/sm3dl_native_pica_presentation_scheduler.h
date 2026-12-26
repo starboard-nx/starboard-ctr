@@ -344,6 +344,7 @@ private:
 // pass is chosen per scene by the GPU time the console measures for pictures
 // with and without it (sm3dl_native_gpu_variant_tuner.h). Render thread.
 [[nodiscard]] bool Sm3dlPicaLastPictureUsedDepthPrepass() noexcept;
+[[nodiscard]] bool Sm3dlPicaLastPictureHad3dDraws() noexcept;
 [[nodiscard]] bool Sm3dlPicaDepthPrepassDecisionActive() noexcept;
 void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs);
 void SetSm3dlPicaDepthPrepassSamplingSuppressed(bool suppressed) noexcept;

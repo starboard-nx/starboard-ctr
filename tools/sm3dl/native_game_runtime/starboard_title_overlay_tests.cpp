@@ -156,6 +156,10 @@ void TestTitleFontGlyphUpscale() {
     Require(TitleFontGlyphUpscale(48U, 256U, true, 1U, false) == 4U, "legacy rule: 48 px glyph 4x when on");
     Require(TitleFontGlyphUpscale(100U, 256U, true, 1U, false) == 2U, "legacy rule: 100 px glyph 2x");
     Require(TitleFontGlyphUpscale(26U, 0U, true, 4U, true) == 1U, "no extent: no upscale");
+    TitleOverlayInputResult defaultOverlay{};
+    Require(!defaultOverlay.OpaqueFullscreen, "OpaqueFullscreen defaults to false");
+    defaultOverlay.OpaqueFullscreen = true;
+    Require(defaultOverlay.OpaqueFullscreen, "OpaqueFullscreen can be toggled true");
 }
 
 } // namespace

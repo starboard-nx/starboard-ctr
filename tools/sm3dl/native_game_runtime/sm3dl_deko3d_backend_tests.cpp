@@ -1496,7 +1496,8 @@ void TestTransferAndScanout() {
                                                           1'000'000ULL) == 1U &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, false, 0ULL) == 0U &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, false, 0ULL) == 45U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, false, 0ULL) == 0U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 0ULL) == 45U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 59'000'000ULL) == 1U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 60'000'000ULL) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, true, 0ULL) == 2U &&
@@ -1505,7 +1506,7 @@ void TestTransferAndScanout() {
                   Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 5'000'000ULL) == 1U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 6'000'000ULL) == 0U,
-          "Title/File Select (preferSyncPack) restores v0.2.0 45ms/60ms sync wait & 32MiB/32ms upload budgets while mid-gameplay 2D UI stays <=2ms and fade/loading transitions cap at <=6ms");
+          "preferSyncPack grants 45ms/60ms sync wait strictly to 2D UI draws while live 3D textures never block");
   Require(Fast::Deko3d::ResolveDeko3dFbCompression(false, "") &&
               Fast::Deko3d::ResolveDeko3dFbCompression(true, "") &&
               !Fast::Deko3d::ResolveDeko3dFbCompression(true, "0\n") &&
@@ -5749,7 +5750,165 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
   SetDefaultDeko3dMsaaMode(0U);
 }
 
+void TestPass2HardwareHitchKillersAndZeroLossPost() {
+  using namespace Fast::Deko3d;
+
+  // Fix 1: Hidden SecondaryLowerScreen must never run post-FX / fxaa alt class
+  // and must stay capped <= 2.0x when !Present instead of bouncing to 4.5x.
+  Require(PicaDrawNeedsFxaaClass(false, false, 0x0FU, 240U, 400U, false, false, false, true, false),
+          "primary 3D target with post-FX enabled uses fxaa alt class");
+  Require(!PicaDrawNeedsFxaaClass(true, false, 0x0FU, 240U, 320U, false, false, false, true, false),
+          "SecondaryLowerScreen never triggers post-FX / fxaa alt class");
+  Require(!PicaDrawNeedsFxaaClass(false, true, 0x0FU, 240U, 400U, false, false, false, true, false),
+          "depth-only draw does not trigger fxaa alt class");
+  Require(PicaTransferNeedsNoHudPostPass(true, false, true, false, true, true),
+          "primary 3D transfer with no HUD still runs no-HUD post-FX pass");
+  Require(!PicaTransferNeedsNoHudPostPass(true, true, true, false, true, true),
+          "SecondaryLowerScreen transfer never triggers no-HUD post-FX pass");
+  Require(!PicaTransferNeedsNoHudPostPass(true, false, true, true, true, true),
+          "already-post-processed transfer does not run a second post pass");
+  Require(ResolvePicaSecondaryLowerScale(4.5F, false, false, 0.0F) == 2.0F,
+          "hidden SecondaryLowerScreen (!Present) stays capped at <= 2.0x even on 4.5x target");
+  Require(ResolvePicaSecondaryLowerScale(1.5F, false, false, 0.0F) == 1.5F,
+          "hidden SecondaryLowerScreen (!Present) respects lower target Alloc.Scale");
+  Require(ResolvePicaSecondaryLowerScale(4.5F, true, false, 0.30F) == 2.0F,
+          "compact corner PiP (< 45% viewport height) stays capped at <= 2.0x");
+  Require(ResolvePicaSecondaryLowerScale(4.5F, true, true, 0.80F) == 4.5F,
+          "presented centered overlay uses full Alloc.Scale");
+
+  // Fix 2.1: Replacement upload-cap bypass strictly gated on is2dUi and size cap
+  // for live non-curtain 2D atlases.
+  Require(!ShouldBypassReplacementUploadCap(false, true, false, false, 64ULL << 10),
+          "preferSyncPack never bypasses upload cap for 3D world textures");
+  Require(ShouldBypassReplacementUploadCap(false, true, false, true, 8ULL << 20),
+          "preferSyncPack bypasses upload cap for 2D UI textures");
+  Require(ShouldBypassReplacementUploadCap(false, false, true, true, 8ULL << 20),
+          "curtainDrain bypasses upload cap for 2D UI textures");
+  Require(ShouldBypassReplacementUploadCap(false, false, false, true, kSmallLive2dUiBypassMaxBytes),
+          "live non-curtain 2D UI textures <= 1 MiB bypass upload cap");
+  Require(!ShouldBypassReplacementUploadCap(false, false, false, true, kSmallLive2dUiBypassMaxBytes + 1ULL),
+          "live non-curtain 4-8 MiB 2D atlases pace cleanly under upload budget");
+  Require(ShouldBypassReplacementUploadCap(true, false, false, false, 8ULL << 20),
+          "livePreviewBoosted bypasses upload cap when explicitly armed");
+
+  // Fix 3.1: SceneTransitionSyncTracker::HiddenTransitionActive() only boosts
+  // upload caps on opaque UpperFadeActive / LoadingPhase, NOT visible StageChanged.
+  {
+    SceneTransitionSyncTracker tr;
+    Require(tr.Observe({.StageChanged = true}) && !tr.HiddenTransitionActive(),
+            "visible StageChanged activates async sync without tripling upload caps");
+    tr.Reset();
+    Require(tr.Observe({.ModeChanged = true}) && !tr.HiddenTransitionActive(),
+            "visible ModeChanged activates async sync without tripling upload caps");
+    tr.Reset();
+    Require(tr.Observe({.FsReadBytesDelta = SceneTransitionSyncTracker::kFsBurstBytesThreshold}) &&
+                !tr.HiddenTransitionActive(),
+            "visible RomFS burst does not triple upload caps");
+    tr.Reset();
+    Require(tr.Observe({.UpperFadeActive = true}) && tr.HiddenTransitionActive(),
+            "UpperFadeActive enables hidden transition upload boost");
+    Require(tr.Observe({}) && !tr.HiddenTransitionActive(),
+            "post-fade visible hold drops hidden transition upload boost immediately");
+    tr.Reset();
+    Require(tr.Observe({.LoadingPhase = true}) && tr.HiddenTransitionActive(),
+            "LoadingPhase enables hidden transition upload boost");
+  }
+
+  // Fix 4.2: Depth-disabled target skip and PicaCopyImagePool reuse/clear-skip/aging.
+  Require(!ShouldAllocatePicaDepthTarget(false, false, false, false),
+          "depth-disabled fullscreen bounce draw skips lazy depth target allocation");
+  Require(ShouldAllocatePicaDepthTarget(true, false, false, false) &&
+              ShouldAllocatePicaDepthTarget(false, true, false, false) &&
+              ShouldAllocatePicaDepthTarget(false, false, true, false) &&
+              ShouldAllocatePicaDepthTarget(false, false, false, true),
+          "depth-only, depth-test, depth-write, or stencil draws allocate depth target");
+  {
+    const PicaCopyImagePoolMeta entry{
+        .Width = 256U,
+        .Height = 512U,
+        .OpaqueAlpha = true,
+        .Bytes = 524288U,
+        .RetiredFrame = 100U,
+        .CleanBackground = true,
+        .CleanBackgroundOpaqueAlpha = true,
+        .WrittenMinX = 0U,
+        .WrittenMinY = 0U,
+        .WrittenMaxX = 240U,
+        .WrittenMaxY = 400U,
+    };
+    Require(CanReusePooledCopyImage(entry, 256U, 512U, true, 103U, 3U),
+            "copy image pool reuses exact match once frames-in-flight elapsed");
+    Require(!CanReusePooledCopyImage(entry, 256U, 512U, true, 102U, 3U),
+            "copy image pool never reuses image before GPU frames-in-flight finish");
+    Require(!CanReusePooledCopyImage(entry, 512U, 512U, true, 110U, 3U) &&
+                !CanReusePooledCopyImage(entry, 256U, 256U, true, 110U, 3U) &&
+                !CanReusePooledCopyImage(entry, 256U, 512U, false, 110U, 3U),
+            "copy image pool rejects mismatched width, height, or alpha mode");
+    Require(CanSkipPooledDerivedCopyClear(entry, true, true, 0U, 0U, 240U, 400U),
+            "reused derived copy covering previous written bounds skips redundant clear pass");
+    Require(!CanSkipPooledDerivedCopyClear(entry, false, true, 0U, 0U, 240U, 400U) &&
+                !CanSkipPooledDerivedCopyClear(entry, true, false, 0U, 0U, 240U, 400U) &&
+                !CanSkipPooledDerivedCopyClear(entry, true, true, 0U, 0U, 200U, 400U) &&
+                !CanSkipPooledDerivedCopyClear(entry, true, true, 16U, 0U, 240U, 400U),
+            "alpha mismatch, multi-region, or narrower write rect keeps clear pass");
+    Require(!ShouldAgeOutPooledCopyImage(entry, 100U + kPicaCopyImagePoolIdleFrames, 3U) &&
+                ShouldAgeOutPooledCopyImage(entry, 100U + kPicaCopyImagePoolIdleFrames + 1U, 3U),
+            "pooled copy images age out cleanly after kPicaCopyImagePoolIdleFrames");
+  }
+
+  // Fix 5: Center-merged hardware bilinear half-tap Gaussian blur params and
+  // opaque fullscreen overlay post-FX skip.
+  {
+    const auto plan = PlanPicaBloom(1080U, 1920U);
+    const auto uv = PlanPicaScanoutUv(true, 1080U, 1920U, 1080U, 1920U);
+    const auto sw3 = ParsePicaPostTuning("look=vivid bloomwide=1");
+    for (int pass : {1, 2, 3, 4}) {
+      const auto p = BuildPicaBloomPassParams(uv, true, plan, pass, sw3);
+      const int pairs = static_cast<int>(p.PassLoopCount);
+      Require(p.BlurCenterWeight == 0.0F && pairs >= 1 && pairs <= 12 &&
+                  p.BlurTapOffset[0] > 0.0F && p.BlurTapOffset[0] < 1.0F,
+              "center-merged Gaussian blur folds center tap into pair 0 (BlurCenterWeight == 0)");
+      double sum = 0.0;
+      for (int i = 0; i < pairs; ++i) {
+        sum += 2.0 * static_cast<double>(p.BlurTapWeight[i]);
+      }
+      Require(std::fabs(sum - 1.0) < 1e-5,
+              "center-merged Gaussian blur normalized pair weights sum exactly to 1.0");
+    }
+    const auto p5 = BuildPicaBloomPassParams(uv, true, plan, 5, sw3);
+    Require(p5.BlurCenterWeight == 1.0F && p5.PassLoopCount == 0.0F,
+            "bloom pass 5 preserves single center-tap composite mode");
+    Require(!ShouldSkipBlackoutPostEffects(false, false) &&
+                ShouldSkipBlackoutPostEffects(true, false) &&
+                ShouldSkipBlackoutPostEffects(false, true) &&
+                ShouldSkipBlackoutPostEffects(true, true),
+            "opaque fullscreen overlay skips hidden 3D post-FX pass cleanly");
+  }
+
+  // Bonus B: EffectiveDeko3dMsaaMode live override precedence & atomic state.
+  {
+    Require(EffectiveDeko3dMsaaMode(kDeko3dMsaaMode2x, kDeko3dMsaaMode4x, kDeko3dLiveMsaaOverrideUnset) ==
+                kDeko3dMsaaMode2x,
+            "untouched live MSAA override preserves boot config mode");
+    Require(EffectiveDeko3dMsaaMode(kDeko3dMsaaMode2x, kDeko3dMsaaMode4x, kDeko3dLiveMsaaOverrideUseTitleDefault) ==
+                kDeko3dMsaaMode4x,
+            "Default live MSAA selection restores title DefaultDeko3dMsaaMode live");
+    Require(EffectiveDeko3dMsaaMode(kDeko3dMsaaMode4x, kDeko3dMsaaMode4x, kDeko3dMsaaModeOff) == kDeko3dMsaaModeOff &&
+                EffectiveDeko3dMsaaMode(kDeko3dMsaaModeOff, kDeko3dMsaaModeOff, kDeko3dMsaaMode8x) == kDeko3dMsaaMode8x &&
+                EffectiveDeko3dMsaaMode(kDeko3dMsaaModeOff, kDeko3dMsaaModeOff, kDeko3dMsaaModeAutoUltra) ==
+                    kDeko3dMsaaModeAutoUltra,
+            "explicit live MSAA overrides take effect immediately");
+    Require(LiveDeko3dMsaaModeOverride() == kDeko3dLiveMsaaOverrideUnset,
+            "LiveDeko3dMsaaModeOverride defaults to unset");
+    SetLiveDeko3dMsaaModeOverride(kDeko3dMsaaMode4x);
+    Require(LiveDeko3dMsaaModeOverride() == kDeko3dMsaaMode4x,
+            "SetLiveDeko3dMsaaModeOverride stores explicit mode");
+    SetLiveDeko3dMsaaModeOverride(kDeko3dLiveMsaaOverrideUnset);
+  }
+}
+
 int main() {
+  TestPass2HardwareHitchKillersAndZeroLossPost();
   TestDeko3dConfigDirIndex();
   TestSuperWave3VisualParityAndShaderBytecodeAudit();
   TestDeko3dHardwareMsaaPolicyAndStateMachine();

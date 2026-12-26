@@ -36,6 +36,10 @@ struct CtrLayeredRomFsBuildOptions {
     uint64_t BaseRomFsSize = 0;  // 0 uses the remainder of BaseRomFsPath from BaseRomFsOffset.
     std::filesystem::path ModsDirectory;
     std::filesystem::path ModsConfigPath;  // Optional config/mods.json.
+    // Optional low-priority companion RomFS overlay directory (e.g., an active
+    // side-by-side code patch's romfs/ directory), applied after BuildVirtualFiles
+    // and strictly below user ModsDirectory so user mods always win.
+    std::filesystem::path BaseOverlayRomFsDirectory;
     // Optional pre-opened base RomFS file (takes precedence over BaseRomFsPath I/O).
     std::shared_ptr<NativeA32CtrFile> BaseRomFsFile;
     // Optional title-provided virtual RomFS overlay builder (applied before user mods).
