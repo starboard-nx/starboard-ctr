@@ -1072,36 +1072,80 @@ bool CtrSingleScreenComposer::OutsideUpperIris(float presentedX, float presented
     return dx * dx + dy * dy > 1.0F;
 }
 
-void CtrSingleScreenComposer::NoteUpperCurtain(const Sm3dlPicaDecodedDrawState& state,
-                                               const CtrLowerScreenRect& upper) noexcept {
-    if (!upper.Valid() || !state.Textures[0].Enabled || state.Textures[0].Width != 32U ||
-        state.Textures[0].Height != 32U || state.VertexInput.VertexCount == 0U ||
+static std::array<float, 4> EvaluateBackdropTevColor(
+    std::span<const uint32_t> registers,
+    const std::array<float, 4>& vertexColor) noexcept;
+
+void CtrSingleScreenComposer::NoteUpperCurtain(const DrawView& draw,
+                                               const Sm3dlPicaDecodedDrawState& state,
+                                               const CtrLowerScreenRect& upper) {
+    if (!upper.Valid() || state.VertexInput.VertexCount == 0U ||
         state.VertexInput.VertexCount > 12U) {
         return;
     }
+    const float wideFactor = std::max(mWideFactor, 1.0F);
     const float width = upper.Right - upper.Left;
     const float height = upper.Bottom - upper.Top;
-    // WipeCurtain's PicWipe / ShaWipe is a single 2D quad (~800x240) spanning
-    // the full screen height with top near 0 and bottom near 240.
-    if (width < 740.0F || width > 860.0F || height < 230.0F || height > 254.0F) return;
-    if (upper.Top < -14.0F || upper.Top > 14.0F || upper.Bottom < 226.0F || upper.Bottom > 254.0F) return;
-    if (upper.Right <= 0.0F || upper.Left >= kCtrUpperScreenWidth) return;
-    const float wideFactor = std::max(mWideFactor, 1.0F);
-    const float centred = (wideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F;
-    const bool fillsView =
-        (upper.Left <= 1.0F && upper.Right >= kCtrUpperScreenWidth - 1.0F) ||
-        upper.Right <= 0.0F || upper.Left >= kCtrUpperScreenWidth;
-    const float presentedLeft = fillsView ? upper.Left * wideFactor : upper.Left + centred;
-    const float presentedRight = fillsView ? upper.Right * wideFactor : upper.Right + centred;
-    if (!mUpperCurtain.Active) {
-        mUpperCurtain.Active = true;
-        mUpperCurtain.Left = presentedLeft;
-        mUpperCurtain.Right = presentedRight;
-        mUpperCurtain.RawCenterX = upper.CenterX();
-    } else {
-        mUpperCurtain.Left = std::min(mUpperCurtain.Left, presentedLeft);
-        mUpperCurtain.Right = std::max(mUpperCurtain.Right, presentedRight);
-        mUpperCurtain.RawCenterX = upper.CenterX();
+    const bool isWipeCurtain =
+        state.Textures[0].Enabled && state.Textures[0].Width == 32U && state.Textures[0].Height == 32U &&
+        width >= 740.0F && width <= 860.0F && height >= 230.0F && height <= 254.0F &&
+        upper.Top >= -14.0F && upper.Top <= 14.0F && upper.Bottom >= 226.0F && upper.Bottom <= 254.0F &&
+        upper.Right > 0.0F && upper.Left < kCtrUpperScreenWidth;
+    if (isWipeCurtain) {
+        const float centred = (wideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F;
+        const bool fillsView =
+            (upper.Left <= 1.0F && upper.Right >= kCtrUpperScreenWidth - 1.0F) ||
+            upper.Right <= 0.0F || upper.Left >= kCtrUpperScreenWidth;
+        const float presentedLeft = fillsView ? upper.Left * wideFactor : upper.Left + centred;
+        const float presentedRight = fillsView ? upper.Right * wideFactor : upper.Right + centred;
+        if (!mUpperCurtain.Active) {
+            mUpperCurtain.Active = true;
+            mUpperCurtain.Left = presentedLeft;
+            mUpperCurtain.Right = presentedRight;
+            mUpperCurtain.RawCenterX = upper.CenterX();
+        } else {
+            mUpperCurtain.Left = std::min(mUpperCurtain.Left, presentedLeft);
+            mUpperCurtain.Right = std::max(mUpperCurtain.Right, presentedRight);
+            mUpperCurtain.RawCenterX = upper.CenterX();
+        }
+        return;
+    }
+    // Solid opaque yellow fullscreen curtain quad before WipeCurtain begins
+    // sliding (e.g. notice dismissal -> Title transition): arm mUpperCurtain
+    // across the full presented width so lower-screen prompts stay hidden until
+    // the curtain clears.
+    const bool transitionOrTitle =
+        mUpperScene == CtrSingleScreenScene::Title || mScene == CtrSingleScreenScene::Title ||
+        mUpperScene == CtrSingleScreenScene::Unknown || mUpperScene == CtrSingleScreenScene::Window ||
+        mUpperScene == CtrSingleScreenScene::Dialog;
+    if (!transitionOrTitle) {
+        return;
+    }
+    if (state.Textures[0].Enabled &&
+        (state.Textures[0].Width > 32U || state.Textures[0].Height > 32U)) {
+        return;
+    }
+    if (upper.Left > 4.0F || upper.Top > 4.0F ||
+        upper.Right < kCtrUpperScreenWidth - 4.0F || upper.Bottom < kCtrUpperScreenHeight - 4.0F) {
+        return;
+    }
+    if (const auto color = MeasureVertexColor(draw, state)) {
+        const auto evaluated = EvaluateBackdropTevColor(draw.Registers, *color);
+        const bool opaqueYellow =
+            evaluated[0] >= 0.85F && evaluated[1] >= 0.65F &&
+            evaluated[2] <= 0.30F && evaluated[3] >= 0.95F;
+        if (opaqueYellow) {
+            const float fullRight = kCtrUpperScreenWidth * wideFactor;
+            if (!mUpperCurtain.Active) {
+                mUpperCurtain.Active = true;
+                mUpperCurtain.Left = 0.0F;
+                mUpperCurtain.Right = fullRight;
+                mUpperCurtain.RawCenterX = kCtrUpperScreenWidth * 0.5F;
+            } else {
+                mUpperCurtain.Left = std::min(mUpperCurtain.Left, 0.0F);
+                mUpperCurtain.Right = std::max(mUpperCurtain.Right, fullRight);
+            }
+        }
     }
 }
 
@@ -1697,7 +1741,7 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
     bool isTitleLogoPieceThisDraw = false;
     if (isLayoutRow) {
         NoteUpperIris(draw, state, upper);
-        NoteUpperCurtain(state, upper);
+        NoteUpperCurtain(draw, state, upper);
         NoteUpperFade(draw, state, upper);
         const bool titleLogoTex =
             state.Textures[0].Enabled &&
@@ -2315,7 +2359,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
     if (placed.Known && !placedPerspective) {
         const CtrLowerScreenRect upperRect{placed.Left, placed.Top, placed.Right, placed.Bottom};
         NoteUpperIris(draw, state, upperRect);
-        NoteUpperCurtain(state, upperRect);
+        NoteUpperCurtain(draw, state, upperRect);
         if (IsCtrUpperScreenModalWindowFrame(upperRect, state.Textures[0].Width, state.Textures[0].Height,
                                              state.Textures[0].Enabled, placed.VertexCount)) {
             mUpperModalWindowActive = true;
@@ -2690,11 +2734,15 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         ++mStats.HiddenDraws;
         return true;
     }
-    if ((mUpperIris.RadiusY > 0.0F || (mUpperCurtain.Active && mScene == CtrSingleScreenScene::Course)) &&
+    const bool checkUpperCurtain =
+        mUpperCurtain.Active &&
+        (mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Title);
+    if ((mUpperIris.RadiusY > 0.0F || checkUpperCurtain) &&
         element.BoundsKnown && !placement.WideStretch) {
-        // Outside the upper screen's circle or behind a fullscreen level-card
+        // Outside the upper screen's circle or behind a fullscreen wipe
         // curtain: test multi-glyph HUD counters (lives, star medals) at a
-        // shared group centre so individual digits do not linger behind.
+        // shared group centre so individual digits do not linger behind, and
+        // hide the title start prompt whenever the yellow curtain covers it.
         const auto upper = CtrLowerToUpper(CtrSingleScreenViewportFor(placement), element.Bounds);
         const float wideFactor = std::max(mWideFactor, 1.0F);
         const float shift = (wideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F * (1.0F + placement.WideSide);
@@ -2706,9 +2754,16 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         } else if (rule != nullptr && rule->Name == "star_medals") {
             testX = placement.TargetX - 22.0F * hudScale + shift;
             testY = placement.TargetY;
+        } else if (rule != nullptr && rule->Name == "title_prompt") {
+            testX = placement.TargetX + shift;
+            testY = placement.TargetY;
         }
-        if (OutsideUpperIris(testX, testY) ||
-            (mScene == CtrSingleScreenScene::Course && CoveredByUpperCurtain(testX))) {
+        const bool coveredByCurtain =
+            checkUpperCurtain &&
+            (CoveredByUpperCurtain(testX) ||
+             (mScene == CtrSingleScreenScene::Title &&
+              (CoveredByUpperCurtain(upper.Left + shift) || CoveredByUpperCurtain(upper.Right + shift))));
+        if (OutsideUpperIris(testX, testY) || coveredByCurtain) {
             ++mStats.HiddenDraws;
             return true;
         }

@@ -1598,6 +1598,14 @@ struct PicaInvalidationBarrierPlan {
     if (codeWritten) {
         plan.Flags |= kDekoInvalidateShader | kDekoInvalidateL2Cache;
     }
+    // Never pair DkBarrier_None with L2Cache, Shader, or Descriptor invalidation:
+    // on GM20B, an un-barriered Subch-6 MemOpB(L2SysmemInvalidate) or shader/TIC
+    // invalidate races with in-flight ROP/2D/TEX/shader work (for example when
+    // cold-compile uber fallback or async compile completion loads code mid-frame).
+    if ((plan.Flags & (kDekoInvalidateL2Cache | kDekoInvalidateShader | kDekoInvalidateDescriptors)) != 0U &&
+        plan.Mode < kDekoBarrierFull) {
+        plan.Mode = kDekoBarrierFull;
+    }
     return plan;
 }
 
@@ -1652,6 +1660,22 @@ struct PicaPostFxBarrierPlan {
 [[nodiscard]] constexpr bool ShouldEmitPreL2InvalidateWfi(uint32_t invalidateFlags,
                                                           bool renderTargetDirty) noexcept {
     return (invalidateFlags & kDekoInvalidateL2Cache) != 0U && renderTargetDirty;
+}
+
+// Mid-frame invalidations (newly loaded shader code from uber fallback or
+// async compiles, descriptor writes, geometry uploads, or dirty render/compressed
+// targets) must drain all active GM20B 3D/2D/TEX/CBC pipelines via a standalone
+// WFI before Subch-6 MemOpB(L2SysmemInvalidate), even right after an early
+// scene-part submit or 2D blit cleared RenderTargetDirty.
+[[nodiscard]] constexpr bool ShouldEmitInvalidationPreL2Wfi(uint32_t invalidateFlags, bool renderTargetDirty,
+                                                            bool compressedTargetDirty, bool beginFrame,
+                                                            bool descWritten, bool geometryUploaded,
+                                                            bool codeWritten) noexcept {
+    if ((invalidateFlags & kDekoInvalidateL2Cache) == 0U) {
+        return false;
+    }
+    return renderTargetDirty || compressedTargetDirty || codeWritten ||
+           (!beginFrame && (descWritten || geometryUploaded));
 }
 
 // Skip full-res AO, Bloom, and FXAA/Post/Grade passes during verified solid

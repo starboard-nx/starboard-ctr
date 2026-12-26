@@ -5395,10 +5395,14 @@ void TestCtrWidescreenFilter() {
                 "Reset() must clear SubtitleStrip active and content flags");
         (void)queue.TakePendingBatch();
 
-        // 14b. AlignBottomToContent: Frame 1 of a new caption block (rawAnchor == 0
-        // after a blank gap) must suppress emitting the unmeasured caption draw while
-        // still measuring mSubtitleLastRawBottomY so Frame 2 renders immediately at
-        // the exact measured bottom Y with zero vertical jump.
+        // 14b. AlignBottomToContent same-pass alignment:
+        //      - Frame 1 of a new caption block (rawAnchor == 0 after a blank gap)
+        //        renders immediately at its exact measured bottom anchor (no 1-frame drop/jump).
+        //      - Typewriter growth 1-line -> 2-line -> 3-line -> 4-line (both multi-draw
+        //        per-line and single-draw growing AABB, including batched command lists)
+        //        backpatches earlier draws in the SAME pass so Frame 0 of every new line
+        //        aligns ALL draws to exact TargetBottomY with ZERO 1-frame overshoot!
+        //      - Direct shrink 4-line -> 1-line without a blank gap also aligns on Frame 0.
         {
             CtrWidescreenFilter alignFilter(queue, mem, kWide);
             CtrTitleProfile::LowerScreenAutoModeRule alignRule = subRule;
@@ -5408,8 +5412,18 @@ void TestCtrWidescreenFilter() {
             alignRule.SubtitleSpec.AlignBottomToContent = true;
             alignFilter.SetLowerAutoModeRules(&alignRule, 1U);
 
-            // Calibrate and activate SubtitleStrip on a blank caption gap after 2 frames,
-            // then run a blank frame so mSubtitleLastRawBottomY resets to 0.
+            const auto expectedSubVp = [&](float rawAnchorY) {
+                CtrSingleScreenPlacement p{};
+                p.Scale = alignRule.SubtitleSpec.Scale;
+                p.AnchorX = (alignRule.SubtitleSpec.SrcLeft + alignRule.SubtitleSpec.SrcRight) * 0.5F;
+                p.AnchorY = rawAnchorY;
+                p.TargetX = alignRule.SubtitleSpec.TargetCenterX;
+                p.TargetY = alignRule.SubtitleSpec.TargetBottomY;
+                return CtrSingleScreenViewportFor(p);
+            };
+
+            // Calibrate and activate SubtitleStrip over 2 frames, then run a blank frame
+            // so mSubtitleLastRawBottomY resets to 0.
             for (int f = 0; f < 2; ++f) {
                 Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "align cal");
                 Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "align cal upper");
@@ -5418,7 +5432,6 @@ void TestCtrWidescreenFilter() {
                 Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "align cal lower");
             }
             (void)queue.TakePendingBatch();
-            // Blank frame between blocks resets mSubtitleLastRawBottomY to 0.
             Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "align blank");
             Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "align blank upper");
             Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "align blank clear");
@@ -5428,35 +5441,66 @@ void TestCtrWidescreenFilter() {
             Require(alignFilter.LowerSubtitleStripActive() && !alignFilter.LowerSubtitleHasContent(),
                     "AlignBottomToContent blank gap must reset caption content");
 
-            // Frame 1 of new caption block (bottom=132.0F, well above SrcBottom=188.0F):
-            // must be suppressed (only upper draw emitted) while measuring rawAnchor=132.0F.
-            Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "align f1");
-            Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "align f1 upper");
-            Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "align f1 clear");
-            Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 100.0F, 272.0F, 132.0F)), "align f1 cap");
-            Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "align f1 lower");
-            const auto f1Batch = queue.TakePendingBatch();
-            Require(f1Batch.Draws.size() == 1U && alignFilter.LowerSubtitleHasContent(),
-                    "AlignBottomToContent Frame 1 with rawAnchor==0 must suppress draw while recording content");
+            // Typewriter multi-draw growth across 4 frames:
+            //   Frame 1 (new block, 1 line): bottom = 116
+            //   Frame 2 (wrap to 2 lines):   lines [100..116], [116..132] -> final bottom = 132
+            //   Frame 3 (wrap to 3 lines):   lines [100..116], [116..132], [132..148] -> final bottom = 148
+            //   Frame 4 (wrap to 4 lines):   lines [100..116], [116..132], [132..148], [148..164] -> final bottom = 164
+            //   Frame 5 (direct shrink to 1 line, no blank gap): line [100..116] -> final bottom = 116
+            // Run with BeginCommandListBatch/EndCommandListBatch on even frames and unbatched on odd frames.
+            const std::array<std::vector<std::pair<float, float>>, 5> typewriterPasses{{
+                {{100.0F, 116.0F}},
+                {{100.0F, 116.0F}, {116.0F, 132.0F}},
+                {{100.0F, 116.0F}, {116.0F, 132.0F}, {132.0F, 148.0F}},
+                {{100.0F, 116.0F}, {116.0F, 132.0F}, {132.0F, 148.0F}, {148.0F, 164.0F}},
+                {{100.0F, 116.0F}},
+            }};
+            for (size_t passIdx = 0U; passIdx < typewriterPasses.size(); ++passIdx) {
+                const auto& lines = typewriterPasses[passIdx];
+                const float finalBottom = lines.back().second;
+                const auto expVp = expectedSubVp(finalBottom);
+                const bool batched = (passIdx & 1U) == 1U;
+                Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)),
+                        "typewriter upper");
+                Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "typewriter upper xfer");
+                Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "typewriter clear");
+                if (batched) {
+                    alignFilter.BeginCommandListBatch();
+                }
+                for (const auto& [lineTop, lineBot] : lines) {
+                    Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, lineTop, 272.0F, lineBot)),
+                            "typewriter line draw");
+                }
+                if (batched) {
+                    alignFilter.EndCommandListBatch();
+                }
+                Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "typewriter lower xfer");
+                const auto batch = queue.TakePendingBatch();
+                Require(batch.Draws.size() == 1U + lines.size() && alignFilter.LowerSubtitleHasContent(),
+                        "typewriter pass must emit upper + every subtitle line draw on Frame 0");
+                for (size_t i = 0U; i < lines.size(); ++i) {
+                    const auto& vp = batch.Draws[1U + i].State.Viewport;
+                    Require(vp.CornerX == expVp.CornerX && vp.CornerY == expVp.CornerY,
+                            "every subtitle draw on Frame 0 of typewriter wrap/shrink must align to exact same-pass TargetBottomY");
+                }
+                Require(std::fabs(alignFilter.LowerSubtitleBottomY() - alignRule.SubtitleSpec.TargetBottomY) < 0.05F,
+                        "published LowerSubtitleBottomY must equal TargetBottomY with zero 1-frame overshoot");
+            }
 
-            // Frame 2 of new caption block: emits caption anchored directly at 132.0F.
-            Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "align f2");
-            Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "align f2 upper");
-            Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "align f2 clear");
-            Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 100.0F, 272.0F, 132.0F)), "align f2 cap");
-            Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "align f2 lower");
-            const auto f2Batch = queue.TakePendingBatch();
-            CtrSingleScreenPlacement expAlign{};
-            expAlign.Scale = alignRule.SubtitleSpec.Scale;
-            expAlign.AnchorX = (alignRule.SubtitleSpec.SrcLeft + alignRule.SubtitleSpec.SrcRight) * 0.5F;
-            expAlign.AnchorY = 132.0F;
-            expAlign.TargetX = alignRule.SubtitleSpec.TargetCenterX;
-            expAlign.TargetY = alignRule.SubtitleSpec.TargetBottomY;
-            const auto expAlignVp = CtrSingleScreenViewportFor(expAlign);
-            Require(f2Batch.Draws.size() == 2U &&
-                        f2Batch.Draws[1].State.Viewport.CornerX == expAlignVp.CornerX &&
-                        f2Batch.Draws[1].State.Viewport.CornerY == expAlignVp.CornerY,
-                    "AlignBottomToContent Frame 2 must land immediately at measured bottom anchor");
+            // Single-draw growing AABB (100..116 -> 100..136): Frame 0 must also align immediately to 136.
+            Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)),
+                    "single-draw grow upper");
+            Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "single-draw grow upper xfer");
+            Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "single-draw grow clear");
+            Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 100.0F, 272.0F, 136.0F)),
+                    "single-draw grow cap");
+            Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "single-draw grow lower xfer");
+            const auto singleGrowBatch = queue.TakePendingBatch();
+            const auto expSingleVp = expectedSubVp(136.0F);
+            Require(singleGrowBatch.Draws.size() == 2U &&
+                        singleGrowBatch.Draws[1].State.Viewport.CornerX == expSingleVp.CornerX &&
+                        singleGrowBatch.Draws[1].State.Viewport.CornerY == expSingleVp.CornerY,
+                    "single-draw subtitle wrap growth must align immediately to same-pass bottom anchor on Frame 0");
         }
 
         // 14a. BackdropSkipWhenUpperOverlay with Backdrop2dOnly=false (3D-layered
@@ -8955,6 +8999,65 @@ void TestRc5Worker2ComposerFixes() {
             Require(bossBatch.Draws.size() == 3U && bossComposer.CutsceneBarsShown(),
                     "Course boss letterbox cutscene failed to hide 2D HUD and 3D Fire Flower reserve item");
         }
+
+        // (h) Notice dismissal -> Title transition under solid yellow curtain:
+        //     Both 800x240 32x32 WipeCurtain (at TitleLogo=1.0 and 0.75) and a
+        //     400x240 opaque yellow cover quad must hide the Title start prompt
+        //     while covering it, then reveal Press (A) cleanly once the curtain
+        //     slides clear or parks offscreen.
+        {
+            Fixture titleFix;
+            auto& titleComposer = *titleFix.Composer;
+            Stream titleStream(titleComposer);
+
+            const std::vector<Sm3dlPicaDrawPacket> titleLower{
+                MakeDraw(Backdrop, Pass::Lower),
+                makeLowerRect({27.2F, 55.2F, 100.8F, 128.8F}),
+                makeLowerRect({229.2F, 73.2F, 302.8F, 146.8F}),
+                makeLowerRect({149.2F, 27.2F, 222.8F, 100.8F}),
+                MakeDraw(Backdrop, Pass::Lower),
+                makeLowerRect({89.0F, 102.0F, 230.0F, 138.0F}),
+            };
+
+            // Learn Title scene while solid yellow 800x240 WipeCurtain covers upper screen.
+            const auto closedCurtain = makeUpperTexRect({-200.0F, 0.0F, 600.0F, 240.0F}, 32U, 32U, 6U, 1.0F);
+            FeedCustomLowerFrame(titleStream, titleLower, 0U, {closedCurtain});
+            (void)titleFix.Queue->TakePendingBatch();
+            Require(titleComposer.Scene() == CtrSingleScreenScene::Title,
+                    "Title curtain test: failed to learn Title scene");
+
+            // Closed 800x240 32x32 WipeCurtain on composed Title frame: 2 base upper + 1 curtain = 3 draws (prompt hidden!).
+            FeedCustomLowerFrame(titleStream, titleLower, 1U, {closedCurtain});
+            const auto closedBatch = titleFix.Queue->TakePendingBatch();
+            Require(closedBatch.Draws.size() == 3U && titleComposer.UpperCurtainActive(),
+                    "closed 800x240 yellow WipeCurtain must hide Title start prompt");
+
+            // Solid opaque yellow 400x240 fullscreen cover quad before WipeCurtain slides: prompt also hidden!
+            Sm3dlPicaDrawPacket yellowFull = MakeColoredDraw(UpperQuad, Pass::Upper, {1.0F, 0.88F, 0.05F, 1.0F}, 8U, 8U);
+            yellowFull.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = {0.0F, 0.0F, 320.0F, 240.0F};
+            FeedCustomLowerFrame(titleStream, titleLower, 2U, {yellowFull});
+            const auto solidYellowBatch = titleFix.Queue->TakePendingBatch();
+            Require(solidYellowBatch.Draws.size() == 3U && titleComposer.UpperCurtainActive(),
+                    "solid opaque yellow 400x240 curtain cover must hide Title start prompt");
+
+            // Sliding WipeCurtain still covering bottom-left Press (A) (Left = 100..900): prompt stays hidden.
+            const auto coveringCurtain = makeUpperTexRect({100.0F, 0.0F, 900.0F, 240.0F}, 32U, 32U, 6U, 1.0F);
+            FeedCustomLowerFrame(titleStream, titleLower, 3U, {coveringCurtain});
+            Require(titleFix.Queue->TakePendingBatch().Draws.size() == 3U && titleComposer.UpperCurtainActive(),
+                    "sliding WipeCurtain still covering Title prompt X must keep prompt hidden");
+
+            // Sliding WipeCurtain past Press (A) (Left = 240..1040): prompt appears cleanly (2 upper + 1 curtain + 1 prompt = 4).
+            const auto clearedCurtain = makeUpperTexRect({240.0F, 0.0F, 1040.0F, 240.0F}, 32U, 32U, 6U, 1.0F);
+            FeedCustomLowerFrame(titleStream, titleLower, 4U, {clearedCurtain});
+            Require(titleFix.Queue->TakePendingBatch().Draws.size() == 4U,
+                    "Title start prompt must appear once sliding WipeCurtain clears its span");
+
+            // Parked offscreen WipeCurtain (Left = 410..1210) on normal Title screen: curtain inactive, prompt visible!
+            const auto parkedCurtain = makeUpperTexRect({410.0F, 0.0F, 1210.0F, 240.0F}, 32U, 32U, 6U, 1.0F);
+            FeedCustomLowerFrame(titleStream, titleLower, 5U, {parkedCurtain});
+            Require(titleFix.Queue->TakePendingBatch().Draws.size() == 4U && !titleComposer.UpperCurtainActive(),
+                    "parked offscreen WipeCurtain on normal Title screen must leave start prompt visible");
+        }
     }
 
     // 2. 3-digit Lives (Left = 204.0) updates mCourseLivesAnchorX, 3-digit enlarged Map Medal
@@ -10896,15 +10999,16 @@ int main() {
                     finishLowerPass();
                 }
 
-                // Fullscreen additive glow, zero-alpha (alpha=0 and alpha=4 <= 0.02), DstAlpha
-                // blend (dstRgb=8), and semi-transparent atmospheric fog (alpha=64) after 3D draws:
-                // all stay Atmosphere; zero/near-zero/DstAlpha/additive never set fade=1.
+                // Fullscreen additive glow, zero-alpha, low-opacity atmospheric tint
+                // (alpha=4 ~0.016 and alpha=12 ~0.047 <= 0.06), and DstAlpha blend
+                // (dstRgb=8) after 3D draws: all stay Atmosphere without fade=1.
                 {
                     (void)q.TakePendingDraws();
                     auto additiveGlow = makeUpperFullQuad(true, 200U);
                     additiveGlow.Registers[0x101U] = (1U << 20U) | (6U << 16U); // dstRgb = One
                     auto zeroAlphaQuad = makeUpperFullQuad(true, 0U);
-                    auto nearZeroQuad = makeUpperFullQuad(true, 4U); // 4/255 = 0.0157 <= 0.02
+                    auto nearZeroQuad = makeUpperFullQuad(true, 4U); // 4/255 = 0.0157 <= 0.06
+                    auto subtleTintQuad = makeUpperFullQuad(true, 12U); // 12/255 = 0.0471 <= 0.06
                     auto dstAlphaQuad = makeUpperFullQuad(true, 200U);
                     dstAlphaQuad.Registers[0x101U] = (8U << 20U) | (6U << 16U); // dstRgb = DestAlpha
                     auto hudSprite = makeUpperSubRect(12.0F, 10.0F, 92.0F, 36.0F, false);
@@ -10913,20 +11017,34 @@ int main() {
                     Require(wf.SubmitDrawPacket(additiveGlow, &err), err);
                     Require(wf.SubmitDrawPacket(zeroAlphaQuad, &err), err);
                     Require(wf.SubmitDrawPacket(nearZeroQuad, &err), err);
+                    Require(wf.SubmitDrawPacket(subtleTintQuad, &err), err);
                     Require(wf.SubmitDrawPacket(dstAlphaQuad, &err), err);
                     Require(wf.SubmitDrawPacket(hudSprite, &err), err);
                     Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
                     const auto postDraws = q.TakePendingDraws();
-                    Require(postDraws.size() == 6U &&
+                    Require(postDraws.size() == 7U &&
                                 postDraws[1].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
                                 postDraws[2].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
                                 postDraws[3].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
                                 postDraws[4].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
-                                postDraws[5].Packet.CompositionDomain == Sm3dlPicaCompositionDomain::Ui &&
+                                postDraws[5].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere &&
+                                postDraws[6].Packet.CompositionDomain == Sm3dlPicaCompositionDomain::Ui &&
                                 !wf.UpperFullscreenFadeActive() &&
                                 !wf.UpperOpaqueFullscreenFadeActive() &&
                                 wf.UpperFadeAlpha() == 0.0F,
-                            "additive, zero-alpha, <=0.02 alpha, and DstAlpha fullscreen quads after 3D must stay Atmosphere without fade=1, followed by Ui HUD");
+                            "additive, zero-alpha, <=0.06 atmospheric tint, and DstAlpha fullscreen quads after 3D must stay Atmosphere without fade=1, followed by Ui HUD");
+                    finishLowerPass();
+
+                    // Genuine fade ramp above 0.06 (alpha=18/255 = 0.0706 > 0.06) MUST activate fade=1 & UpperFadeAlpha.
+                    (void)q.TakePendingDraws();
+                    auto realFadeStart = makeUpperFullQuad(true, 18U);
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(realFadeStart, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(wf.UpperFullscreenFadeActive() &&
+                                !wf.UpperOpaqueFullscreenFadeActive() &&
+                                std::fabs(wf.UpperFadeAlpha() - (18.0F / 255.0F)) < 0.01F,
+                            "genuine fade ramp above 0.06 alpha must activate UpperFullscreenFadeActive and publish UpperFadeAlpha");
                     finishLowerPass();
                 }
 

@@ -10,7 +10,7 @@ CtrWidescreenFilter::CtrWidescreenFilter(Sm3dlNativePicaSubmissionQueue& queue,
       mMemory(memory),
       mWideFactor(wideFactor > 1.0F ? wideFactor : 1.0F),
       mMeasureMemo(std::make_unique<CtrWidescreenMeasureDetail::NdcBoundsMemoCache>()) {
-    mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
+    mCurrentSubtitleRawMinTop.fill(kCtrLowerScreenHeight);
 }
 
 CtrWidescreenFilter::~CtrWidescreenFilter() = default;

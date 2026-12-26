@@ -142,10 +142,11 @@ void CtrWidescreenFilter::Reset() noexcept {
     mCurrentAutoModeProbeHits = 0U;
     mCurrentQuickTapProbeHits = 0U;
     mCurrentSubtitleContentMask = 0U;
-    mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
-    mCurrentSubtitleMaxBottom.fill(0.0F);
+    mCurrentSubtitleRawMinTop.fill(kCtrLowerScreenHeight);
     mCurrentSubtitleRawMaxBottom.fill(0.0F);
     mSubtitleLastRawBottomY.fill(0.0F);
+    mStagedAlignedSubtitleDraw.reset();
+    mPendingAlignedSubtitleDraws.clear();
     mLastLowerTexturedDraws.store(0U, std::memory_order_relaxed);
     mLastLowerNonBackdropDraws.store(0U, std::memory_order_relaxed);
     mLastMatchedLowerHudMask.store(0U, std::memory_order_relaxed);
@@ -578,9 +579,11 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         const uint8_t presenceHudMask = mCurrentLowerHudPresenceMask;
         const uint8_t autoProbeHits = mCurrentAutoModeProbeHits;
         const uint8_t quickTapProbeHits = mCurrentQuickTapProbeHits;
+        FinalizeAlignedSubtitleDraws();
+        mPendingAlignedSubtitleDraws.clear();
         const uint8_t subtitleContentMask = mCurrentSubtitleContentMask;
-        const auto subtitleMinTop = mCurrentSubtitleMinTop;
-        const auto subtitleMaxBottom = mCurrentSubtitleMaxBottom;
+        const auto subtitleRawMinTop = mCurrentSubtitleRawMinTop;
+        const auto subtitleRawMaxBottom = mCurrentSubtitleRawMaxBottom;
         if (mDebugLog && mDebugDumpThisPass) {
             std::fprintf(stderr, "SM3DL_LOWER_HUD_DEBUG transfer frame=%llu draws=%u non_bg=%u hud_mask=0x%02x composed=%d lifted=%llu dropped=%llu color_phys=0x%08x upper_phys=0x%08x\n",
                          static_cast<unsigned long long>(mLowerTransferCount),
@@ -649,14 +652,19 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mSubtitleStripHasContent.store(subtitleHasContent, std::memory_order_relaxed);
             if (subtitleHasContent) {
                 mSubtitleScrimFade = std::min(1.0F, mSubtitleScrimFade + 0.14F);
-                const float topY = std::clamp(subtitleMinTop[static_cast<size_t>(activeAuto)],
+                const auto& sub = mLowerAutoModeRules[static_cast<size_t>(activeAuto)].SubtitleSpec;
+                const float baseAnchor = sub.AnchorBottomY > 0.0F ? sub.AnchorBottomY : sub.SrcBottom;
+                const float rawMinTop = subtitleRawMinTop[static_cast<size_t>(activeAuto)];
+                const float rawMaxBottom = subtitleRawMaxBottom[static_cast<size_t>(activeAuto)];
+                const float finalAnchor =
+                    (sub.AlignBottomToContent && rawMaxBottom > sub.SrcTop) ? rawMaxBottom : baseAnchor;
+                const float topY = std::clamp(sub.TargetBottomY + (rawMinTop - finalAnchor) * sub.Scale,
                                               0.0F, kCtrUpperScreenHeight);
-                const float botY = std::clamp(subtitleMaxBottom[static_cast<size_t>(activeAuto)],
+                const float botY = std::clamp(sub.TargetBottomY + (rawMaxBottom - finalAnchor) * sub.Scale,
                                               0.0F, kCtrUpperScreenHeight);
                 mSubtitleStripTopY.store(topY, std::memory_order_relaxed);
                 mSubtitleStripBottomY.store(botY, std::memory_order_relaxed);
-                mSubtitleLastRawBottomY[static_cast<size_t>(activeAuto)] =
-                    mCurrentSubtitleRawMaxBottom[static_cast<size_t>(activeAuto)];
+                mSubtitleLastRawBottomY[static_cast<size_t>(activeAuto)] = rawMaxBottom;
             } else {
                 mSubtitleScrimFade = 0.0F;
                 mSubtitleStripTopY.store(0.0F, std::memory_order_relaxed);
@@ -692,8 +700,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mCurrentAutoModeProbeHits = 0U;
         mCurrentQuickTapProbeHits = 0U;
         mCurrentSubtitleContentMask = 0U;
-        mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
-        mCurrentSubtitleMaxBottom.fill(0.0F);
+        mCurrentSubtitleRawMinTop.fill(kCtrLowerScreenHeight);
         mCurrentSubtitleRawMaxBottom.fill(0.0F);
         mLowerPassColorPhys.reset();
 
@@ -808,7 +815,55 @@ const CtrProjectionRows& CtrWidescreenFilter::LookupProjectionRows(const Sm3dlPi
     return mProjectionCache[slot].Rows;
 }
 
+void CtrWidescreenFilter::BackpatchAlignedSubtitleDraws(uint8_t ruleIndex, float finalAnchorY) noexcept {
+    if (mPendingAlignedSubtitleDraws.empty() || !(finalAnchorY > 0.0F)) {
+        return;
+    }
+    for (auto& entry : mPendingAlignedSubtitleDraws) {
+        if (entry.RuleIndex != ruleIndex || std::fabs(entry.AppliedAnchorY - finalAnchorY) <= 1.0e-4F) {
+            continue;
+        }
+        CtrSingleScreenPlacement placement{};
+        placement.Scale = entry.Scale;
+        placement.AnchorX = entry.AnchorX;
+        placement.AnchorY = finalAnchorY;
+        placement.TargetX = entry.TargetX;
+        placement.TargetY = entry.TargetY;
+        placement.WideSide = 0.0F;
+        const auto placed = CtrSingleScreenViewportFor(placement);
+        const int16_t newCornerX = static_cast<int16_t>(std::lround(
+            static_cast<float>(entry.UpperBaseCornerX) +
+            (static_cast<float>(placed.CornerX) +
+             placed.Scale * static_cast<float>(entry.LowerVpCornerX - entry.LowerBaseCornerX)) *
+                entry.UpperXScale));
+        (void)mQueue.PatchQueuedDrawViewportCornerX(
+            entry.SubmissionId, newCornerX, entry.GuestViewport, entry.GuestClip);
+        entry.AppliedAnchorY = finalAnchorY;
+    }
+}
+
+void CtrWidescreenFilter::FinalizeAlignedSubtitleDraws() noexcept {
+    if (mPendingAlignedSubtitleDraws.empty()) {
+        return;
+    }
+    const int activeIdx = mActiveAutoModeIndex.load(std::memory_order_relaxed);
+    if (activeIdx < 0 || activeIdx >= static_cast<int>(mLowerAutoModeRuleCount)) {
+        return;
+    }
+    const auto& rule = mLowerAutoModeRules[static_cast<size_t>(activeIdx)];
+    if (rule.Action != LowerScreenAutoAction::SubtitleStrip || !rule.SubtitleSpec.Valid() ||
+        !rule.SubtitleSpec.AlignBottomToContent) {
+        return;
+    }
+    const float rawMaxBottom = mCurrentSubtitleRawMaxBottom[static_cast<size_t>(activeIdx)];
+    if (rawMaxBottom > rule.SubtitleSpec.SrcTop) {
+        BackpatchAlignedSubtitleDraws(static_cast<uint8_t>(activeIdx), rawMaxBottom);
+    }
+}
+
 void CtrWidescreenFilter::ReleaseWithheldUpperTransfer(std::string* error) {
+    mPendingAlignedSubtitleDraws.clear();
+    mStagedAlignedSubtitleDraw.reset();
     if (!mWithheldUpperTransfer.has_value()) return;
     const Sm3dlPicaDisplayTransfer transfer = *mWithheldUpperTransfer;
     mWithheldUpperTransfer.reset();
@@ -1126,18 +1181,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                     top >= sub.SrcTop - kProbeTol && bottom <= sub.SrcBottom + kProbeTol &&
                                     drawW <= sub.MaxDrawWidth && drawH <= sub.MaxDrawHeight) {
                                     mCurrentSubtitleContentMask |= bit;
+                                    mCurrentSubtitleRawMinTop[i] =
+                                        std::min(mCurrentSubtitleRawMinTop[i], top);
                                     mCurrentSubtitleRawMaxBottom[i] =
                                         std::max(mCurrentSubtitleRawMaxBottom[i], bottom);
-                                    const float baseAnchor =
-                                        sub.AnchorBottomY > 0.0F ? sub.AnchorBottomY : sub.SrcBottom;
-                                    const float effectiveAnchor =
-                                        (sub.AlignBottomToContent && mSubtitleLastRawBottomY[i] > sub.SrcTop)
-                                            ? mSubtitleLastRawBottomY[i]
-                                            : baseAnchor;
-                                    const float dstTop = sub.TargetBottomY + (top - effectiveAnchor) * sub.Scale;
-                                    const float dstBottom = sub.TargetBottomY + (bottom - effectiveAnchor) * sub.Scale;
-                                    mCurrentSubtitleMinTop[i] = std::min(mCurrentSubtitleMinTop[i], dstTop);
-                                    mCurrentSubtitleMaxBottom[i] = std::max(mCurrentSubtitleMaxBottom[i], dstBottom);
                                 }
                             }
                             if ((mCurrentAutoModeProbeHits & bit) != 0U) {
@@ -1305,22 +1352,32 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     }
                     const int activeIdx = mActiveAutoModeIndex.load(std::memory_order_relaxed);
                     const float baseAnchor = sub.AnchorBottomY > 0.0F ? sub.AnchorBottomY : sub.SrcBottom;
-                    const float rawAnchor =
+                    const float prevRawAnchor =
                         (activeIdx >= 0 && activeIdx < static_cast<int>(mSubtitleLastRawBottomY.size()))
                             ? mSubtitleLastRawBottomY[static_cast<size_t>(activeIdx)]
                             : 0.0F;
-                    if (sub.AlignBottomToContent && rawAnchor <= sub.SrcTop) {
-                        // Frame 1 of a new caption block has recorded its raw bottom Y above
-                        // (mCurrentSubtitleRawMaxBottom); skip emitting this unmeasured frame
-                        // so Frame 2 appears immediately at its final resting Y without jumping.
-                        ++mStats.DroppedLowerHudDraws;
-                        return false;
+                    const float currentRawAnchor =
+                        (activeIdx >= 0 && activeIdx < static_cast<int>(mCurrentSubtitleRawMaxBottom.size()))
+                            ? mCurrentSubtitleRawMaxBottom[static_cast<size_t>(activeIdx)]
+                            : bottom;
+                    // Same-pass content-bottom alignment: grow immediately to the
+                    // deepest subtitle draw seen so far in this pass (and backpatch
+                    // earlier subtitle draws in the pass on growth or end-of-pass
+                    // shrink) so Frame 0 of every new block or typewriter line wrap
+                    // lands immediately at TargetBottomY with zero 1-frame jump.
+                    float effectiveAnchor = baseAnchor;
+                    if (sub.AlignBottomToContent) {
+                        const float samePassBottom = std::max(currentRawAnchor, bottom);
+                        if (samePassBottom > sub.SrcTop) {
+                            effectiveAnchor = (prevRawAnchor > sub.SrcTop)
+                                                  ? std::max(prevRawAnchor, samePassBottom)
+                                                  : samePassBottom;
+                        }
                     }
                     CtrSingleScreenPlacement placement{};
                     placement.Scale = sub.Scale;
                     placement.AnchorX = (sub.SrcLeft + sub.SrcRight) * 0.5F;
-                    placement.AnchorY =
-                        (sub.AlignBottomToContent && rawAnchor > sub.SrcTop) ? rawAnchor : baseAnchor;
+                    placement.AnchorY = effectiveAnchor;
                     placement.TargetX = sub.TargetCenterX;
                     placement.TargetY = sub.TargetBottomY;
                     placement.WideSide = 0.0F;
@@ -1329,7 +1386,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     (void)EnsureScratchGroupsDecoded(
                         CtrWidescreenMeasureDetail::kDirtyViewportScissor,
                         registers, indexed, pagedRegisters);
-                    Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
+                    const Sm3dlPicaViewportState guestViewport = mDecodedTracker.State().Viewport;
+                    Sm3dlPicaViewportState viewport = guestViewport;
                     const float subXScale = mLastUpperXScale;
                     viewport.CornerX = static_cast<int16_t>(std::lround(
                         static_cast<float>(mUpperBaseCornerX) +
@@ -1342,6 +1400,31 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     viewport.HalfWidth = vpHalfW * scale * subXScale;
                     viewport.HalfHeight = vpHalfH * scale;
                     mQueue.SetNextDrawViewport(viewport);
+                    if (sub.AlignBottomToContent && activeIdx >= 0 &&
+                        activeIdx < static_cast<int>(mLowerAutoModeRuleCount)) {
+                        PendingAlignedSubtitleDraw pending{};
+                        pending.RuleIndex = static_cast<uint8_t>(activeIdx);
+                        pending.LowerVpCornerX = vpCornerX;
+                        pending.LowerBaseCornerX = mLowerBaseCornerX;
+                        pending.UpperBaseCornerX = mUpperBaseCornerX;
+                        pending.UpperXScale = subXScale;
+                        pending.Scale = sub.Scale;
+                        pending.AnchorX = placement.AnchorX;
+                        pending.TargetX = placement.TargetX;
+                        pending.TargetY = placement.TargetY;
+                        pending.AppliedAnchorY = effectiveAnchor;
+                        pending.GuestViewport = guestViewport;
+                        Sm3dlPicaScissorState guestClip = mDecodedTracker.State().Scissor;
+                        if (guestClip.Mode == Sm3dlPicaScissorMode::Disabled && fbW != 0U && fbH != 0U) {
+                            guestClip.Mode = Sm3dlPicaScissorMode::Include;
+                            guestClip.X1 = 0U;
+                            guestClip.Y1 = 0U;
+                            guestClip.X2 = static_cast<uint16_t>(fbW - 1U);
+                            guestClip.Y2 = static_cast<uint16_t>(fbH - 1U);
+                        }
+                        pending.GuestClip = guestClip;
+                        mStagedAlignedSubtitleDraw = pending;
+                    }
                     if (fbH == static_cast<uint32_t>(kCtrLowerScreenWidth)) {
                         mQueue.SetNextDrawFramebufferHeight(mLastUpperFramebufferHeight);
                     }
@@ -1771,7 +1854,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                             !mUpperPauseMenuSeenThisPass &&
                             !mUpperBandDialogSeenThisPass &&
                             IsAlphaBlendedDimQuad(registers);
-                        constexpr float kUpperFadeCoverMinAlpha = 0.02F;
+                        constexpr float kUpperFadeCoverMinAlpha = 0.06F;
                         constexpr float kUpperOpaqueFadeMinAlpha = 0.85F;
                         const float fadeOpacity =
                             isAlphaFadeQuad
@@ -2045,12 +2128,13 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     isAlphaDimCandidate ||
                     (isTinyFadeTexture && !mUpperPauseMenuSeenThisPass &&
                      !mUpperBandDialogSeenThisPass && IsAlphaBlendedDimQuad(registers));
-                // Only treat genuinely visible alpha-blended covers (opacity > 0.02)
+                // Only treat genuinely visible alpha-blended covers (opacity > 0.06)
                 // as fade covers, and only genuinely opaque fullscreen covers (dark
                 // non-blended, capture fade, or alpha >= 0.85) as transition blackouts
-                // so zero-alpha/post-process quads and semi-transparent cutscene tints
-                // never falsely trip fade=1 or SceneTransitionSyncTracker waits.
-                constexpr float kUpperFadeCoverMinAlpha = 0.02F;
+                // so subtle <= 5% atmospheric tints, zero-alpha/post-process quads,
+                // and semi-transparent cutscene tints never falsely trip fade=1 or
+                // SceneTransitionSyncTracker waits.
+                constexpr float kUpperFadeCoverMinAlpha = 0.06F;
                 constexpr float kUpperOpaqueFadeMinAlpha = 0.85F;
                 constexpr float kUpperSolidBlackoutMinAlpha = 0.99F;
                 const float fadeOpacity = isAlphaFadeForAlphaPublish

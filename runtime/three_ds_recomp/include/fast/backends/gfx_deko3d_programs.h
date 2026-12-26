@@ -59,6 +59,33 @@ enum class PicaProgramPick : uint8_t {
     NoFragment,  // neither fragment program is available: skip
 };
 
+// Binding and uniform hygiene across cold-compile uber fallback draws and
+// cut-short async compile waits:
+// - Uber fallback draws disable fragment uniform trimming so the parametric
+//   shader always receives the complete TEV/lighting/control/proctex UBO.
+// - Entering or leaving an uber fallback draw, skipping a draw while a stage
+//   compiles, or cutting short a blocking wait forces fresh shader, fragment
+//   UBO, texture, and lighting LUT bindings so stale cached descriptors or
+//   uniform sizes never bleed across draws.
+struct PicaUberFallbackStatePlan {
+    bool ForceRebindBindings = false;
+    bool DisableFragmentUniformTrim = false;
+    bool InvalidateProgramL1 = false;
+    bool NextLastDrawUsedUber = false;
+};
+
+[[nodiscard]] constexpr PicaUberFallbackStatePlan PlanPicaUberFallbackState(
+    PicaProgramPick pick, bool lastDrawUsedUber, bool blockingTimeoutOccurred, bool drawSkipped) noexcept {
+    const bool isUber = !drawSkipped && pick == PicaProgramPick::Uber;
+    const bool forceRebind = isUber || lastDrawUsedUber || blockingTimeoutOccurred || drawSkipped;
+    return {
+        forceRebind,
+        isUber,
+        blockingTimeoutOccurred,
+        drawSkipped ? lastDrawUsedUber : isUber,
+    };
+}
+
 [[nodiscard]] constexpr PicaProgramPick PickPicaProgram(bool vertex, bool specializedFragment,
                                                         bool uberFragment) noexcept {
     if (!vertex) {

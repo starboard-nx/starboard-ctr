@@ -1486,7 +1486,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     const bool gyroIconTexture = textureWidth == 64U && textureHeight == 64U &&
                                  upperBounds.Width() >= 48.0F && upperBounds.Width() <= 72.0F &&
                                  upperBounds.Height() >= 48.0F && upperBounds.Height() <= 72.0F;
-    if (upperCurtainActive && introCounterScale < 0.999F &&
+    if (upperCurtainActive && scene != CtrSingleScreenScene::Title && !titleLogoPiece &&
+        introCounterScale < 0.999F &&
         upperBounds.Width() < 340.0F &&
         std::fabs(upperBounds.CenterX() - upperCurtainCenterX) <= 340.0F &&
         upperBounds.Top >= 98.0F && upperBounds.Bottom <= 224.0F &&

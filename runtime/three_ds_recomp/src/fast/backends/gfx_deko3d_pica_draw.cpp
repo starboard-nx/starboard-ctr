@@ -23,6 +23,7 @@
 #include "gfx_deko3d_api.h"
 #include "gfx_deko3d_scanout_dksh.h"
 #include "gfx_opengl_pica_scale.h"
+#include "gfx_opengl_pica_uniform_trim.h"
 #include "fast/backends/gl_pica_dynamic_scale.h"
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -382,7 +383,9 @@ void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
     const uint32_t flags = plan.Flags;
     if (flags != 0U || mode != DkBarrier_None) {
         DkCmdBuf cmd = mDevice.Cmd();
-        if (Deko3d::ShouldEmitPreL2InvalidateWfi(flags, mDevice.RenderTargetDirty())) {
+        if (Deko3d::ShouldEmitInvalidationPreL2Wfi(flags, mDevice.RenderTargetDirty(),
+                                                   mDevice.CompressedTargetDirty(), beginFrame, descWritten,
+                                                   geometryUploaded, codeWritten)) {
             dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
             mDevice.ClearRenderTargetDirty();
             mDevice.ClearCompressedTargetDirty();
@@ -394,6 +397,12 @@ void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
             mDevice.ClearCompressedTargetDirty();
         }
         mDevice.Checkpoint("barrier.after", static_cast<uint64_t>(mode), flags);
+    }
+    if (descWritten) {
+        mDrawState.TexturesValid = false;
+    }
+    if (codeWritten) {
+        mDrawState.ShadersValid = false;
     }
 }
 
@@ -987,7 +996,23 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             mProgramL1[l1Idx] = entry;
         }
     }
-    if (program.Vertex == nullptr || program.Fragment == nullptr) {
+    const uint64_t blockingTimeoutsNow = mShaders.Stats().BlockingTimeouts;
+    const bool blockingTimeoutOccurred = blockingTimeoutsNow != mLastBlockingTimeouts;
+    mLastBlockingTimeouts = blockingTimeoutsNow;
+    const bool drawSkipped = program.Vertex == nullptr || program.Fragment == nullptr;
+    const Deko3d::PicaUberFallbackStatePlan uberPlan = Deko3d::PlanPicaUberFallbackState(
+        noColorShader ? Deko3d::PicaProgramPick::Specialized : program.Pick, mDrawState.LastDrawUsedUber,
+        blockingTimeoutOccurred, drawSkipped);
+    if (uberPlan.InvalidateProgramL1) {
+        InvalidateProgramCaches();
+    }
+    if (uberPlan.ForceRebindBindings) {
+        mDrawState.ShadersValid = false;
+        mDrawState.FragmentUboValid = false;
+        mDrawState.TexturesValid = false;
+    }
+    mDrawState.LastDrawUsedUber = uberPlan.NextLastDrawUsedUber;
+    if (drawSkipped) {
         ++mCounters.PicaDrawsSkipped;
         return true;
     }
@@ -1030,6 +1055,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
         mDrawState.ScissorValid = false;
+        mDrawState.TexturesValid = false;
+    } else if (hasCopiedTextures) {
+        mDrawState.TexturesValid = false;
     }
     // config/post_repaint: a full-viewport copy repaint over a picture that
     // already had the pass hides the pass (MSR); re-arm it so it runs on the
@@ -1057,8 +1085,10 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         (target->Extent.Height > target->Extent.Width || target->Extent.Wide) &&
         (!target->Saw3dDrawSinceClear || (!target->FxaaAppliedSinceClear && FramePostPassActive()));
     bool is2dUi = false;
+    const size_t fragmentUsedBytes =
+        uberPlan.DisableFragmentUniformTrim ? PicaGlUniformTrim::kAll : program.FragmentUsedBytes;
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
-                            mGeometryCacheEnabled, program.VertexUsedBytes, program.FragmentUsedBytes, needFxaaClass,
+                            mGeometryCacheEnabled, program.VertexUsedBytes, fragmentUsedBytes, needFxaaClass,
                             &is2dUi, noColorShader)) {
         if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
             mResources.DiscardPendingScaleForceJobs();
@@ -2006,6 +2036,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaCopyDisplayTransfer(const GfxNativePicaDis
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
         mDrawState.ScissorValid = false;
+        mDrawState.TexturesValid = false;
     }
     if (transfer.MaterializeGuest && mPhysicalMemoryComplete && !mPhysicalMemoryComplete(transfer.CompletionId)) {
         if (error != nullptr) {

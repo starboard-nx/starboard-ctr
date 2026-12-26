@@ -403,6 +403,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         bool ShadersValid = false;
         const DkShader* VertexShader = nullptr;
         const DkShader* FragmentShader = nullptr;
+        bool LastDrawUsedUber = false;
         bool VertexUboValid = false;
         DkGpuAddr VertexUboGpu = DK_GPU_ADDR_INVALID;
         uint32_t VertexUboBytes = 0;
@@ -497,6 +498,13 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     } mLastProgramCache;
     static constexpr size_t kProgramL1Slots = 64U;
     std::array<LastProgramCache, kProgramL1Slots> mProgramL1{};
+    uint64_t mLastBlockingTimeouts = 0U;
+    void InvalidateProgramCaches() noexcept {
+        mLastProgramCache.Valid = false;
+        for (auto& slot : mProgramL1) {
+            slot.Valid = false;
+        }
+    }
     struct PlainNoSideEffectFragL1 {
         bool Valid = false;
         bool Plain = false;

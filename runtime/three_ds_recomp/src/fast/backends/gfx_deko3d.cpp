@@ -638,11 +638,18 @@ void GfxRenderingAPIDeko3d::PrepareNativePicaPrograms(std::span<const Renderer3d
 
 void GfxRenderingAPIDeko3d::DrainCompletedPendingStages() {
     auto takeCompiled = [&](uint64_t key, bool* failed) { return mShaders.TakeCompiled(key, failed); };
+    const size_t pendingBefore = mPendingVertexStages.size() + mPendingFragmentStages.size();
     if (!mPendingVertexStages.empty()) {
         Deko3d::DrainPendingPicaStages(mVertexStages, mPendingVertexStages, takeCompiled);
     }
     if (!mPendingFragmentStages.empty()) {
         Deko3d::DrainPendingPicaStages(mFragmentStages, mPendingFragmentStages, takeCompiled);
+    }
+    if (mPendingVertexStages.size() + mPendingFragmentStages.size() != pendingBefore) {
+        InvalidateProgramCaches();
+        mDrawState.ShadersValid = false;
+        mDrawState.FragmentUboValid = false;
+        mDrawState.TexturesValid = false;
     }
 }
 

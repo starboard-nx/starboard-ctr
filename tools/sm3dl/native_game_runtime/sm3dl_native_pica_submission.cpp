@@ -4188,6 +4188,49 @@ uint64_t Sm3dlNativePicaSubmissionQueue::LastSubmittedDrawId() const {
     return mNextSubmissionId > 1U ? mNextSubmissionId - 1U : 0U;
 }
 
+bool Sm3dlNativePicaSubmissionQueue::PatchQueuedDrawViewportCornerX(
+    uint64_t submissionId, int16_t newCornerX,
+    const Sm3dlPicaViewportState& guestViewport,
+    const Sm3dlPicaScissorState& guestClip) {
+    if (submissionId == 0U) {
+        return false;
+    }
+    const auto apply = [&](Sm3dlPicaDrawSubmission& draw) noexcept {
+        if (draw.State.Viewport.CornerX == newCornerX) {
+            return;
+        }
+        draw.State.Viewport.CornerX = newCornerX;
+        if (draw.State.Scissor.Mode == Sm3dlPicaScissorMode::Include) {
+            const Sm3dlPicaScissorState moved =
+                MoveSm3dlPicaScissor(guestClip, guestViewport, draw.State.Viewport);
+            if (moved.Mode == Sm3dlPicaScissorMode::Include) {
+                draw.State.Scissor = moved;
+            }
+        }
+    };
+    BatchAwareQueueLock guard(this, mQueueMutex);
+    for (auto it = mStagedDraws.rbegin(); it != mStagedDraws.rend(); ++it) {
+        if (it->Id == submissionId) {
+            apply(*it);
+            return true;
+        }
+        if (it->Id < submissionId) {
+            break;
+        }
+    }
+    std::lock_guard pendingGuard(mPendingMutex);
+    for (auto it = mPendingDraws.rbegin(); it != mPendingDraws.rend(); ++it) {
+        if (it->Id == submissionId) {
+            apply(*it);
+            return true;
+        }
+        if (it->Id < submissionId) {
+            break;
+        }
+    }
+    return false;
+}
+
 bool Sm3dlNativePicaSubmissionQueue::RenderTargetWrittenSinceDraw(
     uint32_t physicalAddress) const {
     BatchAwareQueueLock guard(this, mQueueMutex);

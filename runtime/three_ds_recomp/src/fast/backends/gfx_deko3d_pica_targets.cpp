@@ -1380,7 +1380,9 @@ bool PicaTargets::ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget&
         target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
     }
     DkCmdBuf cmd = mDevice->Cmd();
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
     const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     if (target.FxaaAltMemory != nullptr) {
@@ -1392,7 +1394,8 @@ bool PicaTargets::ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget&
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
     mDevice->ClearCompressedTargetDirty();
     if (target.LastDepthKey.has_value()) {
         if (PicaDepthTarget* depth = FindDepth(*target.LastDepthKey); depth != nullptr) {
@@ -1603,7 +1606,8 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
 
     DkCmdBuf cmd = mDevice->Cmd();
     if (ShouldEmit2dBlitPreBarrier(sourceTarget.HwCompressed, mBlitBarrier)) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
     }
     const DkImageRect srcRect = {0U, 0U, 0U, sourceTarget.Extent.Width, sourceTarget.Extent.Height, 1U};
@@ -1617,11 +1621,16 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     const bool hasDestinationUpdates =
         !plan.DestinationUpdates.empty() && !targets.DestinationUpdates.empty();
     if (hasDestinationUpdates) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
     } else {
-        (void)mResources->TakeDescriptorWritten();
-        dkCmdBufBarrier(cmd, DkBarrier_Full,
-                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+        const PicaPostFxBarrierPlan post = PlanPicaPostFxBarrier(mResources->TakeDescriptorWritten(), false);
+        if (post.EmitPreWfi) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        }
+        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(post.Mode), post.Flags);
+        mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
     }
     for (size_t i = 0U; i < plan.DestinationUpdates.size() && i < targets.DestinationUpdates.size(); ++i) {
@@ -1652,9 +1661,12 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
         BumpTargetWrite(*dstTarget);
     }
     if (hasDestinationUpdates) {
-        (void)mResources->TakeDescriptorWritten();
-        dkCmdBufBarrier(cmd, DkBarrier_Full,
-                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+        const PicaPostFxBarrierPlan post = PlanPicaPostFxBarrier(mResources->TakeDescriptorWritten(), false);
+        if (post.EmitPreWfi) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        }
+        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(post.Mode), post.Flags);
+        mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
     }
     // Retire stale or layout-incompatible targets overwritten by this raw copy
@@ -1842,7 +1854,9 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F,
                                 PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat) ? 0.0F : 1.0F);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
         const auto& group = resolution.Groups.front();
         const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
         const uint32_t blitFlags = plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
@@ -1902,15 +1916,21 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
             }
         }
     } else {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
         const DkImageRect srcRect = {0U, 0U, 0U, sourceImageWidth, sourceImageHeight, 1U};
         const DkImageRect dstRect = {0U, 0U, 0U, imageWidth, imageHeight, 1U};
         dkCmdBufBlitImage(cmd, sourceView, &srcRect, &stored.View, &dstRect,
                           plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
     }
-    (void)mResources->TakeDescriptorWritten();
-    dkCmdBufBarrier(cmd, DkBarrier_Full,
-                    DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+    const PicaPostFxBarrierPlan postCopyTransfer = PlanPicaPostFxBarrier(mResources->TakeDescriptorWritten(), false);
+    if (postCopyTransfer.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postCopyTransfer.Mode), postCopyTransfer.Flags);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
     mDevice->Checkpoint("copytransfer", imageWidth, imageHeight);
 
     RegisterCopyProducer({transfer.RenderTargetNamespace, transfer.CompletionId, transfer.AfterDrawSubmissionId},
@@ -1982,7 +2002,8 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
         dkImageViewDefaults(&scratchView, &scratchImage);
 
         DkCmdBuf cmd = mDevice->Cmd();
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
         const DkImageRect srcRect = {0U, 0U, 0U, meta.ImageWidth, meta.ImageHeight, 1U};
         const DkImageRect dstRect = {0U, 0U, 0U, meta.SourceWidth, meta.SourceHeight, 1U};
@@ -2154,8 +2175,12 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
                                     const DkImageRect dstFull = {0U, 0U, 0U, resolution.ImageWidth,
                                                                  resolution.ImageHeight, 1U};
                                     dkCmdBufCopyBufferToImage(cmd, &copyBuf, &baseView, &srcFull, 0U);
-                                    dkCmdBufBarrier(cmd, DkBarrier_Full,
-                                                    DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+                                    const PicaPostFxBarrierPlan postBase = PlanPicaPostFxBarrier(false, false, true);
+                                    if (postBase.EmitPreWfi) {
+                                        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+                                    }
+                                    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postBase.Mode), postBase.Flags);
+                                    mDevice->ClearRenderTargetDirty();
                                     mDevice->ClearCompressedTargetDirty();
                                     dkCmdBufBlitImage(cmd, &baseView, &srcFull, &stored.View, &dstFull,
                                                       DkBlitFlag_FilterNearest, 0);
@@ -2230,7 +2255,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
         (hasValidUnion && unionMaxY < resolution.ImageHeight)
             ? std::min<uint32_t>(padTexelsY, resolution.ImageHeight - unionMaxY)
             : 0U;
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
     for (const auto& group : resolution.Groups) {
         const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
         for (const auto& region : group.Regions) {
@@ -2295,9 +2322,13 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             }
         }
     }
-    (void)mResources->TakeDescriptorWritten();
-    dkCmdBufBarrier(cmd, DkBarrier_Full,
-                    DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+    const PicaPostFxBarrierPlan postDerived = PlanPicaPostFxBarrier(mResources->TakeDescriptorWritten(), false);
+    if (postDerived.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postDerived.Mode), postDerived.Flags);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
     mDevice->Checkpoint("derivedcopy", resolution.ImageWidth, resolution.ImageHeight);
     ++mStats.RawCopiesDerived;
     return dkMakeTextureHandle(stored.ImageSlot, samplerSlot);
@@ -2450,9 +2481,14 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
                         const DkCopyBuf copyBuf = {staging.Gpu, 0U, 0U};
                         const DkImageRect dstRect = {0U, 0U, 0U, overrideSize, overrideSize, 1U};
                         dkCmdBufCopyBufferToImage(cmd, &copyBuf, &snapshot.View, &dstRect, 0);
-                        dkCmdBufBarrier(
-                            cmd, DkBarrier_Full,
-                            DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+                        const PicaPostFxBarrierPlan postPortrait =
+                            PlanPicaPostFxBarrier(mResources->TakeDescriptorWritten(), false, true);
+                        if (postPortrait.EmitPreWfi) {
+                            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+                        }
+                        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postPortrait.Mode), postPortrait.Flags);
+                        mDevice->ClearRenderTargetDirty();
+                        mDevice->ClearCompressedTargetDirty();
                         snapshot.OverrideGeneration = overrideGen;
                         snapshot.TargetId = best->Id;
                         snapshot.WriteSerial = best->WriteSerial;
@@ -2509,15 +2545,22 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
     if (snapshot.TargetId != best->Id || snapshot.WriteSerial != best->WriteSerial) {
         DkCmdBuf cmd = mDevice->Cmd();
         // 2D-engine dkCmdBufBlitImage runs on Subch 3 (FERMI_TWOD_A): drain
-        // prior 3D ROP writes + L2/image caches with DkBarrier_Full before the
-        // blit, and invalidate Image + Descriptors + L2Cache after.
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        // prior 3D ROP writes with GPU-only DkBarrier_Full + Image (never
+        // raw L2Cache without pre-WFI), then emit PlanPicaPostFxBarrier after
+        // the blit so any new CPU image descriptor gets pre-WFI + Descriptors | L2Cache.
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
         const DkImageRect srcRect = {0U, 0U, 0U, width, height, 1U};
         const DkImageRect dstRect = {0U, 0U, 0U, width, height, 1U};
         dkCmdBufBlitImage(cmd, &best->ColorView, &srcRect, &snapshot.View, &dstRect,
                           DkBlitFlag_FlipY | DkBlitFlag_FilterNearest, 0);
-        dkCmdBufBarrier(cmd, DkBarrier_Full,
-                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+        const PicaPostFxBarrierPlan postDirect = PlanPicaPostFxBarrier(mResources->TakeDescriptorWritten(), false);
+        if (postDirect.EmitPreWfi) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        }
+        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postDirect.Mode), postDirect.Flags);
+        mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
         mDevice->Checkpoint("directrtt", width, height);
         snapshot.TargetId = best->Id;

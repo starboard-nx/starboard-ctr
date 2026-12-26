@@ -701,6 +701,8 @@ void PopulateSm3dlPicaFragmentUniformState(
             uniforms.LightingProgram = *cachedLightingProgram;
         } else if (decodedLighting != nullptr) {
             Fast::Sm3dl::PopulatePicaLightingProgram(*decodedLighting, uniforms.LightingProgram);
+        } else {
+            uniforms.LightingProgram = {};
         }
     }
     if ((reg080 & 1024U) == 0U || packet.ProcTexLuts.IsAllZero()) {

@@ -1002,6 +1002,13 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     Sm3dlPicaSubmissionBatch TakePendingBatch();
     bool IsQuiescent() const noexcept;
     [[nodiscard]] uint64_t LastSubmittedDrawId() const;
+    // Updates the viewport CornerX (and re-maps any included scissor) of a
+    // draw still staged or pending in this queue (identified by SubmissionId).
+    // Used by CtrWidescreenFilter to finalize same-pass bottom-aligned
+    // subtitle placement before the lower pass finishes without 1-frame lag.
+    bool PatchQueuedDrawViewportCornerX(uint64_t submissionId, int16_t newCornerX,
+                                        const Sm3dlPicaViewportState& guestViewport,
+                                        const Sm3dlPicaScissorState& guestClip);
     void RestoreGpuColorRenderTargetOwnership(
         std::span<const uint32_t> colorPhysicalAddresses);
     bool RenderTargetWrittenSinceDraw(uint32_t physicalAddress) const;

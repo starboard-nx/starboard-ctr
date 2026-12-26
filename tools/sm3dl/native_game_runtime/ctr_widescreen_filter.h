@@ -311,10 +311,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mAutoModeExitStreaks = {};
         mCurrentAutoModeProbeHits = 0U;
         mCurrentSubtitleContentMask = 0U;
-        mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
-        mCurrentSubtitleMaxBottom.fill(0.0F);
+        mCurrentSubtitleRawMinTop.fill(kCtrLowerScreenHeight);
         mCurrentSubtitleRawMaxBottom.fill(0.0F);
         mSubtitleLastRawBottomY.fill(0.0F);
+        mPendingAlignedSubtitleDraws.clear();
+        mStagedAlignedSubtitleDraw.reset();
         mActiveAutoModeIndex.store(-1, std::memory_order_relaxed);
         mLowerAutoModalPending.store(false, std::memory_order_relaxed);
         mLowerSubtitleStripPending.store(false, std::memory_order_relaxed);
@@ -550,12 +551,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool SubmitDrawPacket(const Sm3dlPicaDrawPacket& packet,
                           std::string* error = nullptr) override {
         mStagedHudViewportTag.reset();
+        mStagedAlignedSubtitleDraw.reset();
         mDecodedTracker.BeginDraw();
         packet.Registers.CopyTo(mScratchRegisters);
         packet.VertexShader.FloatUniforms.CopyTo(mScratchFloatUniforms);
         if (!PrepareDraw(mScratchRegisters, packet.VertexShader, mScratchFloatUniforms,
                          packet.DefaultAttributes, packet.Indexed, &packet.Registers, error)) {
             mStagedHudViewportTag.reset();
+            mStagedAlignedSubtitleDraw.reset();
             mDecodedTracker.CancelDraw(mQueue);
             return true;
         }
@@ -569,12 +572,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool SubmitDrawPacketSource(const Sm3dlPicaDrawPacketSource& source,
                                 std::string* error = nullptr) override {
         mStagedHudViewportTag.reset();
+        mStagedAlignedSubtitleDraw.reset();
         mDecodedTracker.BeginDraw();
         if (source.Registers != nullptr && source.VertexShader != nullptr &&
             source.VertexFloatUniforms != nullptr && source.DefaultAttributes != nullptr) {
             if (!PrepareDraw(*source.Registers, *source.VertexShader, *source.VertexFloatUniforms,
                              *source.DefaultAttributes, source.Indexed, source.PagedRegisters, error)) {
                 mStagedHudViewportTag.reset();
+                mStagedAlignedSubtitleDraw.reset();
                 mDecodedTracker.CancelDraw(mQueue);
                 return true;
             }
@@ -589,12 +594,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool SubmitLazyDrawPacketSource(const Sm3dlPicaLazyDrawSource& lazy,
                                     std::string* error = nullptr) override {
         mStagedHudViewportTag.reset();
+        mStagedAlignedSubtitleDraw.reset();
         mDecodedTracker.BeginDraw();
         if (lazy.Registers != nullptr && lazy.VertexShader != nullptr &&
             lazy.VertexFloatUniforms != nullptr && lazy.DefaultAttributes != nullptr) {
             if (!PrepareDraw(*lazy.Registers, *lazy.VertexShader, *lazy.VertexFloatUniforms,
                              *lazy.DefaultAttributes, lazy.Indexed, lazy.PagedRegisters, error)) {
                 mStagedHudViewportTag.reset();
+                mStagedAlignedSubtitleDraw.reset();
                 mDecodedTracker.CancelDraw(mQueue);
                 return true;
             }
@@ -626,7 +633,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                           std::string* error = nullptr) override;
 
     void BeginCommandListBatch() override;
-    void EndCommandListBatch() override { mQueue.EndCommandListBatch(); }
+    void EndCommandListBatch() override {
+        FinalizeAlignedSubtitleDraws();
+        mQueue.EndCommandListBatch();
+    }
     void SetNextRawCopyPreObserved(bool preObserved) noexcept override {
         mQueue.SetNextRawCopyPreObserved(preObserved);
     }
@@ -1195,6 +1205,25 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                 const std::array<float, 4>& vpAt075,
                                 bool hideable) noexcept;
 
+    struct PendingAlignedSubtitleDraw {
+        uint64_t SubmissionId = 0U;
+        uint8_t RuleIndex = 0U;
+        int32_t LowerVpCornerX = 0;
+        int32_t LowerBaseCornerX = 0;
+        int32_t UpperBaseCornerX = 0;
+        float UpperXScale = 1.0F;
+        float Scale = 1.0F;
+        float AnchorX = 0.0F;
+        float TargetX = 0.0F;
+        float TargetY = 0.0F;
+        float AppliedAnchorY = 0.0F;
+        Sm3dlPicaViewportState GuestViewport{};
+        Sm3dlPicaScissorState GuestClip{};
+    };
+
+    void BackpatchAlignedSubtitleDraws(uint8_t ruleIndex, float finalAnchorY) noexcept;
+    void FinalizeAlignedSubtitleDraws() noexcept;
+
     template <typename RawSubmitFn>
     bool ForwardDrawToQueue(RawSubmitFn&& rawSubmit, std::string* error) {
         bool pushedTag = false;
@@ -1211,6 +1240,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             pushedTag = true;
         }
         mStagedHudViewportTag.reset();
+        const std::optional<PendingAlignedSubtitleDraw> stagedAlignedSub = mStagedAlignedSubtitleDraw;
+        mStagedAlignedSubtitleDraw.reset();
         mDecodedTracker.ApplyForNextSubmit(mQueue);
         if (!rawSubmit(error)) {
             if (pushedTag) {
@@ -1220,6 +1251,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 }
             }
             return false;
+        }
+        if (stagedAlignedSub.has_value()) {
+            PendingAlignedSubtitleDraw entry = *stagedAlignedSub;
+            entry.SubmissionId = mQueue.LastSubmittedDrawId();
+            mPendingAlignedSubtitleDraws.push_back(entry);
+            if (entry.AppliedAnchorY > 0.0F) {
+                BackpatchAlignedSubtitleDraws(entry.RuleIndex, entry.AppliedAnchorY);
+            }
         }
         ++mSubmittedDrawOrdinal;
         return true;
@@ -1513,10 +1552,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint8_t mCurrentAutoModeProbeHits = 0U;
     uint8_t mCurrentQuickTapProbeHits = 0U;
     uint8_t mCurrentSubtitleContentMask = 0U;
-    std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mCurrentSubtitleMinTop{};
-    std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mCurrentSubtitleMaxBottom{};
+    std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mCurrentSubtitleRawMinTop{};
     std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mCurrentSubtitleRawMaxBottom{};
     std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mSubtitleLastRawBottomY{};
+    std::optional<PendingAlignedSubtitleDraw> mStagedAlignedSubtitleDraw;
+    std::vector<PendingAlignedSubtitleDraw> mPendingAlignedSubtitleDraws;
     std::atomic<bool> mLowerAutoModalPending{false};
     std::atomic<bool> mLowerSubtitleStripPending{false};
     std::atomic<uint32_t> mLastLowerTexturedDraws{0U};

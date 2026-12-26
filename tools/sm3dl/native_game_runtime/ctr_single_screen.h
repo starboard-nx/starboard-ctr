@@ -520,6 +520,15 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         if (texW == 16U && texH == 16U && registers[kVertexCountRegister] == 24U) {
             return true;
         }
+        if (registers[kVertexCountRegister] <= 12U &&
+            ((texW == 32U && texH == 32U) ||
+             ((mUpperScene == CtrSingleScreenScene::Title ||
+               mUpperScene == CtrSingleScreenScene::Unknown ||
+               mUpperScene == CtrSingleScreenScene::Window ||
+               mUpperScene == CtrSingleScreenScene::Dialog) &&
+              texW <= 32U && texH <= 32U))) {
+            return true;
+        }
         if (mUpperScene == CtrSingleScreenScene::Unknown && mMapFadeArmed &&
             texW == 32U && texH == 32U) {
             return true;
@@ -663,7 +672,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mTitleLogoBlendLatchedThisFrame = false;
     float mTitleLogoBlendThisFrame = 0.0F;
     std::vector<std::array<float, 2>> mUpperIrisPoints;
-    void NoteUpperCurtain(const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper) noexcept;
+    void NoteUpperCurtain(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state,
+                          const CtrLowerScreenRect& upper);
     void NoteUpperFade(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state,
                        const CtrLowerScreenRect& upper);
     [[nodiscard]] bool CoveredByUpperCurtain(float presentedX) const noexcept;

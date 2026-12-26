@@ -4316,6 +4316,73 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
         false, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, false, false, false, false);
     Require(noop.Mode == kDekoBarrierNone && noop.Flags == 0U,
             "steady draw with no pending invalidations emits no barrier");
+
+    // 12. Cold-compile uber fallback barrier, pre-L2 WFI, and binding/UBO hygiene:
+    //     - Mid-frame codeWritten (uber load or newly compiled shader),
+    //       geometryUploaded, and lean descWritten MUST promote Mode to
+    //       DkBarrier_Full (never DkBarrier_None with L2Cache/Shader/Descriptors).
+    //     - ShouldEmitInvalidationPreL2Wfi fires on mid-frame codeWritten,
+    //       compressedTargetDirty, or mid-frame desc/geometry uploads even when
+    //       RenderTargetDirty was cleared by early_submit or a 2D blit.
+    //     - PlanPicaUberFallbackState forces full shader/UBO/texture rebind and
+    //       disables fragment uniform trimming on Uber draws, forces rebind on
+    //       Uber -> Specialized recovery, and invalidates Program L1 on cut-short waits.
+    {
+      using Fast::Deko3d::PicaProgramPick;
+      using Fast::Deko3d::PlanPicaUberFallbackState;
+      using Fast::Deko3d::ShouldEmitInvalidationPreL2Wfi;
+
+      const auto codeOnly = PlanPicaInvalidationBarrier(
+          false, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, false, false, false, true);
+      const auto codeOnlyLean = PlanPicaInvalidationBarrier(
+          true, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, false, false, false, true);
+      const auto geomOnly = PlanPicaInvalidationBarrier(
+          false, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, false, false, true, false);
+      const auto descLeanFull = PlanPicaInvalidationBarrier(
+          true, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, true, false, false, false);
+      Require(codeOnly.Mode == kDekoBarrierFull &&
+                  (codeOnly.Flags & (kDekoInvalidateShader | kDekoInvalidateL2Cache)) ==
+                      (kDekoInvalidateShader | kDekoInvalidateL2Cache) &&
+                  codeOnlyLean.Mode == kDekoBarrierFull &&
+                  geomOnly.Mode == kDekoBarrierFull &&
+                  (geomOnly.Flags & kDekoInvalidateL2Cache) != 0U &&
+                  descLeanFull.Mode == kDekoBarrierFull,
+              "mid-frame codeWritten, geometryUploaded, and lean descWritten must always promote to DkBarrier_Full");
+
+      Require(ShouldEmitInvalidationPreL2Wfi(codeOnly.Flags, false, false, false, false, false, true) &&
+                  ShouldEmitInvalidationPreL2Wfi(kDekoInvalidateL2Cache, false, true, true, false, false, false) &&
+                  ShouldEmitInvalidationPreL2Wfi(kDekoInvalidateL2Cache | kDekoInvalidateDescriptors, false, false,
+                                                 false, true, false, false) &&
+                  ShouldEmitInvalidationPreL2Wfi(kDekoInvalidateL2Cache, false, false, false, false, true, false) &&
+                  !ShouldEmitInvalidationPreL2Wfi(kDekoInvalidateL2Cache, false, false, true, false, false, false) &&
+                  !ShouldEmitInvalidationPreL2Wfi(kDekoInvalidateImage, true, true, false, true, true, true),
+              "pre-L2 WFI fires on mid-frame code/desc/geometry uploads and dirty/compressed RTs without double-WFI on clean beginFrame");
+
+      // Steady specialized draw: no forced rebind, trim stays enabled.
+      const auto steadySpec = PlanPicaUberFallbackState(PicaProgramPick::Specialized, false, false, false);
+      Require(!steadySpec.ForceRebindBindings && !steadySpec.DisableFragmentUniformTrim &&
+                  !steadySpec.InvalidateProgramL1 && !steadySpec.NextLastDrawUsedUber,
+              "steady specialized draws preserve binding cache and uniform trim");
+
+      // Cold-compile uber fallback draw (with or without cut-short wait): forces
+      // full rebind, disables fragment uniform trim, and marks NextLastDrawUsedUber.
+      const auto uberDraw = PlanPicaUberFallbackState(PicaProgramPick::Uber, false, true, false);
+      Require(uberDraw.ForceRebindBindings && uberDraw.DisableFragmentUniformTrim &&
+                  uberDraw.InvalidateProgramL1 && uberDraw.NextLastDrawUsedUber,
+              "uber fallback with blocking timeout must force rebind, disable UBO trim, and invalidate Program L1");
+
+      // Next specialized draw transitioning out of uber: forces fresh rebind and clears flag.
+      const auto backToSpec = PlanPicaUberFallbackState(PicaProgramPick::Specialized, true, false, false);
+      Require(backToSpec.ForceRebindBindings && !backToSpec.DisableFragmentUniformTrim &&
+                  !backToSpec.InvalidateProgramL1 && !backToSpec.NextLastDrawUsedUber,
+              "first specialized draw after uber fallback must force fresh shader/UBO/texture rebinds");
+
+      // Skipped draw during cut-short wait: invalidates bindings & Program L1, preserves LastDrawUsedUber.
+      const auto skippedAfterTimeout = PlanPicaUberFallbackState(PicaProgramPick::NoFragment, true, true, true);
+      Require(skippedAfterTimeout.ForceRebindBindings && !skippedAfterTimeout.DisableFragmentUniformTrim &&
+                  skippedAfterTimeout.InvalidateProgramL1 && skippedAfterTimeout.NextLastDrawUsedUber,
+              "skipped draw after cut-short compile wait must invalidate bindings and Program L1 while preserving uber latch");
+    }
   }
 }
 
