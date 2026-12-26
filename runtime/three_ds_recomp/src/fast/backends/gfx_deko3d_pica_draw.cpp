@@ -363,48 +363,27 @@ void GfxRenderingAPIDeko3d::BindPicaDepthOnly(PicaDepthTarget& depth) {
 }
 
 void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
+    static_assert(Deko3d::kDekoBarrierNone == static_cast<uint32_t>(DkBarrier_None));
+    static_assert(Deko3d::kDekoBarrierFragments == static_cast<uint32_t>(DkBarrier_Fragments));
+    static_assert(Deko3d::kDekoBarrierPrimitives == static_cast<uint32_t>(DkBarrier_Primitives));
+    static_assert(Deko3d::kDekoBarrierFull == static_cast<uint32_t>(DkBarrier_Full));
+    static_assert(Deko3d::kDekoInvalidateImage == static_cast<uint32_t>(DkInvalidateFlags_Image));
+    static_assert(Deko3d::kDekoInvalidateShader == static_cast<uint32_t>(DkInvalidateFlags_Shader));
+    static_assert(Deko3d::kDekoInvalidateDescriptors == static_cast<uint32_t>(DkInvalidateFlags_Descriptors));
+    static_assert(Deko3d::kDekoInvalidateL2Cache == static_cast<uint32_t>(DkInvalidateFlags_L2Cache));
     if (!mResources.HasPendingInvalidation() && !mShaders.HasCodeWritten()) [[likely]] {
         return;
     }
-    uint32_t flags = 0U;
-    DkBarrier mode = DkBarrier_None;
     const bool beginFrame = mResources.TakeBeginFrameInvalidate();
     const bool descWritten = mResources.TakeDescriptorWritten();
     const bool imageUploaded = mResources.TakeImageUploaded();
     const bool geometryUploaded = mResources.TakeGeometryUploaded();
-    if (!mLeanBarriers) {
-        if (beginFrame || descWritten || imageUploaded) {
-            mode = mImageBarrierMode;
-            flags |= mImageBarrierFlags;
-            if (beginFrame) {
-                // Drain prior-frame TEX/scanout reads and L2 cache lines before
-                // Frame N's first ROP clear/draw touches render targets.
-                mode = DkBarrier_Full;
-                flags |= DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache;
-            }
-        }
-    } else {
-        if (beginFrame) {
-            // Drain prior-frame TEX/scanout/2D reads before this frame's ROP
-            // writes/clears touch HwCompression render targets (once per frame).
-            mode = DkBarrier_Full;
-            flags |= DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader |
-                     DkInvalidateFlags_L2Cache;
-        }
-        if (descWritten) {
-            flags |= DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors;
-        }
-        if (imageUploaded) {
-            mode = mImageBarrierMode;
-            flags |= mImageBarrierFlags;
-        }
-    }
-    if (geometryUploaded) {
-        flags |= DkInvalidateFlags_L2Cache;
-    }
-    if (mShaders.TakeCodeWritten()) {
-        flags |= DkInvalidateFlags_Shader;
-    }
+    const bool codeWritten = mShaders.TakeCodeWritten();
+    const Deko3d::PicaInvalidationBarrierPlan plan = Deko3d::PlanPicaInvalidationBarrier(
+        mLeanBarriers, static_cast<uint32_t>(mImageBarrierMode), mImageBarrierFlags, beginFrame, descWritten,
+        imageUploaded, geometryUploaded, codeWritten);
+    const auto mode = static_cast<DkBarrier>(plan.Mode);
+    const uint32_t flags = plan.Flags;
     if (flags != 0U || mode != DkBarrier_None) {
         mDevice.Checkpoint("barrier.before", static_cast<uint64_t>(mode), flags);
         dkCmdBufBarrier(mDevice.Cmd(), mode, flags);

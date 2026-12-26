@@ -278,6 +278,7 @@ class PicaResources {
         mBeginFrameInvalidate = false;
         return pending;
     }
+    void NoteImageUploaded() noexcept { mImageUploaded = true; }
     bool TakeImageUploaded() noexcept {
         const bool pending = mImageUploaded;
         mImageUploaded = false;

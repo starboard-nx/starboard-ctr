@@ -2320,15 +2320,16 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
                 const uint64_t uploadBytes = static_cast<uint64_t>(overrideSize) * overrideSize * 4ULL;
                 if (snapshot.OverrideGeneration != overrideGen && overrideRgba.size() >= uploadBytes &&
                     uploadBytes <= UINT32_MAX) {
-                    const StreamSpan staging = mDevice->Stream(static_cast<uint32_t>(uploadBytes), 16U);
+                    const StreamSpan staging = mDevice->Stream(static_cast<uint32_t>(uploadBytes), 256U);
                     if (staging.Cpu != nullptr) {
                         std::memcpy(staging.Cpu, overrideRgba.data(), static_cast<size_t>(uploadBytes));
                         DkCmdBuf cmd = mDevice->Cmd();
                         const DkCopyBuf copyBuf = {staging.Gpu, 0U, 0U};
                         const DkImageRect dstRect = {0U, 0U, 0U, overrideSize, overrideSize, 1U};
                         dkCmdBufCopyBufferToImage(cmd, &copyBuf, &snapshot.View, &dstRect, 0);
-                        dkCmdBufBarrier(cmd, DkBarrier_Full,
-                                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+                        dkCmdBufBarrier(
+                            cmd, DkBarrier_Full,
+                            DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
                         snapshot.OverrideGeneration = overrideGen;
                         snapshot.TargetId = best->Id;
                         snapshot.WriteSerial = best->WriteSerial;

@@ -375,7 +375,8 @@ bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* r
     const DkCopyBuf copy = {srcGpu, 0U, 0U};
     const DkImageRect rect = {0U, 0U, 0U, width, height, 1U};
     dkCmdBufCopyBufferToImage(mDevice.Cmd(), &copy, &view, &rect, 0U);
-    // Also asks for the barrier before the next draw samples it.
+    // Ask for a full image+L2+descriptor barrier before the next draw samples it.
+    mResources.NoteImageUploaded();
     mResources.WriteImageDescriptor(texture.ImageSlot, texture.Image);
     if (dedicatedStaging != nullptr) {
         RetireUi({dedicatedStaging, {}}, PicaResources::kMaxImages);

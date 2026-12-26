@@ -1410,6 +1410,76 @@ enum class Deko3dImageSurfaceRole : uint8_t {
     return true;
 }
 
+// Mirror of deko3d.h DkBarrier / DkInvalidateFlags values used by PICA
+// resource-upload invalidation barriers (static_asserted on __SWITCH__).
+inline constexpr uint32_t kDekoBarrierNone = 0U;
+inline constexpr uint32_t kDekoBarrierFragments = 2U;
+inline constexpr uint32_t kDekoBarrierPrimitives = 3U;
+inline constexpr uint32_t kDekoBarrierFull = 4U;
+
+inline constexpr uint32_t kDekoInvalidateImage = 1U << 0;
+inline constexpr uint32_t kDekoInvalidateShader = 1U << 1;
+inline constexpr uint32_t kDekoInvalidateDescriptors = 1U << 2;
+inline constexpr uint32_t kDekoInvalidateL2Cache = 1U << 4;
+
+// Default invalidation flags for mid-frame texture/LUT uploads and descriptor
+// updates: mDevice->Stream and mDescriptors are CpuUncached|GpuCached (4 image
+// or sampler descriptors share each 128B GM20B L2 cache line) and
+// dkCmdBufCopyBufferToImage writes GpuCached images on the 2D/copy engine, so
+// L2Cache MUST be invalidated alongside Image/Descriptors/Shader before any 3D
+// draw samples newly uploaded textures or lighting LUTs.
+inline constexpr uint32_t kDefaultPicaImageBarrierFlags =
+    kDekoInvalidateImage | kDekoInvalidateDescriptors | kDekoInvalidateShader | kDekoInvalidateL2Cache;
+
+struct PicaInvalidationBarrierPlan {
+    uint32_t Mode = kDekoBarrierNone;
+    uint32_t Flags = 0U;
+};
+
+[[nodiscard]] constexpr PicaInvalidationBarrierPlan PlanPicaInvalidationBarrier(
+    bool leanBarriers, uint32_t imageBarrierMode, uint32_t imageBarrierFlags, bool beginFrame, bool descWritten,
+    bool imageUploaded, bool geometryUploaded, bool codeWritten) noexcept {
+    PicaInvalidationBarrierPlan plan{};
+    if (!leanBarriers) {
+        if (beginFrame || descWritten || imageUploaded) {
+            plan.Mode = imageBarrierMode;
+            plan.Flags |= imageBarrierFlags;
+            if (beginFrame) {
+                // Drain prior-frame TEX/scanout reads and L2 cache lines before
+                // Frame N's first ROP clear/draw touches render targets.
+                plan.Mode = kDekoBarrierFull;
+                plan.Flags |= kDekoInvalidateImage | kDekoInvalidateL2Cache;
+            }
+        }
+    } else {
+        if (beginFrame) {
+            // Drain prior-frame TEX/scanout/2D reads before this frame's ROP
+            // writes/clears touch HwCompression render targets (once per frame).
+            plan.Mode = kDekoBarrierFull;
+            plan.Flags |= kDekoInvalidateImage | kDekoInvalidateDescriptors | kDekoInvalidateShader |
+                          kDekoInvalidateL2Cache;
+        }
+        if (descWritten) {
+            // Descriptor blocks are CpuUncached|GpuCached (4 descriptors per
+            // 128B L2 line): invalidate L2 alongside TIC/TSC descriptor caches.
+            plan.Flags |= kDekoInvalidateImage | kDekoInvalidateDescriptors | kDekoInvalidateL2Cache;
+        }
+        if (imageUploaded) {
+            if (imageBarrierMode > plan.Mode) {
+                plan.Mode = imageBarrierMode;
+            }
+            plan.Flags |= imageBarrierFlags;
+        }
+    }
+    if (geometryUploaded) {
+        plan.Flags |= kDekoInvalidateL2Cache;
+    }
+    if (codeWritten) {
+        plan.Flags |= kDekoInvalidateShader | kDekoInvalidateL2Cache;
+    }
+    return plan;
+}
+
 // Skip multi-pass Bloom and Half-Res AO during solid opaque screen blackouts
 // (fade covers with >= 99% opacity or non-blended solid covers), avoiding
 // wasted post-FX passes + barriers when no 3D pixels are visible.

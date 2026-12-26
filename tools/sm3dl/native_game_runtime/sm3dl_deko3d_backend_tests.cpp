@@ -4015,6 +4015,68 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
               PlanPicaDepthClearRect(1080U, 1920U, 1200U, 2000U) == Fast::Deko3d::PicaRect{0, 0, 1080, 1920} &&
               !ShouldSkipBlackoutPostEffects(false) && ShouldSkipBlackoutPostEffects(true),
           "depth clear scissors strictly to active DRS extent and solid blackouts skip bloom/AO post-FX");
+
+  // 9. Mid-frame texture/LUT uploads and descriptor writes MUST always
+  //    invalidate L2Cache alongside Image/Descriptors so GpuCached Stream
+  //    staging, copied images, and 128B descriptor lines never read stale L2
+  //    for 1 frame (1-frame stale-L2 texture/LUT whiteout).
+  {
+    using Fast::Deko3d::kDefaultPicaImageBarrierFlags;
+    using Fast::Deko3d::kDekoBarrierFull;
+    using Fast::Deko3d::kDekoBarrierNone;
+    using Fast::Deko3d::kDekoInvalidateDescriptors;
+    using Fast::Deko3d::kDekoInvalidateImage;
+    using Fast::Deko3d::kDekoInvalidateL2Cache;
+    using Fast::Deko3d::kDekoInvalidateShader;
+    using Fast::Deko3d::PlanPicaInvalidationBarrier;
+
+    Require((kDefaultPicaImageBarrierFlags & kDekoInvalidateL2Cache) != 0U &&
+                (kDefaultPicaImageBarrierFlags & kDekoInvalidateImage) != 0U &&
+                (kDefaultPicaImageBarrierFlags & kDekoInvalidateDescriptors) != 0U &&
+                (kDefaultPicaImageBarrierFlags & kDekoInvalidateShader) != 0U,
+            "default PICA image/LUT upload barrier flags always include Image, Descriptors, Shader, and L2Cache");
+
+    // Mid-frame new LUT or texture upload (beginFrame=false, descWritten=true, imageUploaded=true).
+    const auto midUpload = PlanPicaInvalidationBarrier(
+        false, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, true, true, false, false);
+    Require(midUpload.Mode == kDekoBarrierFull &&
+                (midUpload.Flags & (kDekoInvalidateImage | kDekoInvalidateDescriptors | kDekoInvalidateL2Cache)) ==
+                    (kDekoInvalidateImage | kDekoInvalidateDescriptors | kDekoInvalidateL2Cache),
+            "mid-frame texture/LUT upload emits DkBarrier_Full with Image, Descriptors, and L2Cache");
+
+    // Mid-frame image-only upload (e.g. mip/LUT copy without separate descriptor write).
+    const auto imageOnly = PlanPicaInvalidationBarrier(
+        false, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, false, true, false, false);
+    Require(imageOnly.Mode == kDekoBarrierFull && (imageOnly.Flags & kDekoInvalidateL2Cache) != 0U,
+            "mid-frame image-only upload invalidates L2Cache under DkBarrier_Full");
+
+    // Mid-frame descriptor-only update (default and lean barrier modes).
+    const auto descDefault = PlanPicaInvalidationBarrier(
+        false, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, true, false, false, false);
+    const auto descLean = PlanPicaInvalidationBarrier(
+        true, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, true, false, false, false);
+    Require((descDefault.Flags & (kDekoInvalidateDescriptors | kDekoInvalidateL2Cache)) ==
+                    (kDekoInvalidateDescriptors | kDekoInvalidateL2Cache) &&
+                (descLean.Flags & (kDekoInvalidateImage | kDekoInvalidateDescriptors | kDekoInvalidateL2Cache)) ==
+                    (kDekoInvalidateImage | kDekoInvalidateDescriptors | kDekoInvalidateL2Cache),
+            "mid-frame descriptor updates invalidate L2Cache in both standard and lean barrier modes");
+
+    // Lean mode image/LUT upload also gets DkBarrier_Full + L2Cache, and beginFrame never downgrades.
+    const auto leanImage = PlanPicaInvalidationBarrier(
+        true, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, true, true, false, false);
+    const auto leanBeginWithWeakImage = PlanPicaInvalidationBarrier(
+        true, kDekoBarrierNone, kDefaultPicaImageBarrierFlags, true, false, true, false, false);
+    Require(leanImage.Mode == kDekoBarrierFull && (leanImage.Flags & kDekoInvalidateL2Cache) != 0U &&
+                leanBeginWithWeakImage.Mode == kDekoBarrierFull &&
+                (leanBeginWithWeakImage.Flags & kDekoInvalidateL2Cache) != 0U,
+            "lean barrier mode keeps DkBarrier_Full + L2Cache on uploads and never downgrades beginFrame");
+
+    // Idle draw with no pending uploads emits no barrier.
+    const auto noop = PlanPicaInvalidationBarrier(
+        false, kDekoBarrierFull, kDefaultPicaImageBarrierFlags, false, false, false, false, false);
+    Require(noop.Mode == kDekoBarrierNone && noop.Flags == 0U,
+            "steady draw with no pending invalidations emits no barrier");
+  }
 }
 
 void TestGpuScaleForcePolicyAndDynamicPool() {
