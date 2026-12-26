@@ -2674,6 +2674,132 @@ int main() {
                         preLowerShared5,
                     "transitioning back from wantCompose=true to shared-VRAM lower pass must "
                     "CoW-snapshot live-only TopTransfer after HUD and before lower draw");
+
+            // Frame 6 (shared-target lower draw with WidePlacement == 1U, matching
+            // widescreen shared-target lower draws from CtrWidescreenFilter):
+            // re-establish live-only Ring A via compose pass, then transition back
+            // to shared-VRAM lower pass whose lower draw carries WidePlacement=1U.
+            {
+                ringBackend.Operations.clear();
+                const auto xferB6 = makeUpperXfer(1260U, 1272U, kRingB);
+                ringScheduler.Capture(makeUpperDraw(
+                    1270U, 200.0F, 1U,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld));
+                ringScheduler.Capture(makeUpperDraw(
+                    1271U, 11.0F, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Ui,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Ui));
+                ringScheduler.Capture(makeScratchLowerDraw(1272U));
+                ringScheduler.Capture(xferB6);
+                auto f6a = ringScheduler.FinishFrame(xferA5);
+                Require(f6a.has_value(), "ring compose seed for WidePlacement=1U frame missing");
+                Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s6a;
+                Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f6a, s6a), "ring sample 6a missing");
+                ringScheduler.BeginPresentation(1260U);
+                Require(ringScheduler.Execute(
+                            ringBackend, s6a, 18U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                            true, &error),
+                        error);
+
+                // Transition frame: WidePlacement == 1U shared-target lower draw clobbering 0x180b8000.
+                ringBackend.Operations.clear();
+                ringBackend.SnapshotSharedColorByCompletion.clear();
+                const auto xferC6 = makeUpperXfer(1265U, 1281U, kRingC);
+                ringScheduler.Capture(makeUpperDraw(
+                    1280U, 200.0F, 1U,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld));
+                ringScheduler.Capture(makeUpperDraw(
+                    1281U, 11.0F, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Ui,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer::Ui));
+                ringScheduler.Capture(xferC6);
+                auto wideLowerDraw = makeSharedLowerDraw(1282U);
+                wideLowerDraw.State.Viewport.WidePlacement = 1U;
+                ringScheduler.Capture(wideLowerDraw);
+                auto f6b = ringScheduler.FinishFrame(xferB6);
+                Require(f6b.has_value(), "ring WidePlacement=1U transition frame missing");
+                Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s6b;
+                Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f6b, s6b), "ring sample 6b missing");
+                ringScheduler.BeginPresentation(1265U);
+                Require(ringScheduler.Execute(
+                            ringBackend, s6b, 18U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                            true, &error),
+                        error);
+                const auto posHud6 = std::find(ringBackend.Operations.begin(),
+                                               ringBackend.Operations.end(), "draw:1281");
+                const auto posPreLowerSnap6 = std::find(ringBackend.Operations.begin(),
+                                                        ringBackend.Operations.end(),
+                                                        "transfer:" + std::to_string(xferB6.CompletionId));
+                const auto posLower6 = std::find(ringBackend.Operations.begin(),
+                                                 ringBackend.Operations.end(), "draw:1282");
+                Require(posHud6 != ringBackend.Operations.end() &&
+                            posPreLowerSnap6 != ringBackend.Operations.end() &&
+                            posLower6 != ringBackend.Operations.end() &&
+                            posHud6 < posPreLowerSnap6 && posPreLowerSnap6 < posLower6,
+                        "widescreen shared-target lower draw (WidePlacement=1U) must trigger pre-lower "
+                        "TopTransfer snapshot before clobbering shared upper color target");
+            }
+
+            // Frame 7: lower memory fill on a live-only prior top snapshot
+            // (topPriorSnapshotLiveOnly == true) must also CoW-snapshot TopTransfer
+            // strictly before the fill clears the shared color target.
+            {
+                ringBackend.Operations.clear();
+                const auto xferA7 = makeUpperXfer(1270U, 1291U, kRingA);
+                ringScheduler.Capture(makeUpperDraw(
+                    1290U, 200.0F, 1U,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld));
+                ringScheduler.Capture(makeScratchLowerDraw(1291U));
+                ringScheduler.Capture(xferA7);
+                auto f7a = ringScheduler.FinishFrame(xferA5);
+                Require(f7a.has_value(), "ring live-only fill seed frame missing");
+                Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s7a;
+                Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f7a, s7a), "ring sample 7a missing");
+                ringScheduler.BeginPresentation(1270U);
+                Require(ringScheduler.Execute(
+                            ringBackend, s7a, 18U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                            true, &error),
+                        error);
+
+                ringBackend.Operations.clear();
+                Sm3dlNativeGame::Sm3dlPicaMemoryFillSubmission lowerFill{};
+                lowerFill.BeforeDrawSubmissionId = 1300U;
+                lowerFill.OrderCompletionId = 1271U;
+                lowerFill.StartPhysicalAddress = kUpperColor;
+                lowerFill.EndPhysicalAddress = kUpperColor + (256U * 416U * 4U);
+                lowerFill.Value = 0U;
+                lowerFill.Control = 0x201U;
+                ringScheduler.Capture(lowerFill);
+                auto wideLowerDraw7 = makeSharedLowerDraw(1300U);
+                wideLowerDraw7.State.Viewport.WidePlacement = 1U;
+                ringScheduler.Capture(wideLowerDraw7);
+                auto f7b = ringScheduler.FinishFrame(xferA7);
+                Require(f7b.has_value(), "ring live-only fill frame missing");
+                Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s7b;
+                Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f7b, s7b), "ring sample 7b missing");
+                ringScheduler.BeginPresentation(1275U);
+                Require(ringScheduler.Execute(
+                            ringBackend, s7b, 18U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                            true, &error),
+                        error);
+                const auto posSnap7 = std::find(ringBackend.Operations.begin(),
+                                                ringBackend.Operations.end(),
+                                                "transfer:" + std::to_string(xferA7.CompletionId));
+                const auto posFill7 = std::find(ringBackend.Operations.begin(),
+                                                ringBackend.Operations.end(),
+                                                "fill:" + std::to_string(kUpperColor));
+                Require(posSnap7 != ringBackend.Operations.end() &&
+                            posFill7 != ringBackend.Operations.end() &&
+                            posSnap7 < posFill7,
+                        "lower memory fill on live-only shared color target must snapshot TopTransfer before clearing");
+            }
         }
 
         // 4) A lower transfer reading a shared 240x400 color target that received only

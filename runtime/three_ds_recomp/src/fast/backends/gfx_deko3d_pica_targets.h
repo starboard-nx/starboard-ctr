@@ -33,7 +33,9 @@ namespace Fast::Deko3d {
     DkMultisampleState state{};
     dkMultisampleStateDefaults(&state);
     DkMsMode mode = DkMsMode_1x;
-    if (samples == 4U) {
+    if (samples == 8U) {
+        mode = DkMsMode_8x;
+    } else if (samples == 4U) {
         mode = DkMsMode_4x;
     } else if (samples == 2U) {
         mode = DkMsMode_2x;
@@ -174,6 +176,7 @@ struct PicaDepthTarget {
     DkMemBlock MsaaMemory = nullptr;
     DkImage DepthMsaa{};
     DkImageView DepthMsaaView{};
+    uint32_t MsaaSampleSlot = PicaResources::kMaxImages;
     uint64_t MsaaBytes = 0U;
     uint8_t MsaaSamples = 1U;
     bool Pending1xClear = false;
@@ -295,6 +298,8 @@ class PicaTargets {
     bool EnsureFxaaAlt(PicaTarget& target);
     // Image slot through which the post pass samples a depth target (kMaxImages: none free).
     uint32_t EnsureDepthSampleSlot(PicaDepthTarget& depth);
+    // Image slot through which the 2DMS -> 2D depth resolve pass samples DepthMsaa.
+    uint32_t EnsureDepthMsaaSampleSlot(PicaDepthTarget& depth);
     bool EnsureBloom(uint32_t width, uint32_t height);
     bool EnsureBloomWide(uint32_t width, uint32_t height);
     bool EnsureAo(uint32_t width, uint32_t height);
@@ -348,7 +353,7 @@ class PicaTargets {
     // handheld and shared mImageSlabs stay uncompressed unless explicitly forced).
     void SetDocked(bool docked);
     [[nodiscard]] bool CompressionActive() const noexcept { return mCompressionActive; }
-    // Hardware MSAA sample count for eligible primary top-screen targets (1 = off, 2 = 2x, 4 = 4x).
+    // Hardware MSAA sample count for eligible primary top-screen targets (1 = off, 2 = 2x, 4 = 4x, 8 = 8x).
     // Returns true if the active sample count changed and top-screen targets were retired.
     bool SetMsaaSamples(uint8_t samples);
     [[nodiscard]] uint8_t MsaaSamples() const noexcept { return mMsaaSamples; }

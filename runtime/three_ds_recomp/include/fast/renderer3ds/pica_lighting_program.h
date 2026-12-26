@@ -189,16 +189,14 @@ float pica_program_lut_uniform(int sampler_index, int table_index,
     bool two_sided, vec3 n, vec3 t, vec3 v, vec3 l, vec3 h, vec3 spot) {
     vec4 config = fragment_uniforms.lighting_program.luts[sampler_index];
     precise float x = 0.0;
-    switch (int(config.x)) {
-    case 0: x = pica_lighting_dot(n, pica_lighting_normalize(h)); break;
-    case 1: x = pica_lighting_dot(v, pica_lighting_normalize(h)); break;
-    case 2: x = pica_lighting_dot(n, v); break;
-    case 3: x = pica_lighting_dot(l, n); break;
-    case 4: x = pica_lighting_dot(l, spot); break;
-    case 5:
-        if (fragment_uniforms.lighting_program.control.y == 8u) x = pica_lighting_dot(pica_lighting_normalize(h) - n * pica_lighting_dot(n, pica_lighting_normalize(h)), t);
-        break;
-    }
+    int lut_input = int(config.x);
+    if (lut_input == 0) x = pica_lighting_dot(n, pica_lighting_normalize(h));
+    else if (lut_input == 1) x = pica_lighting_dot(v, pica_lighting_normalize(h));
+    else if (lut_input == 2) x = pica_lighting_dot(n, v);
+    else if (lut_input == 3) x = pica_lighting_dot(l, n);
+    else if (lut_input == 4) x = pica_lighting_dot(l, spot);
+    else if (lut_input == 5 && fragment_uniforms.lighting_program.control.y == 8u)
+        x = pica_lighting_dot(pica_lighting_normalize(h) - n * pica_lighting_dot(n, pica_lighting_normalize(h)), t);
     if (config.y != 0.0) {
         x = two_sided ? abs(x) : max(x, 0.0);
         precise float unsigned_value = config.z * pica_lighting_lut_unsigned(table_index, x);

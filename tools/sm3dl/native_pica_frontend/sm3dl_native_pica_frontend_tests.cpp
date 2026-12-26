@@ -2042,8 +2042,16 @@ int main(int argc, char** argv) {
             Require(Sm3dlNativeGame::GenerateSm3dlPicaParametricBaseFragmentShader(
                         lighting, integerTex0, base, &error, procTex, usesLuts),
                     "failed to build parametric base shader");
+            Require(base.Source.find("switch (") == std::string::npos &&
+                        base.Source.find("switch(") == std::string::npos,
+                    "parametric base shader must not contain GLSL switch statements (uam Maxwell PCNT/PBK hazard)");
             twelveBases.push_back(std::move(base.Source));
         }
+        Require(Fast::Renderer3ds::PicaTevProgramGlsl().find("switch (") == std::string_view::npos &&
+                    Fast::Renderer3ds::PicaTevProgramGlsl().find("switch(") == std::string_view::npos &&
+                    Fast::Renderer3ds::PicaTevFragmentUniformGlsl().find("switch (") == std::string_view::npos &&
+                    Fast::Renderer3ds::PicaTevFragmentUniformGlsl().find("switch(") == std::string_view::npos,
+                "TEV parametric GLSL helpers must not contain GLSL switch statements");
         Require(std::set<std::string>(twelveBases.begin(), twelveBases.end()).size() == 12U,
                 "12 parametric offline bases are not all distinct");
         std::set<std::string> seenRuntimeBases;

@@ -1508,13 +1508,21 @@ bool GenerateSm3dlPicaFragmentShader(
     }
 
     if (parametric) {
+        // Structured branchless alpha test (no GLSL switch): uam lowers switch
+        // statements to fake loop PBK/PCNT/BRK blocks that mis-structure loops
+        // on Maxwell SM53 and trigger GPU hangs on cold uber fallback draws.
         source << "    if ((fragment_uniforms.fragment_control.y & 1u) != 0u) {\n"
                   "        int alpha_byte = int(combiner_output.a * 255.0);\n"
-                  "        switch ((fragment_uniforms.fragment_control.y >> 4u) & 7u) {\n";
-        for (uint8_t function = 0; function < 8; ++function)
-            source << "        case " << unsigned(function) << "u: if ("
-                   << AlphaDiscardCondition(function) << ") discard; break;\n";
-        source << "        }\n    }\n";
+                  "        uint alpha_fn = (fragment_uniforms.fragment_control.y >> 4u) & 7u;\n"
+                  "        bool alpha_discard = (alpha_fn == 0u) ||\n"
+                  "            (alpha_fn == 2u && (" << AlphaDiscardCondition(2U) << ")) ||\n"
+                  "            (alpha_fn == 3u && (" << AlphaDiscardCondition(3U) << ")) ||\n"
+                  "            (alpha_fn == 4u && (" << AlphaDiscardCondition(4U) << ")) ||\n"
+                  "            (alpha_fn == 5u && (" << AlphaDiscardCondition(5U) << ")) ||\n"
+                  "            (alpha_fn == 6u && (" << AlphaDiscardCondition(6U) << ")) ||\n"
+                  "            (alpha_fn == 7u && (" << AlphaDiscardCondition(7U) << "));\n"
+                  "        if (alpha_discard) discard;\n"
+                  "    }\n";
     } else if (effectiveAlphaTest) {
         source << "    int alpha_byte = int(combiner_output.a * 255.0);\n"
                << "    if (" << AlphaDiscardCondition(alphaFunction)

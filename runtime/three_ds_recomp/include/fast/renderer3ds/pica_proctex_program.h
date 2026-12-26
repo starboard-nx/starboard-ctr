@@ -61,29 +61,27 @@ float pt_shift(float coord, uint mode, uint clamp_mode) {
     return (clamp_mode == 3u ? 1.0 : 0.5) * float(((int(coord) + (mode == 2u ? 1 : 0)) / 2) % 2);
 }
 float pt_clamp(float v, uint mode) {
-    switch(mode) {
-    case 0u: return v > 1.0 ? 0.0 : v;
-    case 1u: return min(v,1.0);
-    case 2u: return fract(v);
-    case 3u: return int(v)%2 == 0 ? fract(v) : 1.0-fract(v);
-    case 4u: return v > 0.5 ? 1.0 : 0.0;
-    }
-    return 0.0;
+    float r = 0.0;
+    if (mode == 0u) r = v > 1.0 ? 0.0 : v;
+    else if (mode == 1u) r = min(v, 1.0);
+    else if (mode == 2u) r = fract(v);
+    else if (mode == 3u) r = int(v) % 2 == 0 ? fract(v) : 1.0 - fract(v);
+    else if (mode == 4u) r = v > 0.5 ? 1.0 : 0.0;
+    return r;
 }
 float pt_combine(float u, float v, uint mode) {
-    switch(mode) {
-    case 0u: return u;
-    case 1u: return u*u;
-    case 2u: return v;
-    case 3u: return v*v;
-    case 4u: return (u+v)*0.5;
-    case 5u: return (u*u+v*v)*0.5;
-    case 6u: return min(sqrt(u*u+v*v),1.0);
-    case 7u: return min(u,v);
-    case 8u: return max(u,v);
-    case 9u: return min(((u+v)*0.5+sqrt(u*u+v*v))*0.5,1.0);
-    }
-    return 0.0;
+    float r = 0.0;
+    if (mode == 0u) r = u;
+    else if (mode == 1u) r = u * u;
+    else if (mode == 2u) r = v;
+    else if (mode == 3u) r = v * v;
+    else if (mode == 4u) r = (u + v) * 0.5;
+    else if (mode == 5u) r = (u * u + v * v) * 0.5;
+    else if (mode == 6u) r = min(sqrt(u * u + v * v), 1.0);
+    else if (mode == 7u) r = min(u, v);
+    else if (mode == 8u) r = max(u, v);
+    else if (mode == 9u) r = min(((u + v) * 0.5 + sqrt(u * u + v * v)) * 0.5, 1.0);
+    return r;
 }
 int pt_rand1(int v) {
     const int table[16]=int[16](0,4,10,8,4,9,7,12,5,15,13,14,11,15,2,11);

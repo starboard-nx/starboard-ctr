@@ -479,10 +479,10 @@ struct TitleHooks {
     const char* DefaultKeyboardInitialText = nullptr;
     // Default Tegra X1 hardware MSAA mode on deko3d for primary top-screen 3D
     // render targets (0 = off, 1 = auto [4x docked / 2x handheld], 2 = 2x,
-    // 4 = 4x). Off by default so existing titles stay 100% unchanged unless
-    // they opt in. Automatically bypassed when depth-sampling post effects
-    // (Depth AO / depth-attenuated CAS) are active; config/deko3d_msaa
-    // overrides at runtime.
+    // 4 = 4x, 8 = 8x, 9 = auto-ultra [8x docked / 4x handheld]). Off by default
+    // so existing titles stay 100% unchanged unless they opt in. Compatible
+    // with depth-sampling post effects (Depth AO / depth-attenuated CAS) via
+    // hardware 2DMS -> 2D depth resolve; config/deko3d_msaa overrides at runtime.
     uint8_t DefaultDeko3dMsaa = 0U;
 };
 

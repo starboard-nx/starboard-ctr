@@ -1685,7 +1685,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     const auto &vp = view.Viewport.has_value() ? *view.Viewport : plan.State.Viewport;
     const float drawVpHeight = vp.HalfHeight * 2.0F;
     return drawVpHeight >= 238.0F && drawVpHeight <= 322.0F &&
-           vp.WidePlacement == 0U &&
+           vp.WidePlacement <= 1U &&
            plan.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
            plan.Composition.Layer != Sm3dlPicaCompositionLayer::Ui;
   };
@@ -1805,7 +1805,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
             (mBottomSkip.Active && mBottomSkip.SkipFill[fillIndex] != 0U) ||
             (mDeadUpperSkip.Active && mDeadUpperSkip.SkipFill[fillIndex] != 0U);
         if (!fillSkipped && topNeedsPreLowerSnapshot && !topSnapshotExecuted &&
-            topTargetWrittenByUpperDraw &&
+            (topTargetWrittenByUpperDraw || topPriorSnapshotLiveOnly) &&
             overlapsTopTransferVram(f.StartPhysicalAddress, f.EndPhysicalAddress)) {
           if (!flushUnlistedTopIfPending(nextDrawPos, fillIndex)) {
             return false;

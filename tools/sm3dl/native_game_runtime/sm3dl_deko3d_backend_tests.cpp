@@ -12,6 +12,7 @@
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/gfx_deko3d_ui_plan.h"
 #include "fast/renderer3ds/pica_lighting_program.h"
+#include "fast/renderer3ds/pica_proctex_program.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
 #include "sm3dl/renderer/ui_presentation_layout.h"
 #include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_deko3d_scanout_dksh.h"
@@ -1164,8 +1165,9 @@ void TestTransferAndScanout() {
                 offsetof(PicaScanoutPostParams, AoShine) == 260 &&
                 offsetof(PicaScanoutPostParams, CasFarFade) == 264 &&
                 offsetof(PicaScanoutPostParams, CasFarRef) == 268 &&
-                sizeof(PicaScanoutPostParams) == 272 && sizeof(PicaScanoutPostParams) <= 512U,
-            "post params: bloom/Lightroom/fake GI/precomputed/Super-Wave 3 fields match scanout_post_fsh.glsl std140 layout");
+                offsetof(PicaScanoutPostParams, EdgeAa) == 272 &&
+                sizeof(PicaScanoutPostParams) == 288 && sizeof(PicaScanoutPostParams) <= 512U,
+            "post params: bloom/Lightroom/fake GI/precomputed/Super-Wave 3/edgeaa fields match scanout_post_fsh.glsl std140 layout");
     // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
     Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
                 bloomed.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
@@ -3015,10 +3017,18 @@ void TestLightingProgramPackHashPin() {
           "PicaLightingProgramFunctions must match v0.2.0 shader pack hash");
   Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingProgramBody) == 0x80488A0AC190ABCBULL,
           "PicaLightingProgramBody must match v0.2.0 shader pack hash");
-  Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingUniformProgramFunctions) == 0xA9208332B4130345ULL,
-          "PicaLightingUniformProgramFunctions must match v0.2.0 shader pack hash");
+  // PicaLightingUniformProgramFunctions (used exclusively by parametric uber
+  // fragment shaders, never specialized shaders) was intentionally updated to
+  // replace its GLSL switch with structured if/else so uam never emits broken
+  // PBK/PCNT(imm=-8/-16) overlapping loops on Maxwell SM53.
+  Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingUniformProgramFunctions) == 0xE3AE32A3BDBDD522ULL,
+          "PicaLightingUniformProgramFunctions must match switch-free Maxwell-safe uber hash");
   Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingUniformProgramBody) == 0x821EA29C6C9EC023ULL,
           "PicaLightingUniformProgramBody must match v0.2.0 shader pack hash");
+  // Maxwell uam switch-free invariant for header-only parametric uber GLSL building blocks.
+  Require(PicaLightingUniformProgramFunctions.find("switch") == std::string_view::npos &&
+              PicaProcTexCode.find("switch") == std::string_view::npos,
+          "parametric uber GLSL building blocks must contain zero GLSL switch statements");
 }
 
 void TestCompactMipPlanAndLargeStagingPool() {
@@ -5424,6 +5434,8 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
             "kScanoutBloomBlurFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutXbrzFreescaleFragmentDksh, sizeof(kScanoutXbrzFreescaleFragmentDksh), 1U,
             "kScanoutXbrzFreescaleFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutDepthResolveFragmentDksh, sizeof(kScanoutDepthResolveFragmentDksh), 1U,
+            "kScanoutDepthResolveFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
 
   // 2. New post_tune keys default to 0.0F, parse cleanly, reject invalid ranges,
   //    and round-trip through FormatPicaPostTuning -> ParsePicaPostTuning.
@@ -5588,11 +5600,13 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
 void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
   using namespace Fast::Deko3d;
 
-  // 1. config/deko3d_msaa parser + TitleHooks default fallback.
+  // 1. config/deko3d_msaa parser + TitleHooks default fallback (0/1/2/4/8/9).
   Require(ParseDeko3dMsaaConfig(0U, false, "") == kDeko3dMsaaModeOff &&
               ParseDeko3dMsaaConfig(1U, false, "") == kDeko3dMsaaModeAuto &&
               ParseDeko3dMsaaConfig(2U, false, "") == kDeko3dMsaaMode2x &&
               ParseDeko3dMsaaConfig(4U, false, "") == kDeko3dMsaaMode4x &&
+              ParseDeko3dMsaaConfig(8U, false, "") == kDeko3dMsaaMode8x &&
+              ParseDeko3dMsaaConfig(9U, false, "") == kDeko3dMsaaModeAutoUltra &&
               ParseDeko3dMsaaConfig(99U, false, "") == kDeko3dMsaaModeOff,
           "ParseDeko3dMsaaConfig falls back to sanitized title default when config file is absent");
   Require(ParseDeko3dMsaaConfig(0U, true, "") == kDeko3dMsaaModeAuto &&
@@ -5605,11 +5619,17 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
               ParseDeko3dMsaaConfig(0U, true, "2X") == kDeko3dMsaaMode2x &&
               ParseDeko3dMsaaConfig(0U, true, "4") == kDeko3dMsaaMode4x &&
               ParseDeko3dMsaaConfig(0U, true, " 4x ") == kDeko3dMsaaMode4x &&
+              ParseDeko3dMsaaConfig(0U, true, "8") == kDeko3dMsaaMode8x &&
+              ParseDeko3dMsaaConfig(0U, true, " 8X ") == kDeko3dMsaaMode8x &&
+              ParseDeko3dMsaaConfig(0U, true, "9") == kDeko3dMsaaModeAutoUltra &&
+              ParseDeko3dMsaaConfig(0U, true, "ultra") == kDeko3dMsaaModeAutoUltra &&
+              ParseDeko3dMsaaConfig(0U, true, "auto-ultra") == kDeko3dMsaaModeAutoUltra &&
+              ParseDeko3dMsaaConfig(0U, true, "AUTO_ULTRA\n") == kDeko3dMsaaModeAutoUltra &&
               ParseDeko3dMsaaConfig(2U, true, "invalid") == kDeko3dMsaaMode2x,
-          "ParseDeko3dMsaaConfig parses off/auto/2x/4x tokens case-insensitively");
+          "ParseDeko3dMsaaConfig parses off/auto/2x/4x/8x/auto-ultra tokens case-insensitively");
 
-  // 2. ResolveDeko3dMsaaSamples: off, auto (4x docked / 2x handheld), explicit 2x/4x,
-  //    and automatic bypass whenever depth-sampling post effects are active.
+  // 2. ResolveDeko3dMsaaSamples: off, auto (4x/2x), explicit 2x/4x/8x, auto-ultra (8x/4x),
+  //    and stays active when depthSamplingNeeded == true (unlocked by 2DMS -> 2D depth resolve).
   Require(ResolveDeko3dMsaaSamples(kDeko3dMsaaModeOff, true, false) == 0U &&
               ResolveDeko3dMsaaSamples(kDeko3dMsaaModeOff, false, false) == 0U &&
               ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAuto, true, false) == 4U &&
@@ -5618,10 +5638,18 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
               ResolveDeko3dMsaaSamples(kDeko3dMsaaMode2x, false, false) == 2U &&
               ResolveDeko3dMsaaSamples(kDeko3dMsaaMode4x, true, false) == 4U &&
               ResolveDeko3dMsaaSamples(kDeko3dMsaaMode4x, false, false) == 4U &&
-              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAuto, true, true) == 0U &&
-              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode4x, true, true) == 0U &&
-              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode2x, false, true) == 0U,
-          "ResolveDeko3dMsaaSamples resolves docked/handheld modes and disables cleanly when depth sampling is needed");
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode8x, true, false) == 8U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode8x, false, false) == 8U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAutoUltra, true, false) == 8U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAutoUltra, false, false) == 4U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAuto, true, true) == 4U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAuto, false, true) == 2U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode4x, true, true) == 4U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode8x, true, true) == 8U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAutoUltra, true, true) == 8U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAutoUltra, false, true) == 4U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaMode2x, false, true) == 2U,
+          "ResolveDeko3dMsaaSamples resolves 2x/4x/8x/auto-ultra cleanly with or without depth sampling");
 
   // 3. MSAA target eligibility: primary top-screen targets only (Height > 320, Width >= 240);
   //    offscreen RTTs, shadow maps, lower screen, secondary lower screen, and dynamic atlases stay 1x.
@@ -5668,17 +5696,54 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
     Require(st.Active && !st.ColorDirty, "Rearm re-enables MSAA cleanly for next frame or clear");
   }
 
-  // 5. FXAA is bypassed on MSAA-resolved targets while preserving post-grade / CAS,
-  //    and stays unchanged on 1x targets.
-  Require(!PicaPostFxaaActiveForTarget(true, true, 0.20F, 4.5F, 4.5F, 4U) &&
+  // 5. FXAA is bypassed on MSAA-resolved targets (2x/4x/8x) while preserving
+  //    post-grade / CAS, and pure edge-only silhouette post-AA (edgeaa, subpix=0)
+  //    activates strictly on MSAA targets when configured.
+  Require(!PicaPostFxaaActiveForTarget(true, true, 0.20F, 4.5F, 4.5F, 8U) &&
+              !PicaPostFxaaActiveForTarget(true, true, 0.20F, 4.5F, 4.5F, 4U) &&
               !PicaPostFxaaActiveForTarget(true, true, 0.0F, 3.0F, 3.0F, 2U) &&
               !PicaPostFxaaActiveForTarget(true, false, 0.0F, 4.5F, 4.5F, 4U) &&
               PicaPostFxaaActiveForTarget(true, true, 0.20F, 4.5F, 4.5F, 1U) &&
               !PicaPostFxaaActiveForTarget(false, true, 0.20F, 4.5F, 4.5F, 1U),
-          "PicaPostFxaaActiveForTarget disables FXAA on 2x/4x MSAA targets while preserving 1x behavior");
+          "PicaPostFxaaActiveForTarget disables FXAA on 2x/4x/8x MSAA targets while preserving 1x behavior");
+  {
+    const PicaPostTuning defEdge = ParsePicaPostTuning("");
+    Require(defEdge.EdgeAa == 0.0F, "edgeaa defaults to 0.0F");
+    const PicaPostTuning parsedEdge = ParsePicaPostTuning("edgeaa=0.85 cas=0.0");
+    Require(std::fabs(parsedEdge.EdgeAa - 0.85F) < 1e-6F, "edgeaa parses valid [0, 1] strength");
+    const PicaPostTuning badEdge = ParsePicaPostTuning("edgeaa=-0.1 edgeaa=1.5");
+    Require(badEdge.EdgeAa == 0.0F, "edgeaa ignores out-of-range values");
+    const std::string fmtEdge = FormatPicaPostTuning(parsedEdge);
+    Require(fmtEdge.find("edgeaa=") != std::string::npos &&
+                std::fabs(ParsePicaPostTuning(fmtEdge).EdgeAa - 0.85F) < 1e-4F,
+            "FormatPicaPostTuning round-trips edgeaa cleanly");
+    Require(FormatPicaPostTuning(defEdge).find("edgeaa=") == std::string::npos,
+            "FormatPicaPostTuning omits default zero edgeaa");
+
+    const PicaScanoutUvParams uv =
+        PlanPicaScanoutUv(false, 1080U, 1920U, 1080U, 1920U, 0U, 0U, 0U, 0U, 0U, 0U);
+    PicaScanoutPostParams msaaPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
+    EnablePicaScanoutPostEdgeAa(msaaPost, parsedEdge, 4U);
+    Require(msaaPost.Fxaa == 0.0F && std::fabs(msaaPost.EdgeAa - 0.85F) < 1e-6F,
+            "EnablePicaScanoutPostEdgeAa activates edgeaa on MSAA targets when full FXAA is disabled");
+
+    PicaScanoutPostParams oneXPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
+    EnablePicaScanoutPostEdgeAa(oneXPost, parsedEdge, 1U);
+    Require(oneXPost.Fxaa == 0.0F && oneXPost.EdgeAa == 0.0F,
+            "EnablePicaScanoutPostEdgeAa stays zero on 1x targets");
+
+    PicaScanoutPostParams fxaaPost = BuildPicaScanoutPostParams(uv, true, false, false, parsedEdge);
+    EnablePicaScanoutPostEdgeAa(fxaaPost, parsedEdge, 4U);
+    Require(fxaaPost.Fxaa == 1.0F && fxaaPost.EdgeAa == 0.0F,
+            "EnablePicaScanoutPostEdgeAa stays zero when full FXAA is already enabled");
+  }
 
   // 6. Atomic TitleHooks default MSAA storage defaults to 0 (off) and round-trips cleanly.
   Require(DefaultDeko3dMsaaMode() == 0U, "DefaultDeko3dMsaaMode defaults to 0 (off)");
+  SetDefaultDeko3dMsaaMode(kDeko3dMsaaModeAutoUltra);
+  Require(DefaultDeko3dMsaaMode() == kDeko3dMsaaModeAutoUltra, "SetDefaultDeko3dMsaaMode stores auto-ultra (9)");
+  SetDefaultDeko3dMsaaMode(kDeko3dMsaaMode8x);
+  Require(DefaultDeko3dMsaaMode() == kDeko3dMsaaMode8x, "SetDefaultDeko3dMsaaMode stores 8x");
   SetDefaultDeko3dMsaaMode(kDeko3dMsaaModeAuto);
   Require(DefaultDeko3dMsaaMode() == kDeko3dMsaaModeAuto, "SetDefaultDeko3dMsaaMode stores opt-in mode");
   SetDefaultDeko3dMsaaMode(0U);

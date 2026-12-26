@@ -51,7 +51,7 @@ DkImageLayout MakeMsaaLayout(DkDevice device, DkImageFormat format, uint32_t fla
     maker.type = DkImageType_2DMS;
     maker.flags = flags;
     maker.format = format;
-    maker.msMode = (samples == 4U) ? DkMsMode_4x : DkMsMode_2x;
+    maker.msMode = (samples == 8U) ? DkMsMode_8x : ((samples == 4U) ? DkMsMode_4x : DkMsMode_2x);
     maker.dimensions[0] = width;
     maker.dimensions[1] = height;
     DkImageLayout layout;
@@ -244,7 +244,7 @@ void PicaTargets::SetDocked(bool docked) {
 }
 
 bool PicaTargets::SetMsaaSamples(uint8_t samples) {
-    const uint8_t normalized = (samples == 4U || samples == 2U) ? samples : 1U;
+    const uint8_t normalized = (samples == 8U || samples == 4U || samples == 2U) ? samples : 1U;
     if (normalized == mMsaaSamples) {
         return false;
     }
@@ -400,6 +400,10 @@ void PicaTargets::DestroyDepthTarget(PicaDepthTarget& depth) noexcept {
         mResources->FreeImageSlot(depth.SampleSlot);
     }
     depth.SampleSlot = PicaResources::kMaxImages;
+    if (depth.MsaaSampleSlot != PicaResources::kMaxImages && mResources != nullptr) {
+        mResources->FreeImageSlot(depth.MsaaSampleSlot);
+    }
+    depth.MsaaSampleSlot = PicaResources::kMaxImages;
     if (depth.Memory != nullptr) {
         dkMemBlockDestroy(depth.Memory);
         depth.Memory = nullptr;
@@ -420,9 +424,10 @@ uint64_t PicaTargets::RetireDepthTarget(PicaDepthTarget& depth) {
         depth.Memory = nullptr;
         depth.SampleSlot = PicaResources::kMaxImages;
     }
-    if (depth.MsaaMemory != nullptr) {
-        mRetired.push_back({{depth.MsaaMemory, {}}, PicaResources::kMaxImages, mFrame});
+    if (depth.MsaaMemory != nullptr || depth.MsaaSampleSlot < PicaResources::kMaxImages) {
+        mRetired.push_back({{depth.MsaaMemory, {}}, depth.MsaaSampleSlot, mFrame});
         depth.MsaaMemory = nullptr;
+        depth.MsaaSampleSlot = PicaResources::kMaxImages;
     }
     const uint64_t totalBytes = depth.Bytes + depth.MsaaBytes;
     mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, totalBytes);
@@ -447,6 +452,23 @@ uint32_t PicaTargets::EnsureDepthSampleSlot(PicaDepthTarget& depth) {
     // Z24S8 sampled as a colour texture: .r is the depth in [0, 1].
     mResources->WriteImageDescriptor(slot, depth.DepthStencil);
     depth.SampleSlot = slot;
+    return slot;
+}
+
+uint32_t PicaTargets::EnsureDepthMsaaSampleSlot(PicaDepthTarget& depth) {
+    if (depth.MsaaSampleSlot != PicaResources::kMaxImages) {
+        return depth.MsaaSampleSlot;
+    }
+    if (mResources == nullptr || depth.MsaaMemory == nullptr || depth.MsaaSamples <= 1U) {
+        return PicaResources::kMaxImages;
+    }
+    const uint32_t slot = mResources->AllocateImageSlot();
+    if (slot >= PicaResources::kMaxImages) {
+        return PicaResources::kMaxImages;
+    }
+    // Uncompressed Z24S8 2DMS sampled via texelFetch(sampler2DMS, ...): .r is depth in [0, 1].
+    mResources->WriteImageDescriptor(slot, depth.DepthMsaa);
+    depth.MsaaSampleSlot = slot;
     return slot;
 }
 
@@ -1379,12 +1401,11 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
         IsPicaTargetMsaaEligible(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
                                  kTopScreenPhysicalHeight);
     if (msaaEligible) {
-        const bool useHwCompression = ResolveDeko3dSurfaceHwCompression(
-            mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
-            Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
-        const uint32_t msaaDepthFlags =
-            DkImageFlags_UsageRender | (useHwCompression ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
-        ImagePlacement msaaDepth{MakeMsaaLayout(mDevice->Handle(), DkImageFormat_Z24S8, msaaDepthFlags,
+        // Keep Z24S8 MSAA depth uncompressed (DkImageFlags_UsageRender only) so
+        // the 2DMS -> 2D depth resolve shader can sample it cleanly via TEX
+        // without requiring a Maxwell hardware decompression pass.
+        constexpr uint32_t kMsaaDepthFlags = DkImageFlags_UsageRender;
+        ImagePlacement msaaDepth{MakeMsaaLayout(mDevice->Handle(), DkImageFormat_Z24S8, kMsaaDepthFlags,
                                                 stored.Alloc.Width, stored.Alloc.Height, mMsaaSamples)};
         uint64_t msaaBytes = 0U;
         if (Place({&msaaDepth}, msaaBytes) &&

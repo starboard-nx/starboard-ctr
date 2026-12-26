@@ -239,28 +239,26 @@ vec4 pica_tev_round(vec4 v) {
     return floor(v * 255.0 + 0.5) / 255.0;
 }
 vec4 pica_tev_source(uint selector, int stage, PicaTevInputs inputs, vec4 combiner_buffer, vec4 previous) {
-    switch (selector) {
-    case 0u: return inputs.primary;
-    case 1u: return inputs.primary_fragment;
-    case 2u: return inputs.secondary_fragment;
-    case 3u: return inputs.textures[0];
-    case 4u: return inputs.textures[1];
-    case 5u: return inputs.textures[2];
-    case 6u: return inputs.textures[3];
-    case 13u: return combiner_buffer;
-    case 14u: return inputs.constants[stage];
-    case 15u: return previous;
-    }
-    return vec4(0.0);
+    vec4 value = vec4(0.0);
+    if (selector == 0u) value = inputs.primary;
+    else if (selector == 1u) value = inputs.primary_fragment;
+    else if (selector == 2u) value = inputs.secondary_fragment;
+    else if (selector == 3u) value = inputs.textures[0];
+    else if (selector == 4u) value = inputs.textures[1];
+    else if (selector == 5u) value = inputs.textures[2];
+    else if (selector == 6u) value = inputs.textures[3];
+    else if (selector == 13u) value = combiner_buffer;
+    else if (selector == 14u) value = inputs.constants[stage];
+    else if (selector == 15u) value = previous;
+    return value;
 }
 vec3 pica_tev_color_operand(vec4 v, uint op) {
     vec3 value = v.rgb;
-    switch (op & 14u) {
-    case 2u: value = v.aaa; break;
-    case 4u: value = v.rrr; break;
-    case 8u: value = v.ggg; break;
-    case 12u: value = v.bbb; break;
-    }
+    uint mode = op & 14u;
+    if (mode == 2u) value = v.aaa;
+    else if (mode == 4u) value = v.rrr;
+    else if (mode == 8u) value = v.ggg;
+    else if (mode == 12u) value = v.bbb;
     return (op & 1u) != 0u ? vec3(1.0) - value : value;
 }
 float pica_tev_alpha_operand(vec4 v, uint op) {
@@ -268,19 +266,16 @@ float pica_tev_alpha_operand(vec4 v, uint op) {
     return (op & 1u) != 0u ? 1.0 - value : value;
 }
 vec4 pica_tev_operation(uint op, vec4 a, vec4 b, vec4 c) {
-    vec4 result;
-    switch (op) {
-    case 0u: result = a; break;
-    case 1u: result = a * b; break;
-    case 2u: result = a + b; break;
-    case 3u: result = (a + b) - vec4(0.5); break;
-    case 4u: result = mix(b, a, c); break;
-    case 5u: result = a - b; break;
-    case 6u: case 7u: result = vec4(dot(a.rgb - vec3(0.5), b.rgb - vec3(0.5)) * 4.0); break;
-    case 8u: result = fma(a, b, c); break;
-    case 9u: result = min(a + b, vec4(1.0)) * c; break;
-    default: result = vec4(0.0); break;
-    }
+    vec4 result = vec4(0.0);
+    if (op == 0u) result = a;
+    else if (op == 1u) result = a * b;
+    else if (op == 2u) result = a + b;
+    else if (op == 3u) result = (a + b) - vec4(0.5);
+    else if (op == 4u) result = mix(b, a, c);
+    else if (op == 5u) result = a - b;
+    else if (op == 6u || op == 7u) result = vec4(dot(a.rgb - vec3(0.5), b.rgb - vec3(0.5)) * 4.0);
+    else if (op == 8u) result = fma(a, b, c);
+    else if (op == 9u) result = min(a + b, vec4(1.0)) * c;
     return result;
 }
 void pica_tev_input(uvec4 words, int stage, uint input_index,
@@ -354,28 +349,26 @@ vec4 pica_tev_round(vec4 v) {
     return floor(v * 255.0 + 0.5) / 255.0;
 }
 vec4 pica_tev_source(uint selector, int stage, PicaTevUniformInputs inputs, vec4 combiner_buffer, vec4 previous) {
-    switch (selector) {
-    case 0u: return inputs.primary;
-    case 1u: return inputs.primary_fragment;
-    case 2u: return inputs.secondary_fragment;
-    case 3u: return inputs.texture0;
-    case 4u: return inputs.texture1;
-    case 5u: return inputs.texture2;
-    case 6u: return inputs.texture3;
-    case 13u: return combiner_buffer;
-    case 14u: return fragment_uniforms.tev_constants[stage];
-    case 15u: return previous;
-    }
-    return vec4(0.0);
+    vec4 value = vec4(0.0);
+    if (selector == 0u) value = inputs.primary;
+    else if (selector == 1u) value = inputs.primary_fragment;
+    else if (selector == 2u) value = inputs.secondary_fragment;
+    else if (selector == 3u) value = inputs.texture0;
+    else if (selector == 4u) value = inputs.texture1;
+    else if (selector == 5u) value = inputs.texture2;
+    else if (selector == 6u) value = inputs.texture3;
+    else if (selector == 13u) value = combiner_buffer;
+    else if (selector == 14u) value = fragment_uniforms.tev_constants[stage];
+    else if (selector == 15u) value = previous;
+    return value;
 }
 vec3 pica_tev_color_operand(vec4 v, uint op) {
     vec3 value = v.rgb;
-    switch (op & 14u) {
-    case 2u: value = v.aaa; break;
-    case 4u: value = v.rrr; break;
-    case 8u: value = v.ggg; break;
-    case 12u: value = v.bbb; break;
-    }
+    uint mode = op & 14u;
+    if (mode == 2u) value = v.aaa;
+    else if (mode == 4u) value = v.rrr;
+    else if (mode == 8u) value = v.ggg;
+    else if (mode == 12u) value = v.bbb;
     return (op & 1u) != 0u ? vec3(1.0) - value : value;
 }
 float pica_tev_alpha_operand(vec4 v, uint op) {
@@ -383,19 +376,16 @@ float pica_tev_alpha_operand(vec4 v, uint op) {
     return (op & 1u) != 0u ? 1.0 - value : value;
 }
 vec4 pica_tev_operation(uint op, vec4 a, vec4 b, vec4 c) {
-    vec4 result;
-    switch (op) {
-    case 0u: result = a; break;
-    case 1u: result = a * b; break;
-    case 2u: result = a + b; break;
-    case 3u: result = (a + b) - vec4(0.5); break;
-    case 4u: result = mix(b, a, c); break;
-    case 5u: result = a - b; break;
-    case 6u: case 7u: result = vec4(dot(a.rgb - vec3(0.5), b.rgb - vec3(0.5)) * 4.0); break;
-    case 8u: result = fma(a, b, c); break;
-    case 9u: result = min(a + b, vec4(1.0)) * c; break;
-    default: result = vec4(0.0); break;
-    }
+    vec4 result = vec4(0.0);
+    if (op == 0u) result = a;
+    else if (op == 1u) result = a * b;
+    else if (op == 2u) result = a + b;
+    else if (op == 3u) result = (a + b) - vec4(0.5);
+    else if (op == 4u) result = mix(b, a, c);
+    else if (op == 5u) result = a - b;
+    else if (op == 6u || op == 7u) result = vec4(dot(a.rgb - vec3(0.5), b.rgb - vec3(0.5)) * 4.0);
+    else if (op == 8u) result = fma(a, b, c);
+    else if (op == 9u) result = min(a + b, vec4(1.0)) * c;
     return result;
 }
 void pica_tev_input(uvec4 words, int stage, uint input_index,

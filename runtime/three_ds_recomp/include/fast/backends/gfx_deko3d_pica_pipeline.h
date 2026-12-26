@@ -1221,8 +1221,13 @@ struct PicaScanoutPostParams {
     float AoShine = 0.0F;          // convex ridge highlight pop from half-res AO .b channel (0 = off)
     float CasFarFade = 0.0F;       // depth-attenuated CAS reduction on distant pixels [0, 1] (0 = off)
     float CasFarRef = 0.0F;        // far depth reference e0 for CAS attenuation (default AoFar or 0.010)
+    // pica_post10: pure edge-only silhouette post-AA (subpix=0) for hardware MSAA targets.
+    float EdgeAa = 0.0F;           // edge-only tangent smoothing strength on MSAA targets [0, 1] (0 = off)
+    float ReservedPost10Y = 0.0F;
+    float ReservedPost10Z = 0.0F;
+    float ReservedPost10W = 0.0F;
 };
-static_assert(sizeof(PicaScanoutPostParams) == 272);
+static_assert(sizeof(PicaScanoutPostParams) == 288);
 
 // The PD80-style bloom stage of the default cinematic preset (BloomMix 0.377,
 // BloomLimit 0.28, GreyValue 0.333, BlurSigma 30 at BLOOM_QUALITY 2, i.e. 30
@@ -1362,12 +1367,15 @@ struct PicaPostTuning {
     // aoshine [0, 2]: convex ridge highlight pop from half-res AO depth curvature;
     // bloomadapt [0, 1]: PD80 scene-adaptive bloom threshold from 3x3 coarse scene luma;
     // bloomwide [0, 1]: 1/16 wide atmospheric halo composite weight into Bloom[2];
-    // casfar [0, 1]: depth-attenuated CAS reduction on distant background pixels.
+    // casfar [0, 1]: depth-attenuated CAS reduction on distant background pixels;
+    // edgeaa [0, 1]: pure edge-only silhouette post-AA (subpix=0, zero interior
+    // texture blur) + silhouette CAS attenuation on hardware MSAA targets.
     float GiContrast = 0.0F;
     float AoShine = 0.0F;
     float BloomAdapt = 0.0F;
     float BloomWide = 0.0F;
     float CasFarFade = 0.0F;
+    float EdgeAa = 0.0F;
 };
 
 // Named looks for config/post_tune ("look=NAME", then any key overrides it,
@@ -1537,6 +1545,8 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
             tuning.BloomWide = v;
         } else if (key == "casfar" && v <= 1.0F) {
             tuning.CasFarFade = v;
+        } else if (key == "edgeaa" && v <= 1.0F) {
+            tuning.EdgeAa = v;
         }
     }
     return tuning;
@@ -1575,6 +1585,14 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
                                      static_cast<double>(tuning.BloomThreshold));
         if (tn > 0 && static_cast<size_t>(tn) < sizeof(thBuf)) {
             out.append(thBuf, static_cast<size_t>(tn));
+        }
+    }
+    if (tuning.EdgeAa > 0.0F) {
+        char eaBuf[32];
+        const int en = std::snprintf(eaBuf, sizeof(eaBuf), " edgeaa=%.4g",
+                                     static_cast<double>(std::clamp(tuning.EdgeAa, 0.0F, 1.0F)));
+        if (en > 0 && static_cast<size_t>(en) < sizeof(eaBuf)) {
+            out.append(eaBuf, static_cast<size_t>(en));
         }
     }
     return out;
@@ -1819,6 +1837,16 @@ inline void EnablePicaScanoutPostDepthCas(PicaScanoutPostParams& params, const P
     params.AoSign = tuning.AoDepthMode == 1U ? -1.0F : 1.0F;
     params.CasFarFade = std::clamp(tuning.CasFarFade, 0.0F, 1.0F);
     params.CasFarRef = tuning.AoFar > 0.0F ? tuning.AoFar : kPicaAoFarFade;
+}
+
+// Enables pure edge-only silhouette post-AA (subpix=0) and silhouette CAS
+// attenuation on hardware MSAA targets (msaaSamples > 1) when tuning.EdgeAa > 0.
+inline void EnablePicaScanoutPostEdgeAa(PicaScanoutPostParams& params, const PicaPostTuning& tuning,
+                                        uint8_t msaaSamples) noexcept {
+    if (msaaSamples <= 1U || params.Fxaa != 0.0F || !(tuning.EdgeAa > 0.0F)) {
+        return;
+    }
+    params.EdgeAa = std::clamp(tuning.EdgeAa, 0.0F, 1.0F);
 }
 
 // CPU reference of the AO's distance fade in scanout_post_fsh.glsl (CreaseAo):

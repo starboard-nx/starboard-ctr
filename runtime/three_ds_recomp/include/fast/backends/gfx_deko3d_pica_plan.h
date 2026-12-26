@@ -3640,18 +3640,23 @@ inline constexpr uint8_t kDeko3dMsaaModeOff = 0U;
 inline constexpr uint8_t kDeko3dMsaaModeAuto = 1U;
 inline constexpr uint8_t kDeko3dMsaaMode2x = 2U;
 inline constexpr uint8_t kDeko3dMsaaMode4x = 4U;
+inline constexpr uint8_t kDeko3dMsaaMode8x = 8U;
+inline constexpr uint8_t kDeko3dMsaaModeAutoUltra = 9U;
 
 [[nodiscard]] constexpr uint8_t SanitizeDeko3dMsaaMode(uint8_t mode) noexcept {
-    return (mode == kDeko3dMsaaModeAuto || mode == kDeko3dMsaaMode2x || mode == kDeko3dMsaaMode4x)
+    return (mode == kDeko3dMsaaModeAuto || mode == kDeko3dMsaaMode2x || mode == kDeko3dMsaaMode4x ||
+            mode == kDeko3dMsaaMode8x || mode == kDeko3dMsaaModeAutoUltra)
                ? mode
                : kDeko3dMsaaModeOff;
 }
 
 // Pure parser for config/deko3d_msaa:
-//   "0" / "off" / "false" / "none" -> 0 (off)
-//   "1" / "auto" / "on" / ""       -> 1 (auto: 4x docked, 2x handheld)
-//   "2" / "2x"                     -> 2 (2x)
-//   "4" / "4x"                     -> 4 (4x)
+//   "0" / "off" / "false" / "none"               -> 0 (off)
+//   "1" / "auto" / "on" / ""                     -> 1 (auto: 4x docked, 2x handheld)
+//   "2" / "2x"                                   -> 2 (2x)
+//   "4" / "4x"                                   -> 4 (4x)
+//   "8" / "8x"                                   -> 8 (8x)
+//   "9" / "ultra" / "auto-ultra" / "auto_ultra"  -> 9 (auto-ultra: 8x docked, 4x handheld)
 // Missing file or unrecognized content falls back to sanitized titleDefaultMode.
 [[nodiscard]] constexpr uint8_t ParseDeko3dMsaaConfig(uint8_t titleDefaultMode,
                                                       bool configPresent,
@@ -3698,19 +3703,23 @@ inline constexpr uint8_t kDeko3dMsaaMode4x = 4U;
     if (is("4") || is("4x")) {
         return kDeko3dMsaaMode4x;
     }
+    if (is("8") || is("8x")) {
+        return kDeko3dMsaaMode8x;
+    }
+    if (is("9") || is("ultra") || is("auto-ultra") || is("auto_ultra")) {
+        return kDeko3dMsaaModeAutoUltra;
+    }
     return fallback;
 }
 
 // Resolves the active hardware MSAA sample count (0 = off / 1x, 2 = DkMsMode_2x,
-// 4 = DkMsMode_4x) for primary top-screen 3D render targets. Returns 0 when
-// disabled or when depth-sampling post effects (Depth AO / depth-attenuated CAS)
-// require a 1x sampled Z24S8 depth attachment.
+// 4 = DkMsMode_4x, 8 = DkMsMode_8x) for primary top-screen 3D render targets.
+// Hardware 2DMS -> 2D depth resolve allows MSAA to stay active simultaneously
+// with depth-sampling post effects (Depth AO / depth-attenuated CAS).
 [[nodiscard]] constexpr uint8_t ResolveDeko3dMsaaSamples(uint8_t configMode,
                                                          bool isDocked,
                                                          bool depthSamplingNeeded) noexcept {
-    if (depthSamplingNeeded) {
-        return 0U;
-    }
+    (void)depthSamplingNeeded;
     switch (configMode) {
     case kDeko3dMsaaModeAuto:
         return isDocked ? 4U : 2U;
@@ -3718,6 +3727,10 @@ inline constexpr uint8_t kDeko3dMsaaMode4x = 4U;
         return 2U;
     case kDeko3dMsaaMode4x:
         return 4U;
+    case kDeko3dMsaaMode8x:
+        return 8U;
+    case kDeko3dMsaaModeAutoUltra:
+        return isDocked ? 8U : 4U;
     case kDeko3dMsaaModeOff:
     default:
         return 0U;

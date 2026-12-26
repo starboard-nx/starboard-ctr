@@ -1065,6 +1065,22 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             mLowerBaseCornerY = vpCornerY;
         }
 
+        const bool composeStillActive =
+            (mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
+             !mLowerHudSuppressed.load(std::memory_order_relaxed)) ||
+            ((ActiveSubtitleStripRule() != nullptr) && SubtitleComposeAllowed());
+        if (mWithheldUpperTransfer.has_value() && colorPhys == mComposedColorPhys && !composeStillActive) {
+            // Host disabled or suppressed lower HUD composition mid-frame after
+            // withholding the upper transfer (e.g. pause transition on a shared
+            // color buffer). Flush the upper transfer and restore any held lower
+            // clear before lower draws touch the shared color target.
+            ReleaseWithheldUpperTransfer(error);
+            if (mHeldFillActive) {
+                mQueue.RestoreHeldColorFill();
+                mHeldFillActive = false;
+            }
+            mComposingLowerPass = false;
+        }
         const bool composingThisDraw =
             mWithheldUpperTransfer.has_value() && colorPhys == mComposedColorPhys;
         if (composingThisDraw && mHeldFillActive) {

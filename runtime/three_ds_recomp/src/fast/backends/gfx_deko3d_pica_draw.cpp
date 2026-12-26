@@ -68,6 +68,7 @@ constexpr uint64_t kScanoutBloomDownFragmentKey = 0xDE0C3D5CA0000009ULL;
 constexpr uint64_t kScanoutBloomBlurFragmentKey = 0xDE0C3D5CA000000AULL;
 constexpr uint64_t kScanoutAoFragmentKey = 0xDE0C3D5CA000000BULL;
 constexpr uint64_t kScanoutXbrzFreescaleFragmentKey = 0xDE0C3D5CA000000CULL;
+constexpr uint64_t kScanoutDepthResolveFragmentKey = 0xDE0C3D5CA000000DULL;
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -311,7 +312,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
             Deko3d::ResolveDeko3dMsaaSamples(mMsaaConfigMode, docked, initDepthSampling);
         (void)mTargets.SetMsaaSamples(initMsaaSamples);
         Deko3d::Log("targets: msaa %s (%s, mode=%u, depth_sampling=%d)",
-                    initMsaaSamples == 4U ? "4x" : (initMsaaSamples == 2U ? "2x" : "off"),
+                    initMsaaSamples == 8U ? "8x"
+                                          : (initMsaaSamples == 4U ? "4x" : (initMsaaSamples == 2U ? "2x" : "off")),
                     docked ? "docked" : "handheld", static_cast<unsigned>(mMsaaConfigMode),
                     initDepthSampling ? 1 : 0);
     }
@@ -337,6 +339,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mShaders.Embedded(kScanoutBloomBlurFragmentKey, std::span<const uint8_t>(kScanoutBloomBlurFragmentDksh));
     mScanoutXbrzFreescaleFragment = mShaders.Embedded(
         kScanoutXbrzFreescaleFragmentKey, std::span<const uint8_t>(kScanoutXbrzFreescaleFragmentDksh));
+    mScanoutDepthResolveFragment = mShaders.Embedded(
+        kScanoutDepthResolveFragmentKey, std::span<const uint8_t>(kScanoutDepthResolveFragmentDksh));
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
     Deko3d::Log("pica: remaster bloom %s, configured %d; half-res ao %s, configured %d; gpu xbrz %s",
@@ -352,7 +356,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
 }
 
 void GfxRenderingAPIDeko3d::BindMultisampleMode(uint8_t samples) {
-    const uint8_t normalized = (samples == 4U || samples == 2U) ? samples : 1U;
+    const uint8_t normalized = (samples == 8U || samples == 4U || samples == 2U) ? samples : 1U;
     if (mDrawState.MultisampleValid && mDrawState.MultisampleSamples == normalized) {
         return;
     }
@@ -3074,6 +3078,82 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
     mDrawState.ViewportSwizzleSet = swizzleSet;
 }
 
+bool GfxRenderingAPIDeko3d::ResolvePicaDepthMsaaForSampling(PicaDepthTarget& depth, uint32_t contentW,
+                                                            uint32_t contentH) {
+    if (mScanoutVertex == nullptr || mScanoutDepthResolveFragment == nullptr || depth.MsaaSamples <= 1U ||
+        depth.MsaaMemory == nullptr || depth.Memory == nullptr || contentW == 0U || contentH == 0U) {
+        return false;
+    }
+    const uint32_t msaaSlot = mTargets.EnsureDepthMsaaSampleSlot(depth);
+    if (msaaSlot >= PicaResources::kMaxImages) {
+        return false;
+    }
+    const uint32_t resolveW = std::min(contentW, depth.Alloc.Width);
+    const uint32_t resolveH = std::min(contentH, depth.Alloc.Height);
+    if (resolveW == 0U || resolveH == 0U) {
+        return false;
+    }
+    DkCmdBuf cmd = mDevice.Cmd();
+    // Order prior 3D MSAA depth ROP writes before TEX samples DepthMsaa (GPU-only
+    // barrier unless a freshly written image descriptor or shader code needs flush).
+    const Deko3d::PicaPostFxBarrierPlan preResolve =
+        Deko3d::PlanPicaPostFxBarrier(mResources.TakeDescriptorWritten(), mShaders.TakeCodeWritten());
+    if (preResolve.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(preResolve.Mode), preResolve.Flags);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
+
+    BindMultisampleMode(1U);
+    dkCmdBufBindRenderTargets(cmd, nullptr, 0, &depth.DepthView);
+    const DkScissor whole = {0, 0, resolveW, resolveH};
+    dkCmdBufSetScissors(cmd, 0, &whole, 1);
+    ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(resolveW), static_cast<float>(resolveH));
+
+    DkRasterizerState rasterizer;
+    dkRasterizerStateDefaults(&rasterizer);
+    rasterizer.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cmd, &rasterizer);
+    DkDepthStencilState depthStencil;
+    dkDepthStencilStateDefaults(&depthStencil);
+    depthStencil.depthTestEnable = 1;
+    depthStencil.depthWriteEnable = 1;
+    depthStencil.depthCompareOp = DkCompareOp_Always;
+    depthStencil.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+    DkColorState colorState;
+    dkColorStateDefaults(&colorState);
+    dkCmdBufBindColorState(cmd, &colorState);
+    DkColorWriteState writeState;
+    dkColorWriteStateDefaults(&writeState);
+    dkColorWriteStateSetMask(&writeState, 0, 0U);
+    dkCmdBufBindColorWriteState(cmd, &writeState);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+
+    const DkShader* shaders[] = {mScanoutVertex, mScanoutDepthResolveFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(msaaSlot, mNearestClampSampler));
+    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+
+    // GPU-only ROP -> TEX barrier so subsequent Depth AO / casfar passes see resolved 1x depth.
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
+    depth.Pending1xClear = false;
+    depth.DepthClearValid = false;
+
+    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mBoundTargetIsMsaa = false;
+    mBoundDepthIsMsaa = false;
+    mDrawState.Reset();
+    mDrawState.ViewportSwizzleSet = swizzleSet;
+    return true;
+}
+
 void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget* sceneDepth) {
     // Hardware MSAA resolves ColorMsaa -> 1x Color before any post-processing
     // or 2D HUD draws, and exits MSAA so subsequent 2D UI draws land on 1x Color.
@@ -3096,7 +3176,9 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         return;
     }
     const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr;
-    if (!grade && target.MsaaSamples > 1U) {
+    const bool wantEdgeAa = target.MsaaSamples > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr;
+    const bool usePostShader = grade || wantEdgeAa;
+    if (!usePostShader && target.MsaaSamples > 1U) {
         // Hardware MSAA already antialiased 3D geometry silhouettes; skip the
         // standalone FXAA-only fullscreen pass so interior textures stay sharp.
         target.FxaaAppliedSinceClear = true;
@@ -3138,9 +3220,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         needBloomImage && RenderPicaBloom(target.ColorSlot, uvParams, &bloomPlan, target.HwCompressed);
     const bool bloomPost = bloomMode && (!needBloomImage || bloomRendered);
     // Depth crease AO / convex shine and depth-attenuated CAS:
-    // AO/shine evaluates at half resolution into mTargets.Ao() (RGBA16F: .r occ,
-    // .g signedE, .b convex) and bilaterally upsamples against full-res sceneDepth
-    // in scanout_post_fsh.glsl. casfar reuses the same full-res sceneDepth slot.
+    // When hardware MSAA rendered into DepthMsaa (2DMS), resolve sample 0 into
+    // 1x DepthStencil first so half-res AO and casfar read exact scene depth.
     uint32_t depthSampleSlot = PicaResources::kMaxImages;
     PicaAoPlan aoPlan{};
     bool aoRendered = false;
@@ -3152,14 +3233,20 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
                               mPostTuning.SharpenStrength > 0.0F && mPostTuning.AoDepthMode <= 1U &&
                               hasMatchingDepth;
     if (wantAo || wantDepthCas) {
-        depthSampleSlot = mTargets.EnsureDepthSampleSlot(*sceneDepth);
-        if (wantAo && depthSampleSlot != PicaResources::kMaxImages) {
-            aoRendered = RenderPicaHalfResAo(depthSampleSlot, target.Extent, target.Alloc, &aoPlan);
+        bool depthReady = true;
+        if (sceneDepth->MsaaSamples > 1U && sceneDepth->MsaaMemory != nullptr) {
+            depthReady = ResolvePicaDepthMsaaForSampling(*sceneDepth, contentW, contentH);
+        }
+        if (depthReady) {
+            depthSampleSlot = mTargets.EnsureDepthSampleSlot(*sceneDepth);
+            if (wantAo && depthSampleSlot != PicaResources::kMaxImages) {
+                aoRendered = RenderPicaHalfResAo(depthSampleSlot, target.Extent, target.Alloc, &aoPlan);
+            }
         }
     }
     constexpr uint32_t kPostUboBytes =
         AlignUp(static_cast<uint32_t>(sizeof(PicaScanoutPostParams)), DK_UNIFORM_BUF_ALIGNMENT);
-    const uint32_t postUboBytes = grade ? kPostUboBytes : DK_UNIFORM_BUF_ALIGNMENT;
+    const uint32_t postUboBytes = usePostShader ? kPostUboBytes : DK_UNIFORM_BUF_ALIGNMENT;
     const StreamSpan params = mDevice.Stream(postUboBytes, DK_UNIFORM_BUF_ALIGNMENT);
     if (params.Cpu == nullptr) {
         target.FxaaAppliedSinceClear = true; // settled: no retry this clear
@@ -3211,13 +3298,14 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
 
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
-    if (grade) {
+    if (usePostShader) {
         const bool fxaaActive = PicaPostFxaaActiveForTarget(
-            mFrameFxaaActive, true, mPostTuning.SharpenStrength,
+            mFrameFxaaActive, grade, mPostTuning.SharpenStrength,
             PicaTargetNominalScale(target.Extent), PicaTargetNominalScale(target.Alloc),
             target.MsaaSamples);
         PicaScanoutPostParams post =
-            BuildPicaScanoutPostParams(uvParams, fxaaActive, true, bloomPost, mPostTuning);
+            BuildPicaScanoutPostParams(uvParams, fxaaActive, grade, bloomPost, mPostTuning);
+        EnablePicaScanoutPostEdgeAa(post, mPostTuning, target.MsaaSamples);
         if (bloomRendered) {
             SetPicaScanoutPostBloomSubrect(post, bloomPlan);
         }
@@ -3236,11 +3324,11 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
     }
 
-    const DkShader* shaders[] = {mScanoutVertex, grade ? mScanoutPostFragment : mScanoutFxaaFragment};
+    const DkShader* shaders[] = {mScanoutVertex, usePostShader ? mScanoutPostFragment : mScanoutFxaaFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, postUboBytes);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
-    if (grade) {
+    if (usePostShader) {
         const uint32_t bloomSlot = bloomRendered ? mTargets.Bloom().ResultSlot() : target.ColorSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
         const uint32_t depthSlot =
@@ -3559,35 +3647,40 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const bool fxaaOn = !display.MsaaResolved && (mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa));
     const bool gradeEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr &&
                               PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo).Grade;
+    const bool edgeAaEnabled = postEligible && !roundMask && display.MsaaResolved &&
+                               mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr;
+    const bool postShaderEnabled = gradeEnabled || edgeAaEnabled;
     const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;
-    if (gradeEnabled) {
+    if (postShaderEnabled) {
         const bool scanoutBloomPost =
-            scanoutBloomMode && (!PicaPostNeedsBloomImage(mPostTuning) || scanoutBloomRendered);
+            gradeEnabled && scanoutBloomMode && (!PicaPostNeedsBloomImage(mPostTuning) || scanoutBloomRendered);
         const float currentScale =
             display.AllocWidth > 0U
                 ? allocScale * static_cast<float>(display.ContentWidth) / static_cast<float>(display.AllocWidth)
                 : allocScale;
         const bool scanoutFxaaActive = PicaPostFxaaActiveAtScale(
-            fxaaOn, true, mPostTuning.SharpenStrength, currentScale, allocScale);
+            fxaaOn, gradeEnabled, mPostTuning.SharpenStrength, currentScale, allocScale);
         PicaScanoutPostParams post =
-            BuildPicaScanoutPostParams(uvParams, scanoutFxaaActive, true, scanoutBloomPost, mPostTuning);
-        if (scanoutBloomRendered) {
+            BuildPicaScanoutPostParams(uvParams, scanoutFxaaActive, gradeEnabled, scanoutBloomPost, mPostTuning);
+        EnablePicaScanoutPostEdgeAa(post, mPostTuning, display.MsaaResolved ? 2U : 1U);
+        if (gradeEnabled && scanoutBloomRendered) {
             SetPicaScanoutPostBloomSubrect(post, scanoutBloomPlan);
         }
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
     }
-    const DkShader* shaders[] = {mScanoutVertex, roundMask      ? mScanoutRoundFragment
-                                                 : gradeEnabled ? mScanoutPostFragment
-                                                 : fxaaEnabled  ? mScanoutFxaaFragment
-                                                                : mScanoutFragment};
+    const DkShader* shaders[] = {mScanoutVertex, roundMask           ? mScanoutRoundFragment
+                                                 : postShaderEnabled ? mScanoutPostFragment
+                                                 : fxaaEnabled       ? mScanoutFxaaFragment
+                                                                     : mScanoutFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu,
-                              gradeEnabled ? kScanoutPostUboBytes : DK_UNIFORM_BUF_ALIGNMENT);
+                              postShaderEnabled ? kScanoutPostUboBytes : DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(display.ImageSlot, mLinearClampSampler));
-    if (gradeEnabled) {
-        const uint32_t bloomSlot = scanoutBloomRendered ? mTargets.Bloom().ResultSlot() : display.ImageSlot;
+    if (postShaderEnabled) {
+        const uint32_t bloomSlot =
+            (gradeEnabled && scanoutBloomRendered) ? mTargets.Bloom().ResultSlot() : display.ImageSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
         // No depth at scanout: AO stays off, bindings 2 and 3 only get valid images.
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 2, dkMakeTextureHandle(display.ImageSlot, mNearestClampSampler));

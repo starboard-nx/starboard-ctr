@@ -4276,6 +4276,48 @@ void TestCtrWidescreenFilter() {
                 compBatch.DisplayTransfers[0].Transfer.OutputSize == kUpperTransferSize,
             "composed frame must release only the withheld upper transfer");
 
+    // 7b. Mid-frame LowerHudCompose true -> false / SetLowerHudSuppressed(true)
+    // transition on a shared upper/lower color buffer: once the upper transfer was
+    // withheld and the lower clear fill held, disabling/suppressing compose before
+    // the first lower draw MUST immediately release the withheld upper transfer and
+    // restore the held lower clear fill strictly BEFORE any lower draw writes to
+    // the shared color buffer.
+    {
+        Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                "c1 left upper");
+        Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "c1 left xfer withheld");
+        Require(filter.SubmitMemoryFill(colorClear, &deferred), "c1 right clear held");
+        Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                "c1 right dropped");
+        Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "c1 right xfer dropped");
+        Require(filter.SubmitMemoryFill(colorClear, &deferred), "c1 lower clear held");
+        Require(queue.HasHeldColorFill(), "c1 lower clear fill must be held while upper transfer is withheld");
+
+        filter.SetLowerHudComposeEnabled(false);
+        filter.SetLowerHudSuppressed(true);
+
+        Require(filter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 220.0F, 180.0F)),
+                "c1 lower draw after mid-frame compose exit");
+        Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "c1 lower xfer");
+        const auto c1Batch = queue.TakePendingBatch();
+        Require(!queue.HasHeldColorFill(), "c1 held lower clear fill must be restored on mid-frame compose exit");
+        Require(c1Batch.Draws.size() == 2U && c1Batch.DisplayTransfers.size() == 2U &&
+                    c1Batch.MemoryFills.size() == 1U,
+                "c1 mid-frame compose exit must emit upper draw, released upper transfer, restored lower clear, lower draw, and lower transfer");
+        const uint64_t upperSubId = c1Batch.Draws[0].Id;
+        const uint64_t lowerSubId = c1Batch.Draws[1].Id;
+        const auto& releasedUpper = c1Batch.DisplayTransfers[0];
+        const auto& restoredClear = c1Batch.MemoryFills[0];
+        Require(releasedUpper.AfterDrawSubmissionId == upperSubId &&
+                    releasedUpper.OutputPhysicalAddress == kPhysicalBase + kLeftFramebufferOffsets[0] &&
+                    restoredClear.BeforeDrawSubmissionId == lowerSubId &&
+                    restoredClear.OrderCompletionId > releasedUpper.CompletionId,
+                "c1 mid-frame compose exit must release withheld upper transfer strictly before restored lower clear and lower draw");
+
+        filter.SetLowerHudSuppressed(false);
+        filter.SetLowerHudComposeEnabled(true);
+    }
+
     // Frame C (modal open -> compose disabled): lower draws pass through un-dropped.
     filter.SetLowerHudComposeEnabled(false);
     Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "modal left");

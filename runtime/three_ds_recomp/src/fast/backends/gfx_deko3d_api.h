@@ -270,15 +270,19 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // RG16F), then scanout_post_fsh.glsl bilaterally upsamples it against full-res depth.
     bool RenderPicaHalfResAo(uint32_t depthSlot, const Deko3d::PicaTargetExtent& extent,
                              const Deko3d::PicaTargetExtent& alloc, Deko3d::PicaAoPlan* planOut = nullptr);
+    // Hardware 2DMS -> 2D depth resolve pass: copies sample 0 of DepthMsaa into
+    // 1x DepthStencil so Depth AO and casfar work alongside hardware 2x/4x/8x MSAA.
+    bool ResolvePicaDepthMsaaForSampling(Deko3d::PicaDepthTarget& depth, uint32_t contentW, uint32_t contentH);
     // Real-time GPU single-pass xBRZ Freescale upscaling (and optional
     // sub-tile HD pack compositing) for freshly uploaded or mutated eligible
     // world textures queued during PicaResources::Prepare().
     void ExecutePendingScaleForcePasses();
-    // FXAA and/or the remaster grade run in the 3D-only post pass this frame.
+    // FXAA, MSAA edge-only AA, and/or the remaster grade run in the 3D-only post pass this frame.
     [[nodiscard]] bool FramePostPassActive() const noexcept {
         return mScanoutVertex != nullptr &&
                ((mFrameFxaaActive && mScanoutFxaaFragment != nullptr) ||
-                (mFrameGradeActive && mScanoutPostFragment != nullptr));
+                (mFrameGradeActive && mScanoutPostFragment != nullptr) ||
+                (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr));
     }
     [[nodiscard]] bool FrameDepthSamplingNeeded() const noexcept {
         return mFrameGradeActive &&
@@ -367,6 +371,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutBloomDownFragment = nullptr;
     const DkShader* mScanoutBloomBlurFragment = nullptr;
     const DkShader* mScanoutXbrzFreescaleFragment = nullptr;
+    const DkShader* mScanoutDepthResolveFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     uint32_t mNearestClampSampler = 0; // the post pass's depth taps

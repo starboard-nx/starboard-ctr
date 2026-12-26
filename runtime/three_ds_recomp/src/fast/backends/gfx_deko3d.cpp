@@ -324,7 +324,8 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         if (!mResources.ToppedUpWarmSlabThisFrame()) {
             const bool wantPost =
                 (mFrameFxaaActive && mTargets.MsaaSamples() <= 1U) ||
-                (mFrameGradeActive && mScanoutPostFragment != nullptr);
+                (mFrameGradeActive && mScanoutPostFragment != nullptr) ||
+                (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr);
             const bool wantBloom = mFrameGradeActive && mFrameBloomActive && mScanoutPostFragment != nullptr;
             const bool wantAo = mFrameGradeActive && mFrameAoActive && mPostTuning.Ao > 0.0F &&
                                 mScanoutPostFragment != nullptr && mScanoutAoFragment != nullptr;
