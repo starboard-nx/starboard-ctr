@@ -810,6 +810,166 @@ void TestDeadUpperSkipPrunesCrossSampleOrphanCopyReference() {
         plan.SkipTransfer[1] == 0U);
 }
 
+// Fix #7: Eye-1 draws -> bounces bloom through Eye-2 (including padded 256x512
+// overwrite) -> copies 0x180ea600 -> 0x18538a00 -> composites back into Eye-1
+// (even via plain texture sampling!) -> Eye-2 clears (0x5DC00) + renders an
+// un-transferred Right Eye 3D scene into 0x180ea600 + emits un-consumed raw
+// copy 0x180ea600 -> 0x18538a00 AND an un-consumed non-raw 2x2 bloom downscale
+// DisplayTransfer out of 0x180ea600. Eye-1 + bounce MUST stay 100% live while
+// Eye-2's un-consumed 3D scene, raw copy, non-raw downscale transfer, and
+// color/depth fills are ALL cleanly pruned.
+void TestDeadUpperSkipPrunesPostBounceEye2AndNonRawTransfers() {
+  constexpr uint32_t kEye1Color = 0x1808CA00U;
+  constexpr uint32_t kEye2Color = 0x180EA600U;
+  constexpr uint32_t kEye1Depth = 0x183FD200U;
+  constexpr uint32_t kEye2Depth = 0x1845AE00U;
+  constexpr uint32_t kEye1Copy = 0x18148200U;
+  constexpr uint32_t kBounceOut = 0x18538A00U;
+  constexpr uint32_t kBloomScratch = 0x185B8A00U;
+  constexpr uint32_t kTopDisplay = 0x18000000U;
+  constexpr uint32_t kFbBytes = 0x5DC00U;       // 240x400x4
+  constexpr uint32_t kPaddedBytes = 0x80000U;   // 256x512x4
+
+  std::vector<DeadUpperFill> fills{
+      {1U, Range(kEye1Color, kFbBytes)},  // [0] LIVE Eye 1 color clear
+      {1U, Range(kEye1Depth, kFbBytes)},  // [1] LIVE Eye 1 depth clear
+      {4U, Range(kEye2Color, kFbBytes)},  // [2] DEAD Eye 2 post-bounce color clear (240x400)
+      {4U, Range(kEye2Depth, kFbBytes)},  // [3] DEAD Eye 2 depth clear
+  };
+
+  std::vector<DeadUpperDraw> draws;
+  // [0] sub 1: Eye 1 3D scene -> 1808ca00 (LIVE)
+  {
+    DeadUpperDraw d{};
+    d.SubmissionId = 1U;
+    d.FramebufferWidth = 240U;
+    d.FramebufferHeight = 400U;
+    d.Color = Range(kEye1Color, kFbBytes);
+    d.Depth = Range(kEye1Depth, kFbBytes);
+    d.ReadsDepth = true;
+    d.WritesDepth = true;
+    draws.push_back(d);
+  }
+  // [1] sub 2: Eye 1 bloom bounce -> 180ea600 at padded 256x512 (LIVE full overwrite)
+  {
+    DeadUpperDraw d{};
+    d.SubmissionId = 2U;
+    d.FramebufferWidth = 256U;
+    d.FramebufferHeight = 512U;
+    d.Color = Range(kEye2Color, kPaddedBytes);
+    d.Depth = Range(kEye2Depth, kFbBytes);
+    d.Textures[0] = Range(kEye1Copy, kFbBytes);
+    d.Textures[1] = Range(kBloomScratch, 0x20000U);
+    d.CopyRefIds[0] = 10U;
+    d.CopyRefIds[1] = 11U;
+    d.CopyRefCount = 2U;
+    d.IsFullColorOverwrite = true;
+    draws.push_back(d);
+  }
+  // [2] sub 3: Eye 1 composite back into 1808ca00 reading 18538a00 via plain texture (LIVE)
+  {
+    DeadUpperDraw d{};
+    d.SubmissionId = 3U;
+    d.FramebufferWidth = 240U;
+    d.FramebufferHeight = 400U;
+    d.Color = Range(kEye1Color, kFbBytes);
+    d.Depth = Range(kEye1Depth, kFbBytes);
+    d.Textures[0] = Range(kBounceOut, kFbBytes);
+    d.PlainTextureMask = 1U;
+    d.IsFullColorOverwrite = true;
+    draws.push_back(d);
+  }
+  // [3] sub 4: Eye 2 un-transferred 3D scene -> 180ea600 after fill [2] (DEAD)
+  {
+    DeadUpperDraw d{};
+    d.SubmissionId = 4U;
+    d.FramebufferWidth = 240U;
+    d.FramebufferHeight = 400U;
+    d.Color = Range(kEye2Color, kFbBytes);
+    d.Depth = Range(kEye2Depth, kFbBytes);
+    d.ReadsDepth = true;
+    d.WritesDepth = true;
+    draws.push_back(d);
+  }
+
+  std::vector<DeadUpperTransfer> transfers;
+  // [0] cid 10: Eye 1 raw copy 1808ca00 -> 18148200 (LIVE)
+  {
+    DeadUpperTransfer x{};
+    x.CompletionId = 10U;
+    x.AfterDrawSubmissionId = 1U;
+    x.Input = Range(kEye1Color, kFbBytes);
+    x.Output = Range(kEye1Copy, kFbBytes);
+    x.IsRawCopy = true;
+    transfers.push_back(x);
+  }
+  // [1] cid 11: Eye 1 non-raw 2x2 bloom downscale DisplayTransfer 1808ca00 -> 185b8a00 (LIVE)
+  {
+    DeadUpperTransfer x{};
+    x.CompletionId = 11U;
+    x.AfterDrawSubmissionId = 1U;
+    x.Input = Range(kEye1Color, kFbBytes);
+    x.Output = Range(kBloomScratch, 0x20000U);
+    x.IsRawCopy = false;
+    transfers.push_back(x);
+  }
+  // [2] cid 12: Eye 1 bounce copy 180ea600 -> 18538a00 (LIVE)
+  {
+    DeadUpperTransfer x{};
+    x.CompletionId = 12U;
+    x.AfterDrawSubmissionId = 2U;
+    x.Input = Range(kEye2Color, kFbBytes);
+    x.Output = Range(kBounceOut, kFbBytes);
+    x.IsRawCopy = true;
+    transfers.push_back(x);
+  }
+  // [3] cid 13: Eye 2 un-consumed raw copy 180ea600 -> 18538a00 (DEAD)
+  {
+    DeadUpperTransfer x{};
+    x.CompletionId = 13U;
+    x.AfterDrawSubmissionId = 4U;
+    x.Input = Range(kEye2Color, kFbBytes);
+    x.Output = Range(kBounceOut, kFbBytes);
+    x.IsRawCopy = true;
+    transfers.push_back(x);
+  }
+  // [4] cid 14: Eye 2 un-consumed non-raw 2x2 bloom downscale DisplayTransfer 180ea600 -> 185b8a00 (DEAD)
+  {
+    DeadUpperTransfer x{};
+    x.CompletionId = 14U;
+    x.AfterDrawSubmissionId = 4U;
+    x.Input = Range(kEye2Color, kFbBytes);
+    x.Output = Range(kBloomScratch, 0x20000U);
+    x.IsRawCopy = false;
+    transfers.push_back(x);
+  }
+  // [5] cid 20: Top LCD presents 1808ca00 (LIVE)
+  {
+    DeadUpperTransfer top{};
+    top.CompletionId = 20U;
+    top.AfterDrawSubmissionId = 4U;
+    top.Input = Range(kEye1Color, kFbBytes);
+    top.Output = Range(kTopDisplay, kFbBytes);
+    top.IsTop = true;
+    top.IsUpperLcd = true;
+    transfers.push_back(top);
+  }
+
+  DeadUpperSkipPlan plan;
+  PlanDeadUpperTargetSkip(draws, fills, transfers, kEye1Color, false, plan);
+  CHECK(plan.Active);
+  CHECK(plan.SkippedDraws == 1U && plan.SkipDraw[0] == 0U &&
+        plan.SkipDraw[1] == 0U && plan.SkipDraw[2] == 0U &&
+        plan.SkipDraw[3] == 1U);
+  CHECK(plan.SkippedTransfers == 2U && plan.SkipTransfer[0] == 0U &&
+        plan.SkipTransfer[1] == 0U && plan.SkipTransfer[2] == 0U &&
+        plan.SkipTransfer[3] == 1U && plan.SkipTransfer[4] == 1U &&
+        plan.SkipTransfer[5] == 0U);
+  CHECK(plan.SkippedFills == 2U && plan.SkipFill[0] == 0U &&
+        plan.SkipFill[1] == 0U && plan.SkipFill[2] == 1U &&
+        plan.SkipFill[3] == 1U);
+}
+
 } // namespace
 
 int main() {
@@ -831,6 +991,7 @@ int main() {
   TestDeadUpperSkipHandlesPingPongBounceEpochs();
   TestDeadUpperSkipKeepsPrimaryDoubleBufferedTopAndLiftedHud();
   TestDeadUpperSkipPrunesCrossSampleOrphanCopyReference();
+  TestDeadUpperSkipPrunesPostBounceEye2AndNonRawTransfers();
   if (gFailures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", gFailures);
     return 1;

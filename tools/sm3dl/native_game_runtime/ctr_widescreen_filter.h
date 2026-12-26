@@ -262,10 +262,20 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                mUpperPauseDimActive.load(std::memory_order_relaxed);
     }
 
+    // A true pause/menu dim scrim (dim quad + pause UI, excluding active
+    // dialogue bands unless a pause dim was drawn on top of them).
+    [[nodiscard]] bool UpperPauseDimActive() const noexcept {
+        return mUpperPauseDimActive.load(std::memory_order_relaxed);
+    }
+
     // An alpha-blended full-screen dim/fade quad was drawn on the upper screen
     // in the most recent completed upper pass.
     [[nodiscard]] bool UpperDimScrimActive() const noexcept {
         return mUpperDimScrimActive.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool UpperCenterDialogActive() const noexcept {
+        return mUpperCenterDialogActive.load(std::memory_order_relaxed);
     }
 
     void SetLowerSubtitleComposeEnabled(bool enabled) noexcept {
@@ -1323,6 +1333,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperWideOverlaySeenThisPass = false;
     bool mUpperBottomDialogSeenThisPass = false;
     bool mUpperTopDialogSeenThisPass = false;
+    bool mUpperCenterDialogSeenThisPass = false;
     bool mUpperModalPanelSeenThisPass = false;
     uint8_t mUpperModalSuppressGracePasses = 0U;
     bool mUpperDimScrimSeenThisPass = false;
@@ -1343,11 +1354,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperDialogTransformHeldLastPass = false;
     uint8_t mUpperBottomDialogGracePasses = 0U;
     uint8_t mUpperTopDialogGracePasses = 0U;
+    uint8_t mUpperCenterDialogGracePasses = 0U;
     // The lower screen fits (or is shown by) an AutoModal rule.
     std::atomic<bool> mLowerMenuShown{false};
     std::atomic<bool> mUpperWideOverlayActive{false};
     std::atomic<bool> mUpperBottomDialogActive{false};
     std::atomic<bool> mUpperTopDialogActive{false};
+    std::atomic<bool> mUpperCenterDialogActive{false};
     std::atomic<bool> mUpperModalPanelActive{false};
     std::atomic<bool> mUpperDimScrimActive{false};
     std::atomic<bool> mUpperPostDialogDimScrimActive{false};

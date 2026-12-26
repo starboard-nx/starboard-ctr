@@ -379,7 +379,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
       drsScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause ||
       (widescreenFilterStorage.has_value() &&
        (widescreenFilterStorage->UpperCenterModalActive() ||
-        widescreenFilterStorage->UpperDimScrimActive())) ||
+        widescreenFilterStorage->UpperPauseDimActive())) ||
       Sm3dlNativeGame::IsPausedModeMarker(drsModeName);
   if (lastDrsPausedState && !pausedNow) {
     // Cover in-flight GPU timestamps still tagged from the pause screen so

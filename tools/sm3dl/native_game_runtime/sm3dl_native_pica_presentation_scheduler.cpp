@@ -470,37 +470,87 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     const auto &om = plan.State.OutputMerger;
     const auto &vp = plan.State.Viewport;
     const auto &sc = plan.State.Scissor;
+    const bool activeStencil =
+        om.Stencil.Enabled &&
+        !(om.Stencil.Compare == Sm3dlPicaCompareFunction::Always &&
+          om.Stencil.Fail == Sm3dlPicaStencilAction::Keep &&
+          om.Stencil.DepthFail == Sm3dlPicaStencilAction::Keep &&
+          om.Stencil.Pass == Sm3dlPicaStencilAction::Keep);
     rec.ReadsDepth =
         (om.Depth.TestEnabled &&
          om.Depth.Compare != Sm3dlPicaCompareFunction::Always) ||
-        om.Stencil.Enabled;
+        activeStencil;
     rec.WritesDepth =
         fb.DepthStencilWriteEnabled &&
         (om.Depth.WriteEnabled ||
-         (om.Stencil.Enabled && om.Stencil.WriteMask != 0U));
-    if (rec.CopyRefCount > 0U && plan.VertexCount >= 3U &&
+         (om.Stencil.Enabled && om.Stencil.WriteMask != 0U &&
+          !(om.Stencil.Fail == Sm3dlPicaStencilAction::Keep &&
+            om.Stencil.DepthFail == Sm3dlPicaStencilAction::Keep &&
+            om.Stencil.Pass == Sm3dlPicaStencilAction::Keep)));
+    const bool hasPostProcessTex = [&]() noexcept {
+      if (rec.CopyRefCount > 0U) {
+        return true;
+      }
+      for (size_t u = 0U; u < rec.Textures.size(); ++u) {
+        if (rec.Textures[u].Empty()) continue;
+        const auto &texState = plan.State.Textures[u];
+        if ((texState.Width >= 240U && texState.Height >= 256U) ||
+            (texState.Width >= 256U && texState.Height >= 240U)) {
+          return true;
+        }
+      }
+      return false;
+    }();
+    const bool effectiveDepthWrite =
+        fb.DepthStencilWriteEnabled && om.Depth.TestEnabled && om.Depth.WriteEnabled;
+    if (hasPostProcessTex && plan.VertexCount >= 3U &&
         plan.VertexCount <= 6U && fb.ColorWriteEnabled &&
-        (om.ColorWriteMask & 0x7U) == 0x7U && !rec.ReadsDepth) {
+        (om.ColorWriteMask & 0x7U) == 0x7U && !rec.ReadsDepth &&
+        (rec.CopyRefCount > 0U || !effectiveDepthWrite)) {
+      // Allow active 240x400 / 480x400 full-screen quads inside padded
+      // 256x400 / 256x416 / 256x512 / 512x400 upper framebuffers.
+      const uint32_t activeW =
+          (fb.Width == 256U) ? 240U : ((fb.Width == 512U) ? 480U : fb.Width);
+      const uint32_t activeH =
+          (fb.Height == 416U || fb.Height == 512U) ? 400U : fb.Height;
       const bool fullViewport =
           vp.CornerX <= 0 && vp.CornerY <= 0 &&
           static_cast<float>(vp.CornerX) + vp.HalfWidth * 2.0F >=
-              static_cast<float>(fb.Width) - 0.5F &&
+              static_cast<float>(activeW) - 0.5F &&
           static_cast<float>(vp.CornerY) + vp.HalfHeight * 2.0F >=
-              static_cast<float>(fb.Height) - 0.5F;
+              static_cast<float>(activeH) - 0.5F;
       const bool fullScissor =
           sc.Mode == Sm3dlPicaScissorMode::Disabled ||
           (sc.Mode == Sm3dlPicaScissorMode::Include && sc.X1 == 0U &&
            sc.Y1 == 0U &&
-           static_cast<uint32_t>(sc.X2) + 1U >= fb.Width &&
-           static_cast<uint32_t>(sc.Y2) + 1U >= fb.Height);
+           static_cast<uint32_t>(sc.X2) + 1U >= activeW &&
+           static_cast<uint32_t>(sc.Y2) + 1U >= activeH);
+      const bool srcIgnoresDestColor =
+          om.Blend.SourceColor != Sm3dlPicaBlendFactor::DestinationColor &&
+          om.Blend.SourceColor != Sm3dlPicaBlendFactor::OneMinusDestinationColor &&
+          om.Blend.SourceColor != Sm3dlPicaBlendFactor::DestinationAlpha &&
+          om.Blend.SourceColor != Sm3dlPicaBlendFactor::OneMinusDestinationAlpha &&
+          om.Blend.SourceColor != Sm3dlPicaBlendFactor::SourceAlphaSaturate;
       const bool opaqueColor =
           !om.Blend.Enabled
-              ? om.LogicOperation == Sm3dlPicaLogicOperation::Copy
-              : (om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Add &&
-                 om.Blend.SourceColor == Sm3dlPicaBlendFactor::One &&
-                 om.Blend.DestinationColor == Sm3dlPicaBlendFactor::Zero);
+              ? (om.LogicOperation == Sm3dlPicaLogicOperation::Copy ||
+                 om.LogicOperation == Sm3dlPicaLogicOperation::CopyInverted ||
+                 om.LogicOperation == Sm3dlPicaLogicOperation::Clear ||
+                 om.LogicOperation == Sm3dlPicaLogicOperation::Set)
+              : ((om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Add ||
+                  om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Subtract) &&
+                 om.Blend.DestinationColor == Sm3dlPicaBlendFactor::Zero &&
+                 srcIgnoresDestColor);
       if (fullViewport && fullScissor && opaqueColor) {
-        if (plan.FragmentShader.PrewarmedDkshKey != 0U) {
+        const auto alphaTest = DecodeSm3dlPicaAlphaTest(
+            plan.FragmentShader.Uniforms.FragmentControl[1]);
+        // PICA alpha compare function 1 is ALWAYS (never discards).
+        const bool noDiscardFromState =
+            om.FragmentOperationMode == 0U &&
+            (!alphaTest.Enabled || alphaTest.Compare == 1U);
+        if (noDiscardFromState) {
+          rec.IsFullColorOverwrite = true;
+        } else if (plan.FragmentShader.PrewarmedDkshKey != 0U) {
           if ((plan.FragmentShader.PrewarmedStageFlags &
                Fast::Deko3d::kShaderStageFlagNoDiscard) != 0U) {
             rec.IsFullColorOverwrite = true;

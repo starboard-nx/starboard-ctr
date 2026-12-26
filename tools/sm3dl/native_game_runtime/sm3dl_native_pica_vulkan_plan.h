@@ -728,6 +728,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         FragmentShader.PrewarmedStageFlags = 0U;
         FragmentShader.Uniforms.FogLut.ResetToZero();
         FragmentShader.Uniforms.ProcTexProgram.Lut.ResetToZero();
+        SkinnedAnchorCache.Reset();
     }
 
     [[nodiscard]] bool HasKnownDefaultLightBinding() const noexcept {
@@ -801,6 +802,32 @@ struct Sm3dlPicaVulkanDrawPlan {
     Sm3dlPicaSmallTrivialVector<Sm3dlPicaVulkanVertexAttribute, 16> VertexAttributes;
     Sm3dlPicaGeneratedVertexShader VertexShader;
     Sm3dlPicaGeneratedFragmentShader FragmentShader;
+
+    struct SkinnedVertexAnchorCache {
+        bool Computed = false;
+        bool HasValue = false;
+        uint16_t TargetSlot = 0U;
+        std::array<float, 3> Anchor{0.0F, 0.0F, 0.0F};
+
+        constexpr SkinnedVertexAnchorCache() noexcept = default;
+        constexpr SkinnedVertexAnchorCache(const SkinnedVertexAnchorCache&) noexcept {}
+        constexpr SkinnedVertexAnchorCache(SkinnedVertexAnchorCache&&) noexcept {}
+        constexpr SkinnedVertexAnchorCache& operator=(const SkinnedVertexAnchorCache&) noexcept {
+            Reset();
+            return *this;
+        }
+        constexpr SkinnedVertexAnchorCache& operator=(SkinnedVertexAnchorCache&&) noexcept {
+            Reset();
+            return *this;
+        }
+        constexpr void Reset() noexcept {
+            Computed = false;
+            HasValue = false;
+            TargetSlot = 0U;
+            Anchor = {0.0F, 0.0F, 0.0F};
+        }
+    };
+    mutable SkinnedVertexAnchorCache SkinnedAnchorCache;
 
     [[nodiscard]]
     std::span<const uint8_t> ResolvedIndexBytes() const {

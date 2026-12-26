@@ -121,6 +121,10 @@ class ShaderStore {
         return written;
     }
 
+    // Notifies the background shader preload worker of the current presented
+    // host frame so microSD preloads wait until title startup settles.
+    void NotifyHostFrame(uint64_t hostFrame) noexcept;
+
     [[nodiscard]] bool CompileActive() const noexcept { return mCompileActive.load(std::memory_order_relaxed); }
 
     [[nodiscard]] const ShaderStoreStats& Stats() const noexcept {
@@ -195,6 +199,8 @@ class ShaderStore {
     size_t mPreloadDoneCount = 0U;
     size_t mPreloadDoneBytes = 0U;
     std::chrono::steady_clock::time_point mPreloadStart{};
+    std::atomic<uint64_t> mHostFrame{0U};
+    std::atomic<bool> mPreloadDeferReleased{false};
     std::unordered_map<uint64_t, std::vector<uint8_t>> mCompiledDone;
     std::unordered_set<uint64_t> mQueued;
     std::unordered_set<uint64_t> mCompileFailed;

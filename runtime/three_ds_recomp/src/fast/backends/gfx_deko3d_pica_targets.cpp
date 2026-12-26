@@ -66,13 +66,13 @@ constexpr uint32_t kDefaultRenderFlags = DkImageFlags_UsageRender | DkImageFlags
 bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, float widescreenFactor) {
     mDevice = &device;
     mResources = &resources;
-    // Keep Maxwell ROP delta colour compression OFF by default across both
-    // handheld and docked modes until docked A/B verification passes with all
-    // 4 GM20B sync & slab hazards closed.
-    // config/deko3d_fb_compression = "1" opts in for docked dedicated top-screen
-    // Color + FxaaAlt only (never handheld, never shared mImageSlabs); "force"
+    // Maxwell ROP delta colour compression defaults to DockedOnly (dedicated
+    // top-screen Color + FxaaAlt in docked mode only; handheld stays
+    // uncompressed where hardware A/B proved it slightly slower, and shared
+    // mImageSlabs never enable compression).
+    // config/deko3d_fb_compression = "0" disables; "1" = DockedOnly; "2"/"force"
     // overrides handheld gating for diagnostics.
-    mCompressionMode = Deko3dFbCompressionMode::Off;
+    mCompressionMode = Deko3dFbCompressionMode::DockedOnly;
     if (ConfigFilePresent("deko3d_fb_compression")) {
         if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
             char buf[32]{};
@@ -702,49 +702,55 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     return &stored;
 }
 
-void PicaTargets::DestroyBloom(bool retire) noexcept {
-    for (int i = 0; i < 2; ++i) {
+void PicaTargets::DestroyBloomSlot(size_t frameSlot, bool retire) noexcept {
+    PicaBloomImages& bloom = mBloom[frameSlot];
+    for (size_t i = 0U; i < PicaBloomImages::kImageCount; ++i) {
         if (retire) {
-            if (mBloom.Memory[i] != nullptr || mBloom.Slot[i] < PicaResources::kMaxImages) {
-                mRetired.push_back({{mBloom.Memory[i], {}}, mBloom.Slot[i], mFrame});
+            if (bloom.Memory[i] != nullptr || bloom.Slot[i] < PicaResources::kMaxImages) {
+                mRetired.push_back({{bloom.Memory[i], {}}, bloom.Slot[i], mFrame});
             }
         } else {
-            if (mBloom.Memory[i] != nullptr) {
-                dkMemBlockDestroy(mBloom.Memory[i]);
+            if (bloom.Memory[i] != nullptr) {
+                dkMemBlockDestroy(bloom.Memory[i]);
             }
             if (mResources != nullptr) {
-                mResources->FreeImageSlot(mBloom.Slot[i]);
+                mResources->FreeImageSlot(bloom.Slot[i]);
             }
         }
-        mBloom.Memory[i] = nullptr;
-        mBloom.Slot[i] = PicaResources::kMaxImages;
+        bloom.Memory[i] = nullptr;
+        bloom.Slot[i] = PicaResources::kMaxImages;
     }
-    ReleasePicaGroupBytes(mStats.LiveTargetBytes, mBloom.Bytes);
-    mBloom.Width = 0U;
-    mBloom.Height = 0U;
+    ReleasePicaGroupBytes(mStats.LiveTargetBytes, bloom.Bytes);
+    bloom.Width = 0U;
+    bloom.Height = 0U;
 }
 
-bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
+void PicaTargets::DestroyBloom(bool retire) noexcept {
+    for (size_t slot = 0U; slot < kFramesInFlight; ++slot) {
+        DestroyBloomSlot(slot, retire);
+    }
+}
+
+bool PicaTargets::EnsureBloomSlot(size_t frameSlot, uint32_t width, uint32_t height) {
     if (mDevice == nullptr || mResources == nullptr || width == 0U || height == 0U) {
         return false;
     }
-    if (mBloom.Memory[0] != nullptr && mBloom.Memory[1] != nullptr && mBloom.Width == width &&
-        mBloom.Height == height) {
+    PicaBloomImages& bloom = mBloom[frameSlot];
+    if (bloom.Ready(width, height)) {
         return true;
     }
-    DestroyBloom(true);
-    // Counted into LiveTargetBytes only when both images exist (CommitPicaGroupBytes).
+    DestroyBloomSlot(frameSlot, true);
+    // Counted into LiveTargetBytes only when all three images exist (CommitPicaGroupBytes).
     uint64_t pendingBytes = 0U;
-    for (int i = 0; i < 2; ++i) {
-        // Keep the 2x 90x160 RGBA16F bloom images uncompressed (384 KiB total):
+    for (size_t i = 0U; i < PicaBloomImages::kImageCount; ++i) {
+        // Keep the 3x per-slot RGBA16F bloom images uncompressed:
         // Tegra X1 HW delta compression on RGBA16F bloom targets produced 8x8
-        // screen-pixel corrupt glow blocks and additive banded ghost flashes
-        // across back-to-back fragment-only bloom passes.
+        // screen-pixel corrupt glow blocks and additive banded ghost flashes.
         ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, kDefaultRenderFlags, width,
                                         height)};
         uint64_t bytes = 0U;
         if (!Place({&image}, bytes)) {
-            DestroyBloom(true);
+            DestroyBloomSlot(frameSlot, true);
             ++mStats.Failures;
             return false;
         }
@@ -755,37 +761,48 @@ bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
                                 : nullptr;
         if (memory == nullptr) {
             mResources->FreeImageSlot(slot);
-            DestroyBloom(true);
+            DestroyBloomSlot(frameSlot, true);
             if (mStats.Failures++ < 10U) {
                 Log("targets: no memory or slot for a %ux%u bloom image", width, height);
             }
             return false;
         }
-        mBloom.Memory[i] = memory;
-        mBloom.Slot[i] = slot;
-        dkImageInitialize(&mBloom.Image[i], &image.Layout, memory, image.Offset);
-        dkImageViewDefaults(&mBloom.View[i], &mBloom.Image[i]);
-        mResources->WriteImageDescriptor(slot, mBloom.Image[i]);
+        bloom.Memory[i] = memory;
+        bloom.Slot[i] = slot;
+        dkImageInitialize(&bloom.Image[i], &image.Layout, memory, image.Offset);
+        dkImageViewDefaults(&bloom.View[i], &bloom.Image[i]);
+        mResources->WriteImageDescriptor(slot, bloom.Image[i]);
         pendingBytes += bytes;
     }
-    mBloom.Width = width;
-    mBloom.Height = height;
+    bloom.Width = width;
+    bloom.Height = height;
     if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
         const DkScissor scissor = {0, 0, width, height};
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
-        for (int i = 0; i < 2; ++i) {
-            const DkImageView* colors[] = {&mBloom.View[i]};
+        for (size_t i = 0U; i < PicaBloomImages::kImageCount; ++i) {
+            const DkImageView* colors[] = {&bloom.View[i]};
             dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
             dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
         }
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        // Drain ROP clears to L2 before Subch-6 invalidates CPU-written descriptor lines.
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+        mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
     }
-    CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mBloom.Bytes, pendingBytes);
-    Log("targets: bloom images 2x %ux%u RGBA16F (%llu KiB)", width, height,
-        static_cast<unsigned long long>(mBloom.Bytes >> 10));
+    CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, bloom.Bytes, pendingBytes);
+    Log("targets: bloom slot %zu 3x %ux%u RGBA16F (%llu KiB)", frameSlot, width, height,
+        static_cast<unsigned long long>(bloom.Bytes >> 10));
     return true;
+}
+
+bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
+    if (mDevice == nullptr) {
+        return false;
+    }
+    return EnsureBloomSlot(mDevice->Slot() % kFramesInFlight, width, height);
 }
 
 void PicaTargets::DestroyAo(bool retire) noexcept {
@@ -853,8 +870,11 @@ bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
         dkCmdBufBarrier(cmd, DkBarrier_Full,
                         DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
     }
     CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mAo.Bytes, bytes);
     Log("targets: half-res AO image %ux%u RGBA16F (%llu KiB)", width, height,
@@ -926,14 +946,17 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
     target.FxaaAltSlot = altSlot;
     mResources->WriteImageDescriptor(target.FxaaAltSlot, target.FxaaAltColor);
     if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
         const DkImageView* colors[] = {&target.FxaaAltView};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
         const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+        mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
     }
     target.FxaaAltBytes = bytes;
@@ -968,14 +991,17 @@ void PicaTargets::PrewarmOnePostImage(bool wantFxaa, bool wantBloom, bool wantAo
             topTarget = &target;
         }
     }
-    if (wantBloom && topTarget != nullptr &&
-        (mBloom.Memory[0] == nullptr || mBloom.Memory[1] == nullptr)) {
+    if (wantBloom && topTarget != nullptr) {
         const PicaBloomPlan plan = PlanPicaBloom(
             topTarget->Alloc.Width, topTarget->Alloc.Height,
             topTarget->Alloc.Width, topTarget->Alloc.Height);
         if (plan.AllocWidth > 0U && plan.AllocHeight > 0U) {
-            (void)EnsureBloom(plan.AllocWidth, plan.AllocHeight);
-            return;
+            for (size_t slot = 0U; slot < kFramesInFlight; ++slot) {
+                if (!mBloom[slot].Ready(plan.AllocWidth, plan.AllocHeight)) {
+                    (void)EnsureBloomSlot(slot, plan.AllocWidth, plan.AllocHeight);
+                    return;
+                }
+            }
         }
     }
     if (wantAo && topTarget != nullptr && (mAo.Memory == nullptr || mAo.Slot >= PicaResources::kMaxImages)) {
@@ -1147,7 +1173,7 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
     // Drain prior-frame TEX/scanout reads before fast-clearing HwCompression
     // render targets on a DRS transition so Maxwell CBC tags cannot desync
     // against in-flight scanout/FXAA samples (128x128 tile blowouts on X1).
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     if (target.FxaaAltMemory != nullptr) {
@@ -1159,7 +1185,8 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
     mDevice->ClearCompressedTargetDirty();
     if (target.LastDepthKey.has_value()) {
         if (PicaDepthTarget* depth = FindDepth(*target.LastDepthKey); depth != nullptr) {
@@ -1210,6 +1237,7 @@ bool PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
         target.Extent.Scale = chosen;
         target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
     }
+    target.ColorClearValid = false;
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
     if (target.LastDepthKey.has_value()) {
         if (PicaDepthTarget* depth = FindDepth(*target.LastDepthKey); depth != nullptr) {
@@ -1222,14 +1250,15 @@ bool PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
     // unaligned edge bands stay coherent across Color <-> FxaaAlt swaps.
     if (ShouldClearFxaaAltOnDrsChange(chosen, previous, target.FxaaAltMemory != nullptr)) {
         if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
-            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
             const DkImageView* altColors[] = {&target.FxaaAltView};
             dkCmdBufBindRenderTargets(cmd, altColors, 1, nullptr);
             const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
             dkCmdBufSetScissors(cmd, 0, &scissor, 1);
             dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
             dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            mDevice->ClearRenderTargetDirty();
             mDevice->ClearCompressedTargetDirty();
             return true;
         }

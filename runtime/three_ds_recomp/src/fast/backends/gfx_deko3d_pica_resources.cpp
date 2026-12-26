@@ -2925,7 +2925,10 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 }
 
 DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& view, bool is2dUi,
-                                         bool allowWorldUpscale) {
+                                         bool allowWorldUpscale, bool* multiLevelReplacementOut) {
+    if (multiLevelReplacementOut != nullptr) {
+        *multiLevelReplacementOut = false;
+    }
     const DkResHandle fallback = dkMakeTextureHandle(kFallbackColorImage, kNearestSampler);
     const uint64_t contentHash = view.NativeContentHashAvailable ? view.NativeContentHash : HashBytes(view.NativeBytes);
     const uint32_t levels = Sm3dl::PicaTextureMipCount(view.Width, view.Height, view.MaxMipLevel);
@@ -2959,6 +2962,10 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             if (set.Hashes[w] == contentHash && set.Ways[w].Valid && set.Ways[w].Key == key) {
                 if (set.Ways[w].Entry != nullptr) {
                     set.Ways[w].Entry->LastUsedFrame = mFrame;
+                    if (multiLevelReplacementOut != nullptr && set.Ways[w].Entry->PackSourceId != 0U &&
+                        set.Ways[w].Entry->ReplacementLevels > 1U) {
+                        *multiLevelReplacementOut = true;
+                    }
                 }
                 if (set.Ways[w].ExtraLastUsedFrame != nullptr) {
                     *set.Ways[w].ExtraLastUsedFrame = mFrame;
@@ -2987,6 +2994,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     auto maybeScaleForceReplacement = [&](Texture& replTex, DkResHandle replHandle, bool canInsertL1) -> DkResHandle {
         if (replHandle == 0U) {
             return 0U;
+        }
+        if (multiLevelReplacementOut != nullptr && replTex.PackSourceId != 0U && replTex.ReplacementLevels > 1U) {
+            *multiLevelReplacementOut = true;
         }
         if (ShouldGpuScaleForceTexture(mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi,
                                        /*isRenderTarget=*/false, view.Width, view.Height, /*hasReplacement=*/true,
@@ -4988,6 +4998,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             *is2dUiOut = is2dUi;
         }
         out.Textures.fill(dkMakeTextureHandle(kFallbackColorImage, kNearestSampler));
+        uint8_t multiLevelReplacementMask = 0U;
         for (const auto& texture : draw.Textures) {
             if (texture.Slot >= out.Textures.size()) {
                 return fail("PICA texture slot is invalid");
@@ -5003,16 +5014,40 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                     ++mStats.ShadowFallbacks;
                     out.Textures[texture.Slot] = dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler);
                     break;
-                case PicaTextureUse::Color:
-                    out.Textures[texture.Slot] = TextureHandle(texture, is2dUi, allowWorldUpscale);
+                case PicaTextureUse::Color: {
+                    bool isMultiLevelReplacement = false;
+                    out.Textures[texture.Slot] =
+                        TextureHandle(texture, is2dUi, allowWorldUpscale, &isMultiLevelReplacement);
+                    if (isMultiLevelReplacement) {
+                        multiLevelReplacementMask |= static_cast<uint8_t>(1U << texture.Slot);
+                    }
                     break;
+                }
             }
         }
         out.LightingLut = draw.LightingLut.PackedEntries.empty()
                               ? dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler)
                               : LightingLutHandle(draw.LightingLut);
-    } else if (is2dUiOut != nullptr) {
-        *is2dUiOut = false;
+        std::array<float, 4> clampedLodBias{};
+        const bool clampFragmentLodBias =
+            multiLevelReplacementMask != 0U &&
+            ClampPicaReplacementFragmentLodBias(draw.FragmentUniformBytes, multiLevelReplacementMask, clampedLodBias);
+        if (clampFragmentLodBias) {
+            mClampedFragmentUniformScratch.assign(draw.FragmentUniformBytes.begin(), draw.FragmentUniformBytes.end());
+            std::memcpy(mClampedFragmentUniformScratch.data() + Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
+                        clampedLodBias.data(), sizeof(clampedLodBias));
+        }
+        // Remember whether we prepared a patched copy for uniform upload below.
+        if (!clampFragmentLodBias && !mClampedFragmentUniformScratch.empty()) {
+            mClampedFragmentUniformScratch.clear();
+        }
+    } else {
+        if (!mClampedFragmentUniformScratch.empty()) {
+            mClampedFragmentUniformScratch.clear();
+        }
+        if (is2dUiOut != nullptr) {
+            *is2dUiOut = false;
+        }
     }
 
     // Persistent geometry cache first; dynamic/transient draws stream per frame.
@@ -5127,12 +5162,18 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         mStats.UniformBytes += copy;
         return true;
     };
+    const bool useClampedFragUniforms = !noFragment && !mClampedFragmentUniformScratch.empty();
+    const std::span<const uint8_t> fragUniformBytes =
+        useClampedFragUniforms ? std::span<const uint8_t>(mClampedFragmentUniformScratch)
+                               : draw.FragmentUniformBytes;
+    const uint64_t fragUniformGen = useClampedFragUniforms ? 0U : draw.FragmentUniformGeneration;
+    const bool fragUniformFrameStable =
+        useClampedFragUniforms ? false : DrawFragmentUniformBytesFrameStable(draw);
     if (!uniforms(draw.VertexUniformBytes, vertexUsedBytes, mLastVertexUniforms, out.VertexUniforms,
                   out.VertexUniformBytes, /*multiSlot=*/true, 0U, draw.VertexUniformBytesFrameStable) ||
         (!noFragment &&
-         !uniforms(draw.FragmentUniformBytes, fragmentUsedBytes, mLastFragmentUniforms, out.FragmentUniforms,
-                   out.FragmentUniformBytes, /*multiSlot=*/true, draw.FragmentUniformGeneration,
-                   DrawFragmentUniformBytesFrameStable(draw)))) {
+         !uniforms(fragUniformBytes, fragmentUsedBytes, mLastFragmentUniforms, out.FragmentUniforms,
+                   out.FragmentUniformBytes, /*multiSlot=*/true, fragUniformGen, fragUniformFrameStable))) {
         return fail("deko3d uniform stream memory");
     }
     return true;

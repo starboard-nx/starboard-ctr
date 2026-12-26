@@ -840,9 +840,10 @@ void NativeA32WindowSession::PresentVisualFrame(
                 std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
                     std::move(*finished));
 #if defined(__SWITCH__)
-            if (completedFrame->Draws.size() > 8U) {
-              Sm3dlNativeGame::EndSwitchBootFastLoad();
-            }
+            // Drop boot FastLoad's 76.8 MHz GPU throttle immediately on the
+            // first completed visual frame (even if it has <= 8 draws) so early
+            // title frames render at full docked 768 MHz without DRS drops.
+            Sm3dlNativeGame::EndSwitchBootFastLoad();
 #endif
             hostFrameCompletedStep = true;
             if (const auto &ov = StarboardCtr::GetTitleHooks().NativeOverlay;

@@ -100,7 +100,7 @@ struct DeadUpperSkipPlan {
     uint16_t width, uint16_t height) noexcept {
   const bool validW = width == 240U || width == 256U ||
                       width == 480U || width == 512U;
-  return validW && (height == 400U || height == 416U);
+  return validW && (height == 400U || height == 416U || height == 512U);
 }
 
 inline void PlanDeadUpperTargetSkip(
@@ -130,6 +130,11 @@ inline void PlanDeadUpperTargetSkip(
   //                   LCD transfers or orphan upper-screen draws.
   struct TrackedTarget {
     BottomSkipRange Color;
+    // Canonical active upper colour extent (smallest non-empty upper colour
+    // range drawn at Color.Begin, e.g. 240x400 even when a padded 256x512
+    // post-process pass also targets the same buffer) so 240x400 clears still
+    // split epochs and never falsely overlap adjacent scratch buffers.
+    BottomSkipRange ActiveColor;
     BottomSkipRange Depth;
     bool IsPrimary = false;
   };
@@ -146,6 +151,7 @@ inline void PlanDeadUpperTargetSkip(
       }
     }
     BottomSkipRange colorRange{};
+    BottomSkipRange activeColorRange{};
     BottomSkipRange depthRange{};
     bool sawUpperDraw = false;
     for (const auto &draw : draws) {
@@ -157,6 +163,9 @@ inline void PlanDeadUpperTargetSkip(
         sawUpperDraw = true;
         if (colorRange.Empty() || draw.Color.End > colorRange.End) {
           colorRange = draw.Color;
+        }
+        if (activeColorRange.Empty() || draw.Color.End < activeColorRange.End) {
+          activeColorRange = draw.Color;
         }
         if (!draw.Depth.Empty()) {
           if (depthRange.Empty()) {
@@ -175,14 +184,17 @@ inline void PlanDeadUpperTargetSkip(
     if (!sawUpperDraw || colorRange.Empty()) {
       return;
     }
+    if (activeColorRange.Empty()) {
+      activeColorRange = colorRange;
+    }
     if (!isPrimary) {
       for (size_t i = 0U; i < targetCount; ++i) {
-        if (targets[i].Color.Overlaps(colorRange)) {
+        if (targets[i].ActiveColor.Overlaps(activeColorRange)) {
           return;
         }
       }
     }
-    targets[targetCount++] = {colorRange, depthRange, isPrimary};
+    targets[targetCount++] = {colorRange, activeColorRange, depthRange, isPrimary};
   };
 
   buildUpperTarget(topTransferInputAddr, true);
@@ -300,12 +312,24 @@ inline void PlanDeadUpperTargetSkip(
       const auto &xfer = transfers[ti];
       if (xfer.InputCopyRefCount == 0U && !xfer.InputCopyRefOverflow &&
           !xfer.Input.Empty()) {
+        int matchedTarget = -1;
         for (size_t t = 0U; t < targetCount; ++t) {
           if (targets[t].Color.Begin == xfer.Input.Begin &&
               targets[t].Color.Overlaps(xfer.Input)) {
-            xferReadEpoch[ti] = curEpoch[t];
+            matchedTarget = static_cast<int>(t);
             break;
           }
+        }
+        if (matchedTarget < 0) {
+          for (size_t t = 0U; t < targetCount; ++t) {
+            if (targets[t].ActiveColor.Overlaps(xfer.Input)) {
+              matchedTarget = static_cast<int>(t);
+              break;
+            }
+          }
+        }
+        if (matchedTarget >= 0) {
+          xferReadEpoch[ti] = curEpoch[static_cast<size_t>(matchedTarget)];
         }
       }
     }
@@ -323,7 +347,7 @@ inline void PlanDeadUpperTargetSkip(
            fills[nextFill].BeforeDrawSubmissionId <= d.SubmissionId) {
       const auto &f = fills[nextFill];
       for (size_t t = 0U; t < targetCount; ++t) {
-        if (f.Range.Contains(targets[t].Color)) {
+        if (f.Range.Contains(targets[t].ActiveColor)) {
           const int32_t newEpoch = static_cast<int32_t>(epochs.size());
           epochs.push_back({static_cast<uint8_t>(t), d.SubmissionId,
                             d.SubmissionId, static_cast<int32_t>(nextFill),
@@ -396,8 +420,14 @@ inline void PlanDeadUpperTargetSkip(
 
   for (size_t ti = 0U; ti < transfers.size(); ++ti) {
     const auto &t = transfers[ti];
+    // Non-LCD transfers that are either chained copies (raw/CopyRef) OR read
+    // directly from a tracked upper-screen target (e.g. tiled-to-tiled bounce
+    // copies or 2x2 bloom downscale DisplayTransfers out of Eye 2) are resolved
+    // by backward reachability (Step 4) + live-epoch preservation (Step 5)
+    // instead of unconditionally keeping their source eye epoch alive.
     const bool isChainableCopy =
-        t.IsRawCopy || t.InputCopyRefCount > 0U || t.InputCopyRefOverflow;
+        t.IsRawCopy || t.InputCopyRefCount > 0U || t.InputCopyRefOverflow ||
+        xferReadEpoch[ti] >= 0;
     const bool isPrimaryUpperLcd =
         t.IsUpperLcd && !t.Input.Empty() && t.Input.Begin == topTransferInputAddr;
     if (t.IsTop || isPrimaryUpperLcd || t.MaterializeGuest ||
@@ -490,15 +520,56 @@ inline void PlanDeadUpperTargetSkip(
             continue;
           }
           const auto &tex = d.Textures[u];
-          for (size_t e = 0U; e < epochs.size(); ++e) {
-            if (epochLive[e] == 0U && epochs[e].StartSub < d.SubmissionId &&
-                (targets[epochs[e].TargetIdx].Color.Overlaps(tex) ||
-                 targets[epochs[e].TargetIdx].Depth.Overlaps(tex))) {
-              epochLive[e] = 1U;
-              progress = true;
+          for (size_t t = 0U; t < targetCount; ++t) {
+            if (targets[t].ActiveColor.Overlaps(tex) || targets[t].Color.Overlaps(tex)) {
+              // Walk backward through target t's epochs prior to d.SubmissionId,
+              // stopping at the most recent full-overwrite epoch so plain-texture
+              // reads never resurrect dead earlier epochs overwritten before d.
+              for (size_t rev = epochs.size(); rev > 0U; --rev) {
+                const size_t e = rev - 1U;
+                if (epochs[e].TargetIdx != t || epochs[e].StartSub >= d.SubmissionId) {
+                  continue;
+                }
+                if (epochLive[e] == 0U) {
+                  epochLive[e] = 1U;
+                  progress = true;
+                }
+                if (epochs[e].StartsWithFullOverwrite) {
+                  break;
+                }
+              }
+            }
+            if (!targets[t].Depth.Empty() && targets[t].Depth.Overlaps(tex)) {
+              uint64_t depthClearSub = 0U;
+              for (const auto &f : fills) {
+                if (f.BeforeDrawSubmissionId <= d.SubmissionId &&
+                    f.Range.Contains(targets[t].Depth) &&
+                    f.BeforeDrawSubmissionId > depthClearSub) {
+                  depthClearSub = f.BeforeDrawSubmissionId;
+                }
+              }
+              for (size_t dj = 0U; dj < di; ++dj) {
+                if (drawLive[dj] != 0U) continue;
+                const auto &prev = draws[dj];
+                if (prev.SubmissionId >= depthClearSub && prev.WritesDepth &&
+                    prev.Depth.Overlaps(tex)) {
+                  drawLive[dj] = 1U;
+                  progress = true;
+                }
+              }
             }
           }
+          // Only pull in transfers writing tex from the latest transfer that
+          // completely covers tex before d onward (earlier overwritten copies
+          // into shared scratch like a bounce buffer cannot affect d).
+          size_t minTransferIdx = 0U;
           for (size_t ti = 0U; ti < transfers.size(); ++ti) {
+            if (transfers[ti].AfterDrawSubmissionId < d.SubmissionId &&
+                transfers[ti].Output.Contains(tex)) {
+              minTransferIdx = ti;
+            }
+          }
+          for (size_t ti = minTransferIdx; ti < transfers.size(); ++ti) {
             if (xferLive[ti] == 0U &&
                 transfers[ti].AfterDrawSubmissionId < d.SubmissionId &&
                 transfers[ti].Output.Overlaps(tex)) {
@@ -630,7 +701,8 @@ inline void PlanDeadUpperTargetSkip(
       // Ensure this fill only clears that tracked colour target and is not read
       // as depth/texture by any live draw or live transfer during its epoch.
       if (f.Range.Begin == targets[tIdx].Color.Begin &&
-          f.Range.End == targets[tIdx].Color.End) {
+          (f.Range.End == targets[tIdx].Color.End ||
+           f.Range.End == targets[tIdx].ActiveColor.End)) {
         bool readBeforeOverwrite = false;
         uint64_t nextOverwriteSub = UINT64_MAX;
         for (size_t e2 = static_cast<size_t>(epIdx) + 1U; e2 < epochs.size();

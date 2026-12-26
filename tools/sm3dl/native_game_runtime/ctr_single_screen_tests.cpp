@@ -6321,6 +6321,157 @@ void TestCtrWidescreenFilter() {
                             !rc4Filter.UpperCenterModalActive(),
                         "dim scrim drawn before dialogue must keep dialogue on DialogTransform without triggering modal");
             }
+
+            // (9) Fix #5: Center-screen shout dialogue box (top=80.0, bottom=156.7)
+            //     must scale consistently at 0.66x around (200, 120) both unpaused
+            //     and when Pause opens over it (zero jump!), while normal 2D
+            //     gameplay HUD widgets never falsely trigger center dialogue.
+            {
+                CtrUpperScreenPlacement expCenterPlace{};
+                expCenterPlace.Moves = true;
+                expCenterPlace.Scale = 0.66F;
+                expCenterPlace.AnchorX = 200.0F;
+                expCenterPlace.AnchorY = 120.0F;
+                expCenterPlace.TargetX = 200.0F;
+                expCenterPlace.TargetY = 120.0F;
+                expCenterPlace.WideSide = 0.0F;
+                const auto expectedCenterVp = CtrUpperScreenViewportFor(expCenterPlace, kWide);
+
+                // Clear carried bottom-dialog state across an idle pass.
+                for (int clearF = 0; clearF < 8; ++clearF) {
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "center clear 3d");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "center clear u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "center clear l");
+                    (void)queue.TakePendingBatch();
+                }
+
+                // Normal 2D gameplay HUD (top-left counter, top-right counter, small centered reticle)
+                // must NEVER trigger UpperCenterDialogActive or DialogTransform.
+                {
+                    const uint64_t txBeforeHud = rc4Filter.Stats().TransformedUpperDialogDraws;
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "center hud 3d");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(8.0F, 8.0F, 92.0F, 34.0F)),
+                            "center hud top-left");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(320.0F, 8.0F, 392.0F, 34.0F)),
+                            "center hud top-right");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(160.0F, 95.0F, 240.0F, 145.0F)),
+                            "center hud small reticle");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "center hud u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "center hud l");
+                    (void)queue.TakePendingBatch();
+                    Require(rc4Filter.Stats().TransformedUpperDialogDraws == txBeforeHud &&
+                                !rc4Filter.UpperCenterDialogActive() &&
+                                !rc4Filter.UpperPauseDimActive(),
+                            "normal 2D gameplay HUD must not trigger UpperCenterDialogActive or DialogTransform");
+                }
+
+                // Unpaused center shout dialogue box (60..340, 80.0..156.7) + text glyph (110..290, 102..134).
+                {
+                    const uint64_t txBeforeShout = rc4Filter.Stats().TransformedUpperDialogDraws;
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "shout 3d");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(60.0F, 80.0F, 340.0F, 156.7F)),
+                            "shout box");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(110.0F, 102.0F, 290.0F, 134.0F)),
+                            "shout glyph");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "shout u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "shout l");
+                    const auto shoutBatch = queue.TakePendingBatch();
+                    Require(shoutBatch.Draws.size() == 3U &&
+                                rc4Filter.UpperCenterDialogActive() &&
+                                !rc4Filter.UpperPauseDimActive() &&
+                                rc4Filter.Stats().TransformedUpperDialogDraws == txBeforeShout + 2U &&
+                                sameViewport(shoutBatch.Draws[1].State.Viewport, expectedCenterVp) &&
+                                sameViewport(shoutBatch.Draws[2].State.Viewport, expectedCenterVp),
+                            "unpaused center shout dialogue box and glyph must scale at 0.66x around (200, 120)");
+                }
+
+                // Pause opened ON TOP of center shout dialogue: shout dialogue keeps the exact
+                // same 0.66x center viewport (zero size jump) while Pause scales via UpperDimModalScale
+                // and latches UpperPauseDimActive()=true.
+                for (int pf = 0; pf < 2; ++pf) {
+                    const uint64_t txBeforeShoutPause = rc4Filter.Stats().TransformedUpperDialogDraws;
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "shout pause 3d");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(60.0F, 80.0F, 340.0F, 156.7F)),
+                            "shout pause box");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(110.0F, 102.0F, 290.0F, 134.0F)),
+                            "shout pause glyph");
+                    Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "shout pause dim");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(100.0F, 36.0F, 300.0F, 72.0F)),
+                            "shout pause banner");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(100.0F, 92.0F, 300.0F, 132.0F)),
+                            "shout pause continue");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "shout pause u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "shout pause l");
+                    const auto spBatch = queue.TakePendingBatch();
+                    Require(spBatch.Draws.size() == 6U &&
+                                rc4Filter.Stats().TransformedUpperDialogDraws == txBeforeShoutPause + 2U &&
+                                sameViewport(spBatch.Draws[1].State.Viewport, expectedCenterVp) &&
+                                sameViewport(spBatch.Draws[2].State.Viewport, expectedCenterVp) &&
+                                sameViewport(spBatch.Draws[4].State.Viewport, expectedModalVp) &&
+                                sameViewport(spBatch.Draws[5].State.Viewport, expectedModalVp) &&
+                                rc4Filter.UpperPauseDimActive() &&
+                                rc4Filter.UpperCenterModalActive(),
+                            "Pause over center shout dialogue must keep shout at exact 0.66x with zero jump and engage UpperPauseDimActive");
+                }
+            }
+
+            // (10) Fix #2: DRS & Auto Depth Prepass unfreeze guards:
+            //      - Textured fullscreen bloom/composite quad when LowerHudSuppressOnFullscreenFade=false
+            //        must NOT set UpperDimScrimActive() or UpperPauseDimActive().
+            //      - Untextured atmospheric mist/fog fullscreen quad (without pause menu UI)
+            //        must NOT set UpperPauseDimActive() or UpperCenterModalActive().
+            //      - Actual Pause menu (dim scrim + pause box) MUST set UpperPauseDimActive().
+            {
+                CtrWidescreenFilter drsFilter(queue, mem, kWide);
+                drsFilter.SetLowerHudSuppressOnFullscreenFade(false);
+
+                // Textured 256x512 engine bloom composite (alpha-blended fullscreen quad).
+                Require(drsFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "drs bloom 3d");
+                auto bloomQuad = makeDimScrim();
+                bloomQuad.Registers[0x080U] = 0x01U;
+                bloomQuad.Registers[0x082U] = (256U << 16U) | 512U;
+                Require(drsFilter.SubmitDrawPacket(bloomQuad), "drs textured bloom quad");
+                Require(drsFilter.SubmitDisplayTransfer(upperXfer, &deferred), "drs bloom u");
+                Require(drsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "drs bloom l");
+                (void)queue.TakePendingBatch();
+                Require(!drsFilter.UpperDimScrimActive() &&
+                            !drsFilter.UpperPauseDimActive() &&
+                            !drsFilter.UpperCenterModalActive(),
+                        "textured fullscreen bloom quad with LowerHudSuppressOnFullscreenFade=false must never latch dim scrim or pause dim");
+
+                // Untextured atmospheric fog/mist fullscreen alpha-blended quad (no pause panel).
+                Require(drsFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "drs fog 3d");
+                auto fogQuad = makeDimScrim();
+                fogQuad.Registers[0x080U] = 0x00U; // untextured
+                Require(drsFilter.SubmitDrawPacket(fogQuad), "drs untextured fog quad");
+                Require(drsFilter.SubmitDisplayTransfer(upperXfer, &deferred), "drs fog u");
+                Require(drsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "drs fog l");
+                (void)queue.TakePendingBatch();
+                Require(drsFilter.UpperDimScrimActive() &&
+                            !drsFilter.UpperPauseDimActive() &&
+                            !drsFilter.UpperCenterModalActive(),
+                        "untextured atmospheric fog quad without pause UI must NOT trigger UpperPauseDimActive or UpperCenterModalActive");
+
+                // Real Pause menu (untextured dim scrim + pause panel): MUST latch UpperPauseDimActive.
+                Require(drsFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "drs pause 3d");
+                auto pauseScrim = makeDimScrim();
+                pauseScrim.Registers[0x080U] = 0x00U;
+                Require(drsFilter.SubmitDrawPacket(pauseScrim), "drs pause dim scrim");
+                Require(drsFilter.SubmitDrawPacket(makeUpperPerspDepthless(80.0F, 60.0F, 320.0F, 160.0F)),
+                        "drs pause panel");
+                Require(drsFilter.SubmitDisplayTransfer(upperXfer, &deferred), "drs pause u");
+                Require(drsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "drs pause l");
+                (void)queue.TakePendingBatch();
+                Require(drsFilter.UpperPauseDimActive() && drsFilter.UpperCenterModalActive(),
+                        "actual Pause menu over dim scrim must still set UpperPauseDimActive to freeze DRS");
+            }
         }
     }
 

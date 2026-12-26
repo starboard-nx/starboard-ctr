@@ -218,7 +218,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
         // ReadConfigFirstLine gives nothing for an empty file (the switches above
         // need content; port/stage-switch.sh writes "1"). Support both
         // config/deko3d_early_submit_draws (preferred diagnostic override) and
-        // config/deko3d_early_submit (legacy); default is 0U (disabled).
+        // config/deko3d_early_submit (legacy); default is 64U.
         const bool drawsPresent = ConfigFilePresent("deko3d_early_submit_draws") &&
                                   std::ifstream(SwitchPath("config/deko3d_early_submit_draws")).good();
         const bool legacyPresent = !drawsPresent && ConfigFilePresent("deko3d_early_submit") &&
@@ -381,9 +381,16 @@ void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
     const auto mode = static_cast<DkBarrier>(plan.Mode);
     const uint32_t flags = plan.Flags;
     if (flags != 0U || mode != DkBarrier_None) {
+        DkCmdBuf cmd = mDevice.Cmd();
+        if (Deko3d::ShouldEmitPreL2InvalidateWfi(flags, mDevice.RenderTargetDirty())) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+            mDevice.ClearRenderTargetDirty();
+            mDevice.ClearCompressedTargetDirty();
+        }
         mDevice.Checkpoint("barrier.before", static_cast<uint64_t>(mode), flags);
-        dkCmdBufBarrier(mDevice.Cmd(), mode, flags);
+        dkCmdBufBarrier(cmd, mode, flags);
         if (mode == DkBarrier_Full) {
+            mDevice.ClearRenderTargetDirty();
             mDevice.ClearCompressedTargetDirty();
         }
         mDevice.Checkpoint("barrier.after", static_cast<uint64_t>(mode), flags);
@@ -440,7 +447,8 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
     }
     DkCmdBuf cmd = mDevice.Cmd();
     MarkDrawRun();
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice.ClearRenderTargetDirty();
     mDevice.ClearCompressedTargetDirty();
     const DkImageRect sourceRect = {0, snap.Plan.SourceY, 0, snap.Plan.SourceWidth, snap.Plan.SourceHeight, 1};
     const DkImageRect destRect = {0, 0, 0, snap.Plan.ContentWidth, snap.Plan.ContentHeight, 1};
@@ -470,12 +478,16 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
         }
     }
     // 2D engine blits require DkBarrier_Full (DkBarrier_Fragments only orders
-    // 3D ROP, not 2D engine copies) plus L2/image invalidation before TEX reads.
-    // Flush descriptor cache in the same barrier when GetDisplay allocated a new slot.
-    const uint32_t postBarrierFlags =
-        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
-        (mResources.TakeDescriptorWritten() ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U);
-    dkCmdBufBarrier(cmd, DkBarrier_Full, postBarrierFlags);
+    // 3D ROP, not 2D engine copies). Only emit L2Cache | Descriptors (behind a
+    // pre-WFI) when GetDisplay wrote a new descriptor slot from the CPU.
+    const Deko3d::PicaPostFxBarrierPlan postBlit =
+        Deko3d::PlanPicaPostFxBarrier(mResources.TakeDescriptorWritten(), false);
+    if (postBlit.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postBlit.Mode), postBlit.Flags);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
     display->LastCopy = {target.Id, target.Version, snap.Plan.SourceY, snap.Plan.SourceWidth, snap.Plan.SourceHeight,
                          snap.Plan.Linear};
     display->LastCompletionId = snap.CompletionId;
@@ -538,13 +550,14 @@ void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
         ensureAndRecord();
         DkCmdBuf cmd = mDevice.Cmd();
         MarkDrawRun();
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice.ClearRenderTargetDirty();
         mDevice.ClearCompressedTargetDirty();
         const DkImageRect sourceRect = {0, plan.SourceY, 0, plan.SourceWidth, plan.SourceHeight, 1};
         const DkImageRect destRect = {0, 0, 0, plan.ContentWidth, plan.ContentHeight, 1};
         dkCmdBufBlitImage(cmd, &source->ColorView, &sourceRect, &display->View, &destRect,
                           plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
         display->LastCopy = {};
         display->LastCompletionId = direct.CompletionId;
         display->ContentWidth = plan.ContentWidth;
@@ -562,6 +575,20 @@ void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
 
 void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView& fill, const PicaColorTargetKey& key,
                                                PicaTarget& target) {
+    const auto color = DecodePicaClearColor(fill, key.ColorFormat);
+    const Deko3d::PicaRect preClearRect = Deko3d::PlanPicaColorClearRect(
+        target.HwCompressed, target.Extent.Width, target.Extent.Height, target.Alloc.Width, target.Alloc.Height);
+    if (Deko3d::CanDedupePicaColorFill(target.ColorClearValid, target.ColorClearRgba, color,
+                                       target.ColorClearWidth, target.ColorClearHeight,
+                                       static_cast<uint32_t>(preClearRect.Width),
+                                       static_cast<uint32_t>(preClearRect.Height))) {
+        // Target already holds this exact RGBA across the clear rect with zero
+        // writes since: skip the redundant clear and preserve any pending
+        // direct snapshot without triggering a 2D CoW blit.
+        Deko3d::RearmPicaTargetPostPass(target);
+        ++mCounters.PicaFills;
+        return;
+    }
     // Drain prior-frame TEX/scanout reads before Frame N's first ROP clear on
     // target.Color (mandatory on GM20B, especially with HwCompression).
     FlushPicaInvalidations();
@@ -582,7 +609,6 @@ void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView
                                static_cast<uint32_t>(clearRect.Width), static_cast<uint32_t>(clearRect.Height)};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     mDrawState.ScissorValid = false;
-    const auto color = DecodePicaClearColor(fill, key.ColorFormat);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, color[0], color[1], color[2], color[3]);
     mDevice.NoteRenderTargetWrite();
     if (target.HwCompressed) {
@@ -590,6 +616,10 @@ void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView
     }
     Deko3d::RearmPicaTargetPostPass(target);
     mTargets.BumpTargetWrite(target);
+    target.ColorClearValid = true;
+    target.ColorClearRgba = color;
+    target.ColorClearWidth = static_cast<uint32_t>(clearRect.Width);
+    target.ColorClearHeight = static_cast<uint32_t>(clearRect.Height);
     ++mCounters.PicaFills;
     mDevice.Mark(Deko3d::Device::GpuMark::Fill);
     mDevice.Checkpoint("fill", fill.StartPhysicalAddress, fill.EndPhysicalAddress);
@@ -2265,8 +2295,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 Deko3d::ShouldUseFullRopToTexBarrier(source->HwCompressed, configuredBarrier == DkBarrier_Full)
                     ? DkBarrier_Full
                     : DkBarrier_Fragments;
-            dkCmdBufBarrier(mDevice.Cmd(), scanoutBarrier, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            dkCmdBufBarrier(mDevice.Cmd(), scanoutBarrier, DkInvalidateFlags_Image);
             if (scanoutBarrier == DkBarrier_Full) {
+                mDevice.ClearRenderTargetDirty();
                 mDevice.ClearCompressedTargetDirty();
             }
             mDevice.Mark(Deko3d::Device::GpuMark::Barrier);
@@ -2377,7 +2408,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         ++mCounters.PicaTransfersRepeated;
     } else {
         if (Deko3d::ShouldEmit2dBlitPreBarrier(source->HwCompressed, mBlitBarrier)) {
-            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            mDevice.ClearRenderTargetDirty();
             mDevice.ClearCompressedTargetDirty();
         }
         const DkImageRect sourceRect = {0, plan.SourceY, 0, plan.SourceWidth, plan.SourceHeight, 1};
@@ -2411,7 +2443,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 dkCmdBufBlitImage(cmd, &source->ColorView, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
             }
         }
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        const Deko3d::PicaPostFxBarrierPlan postTransferBlit =
+            Deko3d::PlanPicaPostFxBarrier(mResources.TakeDescriptorWritten(), false);
+        if (postTransferBlit.EmitPreWfi) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        }
+        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postTransferBlit.Mode), postTransferBlit.Flags);
+        mDevice.ClearRenderTargetDirty();
         mDevice.ClearCompressedTargetDirty();
         display->LastCopy = copy;
         display->LastCompletionId = transfer.CompletionId;
@@ -2480,15 +2518,15 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     DkCmdBuf cmd = mDevice.Cmd();
     const bool descriptorWritten = mResources.TakeDescriptorWritten();
     const bool codeWritten = mShaders.TakeCodeWritten();
-    const uint32_t barrierFlags =
-        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors |
-        (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
-    const bool fullBarrier =
-        Deko3d::ShouldUseFullRopToTexBarrier(sourceHwCompressed, descriptorWritten || codeWritten);
-    dkCmdBufBarrier(cmd, fullBarrier ? DkBarrier_Full : DkBarrier_Fragments, barrierFlags);
-    if (fullBarrier) {
-        mDevice.ClearCompressedTargetDirty();
+    const Deko3d::PicaPostFxBarrierPlan preBloom =
+        Deko3d::PlanPicaPostFxBarrier(descriptorWritten, codeWritten);
+    if (preBloom.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
     }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(preBloom.Mode), preBloom.Flags);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
+    (void)sourceHwCompressed;
 
     DkRasterizerState rasterizer;
     dkRasterizerStateDefaults(&rasterizer);
@@ -2511,12 +2549,14 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     const DkScissor whole = {0, 0, plan.Width, plan.Height};
     dkCmdBufSetScissors(cmd, 0, &whole, 1);
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(plan.Width), static_cast<float>(plan.Height));
-    // down: source -> image 0; blur U: 0 -> 1; blur V: 1 -> 0.
-    const uint32_t outputs[3] = {0U, 1U, 0U};
+    // Non-aliasing 3-image bloom pipeline per in-flight slot:
+    // down: source -> [0]; blur U: [0] -> [1]; blur V: [1] -> [2].
+    const auto& outputs = Deko3d::kPicaBloomPassOutputIndices;
     const uint32_t inputs[3] = {sourceSlot, images.Slot[0], images.Slot[1]};
+    const Deko3d::PicaPostFxBarrierPlan betweenPasses = Deko3d::PlanPicaPostFxBarrier(false, false);
     for (int pass = 0; pass < 3; ++pass) {
         if (pass > 0) {
-            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
             mDevice.ClearRenderTargetDirty();
         }
         const DkImageView* colors[] = {&images.View[outputs[pass]]};
@@ -2571,15 +2611,14 @@ bool GfxRenderingAPIDeko3d::RenderPicaHalfResAo(uint32_t depthSlot, const PicaTa
     DkCmdBuf cmd = mDevice.Cmd();
     const bool descriptorWritten = mResources.TakeDescriptorWritten();
     const bool codeWritten = mShaders.TakeCodeWritten();
-    const uint32_t barrierFlags =
-        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors |
-        (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
-    const bool fullBarrier = Deko3d::ShouldUseFullRopToTexBarrier(
-        mDevice.CompressedTargetDirty(), descriptorWritten || codeWritten);
-    dkCmdBufBarrier(cmd, fullBarrier ? DkBarrier_Full : DkBarrier_Fragments, barrierFlags);
-    if (fullBarrier) {
-        mDevice.ClearCompressedTargetDirty();
+    const Deko3d::PicaPostFxBarrierPlan preAo =
+        Deko3d::PlanPicaPostFxBarrier(descriptorWritten, codeWritten);
+    if (preAo.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
     }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(preAo.Mode), preAo.Flags);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
 
     const DkImageView* colors[] = {&mTargets.Ao().View};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
@@ -2647,7 +2686,11 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
     const uint32_t preFlags =
         DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors |
         (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
+    if (Deko3d::ShouldEmitPreL2InvalidateWfi(preFlags, mDevice.RenderTargetDirty() || mDevice.CompressedTargetDirty())) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
     dkCmdBufBarrier(cmd, DkBarrier_Full, preFlags);
+    mDevice.ClearRenderTargetDirty();
     mDevice.ClearCompressedTargetDirty();
 
     const uint32_t jobCount = static_cast<uint32_t>(jobs.size());
@@ -2722,8 +2765,9 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
         if (!job.SubTileBlits.empty()) {
             if (!job.SkipUpscale) {
                 // Drain 3D ROP xBRZ writes before Subch 3 2D-engine blits
-                // composite matched HD pack sub-tiles on top.
-                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+                // composite matched HD pack sub-tiles on top (GPU-only, no L2Cache).
+                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+                mDevice.ClearRenderTargetDirty();
             }
             for (const auto& blit : job.SubTileBlits) {
                 DkImageView packView{};
@@ -2743,8 +2787,13 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
 
     // Full GM20B ROP/2D -> TEX barrier before the upcoming PICA draw samples
     // the newly rendered 2x/4x xBRZ target(s).
-    dkCmdBufBarrier(cmd, DkBarrier_Full,
-                    DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+    const Deko3d::PicaPostFxBarrierPlan postSf =
+        Deko3d::PlanPicaPostFxBarrier(mResources.TakeDescriptorWritten(), false);
+    if (postSf.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postSf.Mode), postSf.Flags);
+    mDevice.ClearRenderTargetDirty();
     mDevice.ClearCompressedTargetDirty();
     mResources.ClearPendingScaleForceJobs();
 
@@ -2765,6 +2814,12 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     const uint32_t allocW = target.Alloc.Width;
     const uint32_t allocH = target.Alloc.Height;
     if (contentW == 0U || contentH == 0U || allocW == 0U || allocH == 0U) {
+        return;
+    }
+    if (Deko3d::ShouldSkipBlackoutPostEffects(Deko3dOpaqueBlackoutActive())) {
+        // Verified solid-black fade frame: skip AO, Bloom, FXAA/Post/Grade,
+        // barrier, and target swap completely.
+        target.FxaaAppliedSinceClear = true;
         return;
     }
     if (!mTargets.EnsureFxaaAlt(target)) {
@@ -2828,19 +2883,14 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     DkCmdBuf cmd = mDevice.Cmd();
     const bool descriptorWritten = mResources.TakeDescriptorWritten();
     const bool codeWritten = mShaders.TakeCodeWritten();
-    const uint32_t barrierFlags =
-        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
-        ((descriptorWritten || aoRendered) ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U) |
-        (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
-    // Preserve Tegra X1 cross-pass safety: full barrier + Image + L2Cache +
-    // Descriptors after writing the half-res RGBA16F AO target OR whenever
-    // HwCompression is active on the target before the post pass samples it.
-    const bool fullBarrier = Deko3d::ShouldUseFullRopToTexBarrier(
-        target.HwCompressed, aoRendered || descriptorWritten || codeWritten);
-    dkCmdBufBarrier(cmd, fullBarrier ? DkBarrier_Full : DkBarrier_Fragments, barrierFlags);
-    if (fullBarrier) {
-        mDevice.ClearCompressedTargetDirty();
+    const Deko3d::PicaPostFxBarrierPlan prePost =
+        Deko3d::PlanPicaPostFxBarrier(descriptorWritten, codeWritten);
+    if (prePost.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
     }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(prePost.Mode), prePost.Flags);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
 
     const DkImageView* colors[] = {&target.FxaaAltView};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
@@ -2894,7 +2944,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
     if (grade) {
-        const uint32_t bloomSlot = bloomRendered ? mTargets.Bloom().Slot[0] : target.ColorSlot;
+        const uint32_t bloomSlot = bloomRendered ? mTargets.Bloom().ResultSlot() : target.ColorSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
         const uint32_t depthSlot = aoRendered ? aoSlot : target.ColorSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 2, dkMakeTextureHandle(depthSlot, mNearestClampSampler));
@@ -3196,7 +3246,9 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
         uvParams.Reserved = 4.0F / static_cast<float>(std::max(8, std::min(placement.Viewport.Width,
                                                                           placement.Viewport.Height)));
     }
-    const bool postEligible = !overlay && !pip && !centeredOverlay && display.Saw3dDraws && !display.FxaaApplied;
+    const bool skipBlackoutPostFx = Deko3d::ShouldSkipBlackoutPostEffects(Deko3dOpaqueBlackoutActive());
+    const bool postEligible =
+        !overlay && !pip && !centeredOverlay && display.Saw3dDraws && !display.FxaaApplied && !skipBlackoutPostFx;
     const bool fxaaOn = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
     const bool gradeEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr &&
                               PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo).Grade;
@@ -3227,7 +3279,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(display.ImageSlot, mLinearClampSampler));
     if (gradeEnabled) {
-        const uint32_t bloomSlot = scanoutBloomRendered ? mTargets.Bloom().Slot[0] : display.ImageSlot;
+        const uint32_t bloomSlot = scanoutBloomRendered ? mTargets.Bloom().ResultSlot() : display.ImageSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
         // No depth at scanout: AO stays off, bindings 2 and 3 only get valid images.
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 2, dkMakeTextureHandle(display.ImageSlot, mNearestClampSampler));

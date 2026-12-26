@@ -695,7 +695,7 @@ class PicaResources {
     }
 
     DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture, bool is2dUi = false,
-                              bool allowWorldUpscale = false);
+                              bool allowWorldUpscale = false, bool* multiLevelReplacementOut = nullptr);
     DkResHandle LightingLutHandle(const Renderer3ds::PicaLightingLutView& lut);
     // A sampled 2D image sub-allocated from image slabs (or its own block if oversized).
     bool CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels);
@@ -827,6 +827,7 @@ class PicaResources {
     std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;
     std::vector<uint8_t> mColorTransformScratchA;
     std::vector<uint8_t> mColorTransformScratchB;
+    std::vector<uint8_t> mClampedFragmentUniformScratch;
     uint64_t mDedicatedGeometryBytes = 0;
     std::vector<Sm3dl::PicaNriSourceVertexStream> mScratchStreams;
     std::vector<Sm3dl::PicaNriSourceVertexAttribute> mScratchAttributes;

@@ -66,6 +66,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperWideOverlaySeenThisPass = false;
     mUpperBottomDialogSeenThisPass = false;
     mUpperTopDialogSeenThisPass = false;
+    mUpperCenterDialogSeenThisPass = false;
     mUpperModalPanelSeenThisPass = false;
     mUpperModalSuppressGracePasses = 0U;
     mUpperDimScrimSeenThisPass = false;
@@ -86,6 +87,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperDialogTransformHeldLastPass = false;
     mUpperBottomDialogGracePasses = 0U;
     mUpperTopDialogGracePasses = 0U;
+    mUpperCenterDialogGracePasses = 0U;
     mCurrentUpperProbeMask = 0U;
     mLastUpperProbeMask = 0U;
     mCurrentLowerPopupActive = false;
@@ -103,6 +105,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperWideOverlayActive.store(false, std::memory_order_relaxed);
     mUpperBottomDialogActive.store(false, std::memory_order_relaxed);
     mUpperTopDialogActive.store(false, std::memory_order_relaxed);
+    mUpperCenterDialogActive.store(false, std::memory_order_relaxed);
     mUpperModalPanelActive.store(false, std::memory_order_relaxed);
     mUpperDimScrimActive.store(false, std::memory_order_relaxed);
     mUpperPostDialogDimScrimActive.store(false, std::memory_order_relaxed);
@@ -399,6 +402,16 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 --mUpperTopDialogGracePasses;
             }
             mUpperTopDialogSeenThisPass = false;
+            mUpperCenterDialogActive.store(mUpperCenterDialogSeenThisPass,
+                                           std::memory_order_relaxed);
+            if (mUpperCenterDialogSeenThisPass && !mUpperDialogTransformHeldThisPass) {
+                mUpperCenterDialogGracePasses = 6U;
+            } else if (mUpperDialogTransformHeldThisPass) {
+                mUpperCenterDialogGracePasses = 0U;
+            } else if (mUpperCenterDialogGracePasses > 0U) {
+                --mUpperCenterDialogGracePasses;
+            }
+            mUpperCenterDialogSeenThisPass = false;
             mUpperModalPanelActive.store(mUpperModalPanelSeenThisPass,
                                          std::memory_order_relaxed);
             mUpperModalPanelSeenThisPass = false;
@@ -523,6 +536,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperWideOverlaySeenThisPass = false;
         mUpperBottomDialogSeenThisPass = false;
         mUpperTopDialogSeenThisPass = false;
+        mUpperCenterDialogSeenThisPass = false;
         mUpperModalPanelSeenThisPass = false;
         mUpperDimScrimSeenThisPass = false;
         mUpperPostDialogDimScrimSeenThisPass = false;
@@ -1697,14 +1711,19 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 constantW) {
                 if ((!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) &&
                     left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
-                    if (mUpperTransfersThisFrame == 0U && IsAlphaBlendedDimQuad(registers)) {
+                    const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
+                    // Textured fullscreen post-process quads (e.g. engine bloom
+                    // composites on titles with LowerHudSuppressOnFullscreenFade=false)
+                    // are never pause/menu dim scrims.
+                    if (mUpperTransfersThisFrame == 0U && IsAlphaBlendedDimQuad(registers) &&
+                        (!texEnabled || mLowerHudSuppressOnFullscreenFade)) {
                         mUpperDimScrimSeenThisPass = true;
-                        if (mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass) {
+                        if (mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
+                            mUpperCenterDialogSeenThisPass) {
                             mUpperPostDialogDimScrimSeenThisPass = true;
                         }
                     }
                     if (mUpperTransfersThisFrame == 0U && !IsAdditiveBlendQuad(registers)) {
-                        const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
                         const uint32_t tex0Dim = registers[0x082U];
                         const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
                         const uint32_t tex0H = tex0Dim & 0x7FFU;
@@ -1925,16 +1944,21 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                  left, right, top, bottom)) {
         if ((!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) &&
             left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
+            const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
+            // Textured fullscreen post-process quads (e.g. engine bloom
+            // composites on titles with LowerHudSuppressOnFullscreenFade=false)
+            // are never pause/menu dim scrims.
             if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay &&
-                IsAlphaBlendedDimQuad(registers)) {
+                IsAlphaBlendedDimQuad(registers) &&
+                (!texEnabled || mLowerHudSuppressOnFullscreenFade)) {
                 mUpperDimScrimSeenThisPass = true;
-                if (mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass) {
+                if (mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
+                    mUpperCenterDialogSeenThisPass) {
                     mUpperPostDialogDimScrimSeenThisPass = true;
                 }
             }
             if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay &&
                 !IsAdditiveBlendQuad(registers)) {
-                const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
                 const uint32_t tex0Dim = registers[0x082U];
                 const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
                 const uint32_t tex0H = tex0Dim & 0x7FFU;
@@ -2235,6 +2259,15 @@ void CtrWidescreenFilter::NoteUpperPassOverlayBounds(const std::array<uint32_t, 
         if (!isWideBottomBandPlank && drawW >= 220.0F && drawW >= drawH * 1.4F &&
             top <= 75.0F && bottom <= 155.0F) {
             mUpperTopDialogSeenThisPass = true;
+        }
+        // Center-screen dialogue boxes (e.g. mid-screen shout/callout bubbles
+        // sitting in the vertical band between top and bottom dialog zones,
+        // without a preceding dim scrim) scale consistently via UpperDialogTransform
+        // so they never render oversized unpaused or jump when Pause opens.
+        if (!isWideBottomBandPlank && !mUpperDimScrimSeenThisPass &&
+            drawW >= 220.0F && drawW >= drawH * 1.4F && drawH < 110.0F &&
+            top >= 60.0F && top <= 112.0F && bottom >= 136.0F && bottom <= 170.0F) {
+            mUpperCenterDialogSeenThisPass = true;
         }
         const bool inBottomBand = (top >= 108.0F && bottom >= 165.0F);
         const bool inDialogBand = (top >= 108.0F || bottom <= 136.0F);
@@ -2794,6 +2827,10 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
          (carried && (mUpperTopDialogActive.load(std::memory_order_relaxed) ||
                       mUpperTopDialogGracePasses > 0U)) ||
          (isAdditiveDialogGlow && top >= cfg.TopSrcTop - kTol && bottom <= 110.0F));
+    const bool centerActive =
+        mUpperCenterDialogSeenThisPass ||
+        (carried && (mUpperCenterDialogActive.load(std::memory_order_relaxed) ||
+                     mUpperCenterDialogGracePasses > 0U));
     float anchorY = 0.0F;
     float targetY = 0.0F;
     bool matched = false;
@@ -2815,6 +2852,13 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
                 inChoiceBand)) {
         anchorY = cfg.TopAnchorY;
         targetY = cfg.TopTargetY;
+        matched = true;
+    } else if (centerActive &&
+               ((left >= cfg.SrcLeft - kTol && right <= cfg.SrcRight + kTol &&
+                 top >= 50.0F - kTol && bottom <= 180.0F + kTol) ||
+                inChoiceBand)) {
+        anchorY = 120.0F;
+        targetY = 120.0F;
         matched = true;
     }
     if (!matched) {

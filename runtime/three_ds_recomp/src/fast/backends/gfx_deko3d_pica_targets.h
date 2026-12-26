@@ -103,6 +103,11 @@ struct PicaTarget {
     // True iff Color (and FxaaAltColor, when allocated) uses DkImageFlags_HwCompression
     // in its own dedicated DkMemBlock (never shared mImageSlabs).
     bool HwCompressed = false;
+    // Exact color-fill deduplication state: cleared on any draw/copy/post write.
+    bool ColorClearValid = false;
+    std::array<float, 4> ColorClearRgba{0.0F, 0.0F, 0.0F, 0.0F};
+    uint32_t ColorClearWidth = 0U;
+    uint32_t ColorClearHeight = 0U;
 };
 
 // Re-arms a colour target's 3D-only post pass (FXAA / remaster grade). A
@@ -186,16 +191,25 @@ struct PicaTargetStats {
     uint64_t Failures = 0;
 };
 
-// The two small RGBA16F images of the remaster pass bloom (shared by every
-// target: only the top screen's 3D target blooms once per frame).
+// Three non-aliasing RGBA16F bloom images per frame-in-flight slot:
+// [0] bright extract, [1] horizontal blur, [2] vertical blur final result.
 struct PicaBloomImages {
-    DkMemBlock Memory[2] = {nullptr, nullptr};
-    DkImage Image[2]{};
-    DkImageView View[2]{};
-    uint32_t Slot[2] = {PicaResources::kMaxImages, PicaResources::kMaxImages};
+    static constexpr size_t kImageCount = kPicaBloomImageCount;
+    static constexpr size_t kResultIndex = kPicaBloomResultIndex;
+    DkMemBlock Memory[kImageCount] = {nullptr, nullptr, nullptr};
+    DkImage Image[kImageCount]{};
+    DkImageView View[kImageCount]{};
+    uint32_t Slot[kImageCount] = {PicaResources::kMaxImages, PicaResources::kMaxImages, PicaResources::kMaxImages};
     uint32_t Width = 0;
     uint32_t Height = 0;
     uint64_t Bytes = 0;
+    [[nodiscard]] bool Ready(uint32_t width, uint32_t height) const noexcept {
+        return Width == width && Height == height &&
+               Memory[0] != nullptr && Memory[1] != nullptr && Memory[2] != nullptr &&
+               Slot[0] < PicaResources::kMaxImages && Slot[1] < PicaResources::kMaxImages &&
+               Slot[2] < PicaResources::kMaxImages;
+    }
+    [[nodiscard]] uint32_t ResultSlot() const noexcept { return Slot[kResultIndex]; }
 };
 
 // Half-resolution RG16F depth crease AO target (shared by every target: only
@@ -235,13 +249,16 @@ class PicaTargets {
     // half-res AO) per frame on lightweight splash frames before the first 3D
     // frame so the first 3D scanout never stalls on synchronous dkMemBlockCreate.
     void PrewarmOnePostImage(bool wantFxaa, bool wantBloom, bool wantAo = false);
-    [[nodiscard]] PicaBloomImages& Bloom() noexcept { return mBloom; }
+    [[nodiscard]] PicaBloomImages& Bloom() noexcept {
+        return mBloom[mDevice != nullptr ? (mDevice->Slot() % kFramesInFlight) : 0U];
+    }
     [[nodiscard]] PicaAoImage& Ao() noexcept { return mAo; }
     PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
     PicaDepthTarget* FindDepth(const PicaDepthTargetKey& key);
     void BumpTargetWrite(PicaTarget& target) noexcept {
         ++target.Version;
         target.WriteSerial = mNextWriteSerial++;
+        target.ColorClearValid = false;
     }
     // The target a display transfer reads: among targets at (namespace, colour
     // address), prefers exact native dimension matches, then containing targets,
@@ -273,9 +290,9 @@ class PicaTargets {
     [[nodiscard]] float NamespaceScale(uint64_t targetNamespace) const noexcept;
     bool SetNamespaceScale(uint64_t targetNamespace, float scale);
     void ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays = false);
-    // The operation mode the targets are made for: HwCompression defaults OFF
-    // (config/deko3d_fb_compression = 1 opts in for docked dedicated top-screen
-    // targets only, never handheld or shared mImageSlabs unless explicitly forced).
+    // The operation mode the targets are made for: HwCompression defaults to
+    // DockedOnly (dedicated top-screen Color + FxaaAlt in docked mode only;
+    // handheld and shared mImageSlabs stay uncompressed unless explicitly forced).
     void SetDocked(bool docked);
     [[nodiscard]] bool CompressionActive() const noexcept { return mCompressionActive; }
 
@@ -401,7 +418,7 @@ class PicaTargets {
 
     Device* mDevice = nullptr;
     PicaResources* mResources = nullptr;
-    Deko3dFbCompressionMode mCompressionMode = Deko3dFbCompressionMode::Off;
+    Deko3dFbCompressionMode mCompressionMode = Deko3dFbCompressionMode::DockedOnly;
     bool mDocked = false;
     bool mCompressionActive = false;
     bool mBlitBarrier = false;
@@ -438,7 +455,9 @@ class PicaTargets {
     Renderer3ds::PicaTextureCopyPins mCopyPins;
     std::vector<Retired> mRetired;
     PicaTargetStats mStats{};
-    PicaBloomImages mBloom{};
+    std::array<PicaBloomImages, kFramesInFlight> mBloom{};
+    bool EnsureBloomSlot(size_t frameSlot, uint32_t width, uint32_t height);
+    void DestroyBloomSlot(size_t frameSlot, bool retire) noexcept;
     void DestroyBloom(bool retire) noexcept;
     PicaAoImage mAo{};
     void DestroyAo(bool retire) noexcept;

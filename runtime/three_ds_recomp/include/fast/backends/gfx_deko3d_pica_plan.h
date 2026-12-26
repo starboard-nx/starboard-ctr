@@ -208,13 +208,39 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
         key.Mip = PicaMipFilter::Linear;
         key.MinLevel = 0U;
         key.MaxLevel = static_cast<uint8_t>(mipLevels - 1U);
-        if (key.LodBiasRaw > 0) {
-            key.LodBiasRaw = 0;
-        }
+        // Clamp guest PICA LOD bias (both positive blur and negative sharpen
+        // authored for tiny native 3DS textures) to 0 on multi-level HD pack
+        // replacements so high-res ground/moss textures never shimmer.
+        key.LodBiasRaw = 0;
         key.DrsLodBiasQuarters = static_cast<int8_t>(
             std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0));
     }
     return key;
+}
+
+// Clamps negative guest fragment_uniforms.texture_lod_bias[slot] lanes to 0.0F
+// for texture slots (bits 0..2) bound to multi-level HD pack replacements.
+// Native 3DS textures (bit == 0) remain untouched. Returns true iff any lane
+// changed and writes the 4 resulting float lanes to patchedOut.
+[[nodiscard]] inline bool ClampPicaReplacementFragmentLodBias(
+    std::span<const uint8_t> fragmentUniformBytes, uint8_t multiLevelReplacementMask,
+    std::array<float, 4>& patchedOut) noexcept {
+    if ((multiLevelReplacementMask & 0x7U) == 0U) {
+        return false;
+    }
+    constexpr size_t kOffset = Sm3dl::kPicaPackedFragmentTextureLodBiasOffset;
+    if (fragmentUniformBytes.size() < kOffset + sizeof(patchedOut)) {
+        return false;
+    }
+    std::memcpy(patchedOut.data(), fragmentUniformBytes.data() + kOffset, sizeof(patchedOut));
+    bool changed = false;
+    for (size_t slot = 0U; slot < 3U; ++slot) {
+        if ((multiLevelReplacementMask & (1U << slot)) != 0U && patchedOut[slot] < 0.0F) {
+            patchedOut[slot] = 0.0F;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 // ---- textures -------------------------------------------------------------
@@ -1303,10 +1329,13 @@ enum class Deko3dFbCompressionMode : uint8_t {
 [[nodiscard]] constexpr Deko3dFbCompressionMode ParseDeko3dFbCompressionMode(bool filePresent,
                                                                              std::string_view text) noexcept {
     if (!filePresent) {
-        return Deko3dFbCompressionMode::Off;
+        return Deko3dFbCompressionMode::DockedOnly;
     }
     const std::string_view trimmed = TrimAsciiWhitespace(text);
-    if (trimmed.empty() || trimmed.front() == '0') {
+    if (trimmed.empty()) {
+        return Deko3dFbCompressionMode::DockedOnly;
+    }
+    if (trimmed.front() == '0') {
         return Deko3dFbCompressionMode::Off;
     }
     if (trimmed.front() == '1') {
@@ -1480,11 +1509,85 @@ struct PicaInvalidationBarrierPlan {
     return plan;
 }
 
-// Skip multi-pass Bloom and Half-Res AO during solid opaque screen blackouts
-// (fade covers with >= 99% opacity or non-blended solid covers), avoiding
-// wasted post-FX passes + barriers when no 3D pixels are visible.
+// Non-aliasing 3-image bloom pipeline indices: Pass 0 (bright extract) -> [0],
+// Pass 1 (horizontal blur) [0] -> [1], Pass 2 (vertical blur) [1] -> [2].
+// Combined with per-frame-in-flight double buffering, raw >1.0 fp16 extracts
+// can never alias or race with Pass 2 or final post-FX sampling on GM20B.
+inline constexpr uint32_t kPicaBloomImageCount = 3U;
+inline constexpr uint32_t kPicaBloomResultIndex = 2U;
+inline constexpr std::array<uint32_t, 3> kPicaBloomPassOutputIndices = {0U, 1U, 2U};
+
+// Pure barrier planner for GPU-only ROP -> TEX post-FX transitions
+// (RenderPicaBloom, RenderPicaHalfResAo, ApplyTargetFxaa, direct scanout).
+// On Maxwell GM20B, ROP and TEX share the unified L2 cache: emitting
+// DkInvalidateFlags_L2Cache on a GPU-only ROP -> TEX barrier triggers
+// cross-subchannel Subch-6 MemOpB(L2SysmemInvalidate), which can discard dirty
+// GPU-only RGBA16F L2 lines (1 KiB 2-GOB partition checkerboard flash).
+// Steady-state GPU-only barriers emit ONLY DkBarrier_Full + Image (never
+// L2Cache). When CPU descriptor/code/image writes occurred before the pass,
+// EmitPreWfi=true instructs the caller to emit a standalone WFI
+// (DkBarrier_Full, 0U) first so GM20B drains all ROP writes to L2 before
+// Subch-6 invalidates sysmem lines.
+struct PicaPostFxBarrierPlan {
+    bool EmitPreWfi = false;
+    uint32_t Mode = kDekoBarrierFull;
+    uint32_t Flags = kDekoInvalidateImage;
+};
+
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostFxBarrier(
+    bool descriptorWritten, bool codeWritten, bool imageUploaded = false) noexcept {
+    if (!descriptorWritten && !codeWritten && !imageUploaded) {
+        return {false, kDekoBarrierFull, kDekoInvalidateImage};
+    }
+    uint32_t flags = kDekoInvalidateImage | kDekoInvalidateL2Cache;
+    if (descriptorWritten) {
+        flags |= kDekoInvalidateDescriptors;
+    }
+    if (codeWritten) {
+        flags |= kDekoInvalidateShader;
+    }
+    return {true, kDekoBarrierFull, flags};
+}
+
+// Whenever an L2Cache invalidation (Subch-6 MemOpB) is issued while 3D ROP
+// writes are still dirty, emit a standalone DkBarrier_Full(0U) WFI first so
+// dirty GPU-only L2 cache lines drain before sysmem invalidation runs.
+[[nodiscard]] constexpr bool ShouldEmitPreL2InvalidateWfi(uint32_t invalidateFlags,
+                                                          bool renderTargetDirty) noexcept {
+    return (invalidateFlags & kDekoInvalidateL2Cache) != 0U && renderTargetDirty;
+}
+
+// Skip full-res AO, Bloom, and FXAA/Post/Grade passes during verified solid
+// opaque screen blackouts (fade covers with >= 99% opacity or non-blended solid
+// covers), avoiding wasted post-FX passes + barriers when no 3D pixels are visible.
 [[nodiscard]] constexpr bool ShouldSkipBlackoutPostEffects(bool solidBlackoutActive) noexcept {
     return solidBlackoutActive;
+}
+
+// Exact color-fill deduplication: if a colour target was already cleared to the
+// exact same RGBA value over at least [0, nextW) x [0, nextH) with zero draws
+// or writes since, repeating the identical clear is a lossless no-op.
+[[nodiscard]] inline bool CanDedupePicaColorFill(bool valid, const std::array<float, 4>& prevRgba,
+                                                 const std::array<float, 4>& nextRgba,
+                                                 uint32_t prevW, uint32_t prevH,
+                                                 uint32_t nextW, uint32_t nextH) noexcept {
+    if (!valid || prevW < nextW || prevH < nextH) {
+        return false;
+    }
+    return std::memcmp(prevRgba.data(), nextRgba.data(), sizeof(prevRgba)) == 0;
+}
+
+// Background compiled-DKSH RAM preload pacing: defer SD reads until title
+// startup settles (hostFrame >= 240) and yield 2 ms between files so background
+// preloading never collides with title-stage asset streaming on microSD.
+inline constexpr uint64_t kShaderPreloadDeferHostFrames = 240U;
+inline constexpr uint32_t kShaderPreloadInterFileYieldMs = 2U;
+
+[[nodiscard]] constexpr bool ShouldRunShaderBackgroundPreload(
+    uint64_t hostFrame, bool hasCompileJobs, bool hasDiskWrites,
+    bool hasMetaWrites, size_t pendingPreloads) noexcept {
+    return pendingPreloads != 0U && hostFrame >= kShaderPreloadDeferHostFrames &&
+           !hasCompileJobs && !hasDiskWrites && !hasMetaWrites;
 }
 
 // config/deko3d_early_tail: on by default so scanout + overlay are submitted to
@@ -1545,18 +1648,17 @@ constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 14'000'000ULL;
 // ---- early submit and the scene's GPU marks -------------------------------
 
 // config/deko3d_early_submit (and config/deko3d_early_submit_draws):
-// Disabled by default (0U) because mid-scene dkQueueFlush() triggers
-// libdeko3d Queue::postSubmitFlush()'s un-WFI'd Subch-6 MemOpB(L2SysmemInvalidate),
-// which races draws 1..64 on GM20B even with HwCompression OFF (producing
-// white/cyan/yellow/red Maxwell L2/GOB tile blowouts). Explicit config files
-// remain supported for diagnostics ("0" off; empty/"1"/"on" -> 64; N -> 4..512).
+// Enabled by default (64U) now that Device::Submit() unconditionally drains
+// dirty 3D ROP writes with DkBarrier_Full(0U) before dkQueueFlush() and
+// GPU-only post-FX barriers never emit un-WFI'd L2Cache invalidation.
+// Explicit config files remain supported ("0" off; empty/"1"/"on" -> 64; N -> 4..512).
 constexpr uint32_t kEarlySubmitDefaultDraws = 64U;
 constexpr uint32_t kEarlySubmitMinDraws = 4U;
 constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 
 [[nodiscard]] constexpr uint32_t ParseEarlySubmitDraws(bool present, std::string_view firstLine) noexcept {
     if (!present) {
-        return 0U;
+        return kEarlySubmitDefaultDraws;
     }
     uint64_t value = 0U;
     bool digits = false;

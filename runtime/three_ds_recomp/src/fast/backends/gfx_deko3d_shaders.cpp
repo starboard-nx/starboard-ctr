@@ -1096,11 +1096,20 @@ bool ShaderStore::CompileNow(ShaderStage stage, uint64_t key, std::string_view t
 #endif
 }
 
+void ShaderStore::NotifyHostFrame(uint64_t hostFrame) noexcept {
+    mHostFrame.store(hostFrame, std::memory_order_relaxed);
+    if (hostFrame >= kShaderPreloadDeferHostFrames &&
+        !mPreloadDeferReleased.exchange(true, std::memory_order_acq_rel)) {
+        mJobReady.notify_one();
+    }
+}
+
 void ShaderStore::CompileWorkerEntry(void* self) {
     static_cast<ShaderStore*>(self)->CompileWorker();
 }
 
 void ShaderStore::CompileWorker() {
+    bool preloadStarted = false;
     for (;;) {
         CompileJob job;
         PendingDiskWrite diskWrite;
@@ -1115,9 +1124,12 @@ void ShaderStore::CompileWorker() {
         {
             std::unique_lock lock(mJobMutex);
             mJobReady.wait(lock, [this] {
+                const bool preloadReady =
+                    !mPendingPreloads.empty() &&
+                    mHostFrame.load(std::memory_order_relaxed) >= kShaderPreloadDeferHostFrames;
                 return mStopWorker || !mJobs.empty() || !mPendingDiskWrites.empty() ||
                        !mPendingStageMetaWrite.empty() || !mPendingStateMapWrite.empty() ||
-                       !mPendingPreloads.empty();
+                       preloadReady;
             });
             const bool hasBlockingJob =
                 std::any_of(mJobs.begin(), mJobs.end(), [](const CompileJob& j) { return j.Blocking; });
@@ -1155,11 +1167,17 @@ void ShaderStore::CompileWorker() {
                 stateMapWrite = std::move(mPendingStateMapWrite);
                 mPendingStateMapWrite.clear();
                 doStateMapWrite = true;
-            } else {
+            } else if (ShouldRunShaderBackgroundPreload(
+                           mHostFrame.load(std::memory_order_relaxed), !mJobs.empty(),
+                           !mPendingDiskWrites.empty(),
+                           !mPendingStageMetaWrite.empty() || !mPendingStateMapWrite.empty(),
+                           mPendingPreloads.size())) {
                 preload = std::move(mPendingPreloads.front());
                 mPendingPreloads.pop_front();
                 doPreload = true;
                 preloadLast = mPendingPreloads.empty();
+            } else {
+                continue;
             }
         }
         if (doStageMetaWrite) {
@@ -1183,6 +1201,10 @@ void ShaderStore::CompileWorker() {
             continue;
         }
         if (doPreload) {
+            if (!preloadStarted) {
+                preloadStarted = true;
+                mPreloadStart = std::chrono::steady_clock::now();
+            }
             if (mPreloadDoneBytes < gCompiledRamCache.MaxBytes()) {
                 std::vector<uint8_t> bytes = ReadWholeFile(preload.Path);
                 const size_t readBytes = bytes.size();
@@ -1198,6 +1220,14 @@ void ShaderStore::CompileWorker() {
                 Log("shaders: background-preloaded %zu/%zu cached stages into RAM (%.2f MiB) in %.0f ms",
                     mPreloadDoneCount, mPreloadTargetCount,
                     static_cast<double>(mPreloadDoneBytes) / (1024.0 * 1024.0), preloadMs);
+            } else {
+                // Pace background microSD reads with an interruptible 2 ms yield
+                // so real compile jobs or shutdown wake immediately without SD contention.
+                std::unique_lock lock(mJobMutex);
+                mJobReady.wait_for(lock, std::chrono::milliseconds(kShaderPreloadInterFileYieldMs), [this] {
+                    return mStopWorker || !mJobs.empty() || !mPendingDiskWrites.empty() ||
+                           !mPendingStageMetaWrite.empty() || !mPendingStateMapWrite.empty();
+                });
             }
             continue;
         }

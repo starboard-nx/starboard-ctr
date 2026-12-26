@@ -2242,6 +2242,79 @@ int main() {
                   "Skeleton slot filter: stale unreferenced trailing bone must not poison active bone rigid blend");
         }
 
+        // 7. Large skinned boss mesh (512 vertices): strided Nw4cSkinnedVertexAnchor
+        //    + per-plan SkinnedAnchorCache preserves accurate world anchor pairing
+        //    and resets cleanly on copy/move/ReleasePayloads.
+        {
+            auto bossProg = makeSkinnedProg(25U);
+            bossProg->Hooks.Transform.PositionInputRegister = 0U;
+            bossProg->Hooks.Skeleton.Operation = Fast::Renderer3ds::PicaVertexSkeletonOperation::MatrixPalette3x4;
+            bossProg->Hooks.Skeleton.EnableBooleanUniform = 0U;
+            bossProg->Hooks.Skeleton.MultipleInfluenceBooleanUniform = 1U;
+            bossProg->Hooks.Skeleton.PaletteFirstUniform = 25U;
+            bossProg->Hooks.Skeleton.RowsPerMatrix = 3U;
+            bossProg->Hooks.Skeleton.BoneIndexInputRegister = 4U;
+            bossProg->Hooks.Skeleton.BoneWeightInputRegister = 5U;
+            bossProg->Hooks.Skeleton.MaximumInfluences = 1U;
+            bossProg->Hooks.Surface.BoneIndexScale = {93U, 0U};
+
+            constexpr uint32_t kBossVerts = 512U;
+            auto makeBossPlan = [&](uint64_t subId, float tx) {
+                auto plan = makeBasePlan(bossProg, subId, 0xB37900ULL);
+                plan.VertexShader.Uniforms.BooleanMask = 1U;
+                plan.VertexShader.Uniforms.Floats[93][0] = 3.0F;
+                plan.VertexCount = kBossVerts;
+                auto bytes = std::make_shared<std::vector<uint8_t>>(kBossVerts * 16U, 0U);
+                for (uint32_t v = 0U; v < kBossVerts; ++v) {
+                    const float px = 10.0F;
+                    const float py = 2.0F;
+                    const float pz = -4.0F;
+                    std::memcpy(bytes->data() + v * 16U + 0U, &px, sizeof(float));
+                    std::memcpy(bytes->data() + v * 16U + 4U, &py, sizeof(float));
+                    std::memcpy(bytes->data() + v * 16U + 8U, &pz, sizeof(float));
+                    (*bytes)[v * 16U + 12U] = 0U;
+                }
+                Sm3dlPicaVulkanVertexBinding vb;
+                vb.Binding = 0U;
+                vb.ByteStride = 16U;
+                vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                vb.SharedByteOffset = 0U;
+                vb.SharedByteSize = static_cast<uint32_t>(bytes->size());
+                vb.SharedBytes = std::move(bytes);
+                plan.VertexBindings.push_back(std::move(vb));
+                plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+                plan.VertexAttributes.push_back({4U, 0U, Sm3dlPicaVertexFormat::UnsignedByte, 4U, 12U});
+                writeBone(plan, 25U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {tx, 0.0F, 0.0F}));
+                return plan;
+            };
+
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 760U;
+            f1.Sequence = 761U;
+            f0.Draws.push_back(makeBossPlan(1U, 0.0F));
+            f1.Draws.push_back(makeBossPlan(101U, 6.0F));
+            // Copy-construction must reset SkinnedAnchorCache rather than leaking cached entries.
+            f0.Draws[0].SkinnedAnchorCache.Computed = true;
+            f0.Draws[0].SkinnedAnchorCache.HasValue = true;
+            f0.Draws[0].SkinnedAnchorCache.Anchor = {999.0F, 999.0F, 999.0F};
+            const Sm3dlPicaVulkanDrawPlan copied = f0.Draws[0];
+            Check(!copied.SkinnedAnchorCache.Computed,
+                  "SkinnedAnchorCache must reset on copy construction");
+            f0.Draws[0].SkinnedAnchorCache.Reset();
+
+            Sm3dlPicaVisualTransitionStats st;
+            Sm3dlPicaVisualFrameViewSample sample;
+            Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, st, sample) &&
+                      sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value(),
+                  "Strided large skinned boss mesh must pair and interpolate cleanly");
+            const float midTx = sample.Draws[0].VertexUniforms->Floats[25][3];
+            Check(std::fabs(midTx - 3.0F) < 0.05F,
+                  "Strided large skinned boss mesh must interpolate translation accurately to midpoint");
+            f0.Draws[0].ReleasePayloads();
+            Check(!f0.Draws[0].SkinnedAnchorCache.Computed,
+                  "SkinnedAnchorCache must reset on ReleasePayloads()");
+        }
+
         SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);
     }
 

@@ -3837,6 +3837,22 @@ std::optional<std::array<float, 3>> Nw4cSkinnedVertexAnchor(
     }
     const size_t targetSlot = (matrixStartRow - 25U) / 3U;
     const auto& prog = plan.VertexShader.TemporalProgram;
+    if (plan.SkinnedAnchorCache.Computed &&
+        plan.SkinnedAnchorCache.TargetSlot == static_cast<uint16_t>(targetSlot)) {
+        if (!plan.SkinnedAnchorCache.HasValue) {
+            return std::nullopt;
+        }
+        return plan.SkinnedAnchorCache.Anchor;
+    }
+    const auto storePlanCache = [&](const std::optional<std::array<float, 3>>& result) noexcept
+        -> std::optional<std::array<float, 3>> {
+        plan.SkinnedAnchorCache.Computed = true;
+        plan.SkinnedAnchorCache.TargetSlot = static_cast<uint16_t>(targetSlot);
+        plan.SkinnedAnchorCache.HasValue = result.has_value();
+        plan.SkinnedAnchorCache.Anchor = result.value_or(std::array<float, 3>{});
+        return result;
+    };
+
     const uint8_t posLoc =
         (prog && prog->Hooks.Transform.Available())
             ? prog->Hooks.Transform.PositionInputRegister
@@ -3849,11 +3865,11 @@ std::optional<std::array<float, 3>> Nw4cSkinnedVertexAnchor(
     };
     const auto* posAttr = findAttr(posLoc);
     if (posAttr == nullptr || posAttr->ComponentCount < 3U) {
-        return std::nullopt;
+        return storePlanCache(std::nullopt);
     }
     const auto* posBinding = FindVertexBinding(plan, posAttr->Binding);
     if (posBinding == nullptr || posBinding->ByteStride == 0U) {
-        return std::nullopt;
+        return storePlanCache(std::nullopt);
     }
 
     float posScale = 1.0F;
@@ -4004,8 +4020,9 @@ std::optional<std::array<float, 3>> Nw4cSkinnedVertexAnchor(
         double allSum[3] = {0.0, 0.0, 0.0};
         size_t allCount = 0U;
         const float targetRowOffset = static_cast<float>(targetSlot * 3U);
+        const size_t vertexStep = std::max<size_t>(1U, static_cast<size_t>(plan.VertexCount) / 64U);
 
-        for (size_t i = 0U; i < plan.VertexCount; ++i) {
+        for (size_t i = 0U; i < plan.VertexCount; i += vertexStep) {
             size_t v = 0U;
             if (!resolveVertex(i, v)) continue;
             float px = 0.0F, py = 0.0F, pz = 0.0F;
@@ -4144,13 +4161,13 @@ std::optional<std::array<float, 3>> Nw4cSkinnedVertexAnchor(
         mix(reinterpret_cast<uintptr_t>(ibPtr));
         for (uint64_t k : key) mix(k);
 
-        constexpr size_t kCacheSize = 64U;
+        constexpr size_t kCacheSize = 512U;
         thread_local std::array<AnchorMemoEntry, kCacheSize> cache{};
         auto& entry = cache[(hash ^ (hash >> 32U)) & (kCacheSize - 1U)];
         if (entry.Valid && entry.PosBytes.get() == posPtr &&
             entry.IdxBytes.get() == idxPtr && entry.WeightBytes.get() == wPtr &&
             entry.IndexBytes.get() == ibPtr && entry.Key == key) {
-            if (!entry.HasAnchor) return std::nullopt;
+            if (!entry.HasAnchor) return storePlanCache(std::nullopt);
             raw = entry.RawAnchor;
         } else {
             raw = computeRawAnchor();
@@ -4164,15 +4181,15 @@ std::optional<std::array<float, 3>> Nw4cSkinnedVertexAnchor(
             entry.Valid = true;
         }
     }
-    if (!raw.has_value()) return std::nullopt;
+    if (!raw.has_value()) return storePlanCache(std::nullopt);
     if (posScale != 1.0F) {
         std::array<float, 3> scaled{(*raw)[0] * posScale, (*raw)[1] * posScale, (*raw)[2] * posScale};
         if (!PlainFloat(scaled[0]) || !PlainFloat(scaled[1]) || !PlainFloat(scaled[2])) {
-            return std::nullopt;
+            return storePlanCache(std::nullopt);
         }
-        return scaled;
+        return storePlanCache(scaled);
     }
-    return raw;
+    return storePlanCache(raw);
 }
 
 size_t gLastJumpRow = 0;   // diagnostics (SM3DL_INTERP_JUMP_LOG)

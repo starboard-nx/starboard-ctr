@@ -474,6 +474,40 @@ void TestSamplerAndTextureKeys() {
   Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
               hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0,
           "HD replacement with mip chain enables linear mip filtering and clamps positive LOD bias");
+  // Fix #4: negative guest PICA LOD bias (authored for tiny 64x64 3DS textures)
+  // is clamped to 0 on multi-level HD pack replacements to stop 4K ground/moss
+  // shimmer, while native 3DS textures keep their exact guest LOD bias.
+  auto sharpened = nearestUi;
+  sharpened.LodBiasRaw = -512;
+  const auto nativeSharpened = MakePicaSamplerKey(sharpened, 4);
+  const auto hdPackNegBiasMips = MakePicaReplacementSamplerKey(sharpened, 1024, 1024, 6);
+  const auto hdPackNegBiasSingle = MakePicaReplacementSamplerKey(sharpened, 1024, 1024, 1);
+  Require(nativeSharpened.LodBiasRaw == -512 &&
+              hdPackNegBiasMips.LodBiasRaw == 0 &&
+              hdPackNegBiasSingle.LodBiasRaw == -512,
+          "multi-level HD pack replacements clamp negative guest LOD bias to 0 while native/single-level stay untouched");
+  {
+    std::vector<uint8_t> fragUbo(Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset + 16U, 0U);
+    const std::array<float, 4> guestBias{-1.5F, 0.75F, -0.5F, 0.0F};
+    std::memcpy(fragUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, guestBias.data(),
+                sizeof(guestBias));
+    std::array<float, 4> patched{};
+    // Native-only draw (mask 0): untouched.
+    Require(!Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x0U, patched),
+            "native texture draw must not modify fragment_uniforms.texture_lod_bias");
+    // Only slot 1 is a multi-level HD replacement (positive bias +0.75): untouched.
+    Require(!Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x2U, patched),
+            "positive guest bias on multi-level replacement does not trigger negative clamp");
+    // Slot 0 is multi-level HD replacement (negative -1.5), slot 2 is native (-0.5):
+    // clamps slot 0 to 0.0 while leaving slot 1 (+0.75) and native slot 2 (-0.5) intact.
+    Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x1U, patched) &&
+                patched[0] == 0.0F && patched[1] == 0.75F && patched[2] == -0.5F && patched[3] == 0.0F,
+            "ClampPicaReplacementFragmentLodBias must zero negative bias strictly on multi-level HD replacement slots");
+    // Both slots 0 and 2 are multi-level HD replacements: clamps both to 0.0.
+    Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x5U, patched) &&
+                patched[0] == 0.0F && patched[1] == 0.75F && patched[2] == 0.0F && patched[3] == 0.0F,
+            "ClampPicaReplacementFragmentLodBias must zero all masked negative slots");
+  }
   // Anisotropic filtering: filtered mipmapped samplers only.
   Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, Fast::Deko3d::kPicaDefaultMaxAnisotropy) == 8.0F &&
               Fast::Deko3d::kPicaDefaultMaxAnisotropy == 8.0F,
@@ -1466,11 +1500,11 @@ void TestTransferAndScanout() {
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 5'000'000ULL) == 1U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 6'000'000ULL) == 0U,
           "Title/File Select (preferSyncPack) restores v0.2.0 45ms/60ms sync wait & 32MiB/32ms upload budgets while mid-gameplay 2D UI stays <=2ms and fade/loading transitions cap at <=6ms");
-  Require(!Fast::Deko3d::ResolveDeko3dFbCompression(false, "") &&
-              !Fast::Deko3d::ResolveDeko3dFbCompression(true, "") &&
+  Require(Fast::Deko3d::ResolveDeko3dFbCompression(false, "") &&
+              Fast::Deko3d::ResolveDeko3dFbCompression(true, "") &&
               !Fast::Deko3d::ResolveDeko3dFbCompression(true, "0\n") &&
               Fast::Deko3d::ResolveDeko3dFbCompression(true, " 1\r\n"),
-          "FB HwCompression defaults OFF to prevent Maxwell DRS CBC tile blowouts");
+          "FB HwCompression defaults to DockedOnly and honors explicit '0' disable");
   Require(Fast::Deko3d::ResolveDeko3dEarlyBootSwapchain(true, false, false, "") &&
               Fast::Deko3d::ResolveDeko3dEarlyBootSwapchain(true, false, true, "1") &&
               !Fast::Deko3d::ResolveDeko3dEarlyBootSwapchain(true, false, true, "0\n") &&
@@ -2101,10 +2135,12 @@ void TestUiPlan() {
 void TestEarlySubmit() {
   using namespace Fast::Deko3d;
   Require(kEarlySubmitDefaultDraws == 64U, "default early submit part size is 64 draws");
-  Require(ParseEarlySubmitDraws(false, "") == 0U && ResolveDeko3dEarlySubmitDraws(false, "") == 0U,
-          "no file: early submit disabled by default (0 draws) for GM20B MemOpB safety");
-  Require(ParseEarlySubmitDraws(false, "1") == 0U && ResolveDeko3dEarlySubmitDraws(false, "64") == 0U,
-          "no file: ignores text and stays disabled by default");
+  Require(ParseEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws &&
+              ResolveDeko3dEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws,
+          "no file: early submit defaults ON at 64 draws now that pre-submit WFI and GPU-only post-FX barriers are safe");
+  Require(ParseEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws &&
+              ResolveDeko3dEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws,
+          "no file: ignores text and uses default 64 draws");
   Require(ParseEarlySubmitDraws(true, "") == kEarlySubmitDefaultDraws, "empty file: default part size");
   Require(ParseEarlySubmitDraws(true, "1") == kEarlySubmitDefaultDraws, "1 (the menu's on): default part size");
   Require(ParseEarlySubmitDraws(true, "0") == 0U, "0: off");
@@ -3969,18 +4005,18 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
   using Fast::Deko3d::ShouldSkipBlackoutPostEffects;
   using Fast::Deko3d::ShouldUseFullRopToTexBarrier;
 
-  // 1. Default OFF; "1" maps strictly to DockedOnly; "force"/"all"/"2" -> ForceAll.
-  Require(ParseDeko3dFbCompressionMode(false, "") == Deko3dFbCompressionMode::Off &&
-              ParseDeko3dFbCompressionMode(true, "") == Deko3dFbCompressionMode::Off &&
+  // 1. Default DockedOnly; "0" maps to Off; "1"/empty -> DockedOnly; "force"/"all"/"2" -> ForceAll.
+  Require(ParseDeko3dFbCompressionMode(false, "") == Deko3dFbCompressionMode::DockedOnly &&
+              ParseDeko3dFbCompressionMode(true, "") == Deko3dFbCompressionMode::DockedOnly &&
               ParseDeko3dFbCompressionMode(true, "0\n") == Deko3dFbCompressionMode::Off &&
               ParseDeko3dFbCompressionMode(true, " 1\r\n") == Deko3dFbCompressionMode::DockedOnly &&
               ParseDeko3dFbCompressionMode(true, "force\n") == Deko3dFbCompressionMode::ForceAll &&
               ParseDeko3dFbCompressionMode(true, "2") == Deko3dFbCompressionMode::ForceAll &&
-              !ResolveDeko3dFbCompression(false, "") &&
+              ResolveDeko3dFbCompression(false, "") &&
               !ResolveDeko3dFbCompression(true, "0") &&
               ResolveDeko3dFbCompression(true, "1") &&
               ResolveDeko3dFbCompression(true, "force"),
-          "FB HwCompression mode defaults OFF, gates '1' to DockedOnly, and recognizes explicit force");
+          "FB HwCompression mode defaults to DockedOnly, disables on '0', and recognizes explicit force");
 
   // 2. Shared-slab surfaces and non-top dedicated targets are NEVER compressed
   //    (eliminating nvAddressSpaceModify 0xDB vs 0xFE aliasing in mImageSlabs).
@@ -4118,6 +4154,64 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
                 leanBeginWithWeakImage.Mode == kDekoBarrierFull &&
                 (leanBeginWithWeakImage.Flags & kDekoInvalidateL2Cache) != 0U,
             "lean barrier mode keeps DkBarrier_Full + L2Cache on uploads and never downgrades beginFrame");
+
+    // 10. GM20B GPU-only post-FX ROP -> TEX barriers (RenderPicaBloom,
+    //     RenderPicaHalfResAo, ApplyTargetFxaa) MUST NEVER emit L2Cache
+    //     invalidation (which triggers Subch-6 MemOpB and discards dirty
+    //     RGBA16F 1 KiB L2 partition tiles). CPU descriptor/code/image writes
+    //     MUST request a standalone pre-WFI before L2Cache invalidation.
+    const auto gpuOnlyPost = Fast::Deko3d::PlanPicaPostFxBarrier(false, false, false);
+    Require(!gpuOnlyPost.EmitPreWfi && gpuOnlyPost.Mode == kDekoBarrierFull &&
+                gpuOnlyPost.Flags == kDekoInvalidateImage &&
+                (gpuOnlyPost.Flags & kDekoInvalidateL2Cache) == 0U &&
+                (gpuOnlyPost.Flags & kDekoInvalidateDescriptors) == 0U,
+            "GPU-only post-FX ROP->TEX barrier must use DkBarrier_Full + Image ONLY (never L2Cache)");
+
+    const auto postAfterDesc = Fast::Deko3d::PlanPicaPostFxBarrier(true, false, false);
+    Require(postAfterDesc.EmitPreWfi && postAfterDesc.Mode == kDekoBarrierFull &&
+                (postAfterDesc.Flags & (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateDescriptors)) ==
+                    (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateDescriptors) &&
+                (postAfterDesc.Flags & kDekoInvalidateShader) == 0U,
+            "post-FX barrier after CPU descriptor write must emit pre-WFI before L2Cache | Descriptors");
+
+    const auto postAfterCode = Fast::Deko3d::PlanPicaPostFxBarrier(false, true, false);
+    Require(postAfterCode.EmitPreWfi && postAfterCode.Mode == kDekoBarrierFull &&
+                (postAfterCode.Flags & (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateShader)) ==
+                    (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateShader),
+            "post-FX barrier after CPU shader write must emit pre-WFI before L2Cache | Shader");
+
+    Require(Fast::Deko3d::ShouldEmitPreL2InvalidateWfi(kDekoInvalidateL2Cache | kDekoInvalidateImage, true) &&
+                !Fast::Deko3d::ShouldEmitPreL2InvalidateWfi(kDekoInvalidateL2Cache | kDekoInvalidateImage, false) &&
+                !Fast::Deko3d::ShouldEmitPreL2InvalidateWfi(kDekoInvalidateImage, true),
+            "pre-L2-invalidate WFI must fire iff L2Cache is invalidated while ROP writes are dirty");
+
+    // Non-aliasing 3-image bloom pipeline: Pass 0, Pass 1, Pass 2 write distinct slots.
+    Require(Fast::Deko3d::kPicaBloomImageCount == 3U &&
+                Fast::Deko3d::kPicaBloomResultIndex == 2U &&
+                Fast::Deko3d::kPicaBloomPassOutputIndices[0] == 0U &&
+                Fast::Deko3d::kPicaBloomPassOutputIndices[1] == 1U &&
+                Fast::Deko3d::kPicaBloomPassOutputIndices[2] == 2U,
+            "bloom passes 0/1/2 must target 3 distinct images so Pass 0 never aliases Pass 2");
+
+    // 11. Background shader RAM preload deferral & color-fill deduplication.
+    Require(!Fast::Deko3d::ShouldRunShaderBackgroundPreload(0U, false, false, false, 144U) &&
+                !Fast::Deko3d::ShouldRunShaderBackgroundPreload(239U, false, false, false, 144U) &&
+                Fast::Deko3d::ShouldRunShaderBackgroundPreload(240U, false, false, false, 144U) &&
+                !Fast::Deko3d::ShouldRunShaderBackgroundPreload(300U, true, false, false, 144U) &&
+                !Fast::Deko3d::ShouldRunShaderBackgroundPreload(300U, false, true, false, 144U) &&
+                !Fast::Deko3d::ShouldRunShaderBackgroundPreload(300U, false, false, true, 144U) &&
+                !Fast::Deko3d::ShouldRunShaderBackgroundPreload(300U, false, false, false, 0U) &&
+                Fast::Deko3d::kShaderPreloadInterFileYieldMs == 2U,
+            "background shader RAM preload must defer until hostFrame >= 240 and yield to active jobs");
+
+    const std::array<float, 4> black{0.0F, 0.0F, 0.0F, 1.0F};
+    const std::array<float, 4> blue{0.0F, 0.0F, 1.0F, 1.0F};
+    Require(Fast::Deko3d::CanDedupePicaColorFill(true, black, black, 1080U, 1920U, 1080U, 1920U) &&
+                Fast::Deko3d::CanDedupePicaColorFill(true, black, black, 1080U, 1920U, 900U, 1600U) &&
+                !Fast::Deko3d::CanDedupePicaColorFill(false, black, black, 1080U, 1920U, 1080U, 1920U) &&
+                !Fast::Deko3d::CanDedupePicaColorFill(true, black, blue, 1080U, 1920U, 1080U, 1920U) &&
+                !Fast::Deko3d::CanDedupePicaColorFill(true, black, black, 900U, 1600U, 1080U, 1920U),
+            "color fill dedupe must skip only exact identical clears covering at least the requested rect");
 
     // Idle draw with no pending uploads emits no barrier.
     const auto noop = PlanPicaInvalidationBarrier(
