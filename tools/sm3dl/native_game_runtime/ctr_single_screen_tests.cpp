@@ -10570,6 +10570,258 @@ int main() {
             Require(wf.UpperFadeAlpha() == 0.0F,
                     "steady gameplay frame without fade quad must publish UpperFadeAlpha == 0.0");
             Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+
+            // 5) PICA output-merger guards for post-3D fullscreen blackout/fade detection:
+            //    reject alpha-only clears, stencil-tested shadow/fog quads, non-Always
+            //    alpha-tested quads, non-COPY/non-CLEAR logic ops, partial scissors, Gas
+            //    mode, and bright/colored non-black TEV/vertex quads while preserving true
+            //    RGB-writing non-stenciled black fullscreen fades.
+            auto runPost3dQuad = [&](const Sm3dlPicaDrawPacket& quad) {
+                Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                Require(wf.SubmitDrawPacket(quad, &err), err);
+                Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            };
+            auto finishLowerPass = [&]() {
+                Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+            };
+            auto makePerspUpperFullQuad = [&](bool alphaBlend, uint8_t alphaByte) {
+                auto p = makeUpperFullQuad(alphaBlend, alphaByte);
+                // Non-zero Z in W row routes through perspective constant-W path.
+                p.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+                return p;
+            };
+            auto setTevConstantOnly = [](Sm3dlPicaDrawPacket& p, uint32_t rgba, bool fillPassthrough) {
+                p.Registers[0x0C0U] = 0x00EE00EEU; // stage 0 RGB & Alpha = Constant (14)
+                p.Registers[0x0C1U] = 0x00000000U;
+                p.Registers[0x0C2U] = 0x00000000U; // Replace
+                p.Registers[0x0C3U] = rgba;
+                if (fillPassthrough) {
+                    constexpr std::array<uint16_t, 5> kPass{0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+                    for (uint16_t base : kPass) {
+                        p.Registers[base + 0U] = 0x00FF00FFU; // Previous (15)
+                        p.Registers[base + 2U] = 0x00000000U; // Replace
+                    }
+                }
+            };
+
+            // 5a) Alpha-only fullscreen post-3D quad (0x107 write mask = 0x0800, RGB = 0):
+            //     must NOT trigger solid blackout or UpperFadeAlpha (both ortho & perspective).
+            for (bool persp : {false, true}) {
+                auto alphaOnly = persp ? makePerspUpperFullQuad(false, 255U)
+                                       : makeUpperFullQuad(false, 255U);
+                alphaOnly.Registers[0x107U] = 0x0800U; // Alpha write only, RGB disabled
+                alphaOnly.Registers[0x102U] = 3U;      // LogicOp::Copy
+                runPost3dQuad(alphaOnly);
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            !wf.UpperOpaqueFullscreenFadeActive() &&
+                            !wf.UpperFullscreenFadeActive() &&
+                            wf.UpperFadeAlpha() == 0.0F,
+                        "alpha-only fullscreen post-3D quad (0x107=0x0800) must not trigger blackout or UpperFadeAlpha");
+                finishLowerPass();
+
+                auto alphaOnlyBlended = persp ? makePerspUpperFullQuad(true, 255U)
+                                              : makeUpperFullQuad(true, 255U);
+                alphaOnlyBlended.Registers[0x107U] = 0x0800U;
+                runPost3dQuad(alphaOnlyBlended);
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            !wf.UpperOpaqueFullscreenFadeActive() &&
+                            !wf.UpperFullscreenFadeActive() &&
+                            wf.UpperFadeAlpha() == 0.0F,
+                        "alpha-only blended fullscreen post-3D quad must not trigger blackout or UpperFadeAlpha");
+                finishLowerPass();
+            }
+
+            // 5b) Stencil-tested fullscreen post-3D quad (0x105 bit 0 = 1):
+            //     must NOT trigger solid blackout or UpperFadeAlpha (both ortho & perspective).
+            for (bool persp : {false, true}) {
+                auto stencilQuad = persp ? makePerspUpperFullQuad(false, 255U)
+                                         : makeUpperFullQuad(false, 255U);
+                stencilQuad.Registers[0x105U] = 0x00000021U; // stencil enabled, Equal
+                stencilQuad.Registers[0x102U] = 3U;          // LogicOp::Copy
+                runPost3dQuad(stencilQuad);
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            !wf.UpperOpaqueFullscreenFadeActive() &&
+                            !wf.UpperFullscreenFadeActive() &&
+                            wf.UpperFadeAlpha() == 0.0F,
+                        "stencil-tested fullscreen post-3D quad (0x105 bit 0=1) must not trigger blackout or UpperFadeAlpha");
+                finishLowerPass();
+
+                auto stencilBlended = persp ? makePerspUpperFullQuad(true, 255U)
+                                            : makeUpperFullQuad(true, 255U);
+                stencilBlended.Registers[0x105U] = 0x00000031U; // stencil enabled, NotEqual
+                runPost3dQuad(stencilBlended);
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            !wf.UpperOpaqueFullscreenFadeActive() &&
+                            !wf.UpperFullscreenFadeActive() &&
+                            wf.UpperFadeAlpha() == 0.0F,
+                        "stencil-tested blended fullscreen post-3D quad must not trigger blackout or UpperFadeAlpha");
+                finishLowerPass();
+            }
+
+            // 5c) Alpha-tested non-Always fullscreen post-3D quad (0x104):
+            //     must NOT trigger solid blackout or UpperFadeAlpha; Always (1) still allowed.
+            {
+                auto alphaTested = makeUpperFullQuad(false, 255U);
+                alphaTested.Registers[0x102U] = 3U;
+                alphaTested.Registers[0x104U] = 0x00000061U; // enabled, Greater 0
+                runPost3dQuad(alphaTested);
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            !wf.UpperOpaqueFullscreenFadeActive() &&
+                            wf.UpperFadeAlpha() == 0.0F,
+                        "non-Always alpha-tested fullscreen post-3D quad must not trigger blackout or UpperFadeAlpha");
+                finishLowerPass();
+
+                auto alphaAlways = makeUpperFullQuad(false, 255U);
+                alphaAlways.Registers[0x102U] = 3U;
+                alphaAlways.Registers[0x104U] = 0x00000011U; // enabled, Always (1)
+                setTevConstantOnly(alphaAlways, 0xFF000000U, true);
+                runPost3dQuad(alphaAlways);
+                Require(wf.UpperSolidBlackoutActive() &&
+                            std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                        "trivial Always alpha-tested black fullscreen quad must still trigger blackout");
+                finishLowerPass();
+            }
+
+            // 5d) Logic-op non-COPY / non-CLEAR fullscreen quad (0x102):
+            //     NoOp (6), Invert (7), And (1), Set (4) must NOT trigger blackout or fade.
+            for (uint32_t badOp : {1U, 4U, 6U, 7U, 11U}) {
+                auto logicQuad = makeUpperFullQuad(false, 255U);
+                logicQuad.Registers[0x102U] = badOp;
+                runPost3dQuad(logicQuad);
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            !wf.UpperOpaqueFullscreenFadeActive() &&
+                            wf.UpperFadeAlpha() == 0.0F,
+                        "non-COPY/non-CLEAR logic-op fullscreen quad must not trigger blackout or fade");
+                finishLowerPass();
+            }
+
+            // 5e) Non-black TEV constant fullscreen quad (TEV stage 0 = Constant with bright RGB):
+            //     must NOT trigger UpperSolidBlackoutActive (both with and without passthrough stages,
+            //     and for both non-blended LogicOp::Copy and alpha=255 blended white flash).
+            for (bool fillPass : {true, false}) {
+                auto brightConst = makeUpperFullQuad(false, 255U);
+                brightConst.Registers[0x102U] = 3U; // LogicOp::Copy
+                setTevConstantOnly(brightConst, 0xFFE0C860U, fillPass);
+                runPost3dQuad(brightConst);
+                Require(!wf.UpperSolidBlackoutActive(),
+                        "non-black TEV constant fullscreen quad must NOT activate UpperSolidBlackoutActive");
+                finishLowerPass();
+            }
+            {
+                auto whiteFlashBlended = makeUpperFullQuad(true, 255U);
+                setTevConstantOnly(whiteFlashBlended, 0xFFFFFFFFU, true);
+                runPost3dQuad(whiteFlashBlended);
+                Require(!wf.UpperSolidBlackoutActive() &&
+                            wf.UpperOpaqueFullscreenFadeActive() &&
+                            std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                        "blended white flash must publish UpperFadeAlpha == 1.0 without setting UpperSolidBlackoutActive");
+                finishLowerPass();
+            }
+
+            // 5f) Partial scissor & Gas fragment-op fullscreen quads must NOT trigger blackout/fade.
+            {
+                auto partialScissor = makeUpperFullQuad(false, 255U);
+                partialScissor.Registers[0x065U] = 3U; // Include
+                partialScissor.Registers[0x066U] = 0U;
+                partialScissor.Registers[0x067U] = 40U | (399U << 16U); // only 41px strip
+                runPost3dQuad(partialScissor);
+                Require(!wf.UpperSolidBlackoutActive() && wf.UpperFadeAlpha() == 0.0F,
+                        "partial Include-scissored fullscreen quad must not trigger blackout or UpperFadeAlpha");
+                finishLowerPass();
+
+                auto gasModeQuad = makeUpperFullQuad(false, 255U);
+                gasModeQuad.Registers[0x100U] = 1U; // Gas mode
+                runPost3dQuad(gasModeQuad);
+                Require(!wf.UpperSolidBlackoutActive() && wf.UpperFadeAlpha() == 0.0F,
+                        "Gas fragment-operation fullscreen quad must not trigger blackout or UpperFadeAlpha");
+                finishLowerPass();
+            }
+
+            // 5g) Genuine RGB-writing non-stenciled black fullscreen quads MUST trigger blackout:
+            //     - LogicOp::Clear with RGB-only mask (0x0700)
+            //     - LogicOp::Copy with black TEV constant (0xFF000000)
+            //     - LogicOp::Copy with PrimaryColor black vertex color even when 0x0C3 = 0xFFFFFFFF
+            //     - Blended alpha=255 black quad
+            {
+                auto rgbClear = makeUpperFullQuad(false, 255U);
+                rgbClear.Registers[0x107U] = 0x0700U; // RGB only (A=0)
+                rgbClear.Registers[0x102U] = 0U;      // LogicOp::Clear
+                runPost3dQuad(rgbClear);
+                Require(wf.UpperSolidBlackoutActive() &&
+                            std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                        "RGB-writing non-stenciled LogicOp::Clear black quad must activate UpperSolidBlackoutActive and UpperFadeAlpha == 1.0");
+                finishLowerPass();
+
+                auto copyBlackConst = makeUpperFullQuad(false, 255U);
+                copyBlackConst.Registers[0x102U] = 3U; // LogicOp::Copy
+                setTevConstantOnly(copyBlackConst, 0xFF000000U, true);
+                runPost3dQuad(copyBlackConst);
+                Require(wf.UpperSolidBlackoutActive() &&
+                            std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                        "RGB-writing non-stenciled LogicOp::Copy black TEV quad must activate UpperSolidBlackoutActive and UpperFadeAlpha == 1.0");
+                finishLowerPass();
+
+                // Vertex-colored quad (O(1) = C(90) mapped to color semantic 8..11) with TEV = PrimaryColor (0)
+                // and unused bright stage-0 constant 0xFFFFFFFF: black vertex -> blackout true; white vertex -> false.
+                Sm3dlPicaShaderState colorSh = sh;
+                colorSh.Swizzles[4] = Asm::Descriptor("xyzw");
+                colorSh.SwizzleWordCount = 5U;
+                colorSh.Program[4] = Asm::F1(Asm::MOV, Asm::O(1), Asm::C(90U), 0, 4);
+                colorSh.Program[5] = Asm::F2(Asm::END, 0, 0);
+                colorSh.ProgramWordCount = 6U;
+                auto makeVertexColorCopyQuad = [&](std::array<float, 4> rgba) {
+                    auto p = makeUpperFullQuad(false, 255U);
+                    p.VertexShader = colorSh;
+                    p.VertexShader.FloatUniforms[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+                    p.VertexShader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+                    p.VertexShader.FloatUniforms[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+                    p.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+                    p.VertexShader.FloatUniforms[90] = rgba;
+                    p.Registers[0x2BDU] = 3U; // O(0) pos + O(1) color
+                    p.Registers[0x051U] = 0x0B0A0908U; // R,G,B,A semantics
+                    p.Registers[0x102U] = 3U; // LogicOp::Copy
+                    p.Registers[0x0C0U] = 0x00000000U; // PrimaryColor (0)
+                    p.Registers[0x0C3U] = 0xFFFFFFFFU; // unused bright constant
+                    constexpr std::array<uint16_t, 5> kPass{0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+                    for (uint16_t base : kPass) {
+                        p.Registers[base + 0U] = 0x00FF00FFU;
+                        p.Registers[base + 2U] = 0x00000000U;
+                    }
+                    return p;
+                };
+                runPost3dQuad(makeVertexColorCopyQuad({0.0F, 0.0F, 0.0F, 1.0F}));
+                Require(wf.UpperSolidBlackoutActive() &&
+                            std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                        "vertex-colored black quad (PrimaryColor) must activate blackout even with bright unused TEV constant");
+                finishLowerPass();
+
+                runPost3dQuad(makeVertexColorCopyQuad({0.9F, 0.9F, 0.9F, 1.0F}));
+                Require(!wf.UpperSolidBlackoutActive(),
+                        "vertex-colored bright quad (PrimaryColor) must NOT activate UpperSolidBlackoutActive");
+                finishLowerPass();
+
+                auto blendedBlack = makeUpperFullQuad(true, 255U);
+                setTevConstantOnly(blendedBlack, 0xFF000000U, true);
+                runPost3dQuad(blendedBlack);
+                Require(wf.UpperSolidBlackoutActive() &&
+                            std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                        "alpha=255 blended black fullscreen fade must activate UpperSolidBlackoutActive and UpperFadeAlpha == 1.0");
+                finishLowerPass();
+            }
+
+            // 5h) Start-of-pass black clear BEFORE 3D draws on a consecutive upper-only frame
+            //     (without an intervening lower transfer) must NOT inherit the prior frame's 3D flag.
+            {
+                Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                // No lowerXfer before the next upper pass: clear quad runs BEFORE 3D scene.
+                Require(wf.SubmitDrawPacket(opaqueSolid, &err), err);
+                Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                Require(!wf.UpperSolidBlackoutActive() && wf.UpperFadeAlpha() == 0.0F,
+                        "start-of-pass clear quad before 3D draws on consecutive upper frame must not trigger blackout");
+                finishLowerPass();
+            }
         }
 
         // Fix #5b regression: split overlays hold across 20 empty frames,

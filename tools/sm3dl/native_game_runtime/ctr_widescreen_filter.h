@@ -777,6 +777,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         bool indexed,
         const Sm3dlPicaRegisterFile* pagedRegisters);
 
+    [[nodiscard]] bool IsDarkBlackoutOverlayColor(
+        const std::array<uint32_t, 0x300>& registers,
+        const Sm3dlPicaShaderState& shader,
+        const std::array<std::array<float, 4>, 96>& floatUniforms,
+        const std::array<std::array<float, 4>, 16>& defaultAttrs,
+        bool indexed,
+        const Sm3dlPicaRegisterFile* pagedRegisters);
+
     static constexpr float kLowerDimOverlayMinAlpha = 0.20F;
 
     void PushLowerProbeQuad(uint8_t probe, float left, float top, float right, float bottom) noexcept {
@@ -891,6 +899,84 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const bool blendEnabled = (registers[0x100U] & 0x100U) != 0U;
         const uint32_t dstRgb = (registers[0x101U] >> 20U) & 0xFU;
         return blendEnabled && dstRgb != 0U && dstRgb != 1U;
+    }
+
+    [[nodiscard]] static bool WritesAllRgbChannels(
+        const std::array<uint32_t, 0x300>& registers) noexcept {
+        // PICA 0x107 bits 8..10 = R/G/B color write mask (bit 11 = Alpha only).
+        // Alpha-only clears/masks (0x0800) and partial channel masks never cover RGB.
+        return (registers[0x107U] & 0x0700U) == 0x0700U;
+    }
+
+    [[nodiscard]] static bool HasStencilTestEnabled(
+        const std::array<uint32_t, 0x300>& registers) noexcept {
+        // PICA 0x105 bit 0 = stencil test enabled (shadow volume, volumetric fog,
+        // or stencil mask pass rather than a full-screen cover).
+        return (registers[0x105U] & 0x0001U) != 0U;
+    }
+
+    [[nodiscard]] static bool IsStandardFragmentOperation(
+        const std::array<uint32_t, 0x300>& registers) noexcept {
+        // PICA 0x100 bits 0..1 = fragment operation mode (0 = Standard, 1 = Gas, 3 = Shadow).
+        return (registers[0x100U] & 0x0003U) == 0U;
+    }
+
+    [[nodiscard]] static bool IsAlphaTestTrivial(
+        const std::array<uint32_t, 0x300>& registers) noexcept {
+        // PICA 0x104 bit 0 = alpha test enable; bits 4..6 = compare (1 = Always).
+        const uint32_t alphaTest = registers[0x104U];
+        return (alphaTest & 0x0001U) == 0U || ((alphaTest >> 4U) & 7U) == 1U;
+    }
+
+    [[nodiscard]] static bool IsAlphaTestNever(
+        const std::array<uint32_t, 0x300>& registers) noexcept {
+        const uint32_t alphaTest = registers[0x104U];
+        return (alphaTest & 0x0001U) != 0U && ((alphaTest >> 4U) & 7U) == 0U;
+    }
+
+    [[nodiscard]] static bool IsNonBlendedOpaqueColorCover(
+        const std::array<uint32_t, 0x300>& registers) noexcept {
+        // Non-blended PICA output-merger draw (0x100 bit 8 = 0, mode = Standard)
+        // that unconditionally overwrites all 3 RGB channels without stencil or
+        // fragment-discarding alpha tests. LogicOp (0x102 bits 0..3) must be
+        // Clear (0) or Copy (3); NoOp/Invert/And/Or/Xor/Set never form a solid cover.
+        if (!IsStandardFragmentOperation(registers) ||
+            (registers[0x100U] & 0x0100U) != 0U ||
+            !WritesAllRgbChannels(registers) ||
+            HasStencilTestEnabled(registers) ||
+            !IsAlphaTestTrivial(registers)) {
+            return false;
+        }
+        const uint32_t logicOp = registers[0x102U] & 0x0FU;
+        return logicOp == 0U || logicOp == 3U;
+    }
+
+    [[nodiscard]] bool CoversFullUpperScissor(
+        const std::array<uint32_t, 0x300>& registers) const noexcept {
+        // PICA 0x065 bits 0..1: 0 = Disabled, 1 = Exclude, 3 = Include.
+        // PICA 0x066: X1 (bits 0..9), Y1 (bits 16..25); 0x067: X2, Y2 (inclusive).
+        const uint32_t mode = registers[0x065U] & 3U;
+        if (mode == 0U) {
+            return true;
+        }
+        const int32_t x1 = static_cast<int32_t>(registers[0x066U] & 0x3FFU);
+        const int32_t y1 = static_cast<int32_t>((registers[0x066U] >> 16U) & 0x3FFU);
+        const int32_t x2 = static_cast<int32_t>(registers[0x067U] & 0x3FFU);
+        const int32_t y2 = static_cast<int32_t>((registers[0x067U] >> 16U) & 0x3FFU);
+        const int32_t activeX = static_cast<int32_t>(std::lround(kCtrUpperScreenHeight * mCurrentUpperXScale));
+        const int32_t activeY = static_cast<int32_t>(kCtrUpperScreenWidth);
+        if (mode == 3U) { // Include
+            return x1 <= mUpperBaseCornerX + 6 &&
+                   y1 <= mUpperBaseCornerY + 6 &&
+                   x2 + 1 >= mUpperBaseCornerX + activeX - 6 &&
+                   y2 + 1 >= mUpperBaseCornerY + activeY - 6;
+        }
+        if (mode == 1U) { // Exclude
+            return x2 < x1 || y2 < y1 ||
+                   x2 < mUpperBaseCornerX || x1 >= mUpperBaseCornerX + activeX ||
+                   y2 < mUpperBaseCornerY || y1 >= mUpperBaseCornerY + activeY;
+        }
+        return false;
     }
 
     struct Upper3dSceneProjection {
@@ -1411,6 +1497,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mSawUpper3dSceneDraw{false};
     std::atomic<bool> mUpper3dSceneActive{false};
     bool mCurrentUpper3dSceneSeen = false;
+    bool mUpper3dSceneSeenThisPass = false;
     uint8_t mUpper3dSceneGracePasses = 0U;
     std::atomic<uint32_t> mEmptyLowerTransferStreak{0U};
     std::atomic<uint64_t> mHudTagEpoch{1U};
