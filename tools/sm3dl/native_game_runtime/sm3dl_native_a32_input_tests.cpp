@@ -700,11 +700,46 @@ void TestSingleScreenInput() {
                         cushioned.ObserveRenderHeadroom(
                             Bucket::SingleStep, {0.0, 11.0, 10.5, true, false});
                     }
-                    // Light room (H_r = 10.5 ms > 4.0 ms): Stage 1 = 10.85 ms, Stage 2 = 6.5 ms -> 17.35 ms.
+                    // Light room (S_g = 14.1 ms, H_r = 10.5 ms > 4.0 ms):
+                    // Unified budget = 14.1 + 10.5 - 4.0 = 20.60 ms (exact 4.0 ms
+                    // end-to-end margin, eliminating the 3.25 ms double-margin penalty).
                     Require(std::fabs(cushioned.Stage1DelayMs(Bucket::SingleStep) - 10.85) < 1e-9 &&
-                                std::fabs(cushioned.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.5) < 1e-9 &&
-                                std::fabs(cushioned.DelayMs(Bucket::SingleStep) - 17.35) < 1e-9,
-                            "interpolated safety margin keeps full 4.0 ms render margin on light rooms");
+                                std::fabs(cushioned.CrossBoundaryDelayMs(Bucket::SingleStep) - 9.75) < 1e-9 &&
+                                std::fabs(cushioned.DelayMs(Bucket::SingleStep) - 20.60) < 1e-9,
+                            "interpolated unified budget preserves exact 4.0 ms end-to-end margin without double subtraction");
+                    // Medium GPU scene (S_g = 8.5 ms, H_r = 5.0 ms, extra = 1.25 ms):
+                    // Stage 1 = 5.25 ms, unified total = 8.5 + 5.0 - 4.0 = 9.50 ms (+3.25 ms saved).
+                    InputFrameDelay medInterp;
+                    medInterp.SetUnifiedAdaptiveEnabled(true);
+                    medInterp.SetCrossBoundaryEnabled(true);
+                    medInterp.SetExtraSafetyMarginMs(
+                        InputFrameDelay::kDefaultInterpolatedSafetyMarginMs);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        medInterp.Observe(Bucket::SingleStep, 8.5, 0.0);
+                        medInterp.ObserveRenderHeadroom(
+                            Bucket::SingleStep, {0.0, 11.0, 5.0, true, false});
+                    }
+                    Require(std::fabs(medInterp.Stage1DelayMs(Bucket::SingleStep) - 5.25) < 1e-9 &&
+                                std::fabs(medInterp.DelayMs(Bucket::SingleStep) - 9.50) < 1e-9,
+                            "medium interpolated scene recovers +3.25 ms while retaining 4.0 ms end-to-end margin");
+                    // Continuity check at mExtraSafetyMarginMs -> 0+: no 2.0 ms jump!
+                    InputFrameDelay epsZero;
+                    epsZero.SetUnifiedAdaptiveEnabled(true);
+                    epsZero.SetCrossBoundaryEnabled(true);
+                    epsZero.SetExtraSafetyMarginMs(0.0);
+                    InputFrameDelay epsSmall;
+                    epsSmall.SetUnifiedAdaptiveEnabled(true);
+                    epsSmall.SetCrossBoundaryEnabled(true);
+                    epsSmall.SetExtraSafetyMarginMs(0.01);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        epsZero.Observe(Bucket::SingleStep, 10.0, 0.0);
+                        epsZero.ObserveRenderHeadroom(Bucket::SingleStep, {0.0, 11.0, 6.0, true, false});
+                        epsSmall.Observe(Bucket::SingleStep, 10.0, 0.0);
+                        epsSmall.ObserveRenderHeadroom(Bucket::SingleStep, {0.0, 11.0, 6.0, true, false});
+                    }
+                    Require(std::fabs((epsZero.DelayMs(Bucket::SingleStep) -
+                                       epsSmall.DelayMs(Bucket::SingleStep)) - 0.01) < 1e-9,
+                            "DelayMs must be continuous as mExtraSafetyMarginMs approaches 0");
                     // Heavy render headroom (H_r = 3.5 ms <= 4.0 ms) zeroes Stage 2
                     // completely while keeping Stage 1 safely at 10.85 ms (< 12.75 ms cap).
                     InputFrameDelay tightRender;

@@ -485,12 +485,10 @@ class InputFrameDelay {
         if (smallestRender <= endToEndMargin) {
             return 0.0;
         }
-        if (mExtraSafetyMarginMs > 0.0) {
-            const double extraStage2 = std::min(smallestRender - endToEndMargin, maxSafeCross);
-            const double cappedTotal =
-                std::min(stage1 + extraStage2, ActiveTotalCapMsForBucket(bucket));
-            return std::max(0.0, cappedTotal - stage1);
-        }
+        // Continuous unified end-to-end budget across both native-60 (extra=0)
+        // and interpolated-60 (extra>0): avoids double-subtracting Stage 1's
+        // (kMarginMs + extra) on top of Stage 2's endToEndMargin while
+        // preserving the full endToEndMargin (e.g. 4.00 ms) before D_K.
         const double endToEndBudget =
             smallestSlack + smallestRender - endToEndMargin;
         const double unifiedTotal = std::min(
