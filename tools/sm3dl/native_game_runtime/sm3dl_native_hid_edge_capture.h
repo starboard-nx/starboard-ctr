@@ -238,6 +238,34 @@ struct FifoEdgeCursor {
     return result;
 }
 
+// Returns true when any masked button bit reverses direction across
+// prevButtons -> subFrameSamples -> finalButtons (e.g. a brief 0->1->0 tap or
+// rapid 1->0->1 re-press). Used to defer mid-refresh pre-wake HID flushes only
+// when preserving sub-frame edges requires >= 2 HID ring slots, without
+// blocking Switch pre-wake flushes on steady or monotonic 200 Hz FIFO samples.
+[[nodiscard]] constexpr bool HasSubFrameButtonReversal(
+    uint32_t prevButtons,
+    std::span<const uint32_t> subFrameSamples,
+    uint32_t finalButtons,
+    uint32_t bitMask = 0xFFFFFFFFU) noexcept {
+    if (subFrameSamples.empty()) {
+        return false;
+    }
+    uint32_t running = prevButtons & bitMask;
+    uint32_t changed = 0U;
+    uint32_t reversals = 0U;
+    for (const uint32_t rawSample : subFrameSamples) {
+        const uint32_t sample = rawSample & bitMask;
+        const uint32_t diff = sample ^ running;
+        reversals |= changed & diff;
+        changed |= diff;
+        running = sample;
+    }
+    const uint32_t finalMasked = finalButtons & bitMask;
+    reversals |= changed & (finalMasked ^ running);
+    return reversals != 0U;
+}
+
 // Maps Switch libnx HidNpadButton physical bit positions (bits 0..15) into the
 // ThreeDsRecomp::Input::GamepadButton bitmask (0..16, matching SDL2's label-order
 // Switch controller mapping registered in ConnectedPhysicalDeviceManager.cpp).

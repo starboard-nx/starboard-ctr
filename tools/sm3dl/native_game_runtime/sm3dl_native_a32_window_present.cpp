@@ -599,12 +599,14 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
       realtimePacer.TargetRateHz() > 0U
           ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
           : 1000.0 / 60.0;
+  const double rawPairedMeasuredTailWallSlackMs =
+      presentedKind < lastMeasuredTailWallSlackMs.size()
+          ? lastMeasuredTailWallSlackMs[presentedKind]
+          : -1.0;
   const double pairedMeasuredTailWallSlackMs =
-      !pairedGpuOnTime
-          ? 0.0
-          : (presentedKind < lastMeasuredTailWallSlackMs.size()
-                 ? lastMeasuredTailWallSlackMs[presentedKind]
-                 : -1.0);
+      rawPairedMeasuredTailWallSlackMs >= 0.0
+          ? (pairedGpuOnTime ? rawPairedMeasuredTailWallSlackMs : 0.0)
+          : -1.0;
   const double pairedGpuWallSlackMs =
       Sm3dlNativeGame::ComputeRenderGpuWallSlackMs(
           pairedPeriodMs, 0.0, spikeRenderBusyMs, spikeGpuMs, pacerWaitMs,

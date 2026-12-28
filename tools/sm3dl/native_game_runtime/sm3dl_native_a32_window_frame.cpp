@@ -4209,12 +4209,14 @@ bool NativeA32WindowSession::RunFrame() {
              ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
              : 1000.0 / 60.0) *
         (thirtyStep ? 2.0 : 1.0);
+    const double rawMeasuredTailWallSlackMs =
+        presentedKind < lastMeasuredTailWallSlackMs.size()
+            ? lastMeasuredTailWallSlackMs[presentedKind]
+            : -1.0;
     const double measuredTailWallSlackMs =
-        !gpuOnTime
-            ? 0.0
-            : (presentedKind < lastMeasuredTailWallSlackMs.size()
-                   ? lastMeasuredTailWallSlackMs[presentedKind]
-                   : -1.0);
+        rawMeasuredTailWallSlackMs >= 0.0
+            ? (gpuOnTime ? rawMeasuredTailWallSlackMs : 0.0)
+            : -1.0;
     const double gpuWallSlackMs = Sm3dlNativeGame::ComputeRenderGpuWallSlackMs(
         periodMs, renderIdleMs, spikeRenderBusyMs, spikeGpuMs, pacerWaitMs,
         lastSwapMs, measuredTailWallSlackMs);

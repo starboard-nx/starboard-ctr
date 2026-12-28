@@ -582,7 +582,69 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
 #endif
   bool anyHidEventsSignaled = false;
   uint32_t deliveredSubStepRepressMask = 0U;
-  auto flushHidSample = [&](bool forceLateRefresh) {
+  auto computePendingRawRepress = [&]() noexcept -> uint32_t {
+    const uint32_t mutableMask =
+        edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
+    const uint32_t repressEligibleMask =
+        ThreeDsRecomp::Input::kStandardHidButtonMask |
+        (gStepInputTransform.MirrorZlZr
+             ? (Sm3dlNativeGame::NativeA32HidButtonMask(
+                    Sm3dlNativeGame::NativeA32HidButton::Zl) |
+                Sm3dlNativeGame::NativeA32HidButtonMask(
+                    Sm3dlNativeGame::NativeA32HidButton::Zr))
+             : 0U);
+    return edgeRuntime.Latch.PendingRePressMask(
+               edgeRuntime.LastRawPhysicalButtons,
+               edgeRuntime.LastEligibleMask) &
+           mutableMask & repressEligibleMask & ~deliveredSubStepRepressMask;
+  };
+  auto sanitizeSubFrameHistory =
+      [&](std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
+              &out,
+          uint32_t clearMask) noexcept -> std::span<const uint32_t> {
+    if (!liveInputActive || edgeRuntime.SubFrameCount == 0U) {
+      return {};
+    }
+    const size_t count = std::min(edgeRuntime.SubFrameCount, out.size());
+    for (size_t i = 0U; i < count; ++i) {
+      uint32_t sub = edgeRuntime.SubFrameButtons[i];
+      if (gStepInputTransform.MirrorZlZr) {
+        sub = ApplyZlZrMirrorMask(sub);
+      }
+      sub = (sub & ~gStepInputTransform.LockedBitsMask) |
+            (inputFrame.Hid.Buttons & gStepInputTransform.LockedBitsMask);
+      if (clearMask != 0U) {
+        sub &= ~clearMask;
+      }
+      out[i] = sub;
+    }
+    return std::span<const uint32_t>(out.data(), count);
+  };
+  auto hasDeferredSubFrameEdge = [&](uint32_t rawRepress) noexcept -> bool {
+    if (rawRepress != 0U) {
+      return true;
+    }
+    if (edgeRuntime.SubFrameCount == 0U) {
+      return false;
+    }
+    std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
+        sanitized{};
+    const auto span = sanitizeSubFrameHistory(sanitized, 0U);
+    return Sm3dlNativeGame::HasSubFrameButtonReversal(
+        hostServices.HidRuntimeProfile().LastButtons, span,
+        inputFrame.Hid.Buttons,
+        ThreeDsRecomp::Input::kStandardHidButtonMask);
+  };
+  auto flushHidSample = [&](bool forceLateRefresh, bool preWake) {
+    // Preserve brief within-frame taps (0->1->0) and rapid 1->0->1 re-presses
+    // for the full-refresh final flush with >= 2 HID ring slots. On Switch the
+    // 200 Hz Npad FIFO populates SubFrameCount >= 1 on every live refresh, so
+    // only defer pre-wake when rawRepress is pending or the sub-frame history
+    // contains a non-monotonic button reversal.
+    if (preWake && liveInputActive &&
+        hasDeferredSubFrameEdge(computePendingRawRepress())) {
+      return;
+    }
     const double elapsedSincePollSec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                       CurrentStepPollTime())
@@ -624,21 +686,13 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
     }
     uint32_t subStepRepressMask = 0U;
     if (liveInputActive) {
-      const uint32_t mutableMask =
-          edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
-      const uint32_t repressEligibleMask =
-          ThreeDsRecomp::Input::kStandardHidButtonMask |
-          (gStepInputTransform.MirrorZlZr
-               ? (Sm3dlNativeGame::NativeA32HidButtonMask(
-                      Sm3dlNativeGame::NativeA32HidButton::Zl) |
-                  Sm3dlNativeGame::NativeA32HidButtonMask(
-                      Sm3dlNativeGame::NativeA32HidButton::Zr))
-               : 0U);
-      const uint32_t rawRepress =
-          edgeRuntime.Latch.PendingRePressMask(
-              edgeRuntime.LastRawPhysicalButtons,
-              edgeRuntime.LastEligibleMask) &
-          mutableMask & repressEligibleMask & ~deliveredSubStepRepressMask;
+      const uint32_t rawRepress = computePendingRawRepress();
+      // If the late physical refresh above just observed a brief tap or rapid
+      // 1->0->1 re-press, still defer this pre-wake flush so SubFrameCount and
+      // >= 2 HID ring slots remain intact for the post-clock final flush.
+      if (preWake && hasDeferredSubFrameEdge(rawRepress)) {
+        return;
+      }
       if (rawRepress != 0U) {
         const auto hidProfile = hostServices.HidRuntimeProfile();
         const uint64_t nowTicks = hostServices.SystemTicks();
@@ -661,24 +715,9 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
                                        : subStepRepressMask;
     std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
         sanitizedSubFrame{};
-    std::span<const uint32_t> subFrameSpan{};
-    if (liveInputActive && edgeRuntime.SubFrameCount > 0U) {
-      const size_t count =
-          std::min(edgeRuntime.SubFrameCount, sanitizedSubFrame.size());
-      for (size_t i = 0U; i < count; ++i) {
-        uint32_t sub = edgeRuntime.SubFrameButtons[i];
-        if (gStepInputTransform.MirrorZlZr) {
-          sub = ApplyZlZrMirrorMask(sub);
-        }
-        sub = (sub & ~gStepInputTransform.LockedBitsMask) |
-              (inputFrame.Hid.Buttons & gStepInputTransform.LockedBitsMask);
-        if (subStepRepressClearMask != 0U) {
-          sub &= ~subStepRepressClearMask;
-        }
-        sanitizedSubFrame[i] = sub;
-      }
-      subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), count);
-    } else if (subStepRepressClearMask != 0U) {
+    std::span<const uint32_t> subFrameSpan =
+        sanitizeSubFrameHistory(sanitizedSubFrame, subStepRepressClearMask);
+    if (subFrameSpan.empty() && subStepRepressClearMask != 0U) {
       sanitizedSubFrame[0] = inputFrame.Hid.Buttons & ~subStepRepressClearMask;
       subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), 1U);
     }
@@ -705,7 +744,7 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       capServiceSecondary ? &serviceSecondaryDeadline : nullptr,
       activeHostFrameGuestDeadlinePtr,
       &refreshAuxForegroundSpinYielded,
-      [](void *user) { (*static_cast<FlushHidFn *>(user))(false); },
+      [](void *user) { (*static_cast<FlushHidFn *>(user))(false, true); },
       &flushHidSample);
   const double clockSeconds = FastSecondsSince(clockStart);
   phaseTiming.GuestClockSeconds += clockSeconds;
@@ -717,7 +756,7 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
         std::max(maximumVblankDeadlineOvershootTicks,
                  clockResolution.OvershootTicks);
   }
-  flushHidSample(clockSeconds > 0.00015);
+  flushHidSample(clockSeconds > 0.00015, false);
   edgeRuntime.LastSubStepRePressMask = deliveredSubStepRepressMask;
   if (anyHidEventsSignaled &&
       processResult.Kind !=

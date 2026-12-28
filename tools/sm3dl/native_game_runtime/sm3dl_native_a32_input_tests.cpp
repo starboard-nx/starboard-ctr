@@ -3038,6 +3038,34 @@ int main(int argc, char** argv) {
                         afterSwitch.RisingEdges == y && afterSwitch.FallingEdges == a &&
                         cursor.LastSamplingNumber == 12U,
                     "sampling-number decrease (controller switch) must reset cursor safely");
+
+            // HasSubFrameButtonReversal: allow steady and monotonic 200 Hz FIFO
+            // histories to flush pre-wake on Switch, while deferring brief
+            // 0->1->0 taps and rapid 1->0->1 re-presses for the final flush.
+            const uint32_t b = NativeA32HidButtonMask(NativeA32HidButton::B);
+            const std::array<uint32_t, 3> idleSamples{{0U, 0U, 0U}};
+            const std::array<uint32_t, 3> steadyHeld{{a, a, a}};
+            const std::array<uint32_t, 3> monoPress{{0U, 0U, b}};
+            const std::array<uint32_t, 3> monoRelease{{b, b, 0U}};
+            const std::array<uint32_t, 3> briefTap{{0U, b, 0U}};
+            const std::array<uint32_t, 3> rapidRepress{{b, 0U, b}};
+            const std::array<uint32_t, 1> singlePulse{{b}};
+            const std::array<uint32_t, 3> mixedReversal{{0U, a, b}};
+            const uint32_t stdMask = ThreeDsRecomp::Input::kStandardHidButtonMask;
+            const uint32_t cpadRightBit = 1U << 28U;
+            Require(!HasSubFrameButtonReversal(0U, {}, 0U, stdMask) &&
+                        !HasSubFrameButtonReversal(0U, idleSamples, 0U, stdMask) &&
+                        !HasSubFrameButtonReversal(a | cpadRightBit, steadyHeld, a, stdMask) &&
+                        !HasSubFrameButtonReversal(0U, monoPress, b, stdMask) &&
+                        !HasSubFrameButtonReversal(b, monoRelease, 0U, stdMask),
+                    "HasSubFrameButtonReversal must not defer steady or monotonic sub-frame samples");
+            Require(HasSubFrameButtonReversal(0U, briefTap, 0U, stdMask) &&
+                        HasSubFrameButtonReversal(0U, briefTap, b, stdMask) &&
+                        HasSubFrameButtonReversal(b, rapidRepress, b, stdMask) &&
+                        HasSubFrameButtonReversal(b, rapidRepress, 0U, stdMask) &&
+                        HasSubFrameButtonReversal(0U, singlePulse, 0U, stdMask) &&
+                        HasSubFrameButtonReversal(0U, mixedReversal, b, stdMask),
+                    "HasSubFrameButtonReversal must defer brief 0->1->0 taps and 1->0->1 re-presses");
         }
 
         // 6. MapSwitchNpadButtonsToGamepadMask exact libnx -> SDL2 GamepadButton bit mapping
