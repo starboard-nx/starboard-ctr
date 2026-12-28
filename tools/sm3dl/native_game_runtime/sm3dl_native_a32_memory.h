@@ -234,6 +234,28 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     bool RegisterGpuPages(uint32_t guestAddress, size_t size) const noexcept;
     void DrainPendingGpuPageRegistrations() noexcept;
     void ClearGpuRegisteredPages() noexcept;
+
+    // Copy-on-Write 4 KiB page rollback journal for speculative 60 Hz runahead.
+    // Stored inside heap-allocated GpuPageTrackState so sizeof(NativeA32Memory)
+    // and every AOT plugin ABI offset remain bit-identical.
+    struct RollbackStats {
+        size_t SavedPages = 0U;
+        size_t MaxPages = 0U;
+        bool Active = false;
+        bool Aborted = false;
+        bool Overflowed = false;
+    };
+    bool BeginRollbackCheckpoint(size_t maxPages = 4096U);
+    void CommitRollbackCheckpoint();
+    // O(dirty) persistent-speculation fast path: commits the speculative step
+    // and re-traps only the dirty pages for the next checkpoint without
+    // sweeping all mapped writable pages.
+    bool CommitAndRearmRollbackCheckpoint();
+    [[nodiscard]] bool CanRollback() const noexcept;
+    bool RollbackToCheckpoint();
+    [[nodiscard]] bool RollbackCheckpointActive() const noexcept;
+    [[nodiscard]] bool RollbackCheckpointAborted() const noexcept;
+    [[nodiscard]] RollbackStats CurrentRollbackStats() const noexcept;
     std::optional<uint64_t> RangeWriteGeneration(uint32_t address,
                                                  size_t size) const noexcept;
     bool ReadRangePageWriteGenerations(uint32_t address, size_t size,
@@ -376,6 +398,7 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     // directly. The hang report reads guest memory through it without locks.
     [[nodiscard]] const uintptr_t* FlatReadEntries() const noexcept { return mFlatRead.get(); }
     uint64_t ContentFingerprint() const;
+    uint64_t RawContentFingerprintNoMaterialize() const noexcept;
     uint64_t StateFingerprint() const;
     nlohmann::json CaptureState() const;
     bool RestoreState(const nlohmann::json& state,
@@ -384,7 +407,7 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
         uint64_t WriteGeneration = 0U;
         std::vector<NativeA32MemoryRegionInfo> Regions;
     };
-    RawMetadataSnapshot CaptureRawMetadata() const;
+    RawMetadataSnapshot CaptureRawMetadata(bool materializeDeferred = true) const;
     static nlohmann::json EncodeRawMetadata(const RawMetadataSnapshot& raw);
     nlohmann::json CaptureMetadata() const;
     bool ForEachRegionBytes(
@@ -816,6 +839,11 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     void RestoreFastWriteAfterGpuUntrap(size_t page) noexcept;
     void ResetGpuRegisteredPages() noexcept;
     [[nodiscard]] bool IsGpuRegisteredPage(size_t page) const noexcept;
+    [[nodiscard]] bool IsRollbackTrappedPage(size_t page) const noexcept;
+    void RecordRollbackRangeBeforeWrite(uint32_t address, size_t size) const noexcept;
+    void AbortRollbackCheckpoint() const noexcept;
+    void RestoreWritableFastPointersAfterRollback(
+        const std::vector<size_t>& previousDeferredPages) noexcept;
 
     static constexpr uint32_t PageShift = 12U;
     static constexpr size_t PageSize = size_t{1} << PageShift;
@@ -950,6 +978,27 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
         std::unique_ptr<std::atomic<uint64_t>[]> OwnedBitmap;
         std::mutex PendingMutex;
         std::vector<std::pair<size_t, size_t>> PendingRanges;
+
+        struct SavedPageEntry {
+            size_t Page = 0U;
+            uint8_t* BackingBytes = nullptr;
+            uint32_t ArenaSlot = 0U;
+            uint16_t CopyBytes = static_cast<uint16_t>(PageSize);
+        };
+        struct RollbackJournalState {
+            bool Active = false;
+            bool Aborted = false;
+            bool Overflowed = false;
+            size_t MaxPages = 0U;
+            uint64_t SavedRegionEpoch = 0U;
+            std::unique_ptr<uint64_t[]> SavedBitmap;
+            std::vector<uint8_t> PageArena;
+            std::vector<SavedPageEntry> SavedPages;
+            std::vector<DeferredWrite> SavedDeferredWrites;
+            std::vector<size_t> SavedDeferredPages;
+        };
+        uint64_t RegionEpoch = 1U;
+        RollbackJournalState Rollback;
     };
     mutable std::unique_ptr<GpuPageTrackState> mGpuPageTrack =
         std::make_unique<GpuPageTrackState>();

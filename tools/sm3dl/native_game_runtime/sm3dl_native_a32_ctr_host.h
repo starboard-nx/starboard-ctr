@@ -636,6 +636,9 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     void WriteFsRequestSummary() const;
     struct RawStateSnapshot;
     std::shared_ptr<const RawStateSnapshot> CaptureRawStateSnapshot() const;
+    [[nodiscard]] bool CanRestoreRawStateSnapshot(const RawStateSnapshot& raw) const noexcept;
+    bool RestoreRawStateSnapshot(const RawStateSnapshot& raw,
+                                 NativeA32Process& process);
     static nlohmann::json EncodeRawStateSnapshot(const RawStateSnapshot& raw);
     nlohmann::json CaptureState() const;
     [[nodiscard]] bool ValidateSavestateCompatibility(

@@ -4123,6 +4123,271 @@ int main() {
             const double rem = remSched.RemainingGameplaySeconds(remSig);
             Require(rem > 0.5 && rem <= 1.5,
                     "RemainingGameplaySeconds at 9s/10s must be inside 1.5s pre-sync window");
+
+            // Copy-on-Write 4 KiB page rollback journal + direct 5-subsystem
+            // in-place RestoreRawStateSnapshot verification & microbenchmark.
+            {
+                auto& rbMem = shadowProc.Memory();
+                // Map a read-only shared-memory-style page to verify WriteHostBytes rollback too.
+                constexpr uint32_t kRoSharedBase = 0x10000000U;
+                NativeA32MemoryRegionConfig roCfg{};
+                roCfg.Name = "ro_shared";
+                roCfg.BaseAddress = kRoSharedBase;
+                roCfg.Size = 4096U;
+                roCfg.Writable = false;
+                roCfg.Executable = false;
+                std::vector<uint8_t> roInit(4096U, 0x33U);
+                roCfg.InitialBytes = roInit;
+                Require(rbMem.MapRegion(roCfg, &error), "map ro_shared: " + error);
+
+                // Register one GPU-tracked page to verify WriteGen invalidation on rollback.
+                const uint32_t kGpuTrackedAddr = kMainBase + 20U * 4096U;
+                Require(rbMem.RegisterGpuPages(kGpuTrackedAddr, 4096U),
+                        "register GPU-tracked page for rollback test");
+                const uint32_t kUntouchedAddr = kMainBase + 21U * 4096U;
+                Require(rbMem.Write32(kUntouchedAddr, 0xCAFEBABEU),
+                        "seed untouched page");
+                const uint64_t untouchedGenBefore =
+                    rbMem.GuestPageWriteGeneration(kUntouchedAddr >> 12U);
+
+                const uint64_t fpBefore = rbMem.ContentFingerprint();
+                const auto pSnap = shadowProc.CaptureRawStateSnapshotWithoutMemory();
+                const auto hSnap = shadowHost.CaptureRawStateSnapshot();
+                const auto fSnap = shadowFrontend.CaptureRawStateSnapshot();
+                const auto qSnap = shadowSubmission.CaptureRawStateSnapshot(false);
+                const auto dSnap = shadowDsp.CaptureRawStateSnapshot();
+                const std::string procJsonBefore = shadowProc.CaptureStateWithoutMemory().dump();
+                const std::string hostJsonBefore = shadowHost.CaptureState().dump();
+                const std::string feJsonBefore = shadowFrontend.CaptureState().dump();
+
+                const uint64_t gpuCertBefore = rbMem.GpuRegisteredPagesWriteGen();
+                Require(rbMem.BeginRollbackCheckpoint(2048U),
+                        "BeginRollbackCheckpoint must succeed");
+
+                // Exercise EVERY write path during speculation:
+                // 1) WriteFast (32-bit typed store)
+                Require(rbMem.WriteFast<uint32_t>(kMainBase + 4U, 0xDEADBEEFU),
+                        "WriteFast during rollback");
+                // 2) Second write to same page must use restored fast write pointer!
+                Require(rbMem.SpanOnFastWritePage(kMainBase + 4U, 4U),
+                        "page must untrap to native fast-write speed after first CoW copy");
+                Require(rbMem.WriteFast<uint32_t>(kMainBase + 8U, 0x11223344U),
+                        "second WriteFast on untrapped page");
+                // 3) WriteWordsFast (STM)
+                const uint32_t words[4] = {1U, 2U, 3U, 4U};
+                Require(rbMem.WriteFast<uint32_t>(kMainBase + 2U * 4096U, 0x55AA55AAU) &&
+                            rbMem.WriteWordsFast(kMainBase + 2U * 4096U + 16U, words, 4U),
+                        "WriteWordsFast during rollback");
+                // 4) WriteBytes & Fill & CopyGuestBytes & SynchronousWriteView
+                const std::array<uint8_t, 8> patchBytes{9, 8, 7, 6, 5, 4, 3, 2};
+                Require(rbMem.WriteBytes(kMainBase + 3U * 4096U, patchBytes),
+                        "WriteBytes during rollback");
+                Require(rbMem.Fill(kMainBase + 4U * 4096U, 256U, 0xA5U),
+                        "Fill during rollback");
+                Require(rbMem.CopyGuestBytes(kMainBase + 5U * 4096U, kMainBase + 4U * 4096U, 512U, false),
+                        "CopyGuestBytes during rollback");
+                {
+                    auto view = rbMem.SynchronousWriteView(kMainBase + 6U * 4096U, 64U);
+                    Require(view.size() == 64U, "SynchronousWriteView during rollback");
+                    std::memset(view.data(), 0xEE, view.size());
+                    rbMem.CommitSynchronousWrite(kMainBase + 6U * 4096U, 64U);
+                }
+                // 5) WriteHostBytes on read-only shared memory page!
+                Require(rbMem.WriteHost<uint32_t>(kRoSharedBase + 16U, 0xFEEDFACEU),
+                        "WriteHost on ro_shared during rollback");
+                // 6) Write to GPU-tracked page!
+                Require(rbMem.Write32(kGpuTrackedAddr + 32U, 0x13579BDFU),
+                        "write GPU-tracked page during rollback");
+                // 7) Mutate process & PICA frontend state!
+                shadowProc.PrimaryThreadState().r[0] ^= 0x12345678U;
+                const uint64_t fpSpec = rbMem.ContentFingerprint();
+                Require(fpSpec != fpBefore, "speculative mutations must change fingerprint");
+                const uint64_t gpuCertDuringSpec = rbMem.GpuRegisteredPagesWriteGen();
+
+                // Roll back everything!
+                Require(rbMem.RollbackToCheckpoint(), "RollbackToCheckpoint must succeed");
+                Require(shadowProc.RestoreRawStateSnapshotWithoutMemory(*pSnap),
+                        "Process RestoreRawStateSnapshotWithoutMemory");
+                Require(shadowHost.RestoreRawStateSnapshot(*hSnap, shadowProc),
+                        "Host RestoreRawStateSnapshot");
+                Require(shadowFrontend.RestoreRawStateSnapshot(*fSnap),
+                        "PicaFrontend RestoreRawStateSnapshot");
+                Require(shadowSubmission.RestoreRawStateSnapshot(*qSnap),
+                        "PicaSubmission RestoreRawStateSnapshot");
+                Require(shadowDsp.RestoreRawStateSnapshot(*dSnap),
+                        "DspHle RestoreRawStateSnapshot");
+
+                Require(rbMem.ContentFingerprint() == fpBefore,
+                        "bit-exact memory fingerprint after CoW rollback (incl. ro_shared!)");
+                {
+                    auto procJsonAfter = shadowProc.CaptureStateWithoutMemory();
+                    auto procJsonExp = nlohmann::json::parse(procJsonBefore);
+                    // Memory certificate write_generation advances monotonically on rollback
+                    // to invalidate any GPU/PICA caches pointing at rolled-back pages.
+                    Require(procJsonAfter.at("memory").at("write_generation").get<uint64_t>() >
+                                procJsonExp.at("memory").at("write_generation").get<uint64_t>(),
+                            "rollback must monotonically advance memory write_generation");
+                    procJsonAfter["memory"]["write_generation"] =
+                        procJsonExp["memory"]["write_generation"];
+                    Require(procJsonAfter.dump() == procJsonExp.dump(),
+                            "bit-exact Process state after direct RestoreRawStateSnapshot");
+                }
+                Require(shadowHost.CaptureState().dump() == hostJsonBefore,
+                        "bit-exact CtrHostServices state after direct RestoreRawStateSnapshot");
+                Require(shadowFrontend.CaptureState().dump() == feJsonBefore,
+                        "bit-exact PicaFrontend state after direct RestoreRawStateSnapshot");
+                // Untouched page keeps its exact WriteGeneration (cache hot!);
+                // rolled-back GPU-tracked page strictly advances WriteGen!
+                Require(rbMem.GuestPageWriteGeneration(kUntouchedAddr >> 12U) == untouchedGenBefore,
+                        "untouched page must preserve exact WriteGeneration");
+                Require(rbMem.GpuRegisteredPagesWriteGen() > gpuCertDuringSpec &&
+                            rbMem.GpuRegisteredPagesWriteGen() > gpuCertBefore,
+                        "rollback must monotonically advance GpuRegisteredPagesWriteGen");
+
+                // Commit test: mutations persist and fast-write pointers are restored.
+                Require(rbMem.BeginRollbackCheckpoint(2048U), "BeginRollbackCheckpoint for commit");
+                Require(rbMem.Write32(kMainBase + 12U, 0x42424242U), "write before commit");
+                rbMem.CommitRollbackCheckpoint();
+                uint32_t committedVal = 0U;
+                Require(rbMem.Read32(kMainBase + 12U, &committedVal) && committedVal == 0x42424242U,
+                        "CommitRollbackCheckpoint must retain written bytes");
+                Require(rbMem.SpanOnFastWritePage(kUntouchedAddr, 4U),
+                        "CommitRollbackCheckpoint must restore fast-write pointers on untouched pages");
+
+                // Overflow test: exceeding maxPages aborts cleanly.
+                Require(rbMem.BeginRollbackCheckpoint(2U), "BeginRollbackCheckpoint small cap");
+                Require(rbMem.Write32(kMainBase + 0U * 4096U, 1U) &&
+                            rbMem.Write32(kMainBase + 1U * 4096U, 2U) &&
+                            rbMem.Write32(kMainBase + 2U * 4096U, 3U),
+                        "writes past maxPages still complete without guest fault");
+                Require(rbMem.RollbackCheckpointAborted(),
+                        "exceeding maxPages must mark rollback checkpoint aborted");
+                Require(!rbMem.RollbackToCheckpoint(),
+                        "RollbackToCheckpoint must return false after overflow abort");
+                Require(rbMem.FlatReadTableConsistent(),
+                        "FlatReadTableConsistent after overflow abort");
+
+                // Deferred-write CoW rollback & commit tests (lazy GPU raw-copy pattern):
+                // 1) Pre-existing deferred write must stay trapped across Commit and
+                //    must NOT be materialized by CaptureRawStateSnapshotWithoutMemory!
+                {
+                    constexpr uint32_t kDefBase = kMainBase + 0x100000U;
+                    constexpr uint32_t kSpecDefBase = kMainBase + 0x104000U;
+                    uint32_t preResolveCalls = 0U;
+                    Require(rbMem.Write32(kDefBase, 0x11111111U) &&
+                                rbMem.Write32(kSpecDefBase, 0x22222222U),
+                            "seed deferred test pages");
+                    Require(rbMem.DeferWrites(
+                                std::array<std::pair<uint32_t, size_t>, 1>{{{kDefBase, 4096U}}},
+                                [&](uint32_t, std::span<uint8_t> dst) {
+                                    ++preResolveCalls;
+                                    std::memset(dst.data(), 0x77, dst.size());
+                                    return true;
+                                }),
+                            "arm pre-existing deferred write");
+                    Require(rbMem.BeginRollbackCheckpoint(2048U), "begin with deferred write");
+                    const auto snapWithDef = shadowProc.CaptureRawStateSnapshotWithoutMemory(true);
+                    Require(snapWithDef != nullptr && preResolveCalls == 0U &&
+                                rbMem.HasDeferredWrites(),
+                            "CaptureRawStateSnapshotWithoutMemory(forRollback=true) must not materialize deferred writes");
+                    // Arm a speculative deferred write AND trigger resolution of the pre-existing one.
+                    Require(rbMem.DeferWrites(
+                                std::array<std::pair<uint32_t, size_t>, 1>{{{kSpecDefBase, 4096U}}},
+                                [](uint32_t, std::span<uint8_t> dst) {
+                                    std::memset(dst.data(), 0x88, dst.size());
+                                    return true;
+                                }),
+                            "arm speculative deferred write");
+                    uint32_t resolvedVal = 0U;
+                    Require(rbMem.Read32(kDefBase, &resolvedVal) &&
+                                resolvedVal == 0x77777777U && preResolveCalls == 1U,
+                            "speculative read resolves pre-existing deferred write");
+                    // Rollback must restore pre-existing deferred write trap AND remove speculative deferred write!
+                    Require(rbMem.RollbackToCheckpoint() &&
+                                rbMem.FlatReadTableConsistent() &&
+                                rbMem.HasDeferredWrites(),
+                            "rollback restores deferred traps cleanly");
+                    uint32_t specPageVal = 0U;
+                    Require(rbMem.Read32(kSpecDefBase, &specPageVal) &&
+                                specPageVal == 0x22222222U &&
+                                rbMem.SpanOnFastWritePage(kSpecDefBase, 4U),
+                            "speculative deferred page must untrap and retain original bytes");
+                    // Commit must keep pre-existing deferred write trapped (not cleared!).
+                    Require(rbMem.BeginRollbackCheckpoint(2048U), "begin commit deferred");
+                    rbMem.CommitRollbackCheckpoint();
+                    Require(rbMem.FlatReadTableConsistent() && rbMem.HasDeferredWrites(),
+                            "commit preserves pre-existing deferred write traps");
+                    // Reading kDefBase now must invoke the pre-existing deferred reader again!
+                    uint32_t postRollbackResolved = 0U;
+                    Require(rbMem.Read32(kDefBase, &postRollbackResolved) &&
+                                postRollbackResolved == 0x77777777U &&
+                                preResolveCalls == 2U &&
+                                rbMem.HasDeferredWrites() &&
+                                rbMem.MaterializeDeferredWrites() &&
+                                !rbMem.HasDeferredWrites() &&
+                                rbMem.FlatReadTableConsistent(),
+                            "pre-existing deferred write still resolves lazily after rollback + commit");
+                }
+
+                // Microbenchmark: 600 dirty pages (typical 30 Hz step) + 5-subsystem restore
+                // on the 64 MiB region (16,384 writable pages) already mapped at kMainBase.
+                constexpr size_t kBenchPages = 600U;
+                // Warm arena once.
+                Require(rbMem.BeginRollbackCheckpoint(2048U), "warm begin");
+                rbMem.CommitRollbackCheckpoint();
+
+                const auto tBegin0 = std::chrono::steady_clock::now();
+                Require(rbMem.BeginRollbackCheckpoint(2048U), "bench begin");
+                const auto pB = shadowProc.CaptureRawStateSnapshotWithoutMemory();
+                const auto hB = shadowHost.CaptureRawStateSnapshot();
+                const auto fB = shadowFrontend.CaptureRawStateSnapshot();
+                const auto qB = shadowSubmission.CaptureRawStateSnapshot(false);
+                const auto dB = shadowDsp.CaptureRawStateSnapshot();
+                const auto tBegin1 = std::chrono::steady_clock::now();
+                for (size_t i = 0U; i < kBenchPages; ++i) {
+                    Require(rbMem.WriteFast<uint32_t>(
+                        kMainBase + static_cast<uint32_t>(i * 4096U),
+                        static_cast<uint32_t>(0xA0000000U + i)), "bench dirty write");
+                }
+                const auto tDirty1 = std::chrono::steady_clock::now();
+                Require(rbMem.RollbackToCheckpoint(), "bench rollback");
+                Require(shadowProc.RestoreRawStateSnapshotWithoutMemory(*pB) &&
+                            shadowHost.RestoreRawStateSnapshot(*hB, shadowProc) &&
+                            shadowFrontend.RestoreRawStateSnapshot(*fB) &&
+                            shadowSubmission.RestoreRawStateSnapshot(*qB) &&
+                            shadowDsp.RestoreRawStateSnapshot(*dB),
+                        "bench 5-subsystem restore");
+                const auto tRb1 = std::chrono::steady_clock::now();
+                // Also benchmark O(dirty) CommitAndRearm path (persistent speculation)!
+                Require(rbMem.BeginRollbackCheckpoint(2048U), "bench commit begin");
+                for (size_t i = 0U; i < kBenchPages; ++i) {
+                    Require(rbMem.WriteFast<uint32_t>(
+                        kMainBase + static_cast<uint32_t>(i * 4096U),
+                        static_cast<uint32_t>(0xB0000000U + i)), "bench commit write");
+                }
+                const auto tRearm0 = std::chrono::steady_clock::now();
+                Require(rbMem.CommitAndRearmRollbackCheckpoint(), "bench commit+rearm");
+                const auto tRearm1 = std::chrono::steady_clock::now();
+                // Verify re-armed pages still CoW-trap on next write!
+                Require(rbMem.WriteFast<uint32_t>(kMainBase, 0xCCCCCCCCU), "post-rearm write");
+                Require(rbMem.CanRollback() && rbMem.RollbackToCheckpoint(), "post-rearm rollback");
+                uint32_t postRearmVal = 0U;
+                Require(rbMem.Read32(kMainBase, &postRearmVal) && postRearmVal == 0xB0000000U,
+                        "CommitAndRearm must preserve committed bytes and re-trap dirty pages");
+                const auto tCom0 = std::chrono::steady_clock::now();
+                Require(rbMem.BeginRollbackCheckpoint(2048U), "bench full commit begin");
+                rbMem.CommitRollbackCheckpoint();
+                const auto tCom1 = std::chrono::steady_clock::now();
+                const auto us = [](auto a, auto b) {
+                    return std::chrono::duration<double, std::micro>(b - a).count();
+                };
+                std::cout << "  [bench] CoW(64MiB,600p): begin+5snap="
+                          << us(tBegin0, tBegin1) << "us cow_trap_600p="
+                          << us(tBegin1, tDirty1) << "us rollback+5restore="
+                          << us(tDirty1, tRb1) << "us commit_rearm_O_dirty="
+                          << us(tRearm0, tRearm1) << "us full_begin+commit="
+                          << us(tCom0, tCom1) << "us\n";
+            }
         }
 
         ReleaseAutoSavestateResources();

@@ -1509,10 +1509,14 @@ struct NativeA32Process::RawStateSnapshot {
     PendingFallback Fallback;
 };
 
+bool NativeA32Process::CanCaptureForRollback() const noexcept {
+    return !HasActiveCtrYaz0ResumableState();
+}
+
 std::shared_ptr<const NativeA32Process::RawStateSnapshot>
-NativeA32Process::CaptureRawStateSnapshotWithoutMemory() const {
+NativeA32Process::CaptureRawStateSnapshotWithoutMemory(bool forRollback) const {
     auto raw = std::make_shared<RawStateSnapshot>();
-    raw->MemoryMeta = mMemory.CaptureRawMetadata();
+    raw->MemoryMeta = mMemory.CaptureRawMetadata(!forRollback);
     raw->PrimaryThreadState = mPrimaryThreadState;
     raw->PrimaryThreadStatus = mPrimaryThreadStatus;
     raw->PrimaryThreadPriority = mPrimaryThreadPriority;
@@ -1525,6 +1529,25 @@ NativeA32Process::CaptureRawStateSnapshotWithoutMemory() const {
     raw->SecondaryThreads.assign(mSecondaryThreads.begin(), mSecondaryThreads.end());
     raw->Fallback = mPendingFallback;
     return raw;
+}
+
+bool NativeA32Process::RestoreRawStateSnapshotWithoutMemory(
+    const RawStateSnapshot& raw) {
+    mPrimaryThreadState = raw.PrimaryThreadState;
+    mPrimaryThreadStatus = raw.PrimaryThreadStatus;
+    mPrimaryThreadPriority = raw.PrimaryThreadPriority;
+    mPrimaryThreadEntryAddress = raw.PrimaryThreadEntryAddress;
+    mPrimaryThreadArgument = raw.PrimaryThreadArgument;
+    mCurrentThreadId = raw.CurrentThreadId;
+    mYieldingThread.reset();
+    mTlsBaseAddress = raw.TlsBaseAddress;
+    mTlsSize = raw.TlsSize;
+    mNextTlsOffset = raw.NextTlsOffset;
+    mSecondaryThreads.assign(raw.SecondaryThreads.begin(), raw.SecondaryThreads.end());
+    mPendingFallback = raw.Fallback;
+    ResetCtrYaz0ResumableState();
+    ResetCtrFastTableLookupCaches();
+    return true;
 }
 
 nlohmann::json NativeA32Process::EncodeRawStateSnapshotWithoutMemory(

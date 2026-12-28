@@ -564,6 +564,15 @@ inline void ResetCtrYaz0ResumableState() noexcept {
     detail::gYaz0ResumableClock = 0U;
 }
 
+[[nodiscard]] inline bool HasActiveCtrYaz0ResumableState() noexcept {
+    for (const auto& c : detail::gYaz0ResumableCursors) {
+        if (c.Active) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct CtrYaz0Digest128 {
     uint64_t Lo = 0U;
     uint64_t Hi = 0U;

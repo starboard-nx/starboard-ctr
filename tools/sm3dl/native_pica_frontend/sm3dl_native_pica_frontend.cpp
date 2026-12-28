@@ -3172,6 +3172,61 @@ Sm3dlNativePicaFrontend::CaptureRawStateSnapshot() const {
     return raw;
 }
 
+bool Sm3dlNativePicaFrontend::RestoreRawStateSnapshot(const RawStateSnapshot& raw) {
+    mHardwareRegisters.clear();
+    mHardwareRegisters.reserve(raw.HardwareRegisters.size());
+    for (const auto& [addr, val] : raw.HardwareRegisters) {
+        mHardwareRegisters.emplace(addr, val);
+    }
+    mPicaRegisters = raw.PicaRegisters;
+    mRegisterWriter.Invalidate();
+    mPagedRegisters = Sm3dlPicaRegisterFile{};
+    mDirtyRegisterPagesMask = 0xFFFFFFU;
+    mVertexShader = raw.VertexShader;
+    mVertexFloatUniforms = raw.VertexFloatUniforms;
+    mVertexFloatWriter.Invalidate();
+    mDirtyVertexFloatPagesMask = 0xFFFFFFU;
+    mGeometryShaderMirrored = raw.GeometryShaderMirrored;
+    if (!mGeometryShaderMirrored) {
+        mGeometryShader = raw.GeometryShader;
+        mGeometryFloatUniforms = raw.GeometryFloatUniforms;
+    } else {
+        mGeometryShader = raw.VertexShader;
+        mGeometryFloatUniforms = raw.VertexFloatUniforms;
+    }
+    mGeometryFloatWriter.Invalidate();
+    mDirtyGeometryFloatPagesMask = 0xFFFFFFU;
+    mFogLut = raw.FogLut;
+    mProcTexLuts = raw.ProcTexLuts;
+    auto lightingLuts = std::make_shared<Sm3dlPicaLightingLutState>();
+    lightingLuts->PackedEntries = raw.LightingLuts;
+    lightingLuts->ContentHash = ComputeSm3dlPicaLightingLutContentHash(*lightingLuts);
+    lightingLuts->ContentHashAvailable = true;
+    mLightingLuts = std::move(lightingLuts);
+    mLightingLutPrefilterValid = false;
+    mLightingLutsCanonical = false;
+    mPendingLutRuns.clear();
+    mPendingLutWords.clear();
+    mPendingLutTablesMask = 0U;
+    mDefaultAttributes = raw.DefaultAttributes;
+    mDefaultAttributesSnapshot.ResetToZero();
+    mDefaultAttributesDirty = true;
+    mCachedSpanLookup = nullptr;
+    mCachedSpanMetadata = nullptr;
+    mCachedSpanLightBinding.Reset();
+    mVertexUniformQueue = raw.VertexUniformQueue;
+    mGeometryUniformQueue = raw.GeometryUniformQueue;
+    mDefaultAttributeQueue = raw.DefaultAttributeQueue;
+    mPendingInterrupts = raw.PendingInterrupts;
+    mHardwareWriteCount = raw.HardwareWriteCount;
+    mDiagnosticHistoryEnabled = raw.DiagnosticHistoryEnabled;
+    mPendingWrites.clear();
+    mPendingGspCommands.clear();
+    mPendingRegisterWrites.clear();
+    mPendingDrawPackets.clear();
+    return true;
+}
+
 nlohmann::json Sm3dlNativePicaFrontend::EncodeRawStateSnapshot(
     const RawStateSnapshot& raw) {
     std::vector<std::pair<uint32_t, uint32_t>> hardwareRegisters = raw.HardwareRegisters;

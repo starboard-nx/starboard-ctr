@@ -79,6 +79,8 @@ class NativeA32DspHle {
     // capture on Core 0; JSON serialization runs off Core 0 via
     // EncodeRawStateSnapshot().
     [[nodiscard]] std::shared_ptr<RawStateSnapshot> CaptureRawStateSnapshot() const;
+    [[nodiscard]] bool CanRestoreRawStateSnapshot(const RawStateSnapshot& snapshot) const noexcept;
+    bool RestoreRawStateSnapshot(const RawStateSnapshot& snapshot);
     [[nodiscard]] static nlohmann::json EncodeRawStateSnapshot(
         const RawStateSnapshot& snapshot, bool binaryCurrentBuffer = true);
 

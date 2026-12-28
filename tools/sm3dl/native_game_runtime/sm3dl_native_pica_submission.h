@@ -1037,6 +1037,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     struct RawStateSnapshot;
     std::shared_ptr<const RawStateSnapshot> CaptureRawStateSnapshot(
         bool includeSoftCaches = true) const;
+    [[nodiscard]] bool CanRestoreRawStateSnapshot(const RawStateSnapshot& raw) const noexcept;
+    bool RestoreRawStateSnapshot(const RawStateSnapshot& raw);
     static nlohmann::json EncodeRawStateSnapshot(const RawStateSnapshot& raw);
     nlohmann::json CaptureState(bool includeSoftCaches = true) const;
     bool RestoreState(const nlohmann::json& state,

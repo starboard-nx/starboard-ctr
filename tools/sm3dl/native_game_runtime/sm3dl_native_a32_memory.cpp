@@ -96,6 +96,22 @@ NativeA32Memory& NativeA32Memory::operator=(const NativeA32Memory& other) {
         if (!other.MaterializeDeferredWrites())
             throw std::runtime_error("cannot copy deferred guest memory");
         GuestMemoryBeforeTableChange();
+        if (mGpuPageTrack != nullptr) {
+            auto& rb = mGpuPageTrack->Rollback;
+            if (rb.SavedBitmap != nullptr) {
+                for (const auto& saved : rb.SavedPages) {
+                    rb.SavedBitmap[saved.Page >> 6U] &=
+                        ~(uint64_t{1} << (saved.Page & 63U));
+                }
+            }
+            rb.SavedPages.clear();
+            rb.SavedDeferredWrites.clear();
+            rb.SavedDeferredPages.clear();
+            rb.Active = false;
+            rb.Aborted = false;
+            rb.Overflowed = false;
+            ++mGpuPageTrack->RegionEpoch;
+        }
         const auto nextRangeGeneration = CurrentRangeGeneration() + 1U;
         mDeferredWrites.clear();
         mDeferredPages.clear();
@@ -218,6 +234,7 @@ bool NativeA32Memory::MapRegion(const NativeA32MemoryRegionConfig& config,
     }
 
     GuestMemoryBeforeTableChange();
+    AbortRollbackCheckpoint();
     Region region;
     region.Name = config.Name;
     region.BaseAddress = config.BaseAddress;
@@ -317,6 +334,10 @@ bool NativeA32Memory::MapRegion(const NativeA32MemoryRegionConfig& config,
     }
     RefreshHotRegions();
     if (mGpuPageTrack != nullptr) {
+        ++mGpuPageTrack->RegionEpoch;
+        if (mGpuPageTrack->Rollback.Active) {
+            mGpuPageTrack->Rollback.Aborted = true;
+        }
         mGpuPageTrack->WriteGen.fetch_add(1U, std::memory_order_release);
     }
     return true;
@@ -437,9 +458,394 @@ void NativeA32Memory::AssignFastPointers(size_t page, FastPage& entry,
     SetFlatRead(page, entry.Read);
     entry.Write = !mTraceWriteFingerprint && writable &&
                           !IsGpuRegisteredPage(page) &&
+                          !IsRollbackTrappedPage(page) &&
                           !std::binary_search(mObservedWritePages.begin(),
                                               mObservedWritePages.end(), page)
                       ? const_cast<uint8_t*>(bytes) : nullptr;
+}
+
+bool NativeA32Memory::IsRollbackTrappedPage(size_t page) const noexcept {
+    if (mGpuPageTrack == nullptr || !mGpuPageTrack->Rollback.Active ||
+        page >= PageCount) [[likely]] {
+        return false;
+    }
+    const auto* bitmap = mGpuPageTrack->Rollback.SavedBitmap.get();
+    if (bitmap == nullptr) {
+        return true;
+    }
+    return (bitmap[page >> 6U] & (uint64_t{1} << (page & 63U))) == 0U;
+}
+
+void NativeA32Memory::AbortRollbackCheckpoint() const noexcept {
+    if (mGpuPageTrack != nullptr && mGpuPageTrack->Rollback.Active) {
+        mGpuPageTrack->Rollback.Aborted = true;
+    }
+}
+
+bool NativeA32Memory::BeginRollbackCheckpoint(size_t maxPages) {
+    if (mGpuPageTrack == nullptr || mGpuPageTrack->Rollback.Active ||
+        mTraceWriteFingerprint || !mEscapedWritePointers.empty() ||
+        !mRangeVersionsValid || maxPages == 0U) {
+        return false;
+    }
+    GuestMemoryBeforeTableChange();
+    auto& rb = mGpuPageTrack->Rollback;
+    if (!rb.SavedBitmap) {
+        rb.SavedBitmap = std::make_unique<uint64_t[]>(GpuPageTrackState::kBitmapWords);
+        std::memset(rb.SavedBitmap.get(), 0,
+                    GpuPageTrackState::kBitmapWords * sizeof(uint64_t));
+    }
+    const size_t arenaBytes = maxPages * PageSize;
+    if (rb.PageArena.size() < arenaBytes) {
+        rb.PageArena.resize(arenaBytes);
+    }
+    rb.SavedPages.clear();
+    if (rb.SavedPages.capacity() < maxPages) {
+        rb.SavedPages.reserve(maxPages);
+    }
+    rb.MaxPages = maxPages;
+    rb.SavedRegionEpoch = mGpuPageTrack->RegionEpoch;
+    rb.SavedDeferredWrites = mDeferredWrites;
+    rb.SavedDeferredPages = mDeferredPages;
+    rb.Aborted = false;
+    rb.Overflowed = false;
+    rb.Active = true;
+    // Trap every mapped writable page's fast write pointer so the first write
+    // to any page captures its original 4 KiB image before mutating bytes.
+    for (const auto& region : mRegions) {
+        if (!region.Writable || region.Bytes.empty()) {
+            continue;
+        }
+        const size_t firstPage = region.BaseAddress >> PageShift;
+        const size_t lastPage = static_cast<size_t>(
+            (static_cast<uint64_t>(region.BaseAddress) + region.Bytes.size() - 1U) >>
+            PageShift);
+        for (size_t page = firstPage; page <= lastPage; ++page) {
+            auto& group = mFastPageGroups[page / FastGroupPageCount];
+            if (group) {
+                group[page & FastGroupPageMask].Write = nullptr;
+            }
+        }
+    }
+    return true;
+}
+
+void NativeA32Memory::RecordRollbackRangeBeforeWrite(
+    uint32_t address, size_t size) const noexcept {
+    if (size == 0U || mGpuPageTrack == nullptr ||
+        !mGpuPageTrack->Rollback.Active) [[likely]] {
+        return;
+    }
+    auto& rb = mGpuPageTrack->Rollback;
+    if (rb.Aborted || rb.Overflowed) [[unlikely]] {
+        return;
+    }
+    const size_t firstPage = address >> PageShift;
+    const size_t lastPage = static_cast<size_t>(
+        (static_cast<uint64_t>(address) + size - 1U) >> PageShift);
+    uint64_t* const bitmap = rb.SavedBitmap.get();
+    for (size_t page = firstPage; page <= lastPage && page < PageCount; ++page) {
+        const size_t wordIdx = page >> 6U;
+        const uint64_t bit = uint64_t{1} << (page & 63U);
+        if ((bitmap[wordIdx] & bit) != 0U) {
+            continue;
+        }
+        auto& group = mFastPageGroups[page / FastGroupPageCount];
+        FastPage* entry = group ? &group[page & FastGroupPageMask] : nullptr;
+        if (entry != nullptr && entry->Bytes != nullptr) {
+            if (rb.SavedPages.size() >= rb.MaxPages) {
+                rb.Overflowed = true;
+                rb.Aborted = true;
+                return;
+            }
+            const uint32_t slot = static_cast<uint32_t>(rb.SavedPages.size());
+            std::memcpy(rb.PageArena.data() + static_cast<size_t>(slot) * PageSize,
+                        entry->Bytes, PageSize);
+            bitmap[wordIdx] |= bit;
+            rb.SavedPages.push_back({page, const_cast<uint8_t*>(entry->Bytes), slot,
+                                     static_cast<uint16_t>(PageSize)});
+        } else {
+            const uint32_t pageAddr = static_cast<uint32_t>(page << PageShift);
+            const uint64_t pageEnd = static_cast<uint64_t>(pageAddr) + PageSize;
+            bool savedAnySlice = false;
+            for (auto& region : mRegions) {
+                const uint64_t regBegin = region.BaseAddress;
+                const uint64_t regEnd = regBegin + region.Bytes.size();
+                if (regEnd <= pageAddr || regBegin >= pageEnd) {
+                    continue;
+                }
+                const uint64_t overlapBegin = std::max<uint64_t>(regBegin, pageAddr);
+                const uint64_t overlapEnd = std::min<uint64_t>(regEnd, pageEnd);
+                if (overlapEnd > overlapBegin) {
+                    if (rb.SavedPages.size() >= rb.MaxPages) {
+                        rb.Overflowed = true;
+                        rb.Aborted = true;
+                        return;
+                    }
+                    const uint32_t slot = static_cast<uint32_t>(rb.SavedPages.size());
+                    const uint16_t copyBytes =
+                        static_cast<uint16_t>(overlapEnd - overlapBegin);
+                    uint8_t* backing = region.Bytes.data() + (overlapBegin - regBegin);
+                    std::memcpy(rb.PageArena.data() + static_cast<size_t>(slot) * PageSize,
+                                backing, copyBytes);
+                    rb.SavedPages.push_back({page, backing, slot, copyBytes});
+                    savedAnySlice = true;
+                }
+            }
+            if (!savedAnySlice) {
+                continue;
+            }
+            bitmap[wordIdx] |= bit;
+        }
+        if (entry != nullptr && entry->Bytes != nullptr &&
+            entry->Write == nullptr && !mTraceWriteFingerprint &&
+            !IsGpuRegisteredPage(page) &&
+            !std::binary_search(mObservedWritePages.begin(),
+                                mObservedWritePages.end(), page) &&
+            !std::binary_search(mTrappedPages.begin(), mTrappedPages.end(), page) &&
+            !std::binary_search(mDeferredPages.begin(), mDeferredPages.end(), page)) {
+            const uint32_t pageAddr = static_cast<uint32_t>(page << PageShift);
+            const auto* region = FindRegion(pageAddr, PageSize);
+            if (region != nullptr && region->Writable) {
+                entry->Write = const_cast<uint8_t*>(entry->Bytes);
+            }
+        }
+    }
+}
+
+void NativeA32Memory::RestoreWritableFastPointersAfterRollback(
+    const std::vector<size_t>& previousDeferredPages) noexcept {
+    if (previousDeferredPages != mDeferredPages) {
+        for (const size_t page : previousDeferredPages) {
+            if (std::binary_search(mDeferredPages.begin(), mDeferredPages.end(), page) ||
+                std::binary_search(mTrappedPages.begin(), mTrappedPages.end(), page)) {
+                continue;
+            }
+            auto& group = mFastPageGroups[page / FastGroupPageCount];
+            if (!group) {
+                continue;
+            }
+            const uint32_t address = static_cast<uint32_t>(page << PageShift);
+            const auto* region = FindRegion(address, PageSize);
+            if (region == nullptr) {
+                continue;
+            }
+            auto& entry = group[page & FastGroupPageMask];
+            const uint8_t* bytes =
+                region->Bytes.data() + (address - region->BaseAddress);
+            AssignFastPointers(page, entry, bytes, region->Writable);
+        }
+        for (const size_t page : mDeferredPages) {
+            auto& group = mFastPageGroups[page / FastGroupPageCount];
+            if (!group) {
+                continue;
+            }
+            auto& entry = group[page & FastGroupPageMask];
+            if (entry.Read != nullptr || entry.Write != nullptr || entry.Bytes != nullptr) {
+                entry.Read = nullptr;
+                SetFlatRead(page, nullptr);
+                entry.Write = nullptr;
+                entry.Bytes = nullptr;
+            }
+        }
+    }
+    if (mTraceWriteFingerprint) {
+        return;
+    }
+    const bool hasGpuTracked =
+        mGpuPageTrack != nullptr &&
+        mGpuPageTrack->HasAnyRegistered.load(std::memory_order_relaxed);
+    const bool hasObserved = !mObservedWritePages.empty();
+    for (const auto& region : mRegions) {
+        if (!region.Writable || region.Bytes.empty()) {
+            continue;
+        }
+        const size_t firstPage = region.BaseAddress >> PageShift;
+        const size_t lastPage = static_cast<size_t>(
+            (static_cast<uint64_t>(region.BaseAddress) + region.Bytes.size() - 1U) >>
+            PageShift);
+        for (size_t page = firstPage; page <= lastPage; ++page) {
+            auto& group = mFastPageGroups[page / FastGroupPageCount];
+            if (!group) {
+                continue;
+            }
+            auto& entry = group[page & FastGroupPageMask];
+            if (entry.Bytes == nullptr || entry.Write != nullptr) {
+                continue;
+            }
+            if (hasGpuTracked && IsGpuRegisteredPage(page)) {
+                continue;
+            }
+            if (hasObserved &&
+                std::binary_search(mObservedWritePages.begin(),
+                                   mObservedWritePages.end(), page)) {
+                continue;
+            }
+            entry.Write = const_cast<uint8_t*>(entry.Bytes);
+        }
+    }
+}
+
+void NativeA32Memory::CommitRollbackCheckpoint() {
+    if (mGpuPageTrack == nullptr || !mGpuPageTrack->Rollback.Active) {
+        return;
+    }
+    GuestMemoryBeforeTableChange();
+    auto& rb = mGpuPageTrack->Rollback;
+    uint64_t* const bitmap = rb.SavedBitmap.get();
+    if (bitmap != nullptr) {
+        for (const auto& saved : rb.SavedPages) {
+            bitmap[saved.Page >> 6U] &= ~(uint64_t{1} << (saved.Page & 63U));
+        }
+    }
+    rb.SavedPages.clear();
+    rb.SavedDeferredWrites.clear();
+    rb.SavedDeferredPages.clear();
+    rb.Aborted = false;
+    rb.Overflowed = false;
+    rb.Active = false;
+    RestoreWritableFastPointersAfterRollback(mDeferredPages);
+}
+
+bool NativeA32Memory::CommitAndRearmRollbackCheckpoint() {
+    if (mGpuPageTrack == nullptr || !mGpuPageTrack->Rollback.Active) {
+        return false;
+    }
+    if (!mEscapedWritePointers.empty()) {
+        CommitRollbackCheckpoint();
+        return false;
+    }
+    GuestMemoryBeforeTableChange();
+    auto& rb = mGpuPageTrack->Rollback;
+    if (rb.Aborted || rb.Overflowed ||
+        rb.SavedRegionEpoch != mGpuPageTrack->RegionEpoch) {
+        const size_t maxPages = rb.MaxPages;
+        CommitRollbackCheckpoint();
+        return BeginRollbackCheckpoint(maxPages);
+    }
+    // O(dirty) fast path: untouched writable pages are already write-trapped
+    // (Write == nullptr), so only clear SavedBitmap and re-trap the dirty pages.
+    uint64_t* const bitmap = rb.SavedBitmap.get();
+    for (const auto& saved : rb.SavedPages) {
+        if (bitmap != nullptr) {
+            bitmap[saved.Page >> 6U] &= ~(uint64_t{1} << (saved.Page & 63U));
+        }
+        auto& group = mFastPageGroups[saved.Page / FastGroupPageCount];
+        if (group) {
+            group[saved.Page & FastGroupPageMask].Write = nullptr;
+        }
+    }
+    rb.SavedPages.clear();
+    rb.SavedRegionEpoch = mGpuPageTrack->RegionEpoch;
+    rb.SavedDeferredWrites = mDeferredWrites;
+    rb.SavedDeferredPages = mDeferredPages;
+    rb.Aborted = false;
+    rb.Overflowed = false;
+    return true;
+}
+
+bool NativeA32Memory::CanRollback() const noexcept {
+    if (mGpuPageTrack == nullptr) {
+        return false;
+    }
+    const auto& rb = mGpuPageTrack->Rollback;
+    return rb.Active && !rb.Aborted && !rb.Overflowed &&
+           rb.SavedRegionEpoch == mGpuPageTrack->RegionEpoch;
+}
+
+bool NativeA32Memory::RollbackToCheckpoint() {
+    if (mGpuPageTrack == nullptr || !mGpuPageTrack->Rollback.Active) {
+        return false;
+    }
+    GuestMemoryBeforeTableChange();
+    auto& rb = mGpuPageTrack->Rollback;
+    const bool valid = !rb.Aborted && !rb.Overflowed &&
+                       rb.SavedRegionEpoch == mGpuPageTrack->RegionEpoch;
+    uint64_t* const bitmap = rb.SavedBitmap.get();
+    if (!valid) {
+        if (bitmap != nullptr) {
+            for (const auto& saved : rb.SavedPages) {
+                bitmap[saved.Page >> 6U] &= ~(uint64_t{1} << (saved.Page & 63U));
+            }
+        }
+        rb.SavedPages.clear();
+        rb.SavedDeferredWrites.clear();
+        rb.SavedDeferredPages.clear();
+        rb.Active = false;
+        RestoreWritableFastPointersAfterRollback(mDeferredPages);
+        return false;
+    }
+    const uint64_t nextGen = ++mRangeGeneration;
+    if (nextGen == 0U) {
+        mRangeVersionsValid = false;
+    }
+    const bool hasGpuTracked =
+        mGpuPageTrack->HasAnyRegistered.load(std::memory_order_relaxed);
+    const bool hasWriteObserver = static_cast<bool>(mWriteObserver) && !mWatchSuppressed;
+    for (const auto& saved : rb.SavedPages) {
+        std::memcpy(saved.BackingBytes,
+                    rb.PageArena.data() +
+                        static_cast<size_t>(saved.ArenaSlot) * PageSize,
+                    saved.CopyBytes);
+        if (bitmap != nullptr) {
+            bitmap[saved.Page >> 6U] &= ~(uint64_t{1} << (saved.Page & 63U));
+        }
+        auto& group = mFastPageGroups[saved.Page / FastGroupPageCount];
+        if (group) {
+            group[saved.Page & FastGroupPageMask].WriteGeneration = nextGen;
+        }
+        if (hasGpuTracked) {
+            OnGpuTrackedRangeWritten(saved.Page, saved.Page);
+        }
+        if (hasWriteObserver) {
+            const uint32_t pageAddr = static_cast<uint32_t>(saved.Page << PageShift);
+            const auto overlap = std::lower_bound(
+                mObservedWriteRanges.begin(), mObservedWriteRanges.end(), pageAddr,
+                [](const auto& range, uint32_t value) {
+                    return uint64_t{range.first} + range.second <= value;
+                });
+            if (overlap != mObservedWriteRanges.end() &&
+                overlap->first < uint64_t{pageAddr} + saved.CopyBytes) {
+                mWriteObserver(pageAddr, saved.CopyBytes);
+            }
+        }
+    }
+    if (!rb.SavedPages.empty()) {
+        mGpuPageTrack->WriteGen.fetch_add(1U, std::memory_order_release);
+    }
+    std::vector<size_t> previousDeferredPages = std::move(mDeferredPages);
+    mDeferredWrites = std::move(rb.SavedDeferredWrites);
+    mDeferredPages = std::move(rb.SavedDeferredPages);
+    rb.SavedPages.clear();
+    rb.SavedDeferredWrites.clear();
+    rb.SavedDeferredPages.clear();
+    rb.Aborted = false;
+    rb.Overflowed = false;
+    rb.Active = false;
+    RestoreWritableFastPointersAfterRollback(previousDeferredPages);
+    return true;
+}
+
+bool NativeA32Memory::RollbackCheckpointActive() const noexcept {
+    return mGpuPageTrack != nullptr && mGpuPageTrack->Rollback.Active;
+}
+
+bool NativeA32Memory::RollbackCheckpointAborted() const noexcept {
+    return mGpuPageTrack != nullptr && mGpuPageTrack->Rollback.Aborted;
+}
+
+NativeA32Memory::RollbackStats
+NativeA32Memory::CurrentRollbackStats() const noexcept {
+    RollbackStats stats{};
+    if (mGpuPageTrack != nullptr) {
+        const auto& rb = mGpuPageTrack->Rollback;
+        stats.SavedPages = rb.SavedPages.size();
+        stats.MaxPages = rb.MaxPages;
+        stats.Active = rb.Active;
+        stats.Aborted = rb.Aborted;
+        stats.Overflowed = rb.Overflowed;
+    }
+    return stats;
 }
 
 bool NativeA32Memory::IsGpuRegisteredPage(size_t page) const noexcept {
@@ -491,7 +897,8 @@ void NativeA32Memory::RestoreFastWriteAfterGpuUntrap(size_t page) noexcept {
     if (entry.Bytes == nullptr || entry.Write != nullptr || mTraceWriteFingerprint) {
         return;
     }
-    if (std::binary_search(mObservedWritePages.begin(), mObservedWritePages.end(), page) ||
+    if (IsRollbackTrappedPage(page) ||
+        std::binary_search(mObservedWritePages.begin(), mObservedWritePages.end(), page) ||
         std::binary_search(mTrappedPages.begin(), mTrappedPages.end(), page) ||
         std::binary_search(mDeferredPages.begin(), mDeferredPages.end(), page)) {
         return;
@@ -1004,6 +1411,33 @@ uint64_t NativeA32Memory::ContentFingerprint() const {
     return hash;
 }
 
+uint64_t NativeA32Memory::RawContentFingerprintNoMaterialize() const noexcept {
+    uint64_t hash = 14695981039346656037ULL;
+    const auto append = [&](const void* data, size_t size) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t index = 0; index < size; ++index) {
+            hash ^= bytes[index];
+            hash *= 1099511628211ULL;
+        }
+    };
+    for (const auto& region : mRegions) {
+        append(region.Name.data(), region.Name.size());
+        append(&region.BaseAddress, sizeof(region.BaseAddress));
+        append(&region.Writable, sizeof(region.Writable));
+        append(&region.Executable, sizeof(region.Executable));
+        if (!region.Bytes.empty()) {
+            append(region.Bytes.data(), region.Bytes.size());
+        }
+    }
+    const size_t deferredCount = mDeferredWrites.size();
+    append(&deferredCount, sizeof(deferredCount));
+    for (const auto& dw : mDeferredWrites) {
+        append(&dw.Address, sizeof(dw.Address));
+        append(&dw.Size, sizeof(dw.Size));
+    }
+    return hash;
+}
+
 uint64_t NativeA32Memory::StateFingerprint() const {
     if (!MaterializeDeferredWrites())
         throw std::runtime_error("cannot fingerprint deferred guest memory");
@@ -1174,8 +1608,9 @@ bool ValidateRegionMetaList(
 
 } // namespace
 
-NativeA32Memory::RawMetadataSnapshot NativeA32Memory::CaptureRawMetadata() const {
-    if (!MaterializeDeferredWrites()) {
+NativeA32Memory::RawMetadataSnapshot NativeA32Memory::CaptureRawMetadata(
+    bool materializeDeferred) const {
+    if (materializeDeferred && !MaterializeDeferredWrites()) {
         throw std::runtime_error("cannot capture deferred guest memory");
     }
     RawMetadataSnapshot raw;
@@ -1332,6 +1767,12 @@ bool NativeA32Memory::PrepareInPlaceRestore(
         return false;
     }
     GuestMemoryBeforeTableChange();
+    if (mGpuPageTrack != nullptr) {
+        ++mGpuPageTrack->RegionEpoch;
+        if (mGpuPageTrack->Rollback.Active) {
+            mGpuPageTrack->Rollback.Aborted = true;
+        }
+    }
     mDeferredWrites.clear();
     mDeferredPages.clear();
     mEscapedWritePointers.clear();
@@ -1832,6 +2273,9 @@ bool NativeA32Memory::ResolveDeferredRead(uint32_t address, size_t size) const {
                             entry.Size));
                 }
                 gDeferredReadResolves.fetch_add(1U, std::memory_order_relaxed);
+                for (const auto& [spanAddr, spanBytes] : batchSpans) {
+                    RecordRollbackRangeBeforeWrite(spanAddr, spanBytes.size());
+                }
                 if (!(*batchReader)(batchSpans)) return false;
                 GuestMemoryBeforeTableChange();
                 std::erase_if(mDeferredWrites, [&](const DeferredWrite& entry) {
@@ -1846,6 +2290,9 @@ bool NativeA32Memory::ResolveDeferredRead(uint32_t address, size_t size) const {
             const auto reader = found->Reader;
             gDeferredReadResolves.fetch_add(1U, std::memory_order_relaxed);
             auto* region = const_cast<NativeA32Memory*>(this)->FindRegion(low, count);
+            if (region != nullptr) {
+                RecordRollbackRangeBeforeWrite(low, count);
+            }
             if (!region || !(*reader)(low, std::span<uint8_t>(
                     region->Bytes.data() + (low - region->BaseAddress), count)))
                 return false;
@@ -1889,6 +2336,7 @@ std::span<uint8_t> NativeA32Memory::SynchronousWriteView(
         (!mDeferredWrites.empty() && !ResolveDeferredRead(address, size))) {
         return {};
     }
+    RecordRollbackRangeBeforeWrite(address, size);
     return {region->Bytes.data() + (address - region->BaseAddress), size};
 }
 
@@ -1962,6 +2410,7 @@ uint8_t* NativeA32Memory::GetWritePointer(uint32_t address, size_t size) {
         mPendingTracedPointerWrites.emplace_back(address, size);
     }
     GuestMemoryBeforeTableChange();
+    AbortRollbackCheckpoint();
     AddWriteRange(mEscapedWritePointers, address, size);
     NotifyObservedWrite(address, size);
     ++mRangeGeneration;
@@ -2010,6 +2459,7 @@ bool NativeA32Memory::WriteBytes(uint32_t address,
     if (region == nullptr || !region->Writable) {
         return false;
     }
+    RecordRollbackRangeBeforeWrite(address, bytes.size());
     const size_t offset = static_cast<size_t>(address - region->BaseAddress);
     std::copy(bytes.begin(), bytes.end(),
               region->Bytes.begin() + static_cast<std::ptrdiff_t>(offset));
@@ -2060,6 +2510,7 @@ bool NativeA32Memory::WriteHostBytes(
     if (region == nullptr) {
         return false;
     }
+    RecordRollbackRangeBeforeWrite(address, bytes.size());
     const size_t offset = static_cast<size_t>(address - region->BaseAddress);
     std::copy(bytes.begin(), bytes.end(),
               region->Bytes.begin() + static_cast<std::ptrdiff_t>(offset));
@@ -2084,6 +2535,7 @@ bool NativeA32Memory::Fill(uint32_t address, size_t size, uint8_t value) {
     if (region == nullptr || !region->Writable) {
         return false;
     }
+    RecordRollbackRangeBeforeWrite(address, size);
     const size_t offset = static_cast<size_t>(address - region->BaseAddress);
     std::memset(region->Bytes.data() + offset, value, size);
     if (mTraceWriteFingerprint) [[unlikely]] {
@@ -2162,6 +2614,7 @@ bool NativeA32Memory::CopyGuestBytes(uint32_t dst, uint32_t src, size_t size,
             if (faultAddress != nullptr) *faultAddress = src;
             return false;
         }
+        RecordRollbackRangeBeforeWrite(dst, size);
         const uint8_t* const s =
             srcRegion->Bytes.data() + static_cast<size_t>(src - srcRegion->BaseAddress);
         uint8_t* const d =
@@ -2401,6 +2854,7 @@ bool NativeA32Memory::WriteSized(uint32_t address, uint8_t size,
         }
         return false;
     }
+    RecordRollbackRangeBeforeWrite(address, size);
     const size_t offset = static_cast<size_t>(address - region->BaseAddress);
     switch (size) {
     case 1: std::memcpy(region->Bytes.data() + offset, &value, 1); break;

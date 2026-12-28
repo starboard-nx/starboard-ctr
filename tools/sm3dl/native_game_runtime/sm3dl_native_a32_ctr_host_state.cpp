@@ -195,6 +195,8 @@ struct NativeA32CtrHostServices::RawStateSnapshot {
     struct RawKernelObject {
         uint32_t Id = 0U;
         std::string Type;
+        KernelObjectKind Kind = KernelObjectKind::Other;
+        KernelServiceKind Service = KernelServiceKind::None;
         std::optional<uint32_t> ThreadId;
         std::optional<uint32_t> OwnerThreadId;
         uint32_t RecursionCount = 0U;
@@ -207,6 +209,8 @@ struct NativeA32CtrHostServices::RawStateSnapshot {
         uint32_t FilePriority = 0U;
         bool FileClosed = false;
         uint64_t SaveJournalWriter = 0U;
+        std::shared_ptr<NativeA32CtrFile> FileBackend;
+        std::shared_ptr<RomFsBackingFile> RomFsBacking;
         std::optional<uint32_t> MappedAddress;
         int64_t MaximumCount = 0;
         bool TimerArmed = false;
@@ -260,6 +264,8 @@ struct NativeA32CtrHostServices::RawStateSnapshot {
     std::vector<MemoryAlias> MemoryAliases;
     uint64_t NextArchiveHandle = 1U;
     uint64_t SystemTicks = 0U;
+    uint64_t NextDateTimeUpdateTick = 0U;
+    bool DateTimePublished = false;
     uint32_t AptLockId = 0U;
     uint32_t AptNotificationEventId = 0U;
     uint32_t AptParameterEventId = 0U;
@@ -271,6 +277,7 @@ struct NativeA32CtrHostServices::RawStateSnapshot {
     uint32_t FsPriority = 0xFFFFFFFFU;
     uint32_t GspPriorityWithRights = 0U;
     std::array<GspScreenState, 2> GspScreens{};
+    std::map<uint32_t, uint32_t> GspHardwareRegisters;
     bool LcdForceBlack = true;
     uint32_t AptApplicationId = 0U;
     bool AptWakeupPending = false;
@@ -333,6 +340,9 @@ struct NativeA32CtrHostServices::RawStateSnapshot {
     bool IrUserPollingEnabled = false;
     bool IrUserScheduleInitialized = false;
     uint64_t NextIrUserTick = 0U;
+    std::vector<uint32_t> KernelTimerIds;
+    CtrStickDirectionFilterState CirclePadDirectionState{};
+    CtrStickDirectionFilterState CStickDirectionState{};
 };
 
 std::shared_ptr<const NativeA32CtrHostServices::RawStateSnapshot>
@@ -400,6 +410,8 @@ NativeA32CtrHostServices::CaptureRawStateSnapshot() const {
         raw->Objects.push_back({
             static_cast<uint32_t>(index + 1U),
             obj.Type,
+            obj.Kind,
+            obj.Service,
             obj.ThreadId,
             obj.OwnerThreadId,
             obj.RecursionCount,
@@ -412,6 +424,8 @@ NativeA32CtrHostServices::CaptureRawStateSnapshot() const {
             obj.FilePriority,
             obj.FileClosed,
             obj.SaveJournalWriter,
+            obj.FileBackend,
+            obj.RomFsBacking,
             obj.MappedAddress,
             obj.MaximumCount,
             obj.TimerArmed,
@@ -456,6 +470,8 @@ NativeA32CtrHostServices::CaptureRawStateSnapshot() const {
     raw->MemoryAliases = mMemoryAliases;
     raw->NextArchiveHandle = mNextArchiveHandle;
     raw->SystemTicks = mSystemTicks;
+    raw->NextDateTimeUpdateTick = mNextDateTimeUpdateTick;
+    raw->DateTimePublished = mDateTimePublished;
     raw->AptLockId = objectId(mAptLock);
     raw->AptNotificationEventId = objectId(mAptNotificationEvent);
     raw->AptParameterEventId = objectId(mAptParameterEvent);
@@ -467,6 +483,7 @@ NativeA32CtrHostServices::CaptureRawStateSnapshot() const {
     raw->FsPriority = mFsPriority;
     raw->GspPriorityWithRights = mGspPriorityWithRights;
     raw->GspScreens = mGspScreens;
+    raw->GspHardwareRegisters = mGspHardwareRegisters;
     raw->LcdForceBlack = mLcdForceBlack;
     raw->AptApplicationId = mAptApplicationId;
     raw->AptWakeupPending = mAptWakeupPending;
@@ -553,7 +570,250 @@ NativeA32CtrHostServices::CaptureRawStateSnapshot() const {
         raw->IrUserScheduleInitialized = mIrUserScheduleInitialized;
         raw->NextIrUserTick = mNextIrUserTick;
     }
+    raw->KernelTimerIds.reserve(mKernelTimers.size());
+    for (const auto& timer : mKernelTimers) {
+        if (const uint32_t id = objectId(timer); id != 0U) {
+            raw->KernelTimerIds.push_back(id);
+        }
+    }
+    raw->CirclePadDirectionState = mCirclePadDirectionState;
+    raw->CStickDirectionState = mCStickDirectionState;
     return raw;
+}
+
+bool NativeA32CtrHostServices::CanRestoreRawStateSnapshot(
+    const RawStateSnapshot& raw) const noexcept {
+    if (!mParkedFileReads.empty()) {
+        return false;
+    }
+    const size_t objectCount = raw.Objects.size();
+    for (const auto& h : raw.Handles) {
+        if (h.ObjectId == 0U || h.ObjectId > objectCount) {
+            return false;
+        }
+    }
+    for (const auto& w : raw.SyncWaiters) {
+        for (const uint32_t id : w.ObjectIds) {
+            if (id == 0U || id > objectCount) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool NativeA32CtrHostServices::RestoreRawStateSnapshot(
+    const RawStateSnapshot& raw, NativeA32Process& process) {
+    if (!CanRestoreRawStateSnapshot(raw)) {
+        return false;
+    }
+    NativeA32CtrHostServices staged(mConfig);
+    std::vector<std::shared_ptr<KernelObject>> objects;
+    objects.reserve(raw.Objects.size());
+    for (const auto& src : raw.Objects) {
+        auto obj = std::make_shared<KernelObject>();
+        obj->Type = src.Type;
+        obj->Kind = src.Kind;
+        obj->Service = src.Service;
+        obj->ThreadId = src.ThreadId;
+        obj->OwnerThreadId = src.OwnerThreadId;
+        obj->RecursionCount = src.RecursionCount;
+        obj->AvailableCount = src.AvailableCount;
+        obj->ResetType = src.ResetType;
+        obj->FilePath = src.FilePath;
+        obj->FileOffset = src.FileOffset;
+        obj->FileSize = src.FileSize;
+        obj->FileOpenMode = src.FileOpenMode;
+        obj->FilePriority = src.FilePriority;
+        obj->FileClosed = src.FileClosed;
+        obj->SaveJournalWriter = src.SaveJournalWriter;
+        obj->FileBackend = src.FileBackend;
+        obj->RomFsBacking = src.RomFsBacking;
+        obj->MappedAddress = src.MappedAddress;
+        obj->MaximumCount = src.MaximumCount;
+        obj->TimerArmed = src.TimerArmed;
+        obj->TimerNextTick = src.TimerNextTick;
+        obj->TimerIntervalTicks = src.TimerIntervalTicks;
+        objects.push_back(std::move(obj));
+    }
+    const auto resolveObj = [&](uint32_t id) -> std::shared_ptr<KernelObject> {
+        if (id == 0U || id > objects.size()) {
+            return {};
+        }
+        return objects[id - 1U];
+    };
+    staged.mKernelTimers.reserve(raw.KernelTimerIds.size());
+    for (const uint32_t id : raw.KernelTimerIds) {
+        if (auto timer = resolveObj(id)) {
+            staged.mKernelTimers.push_back(std::move(timer));
+        }
+    }
+    staged.mHandles.reserve(raw.Handles.size());
+    for (const auto& h : raw.Handles) {
+        auto obj = resolveObj(h.ObjectId);
+        if (!obj) {
+            return false;
+        }
+        staged.mHandles.push_back({h.Value, std::move(obj)});
+    }
+    staged.RebuildHandleIndex();
+    staged.mArbiterWaiters.reserve(raw.ArbiterWaiters.size());
+    for (const auto& w : raw.ArbiterWaiters) {
+        staged.mArbiterWaiters.push_back(
+            {resolveObj(w.ArbiterId), &process, w.ThreadId, w.Address});
+    }
+    staged.mSynchronizationWaiters.reserve(raw.SyncWaiters.size());
+    for (const auto& w : raw.SyncWaiters) {
+        SynchronizationWaiter waiter;
+        waiter.Process = &process;
+        waiter.ThreadId = w.ThreadId;
+        waiter.WaitAll = w.WaitAll;
+        waiter.SingleObject = w.SingleObject;
+        waiter.DeadlineTick = w.DeadlineTick;
+        if (waiter.DeadlineTick.has_value()) {
+            ++staged.mTimedSynchronizationWaiters;
+        }
+        waiter.Objects.reserve(w.ObjectIds.size());
+        for (const uint32_t id : w.ObjectIds) {
+            auto obj = resolveObj(id);
+            if (!obj) {
+                return false;
+            }
+            waiter.Objects.push_back(std::move(obj));
+        }
+        staged.mSynchronizationWaiters.push_back(std::move(waiter));
+    }
+    staged.mSleepWaiters.reserve(raw.SleepWaiters.size());
+    for (const auto& w : raw.SleepWaiters) {
+        staged.mSleepWaiters.push_back({&process, w.ThreadId, w.WakeTick});
+    }
+    staged.mArchives = raw.Archives;
+    staged.mNextSlot = raw.NextSlot;
+    staged.mNextGeneration = raw.NextGeneration;
+    staged.mFallbackPc = raw.FallbackPc;
+    staged.mFallbackReason = raw.FallbackReason;
+    staged.mFallbackRawOperation = raw.FallbackRawOperation;
+    staged.mLinearHeapCursor = raw.LinearHeapCursor;
+    staged.mAllocationIndex = raw.AllocationIndex;
+    staged.mMemoryOverrides = raw.MemoryOverrides;
+    staged.mMemoryAliases = raw.MemoryAliases;
+    staged.mNextArchiveHandle = raw.NextArchiveHandle;
+    staged.mSystemTicks = raw.SystemTicks;
+    staged.mNextDateTimeUpdateTick = raw.NextDateTimeUpdateTick;
+    staged.mDateTimePublished = raw.DateTimePublished;
+    staged.mAptLock = resolveObj(raw.AptLockId);
+    staged.mAptNotificationEvent = resolveObj(raw.AptNotificationEventId);
+    staged.mAptParameterEvent = resolveObj(raw.AptParameterEventId);
+    staged.mGpuRightOwner = resolveObj(raw.GpuRightOwnerId);
+    staged.mGspInterruptEvent = resolveObj(raw.GspInterruptEventId);
+    staged.mGspSharedMemory = resolveObj(raw.GspSharedMemoryId);
+    staged.mGspThreadId = raw.GspThreadId;
+    staged.mGspPriority = raw.GspPriority;
+    staged.mFsPriority = raw.FsPriority;
+    staged.mGspPriorityWithRights = raw.GspPriorityWithRights;
+    staged.mGspScreens = raw.GspScreens;
+    staged.mGspHardwareRegisters = raw.GspHardwareRegisters;
+    staged.mLcdForceBlack = raw.LcdForceBlack;
+    staged.mAptApplicationId = raw.AptApplicationId;
+    staged.mAptWakeupPending = raw.AptWakeupPending;
+    staged.mAptCaptureBufferInfo = raw.AptCaptureBufferInfo;
+    staged.mAptCpuTimeLimit = raw.AptCpuTimeLimit;
+    staged.mAptScreenCapturePostPermission = raw.AptScreenCapturePostPermission;
+    if (raw.AptParam.has_value()) {
+        staged.mAptParameter = AptParameter{
+            raw.AptParam->Sender,
+            raw.AptParam->Destination,
+            raw.AptParam->Signal,
+            resolveObj(raw.AptParam->ObjectId),
+            raw.AptParam->Buffer,
+        };
+    }
+    staged.mAptLibraryApplet = raw.AptApplet;
+    staged.mDspComponent = raw.DspComponent;
+    staged.mDspProgramMask = raw.DspProgramMask;
+    staged.mDspDataMask = raw.DspDataMask;
+    staged.mDspSemaphoreMask = raw.DspSemaphoreMask;
+    staged.mDspSemaphoreValue = raw.DspSemaphoreValue;
+    staged.mDspAudioRunning = raw.DspAudioRunning;
+    staged.mNextDspAudioFrameTick = raw.NextDspAudioFrameTick;
+    staged.mPendingDspAudioFrames = raw.PendingDspAudioFrames;
+    for (size_t t = 0U; t < staged.mDspInterruptEvents.size(); ++t) {
+        for (size_t c = 0U; c < staged.mDspInterruptEvents[t].size(); ++c) {
+            staged.mDspInterruptEvents[t][c] = resolveObj(raw.DspInterruptEventIds[t][c]);
+        }
+    }
+    staged.mDspSemaphoreEvent = resolveObj(raw.DspSemaphoreEventId);
+    staged.mY2rCompletionEvent = resolveObj(raw.Y2rCompletionEventId);
+    staged.mY2r = raw.Y2r;
+    staged.mDspPipeOutput = raw.DspPipeOutput;
+    staged.mHidSharedMemory = resolveObj(raw.HidSharedMemoryId);
+    for (size_t i = 0U; i < staged.mHidEvents.size(); ++i) {
+        staged.mHidEvents[i] = resolveObj(raw.HidEventIds[i]);
+    }
+    staged.mHidRuntimeProfile = raw.HidRuntimeProfile;
+    staged.mNextHidPadTick = raw.NextHidPadTick;
+    staged.mNextHidAccelerometerTick = raw.NextHidAccelerometerTick;
+    staged.mNextHidGyroscopeTick = raw.NextHidGyroscopeTick;
+    staged.mNextHidPadIndex = raw.NextHidPadIndex;
+    staged.mNextHidTouchIndex = raw.NextHidTouchIndex;
+    staged.mNextHidAccelerometerIndex = raw.NextHidAccelerometerIndex;
+    staged.mNextHidGyroscopeIndex = raw.NextHidGyroscopeIndex;
+    staged.mHidScheduleInitialized = raw.HidScheduleInitialized;
+    staged.mHidAccelerometerScheduleInitialized = raw.HidAccelerometerScheduleInitialized;
+    staged.mHidGyroscopeScheduleInitialized = raw.HidGyroscopeScheduleInitialized;
+    staged.mHidAccelerometerEnableCount = raw.HidAccelerometerEnableCount;
+    staged.mHidGyroscopeEnableCount = raw.HidGyroscopeEnableCount;
+    staged.mNdmSchedulerSuspended = raw.NdmSchedulerSuspended;
+    staged.mNdmSchedulerRunsInBackground = raw.NdmSchedulerRunsInBackground;
+    if (raw.IncludeIrRst) {
+        staged.mIrRstSharedMemory = resolveObj(raw.IrRstSharedMemoryId);
+        staged.mIrRstEvent = resolveObj(raw.IrRstEventId);
+        staged.mIrRstEnabled = raw.IrRstEnabled;
+        staged.mIrRstRawCStick = raw.IrRstRawCStick;
+        staged.mIrRstUpdatePeriodMs = raw.IrRstUpdatePeriodMs;
+        staged.mIrRstScheduleInitialized = raw.IrRstScheduleInitialized;
+        staged.mNextIrRstTick = raw.NextIrRstTick;
+        staged.mNextIrRstIndex = raw.NextIrRstIndex;
+    }
+    if (raw.IncludeIrUser) {
+        staged.mIrUserSharedMemory = resolveObj(raw.IrUserSharedMemoryId);
+        staged.mIrUserReceiveEvent = resolveObj(raw.IrUserReceiveEventId);
+        staged.mIrUserSendEvent = resolveObj(raw.IrUserSendEventId);
+        staged.mIrUserConnStatusEvent = resolveObj(raw.IrUserConnStatusEventId);
+        staged.mIrUserRecvMaxPackets = raw.IrUserRecvMaxPackets;
+        staged.mIrUserRecvMaxDataSize = raw.IrUserRecvMaxDataSize;
+        staged.mIrUserRecvBegin = raw.IrUserRecvBegin;
+        staged.mIrUserRecvEnd = raw.IrUserRecvEnd;
+        staged.mIrUserRecvCount = raw.IrUserRecvCount;
+        staged.mIrUserPollPeriodMs = raw.IrUserPollPeriodMs;
+        staged.mIrUserConnected = raw.IrUserConnected;
+        staged.mIrUserPollingEnabled = raw.IrUserPollingEnabled;
+        staged.mIrUserScheduleInitialized = raw.IrUserScheduleInitialized;
+        staged.mNextIrUserTick = raw.NextIrUserTick;
+    }
+    staged.mCirclePadDirectionState = raw.CirclePadDirectionState;
+    staged.mCStickDirectionState = raw.CStickDirectionState;
+    staged.mRuntimeProfile = mRuntimeProfile;
+    staged.mStubServiceCallCounts = std::move(mStubServiceCallCounts);
+    staged.mDormantMappings = std::move(mDormantMappings);
+    staged.mRomFsWarmWorker = std::move(mRomFsWarmWorker);
+    staged.mSharedRomFsBackings = std::move(mSharedRomFsBackings);
+    staged.mExtDataFileCache = std::move(mExtDataFileCache);
+    staged.mSaveJournal = std::move(mSaveJournal);
+    staged.mSoftwareKeyboardHandler = std::move(mSoftwareKeyboardHandler);
+    staged.mGspDmaScratch = std::move(mGspDmaScratch);
+    staged.mGspSyncCommandListScratch = std::move(mGspSyncCommandListScratch);
+    staged.mInteractiveMiiSelectorEnabled = mInteractiveMiiSelectorEnabled;
+    staged.mObservedSaveRestoreGen = mObservedSaveRestoreGen;
+    staged.mSaveMutationGeneration = mSaveMutationGeneration;
+    staged.mSaveRootConfirmed = mSaveRootConfirmed;
+    staged.mSaveSlotMiisSyncedFromBoot = mSaveSlotMiisSyncedFromBoot;
+    staged.mPlayCoinsExtDataReady = mPlayCoinsExtDataReady;
+    staged.mBootRomFsWarmDeferred = mBootRomFsWarmDeferred;
+    staged.mBootRomFsWarmFastMode = mBootRomFsWarmFastMode;
+    staged.mCachedSaveFormatInfo = mCachedSaveFormatInfo;
+    *this = std::move(staged);
+    return true;
 }
 
 nlohmann::json NativeA32CtrHostServices::EncodeRawStateSnapshot(

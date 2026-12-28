@@ -4540,6 +4540,64 @@ Sm3dlNativePicaSubmissionQueue::CaptureRawStateSnapshot(
     return raw;
 }
 
+bool Sm3dlNativePicaSubmissionQueue::CanRestoreRawStateSnapshot(
+    const RawStateSnapshot& raw) const noexcept {
+    return mCommandListBatchDepth == 0U &&
+           raw.DeferGpuBackedDisplayTransfers == mDeferGpuBackedDisplayTransfers &&
+           raw.NextSubmissionId != 0U && raw.NextCompletionId != 0U;
+}
+
+bool Sm3dlNativePicaSubmissionQueue::RestoreRawStateSnapshot(
+    const RawStateSnapshot& raw) {
+    BatchAwareQueueLock guard(this, mQueueMutex);
+    if (!CanRestoreRawStateSnapshot(raw)) {
+        return false;
+    }
+    mDeferredVertexCaptures.clear();
+    {
+        std::lock_guard pendingGuard(mPendingMutex);
+        mPendingDraws.clear();
+        mPendingCompletions.clear();
+        mPendingDisplayTransfers.clear();
+        mPendingMemoryFills.clear();
+        mHasPending.store(false, std::memory_order_release);
+    }
+    // Keep live GPU render targets and content-addressed geometry/texture caches
+    // intact (NativeA32Memory::RollbackToCheckpoint monotonically bumps page
+    // WriteGeneration so rolled-back pages automatically invalidate). Clear L1
+    // and generation memos so the next draw re-validates generations cleanly.
+    mKnownColorRenderTargets.clear();
+    mKnownColorRenderTargets.insert(
+        raw.KnownColorRenderTargets.begin(), raw.KnownColorRenderTargets.end());
+    mInvalidatedColorRenderTargets.clear();
+    mInvalidatedColorRenderTargets.insert(
+        raw.InvalidatedColorRenderTargets.begin(),
+        raw.InvalidatedColorRenderTargets.end());
+    mRenderTargetStamps.clear();
+    mLastKnownColorRenderTarget.reset();
+    mLastColorStamp = {};
+    mLastDepthStamp = {};
+    mPendingColorStamp = {};
+    mPendingDepthStamp = {};
+    mLastBatchStampedFbValid = false;
+    mLastBatchDrawCount = 0U;
+    mColorGenerationMemo = {};
+    mDepthGenerationMemo = {};
+    mNextDrawOverrideMask = 0U;
+    mNextDrawDecodedState = nullptr;
+    mCachedDecodedStateValid = false;
+    mRestoredDisplayTransfersAwaitingTarget = raw.RestoredDisplayTransfers;
+    mTextureSnapshotL1.clear();
+    mGeometrySnapshotL1.clear();
+    mNextSubmissionId = std::max(mNextSubmissionId, raw.NextSubmissionId);
+    mNextCompletionId = std::max(mNextCompletionId, raw.NextCompletionId);
+    mRawCopyProducers = raw.RawCopyProducers;
+    RefreshRawCopySpanCache();
+    mHasRawCopyProducers.store(!mRawCopyProducers.empty(),
+                               std::memory_order_release);
+    return true;
+}
+
 nlohmann::json Sm3dlNativePicaSubmissionQueue::EncodeRawStateSnapshot(
     const RawStateSnapshot& raw) {
     std::vector<uint32_t> knownColorRenderTargets = raw.KnownColorRenderTargets;

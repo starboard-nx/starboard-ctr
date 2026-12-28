@@ -648,6 +648,34 @@ NativeA32DspHle::CaptureRawStateSnapshot() const {
     return snapshot;
 }
 
+bool NativeA32DspHle::CanRestoreRawStateSnapshot(
+    const RawStateSnapshot& snapshot) const noexcept {
+    return snapshot.Sources.size() == AudioCore::HLE::num_sources;
+}
+
+bool NativeA32DspHle::RestoreRawStateSnapshot(const RawStateSnapshot& snapshot) {
+    if (!CanRestoreRawStateSnapshot(snapshot)) {
+        return false;
+    }
+    mImpl->PhysicalRegions = snapshot.PhysicalRegions;
+    mImpl->Sources.clear();
+    mImpl->Sources.reserve(AudioCore::HLE::num_sources);
+    for (size_t index = 0U; index < AudioCore::HLE::num_sources; ++index) {
+        mImpl->Sources.emplace_back(snapshot.Sources[index]);
+        mImpl->Sources.back().SetMemoryResolver([impl = mImpl.get()](
+                                                    uint32_t address, size_t size) {
+            return impl->CurrentMemory != nullptr &&
+                           impl->CurrentMemory->ResolvePhysical
+                       ? impl->CurrentMemory->ResolvePhysical(address, size)
+                       : nullptr;
+        });
+        mImpl->DeferredHaptics[index].Clear();
+    }
+    mImpl->Mixers = snapshot.Mixers;
+    mImpl->CurrentMemory = nullptr;
+    return true;
+}
+
 nlohmann::json NativeA32DspHle::EncodeRawStateSnapshot(
     const RawStateSnapshot& snapshot, bool binaryCurrentBuffer) {
     nlohmann::json regions = nlohmann::json::array();

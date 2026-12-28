@@ -1646,6 +1646,7 @@ class Sm3dlNativePicaFrontend {
                                   std::vector<uint8_t>* overflowOut = nullptr);
     struct RawStateSnapshot;
     std::shared_ptr<const RawStateSnapshot> CaptureRawStateSnapshot() const;
+    bool RestoreRawStateSnapshot(const RawStateSnapshot& raw);
     static nlohmann::json EncodeRawStateSnapshot(const RawStateSnapshot& raw);
     nlohmann::json CaptureState() const;
     bool RestoreState(const nlohmann::json& state,
