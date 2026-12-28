@@ -1894,8 +1894,23 @@ bool NativeA32WindowSession::RunFrame() {
         std::max(0.0, plannedTotalDelayMs - plannedStage1DelayMs);
     // Subtract any cross-boundary offset this pass already inherited past D_{K-2}
     // so Stage 2 holds constant phase relative to the VSync grid with zero drift.
-    const double targetSleepMs =
+    double targetSleepMs =
         std::max(0.0, plannedTotalDelayMs - startOffsetPastBoundaryMs);
+    const bool idleNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
+    const auto idleThreadsReady = [&]() noexcept {
+      return idleNative60Hz ? process.OnlySecondaryThreadsReady()
+                            : process.OnlyBackgroundThreadsReady();
+    };
+    if (targetSleepMs >= 0.5 &&
+        predictedDelayBucket == DelayBucket::SingleNonStep &&
+        !halfStepPresents.Active()) {
+      if (hostServicesStorage->ParkedFileReadCount() != 0U) {
+        hostServicesStorage->CompleteParkedFileReads();
+      }
+      if (!idleThreadsReady()) {
+        targetSleepMs = 0.0;
+      }
+    }
     if (targetSleepMs >= 0.5) {
       const auto sleepStart = std::chrono::steady_clock::now();
       auto wakeDeadline =
@@ -1930,11 +1945,6 @@ bool NativeA32WindowSession::RunFrame() {
       if (hostServicesStorage->ParkedFileReadCount() != 0U) {
         hostServicesStorage->CompleteParkedFileReads();
       }
-      const bool idleNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
-      const auto idleThreadsReady = [&]() noexcept {
-        return idleNative60Hz ? process.OnlySecondaryThreadsReady()
-                              : process.OnlyBackgroundThreadsReady();
-      };
       if (!guestRefreshInterrupted && guestRefreshesDue == 1U &&
           !hostGuiVisiblePre && loadBoost.HasPostPresentBudget() &&
           targetSleepMs >= 1.5 && idleThreadsReady()) {
@@ -4199,9 +4209,15 @@ bool NativeA32WindowSession::RunFrame() {
              ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
              : 1000.0 / 60.0) *
         (thirtyStep ? 2.0 : 1.0);
+    const double measuredTailWallSlackMs =
+        !gpuOnTime
+            ? 0.0
+            : (presentedKind < lastMeasuredTailWallSlackMs.size()
+                   ? lastMeasuredTailWallSlackMs[presentedKind]
+                   : -1.0);
     const double gpuWallSlackMs = Sm3dlNativeGame::ComputeRenderGpuWallSlackMs(
         periodMs, renderIdleMs, spikeRenderBusyMs, spikeGpuMs, pacerWaitMs,
-        lastSwapMs);
+        lastSwapMs, measuredTailWallSlackMs);
     PushPresentedTimestampNow();
     const uint64_t lateStepsBefore = cadenceGovernor.Stats().LateSteps;
     ObservePresentCadence(presentedKind, pacerWaitMs);
@@ -4308,6 +4324,10 @@ bool NativeA32WindowSession::RunFrame() {
                               effectiveDelayFromBoundaryMs,
                               expectedCrossBoundaryMs,
                               gameObservedRenderIdleMs);
+    }
+    if (actualDelayBucket != DelayBucket::SingleNonStep) {
+      inputFrameDelayStepTotalMs += actualSleptDelayMs;
+      ++inputFrameDelayStepPasses;
     }
     gFrameDelayState.PrevPassRenderIdleMs = gameObservedRenderIdleMs;
     gFrameDelayState.LastPassCrossBoundaryActive =
@@ -4420,6 +4440,8 @@ bool NativeA32WindowSession::RunFrame() {
                    static_cast<unsigned long long>(runFrameCount), lag.FirstMedianMs, lag.FirstMaxMs,
                    lag.FullMedianMs, lag.FullMaxMs, lag.Samples, inputFrameDelayTotalMs / 300.0);
       inputFrameDelayTotalMs = 0.0;
+      inputFrameDelayStepTotalMs = 0.0;
+      inputFrameDelayStepPasses = 0U;
     }
   }
 #endif

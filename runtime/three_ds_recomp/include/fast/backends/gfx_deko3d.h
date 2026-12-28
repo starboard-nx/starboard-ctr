@@ -779,6 +779,9 @@ struct Deko3dGpuFrame {
     bool TailLate = false;
     double Milliseconds = 0.0;
     double CpuMilliseconds = 0.0;
+    // Exact hardware GPU wall slack from tail-end timestamp t[3] to swap
+    // (dkQueuePresentImage), in milliseconds (< 0.0 when unavailable).
+    double TailWallSlackMs = -1.0;
 };
 void Deko3dTagFrame(uint8_t kind, double cpuMilliseconds, uint8_t variant = 0);
 

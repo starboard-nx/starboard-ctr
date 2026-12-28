@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <nlohmann/json.hpp>
@@ -537,6 +538,40 @@ void TestSingleScreenInput() {
                 ComputeRenderGpuWallSlackMs(16.67, 0.0, 12.0, 4.0, 10.0, 0.3);
             Require(std::fabs(heavyCpuSlack - (16.67 - 13.5)) < 1e-6,
                     "heavy render CPU enforces renderBusy + 1.5 ms tail bound");
+            // Hardware-measured GPU tail-to-swap wall slack overrides the
+            // synthetic renderLeadMs heuristic while still honoring pacerSlack,
+            // swapStallPenaltyMs, and negative fallback.
+            {
+                const double exactMeasured =
+                    ComputeRenderGpuWallSlackMs(16.67, 0.0, 3.0, 10.0, 13.0, 0.3, 6.25);
+                Require(std::fabs(exactMeasured - 6.25) < 1e-6,
+                        "measuredTailWallSlackMs >= 0 uses exact measured GPU wall slack");
+                const double cappedByPacer =
+                    ComputeRenderGpuWallSlackMs(16.67, 0.0, 3.0, 10.0, 4.5, 0.3, 9.0);
+                Require(std::fabs(cappedByPacer - 4.5) < 1e-6,
+                        "measuredTailWallSlackMs is capped by pacerSlack");
+                const double swapPenalized =
+                    ComputeRenderGpuWallSlackMs(16.67, 0.0, 3.0, 10.0, 13.0, 2.5, 6.25);
+                Require(std::fabs(swapPenalized - 5.25) < 1e-6,
+                        "measuredTailWallSlackMs subtracts swapStallPenaltyMs");
+                const double swapClampedZero =
+                    ComputeRenderGpuWallSlackMs(16.67, 0.0, 3.0, 10.0, 13.0, 4.0, 1.0);
+                Require(swapClampedZero == 0.0,
+                        "measuredTailWallSlackMs clamps to 0.0 when swap stall exceeds slack");
+                const double zeroMeasured =
+                    ComputeRenderGpuWallSlackMs(16.67, 0.0, 1.5, 6.5, 14.0, 0.3, 0.0);
+                Require(zeroMeasured == 0.0,
+                        "measuredTailWallSlackMs == 0.0 reports zero wall slack");
+                const double fallbackNegative =
+                    ComputeRenderGpuWallSlackMs(16.67, 0.0, 3.0, 10.0, 13.0, 0.3, -1.0);
+                Require(std::fabs(fallbackNegative - medSlack) < 1e-6,
+                        "negative measuredTailWallSlackMs falls back to synthetic heuristic");
+                const double fallbackNan =
+                    ComputeRenderGpuWallSlackMs(16.67, 0.0, 3.0, 10.0, 13.0, 0.3,
+                                                std::numeric_limits<double>::quiet_NaN());
+                Require(std::fabs(fallbackNan - medSlack) < 1e-6,
+                        "non-finite measuredTailWallSlackMs falls back to synthetic heuristic");
+            }
 
             // Closed-loop Stage 1 render backoff:
             // - Pure GPU-bound frames with RenderIdleMs == 0 and DeadlineMissed == false

@@ -271,8 +271,15 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                << " lag_full_ms=" << lag.FullMedianMs << " lag_full_max_ms=" << lag.FullMaxMs
                << " lag_samples=" << lag.Samples
                << " frame_delay_ms=" << inputFrameDelayTotalMs / static_cast<double>(hostFrames)
+               << " step_fd_ms="
+               << (inputFrameDelayStepPasses > 0U
+                       ? (inputFrameDelayStepTotalMs /
+                          static_cast<double>(inputFrameDelayStepPasses))
+                       : 0.0)
                << " slot_wait_ms=" << frameSlotWaitTotalMs / static_cast<double>(hostFrames);
           inputFrameDelayTotalMs = 0.0;
+          inputFrameDelayStepTotalMs = 0.0;
+          inputFrameDelayStepPasses = 0U;
           frameSlotWaitTotalMs = 0.0;
         }
         perf << " interp: pacing=" << (interpolationPacingOptions.KeepGameSpeed ? 1 : 0)

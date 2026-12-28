@@ -584,6 +584,13 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
                             const NativeA32HidState& state,
                             const ThreeDsRecomp::Input::ExtraHidState& extraState = {},
                             std::span<const uint32_t> subFrameButtonHistory = {});
+    [[nodiscard]] bool HasDueHidPadSample() const noexcept {
+        return mHidScheduleInitialized &&
+               mHidSharedMemory &&
+               mHidSharedMemory->MappedAddress.has_value() &&
+               mHidEvents[0] && mHidEvents[1] &&
+               mNextHidPadTick <= mSystemTicks;
+    }
     NativeA32CtrHidRuntimeProfile HidRuntimeProfile() const noexcept;
     uint64_t SystemTicks() const;
     // The CTR RTC (ms since 1900-01-01, local) at the current system tick.

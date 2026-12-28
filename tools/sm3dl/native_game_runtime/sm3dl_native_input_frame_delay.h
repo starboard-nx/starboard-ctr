@@ -59,9 +59,18 @@ namespace Sm3dlNativeGame {
     double renderBusyMs,
     double gpuMs,
     double pacerWaitMs,
-    double swapMs) noexcept {
+    double swapMs,
+    double measuredTailWallSlackMs = -1.0) noexcept {
     const double swapStallPenaltyMs = std::max(0.0, swapMs - 1.5);
     const double pacerSlack = std::max(0.0, pacerWaitMs - swapStallPenaltyMs);
+    // When hardware GPU timestamps measured exact wall slack from tail-end
+    // completion to swap (deko3d early-tail), use that directly instead of
+    // the conservative synthetic renderLeadMs estimate.
+    if (std::isfinite(measuredTailWallSlackMs) && measuredTailWallSlackMs >= 0.0) {
+        const double maxPeriod = (std::isfinite(periodMs) && periodMs > 0.0) ? periodMs : pacerSlack;
+        const double measured = std::clamp(measuredTailWallSlackMs - swapStallPenaltyMs, 0.0, maxPeriod);
+        return std::min(pacerSlack, measured);
+    }
     if (!(gpuMs > 0.0) || !std::isfinite(gpuMs)) {
         return pacerSlack;
     }

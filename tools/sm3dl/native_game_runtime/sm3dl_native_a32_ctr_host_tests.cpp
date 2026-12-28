@@ -5926,8 +5926,12 @@ int main() {
     hidState.TouchX = 319;
     hidState.TouchY = 239;
     hidState.TouchPressed = true;
+    Require(!host.HasDueHidPadSample(),
+            "HasDueHidPadSample must be false before initial HID schedule setup");
     const auto firstHidUpdate =
         host.AdvanceHidToCurrentTick(memory, hidState);
+    Require(!host.HasDueHidPadSample(),
+            "HasDueHidPadSample must be false immediately after writing a HID pad sample");
     constexpr uint32_t hidExpectedButtons =
         (1U << 0U) | (1U << 3U) | (1U << 28U) | (1U << 31U);
     uint32_t hidPadIndex = UINT32_MAX;
@@ -5969,9 +5973,16 @@ int main() {
                 state.r[0] == 0U && state.r[1] == 0U,
             "native HID producer did not signal the guest pad event");
 
-    host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks);
+    host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks - 1U);
+    Require(!host.HasDueHidPadSample(),
+            "HasDueHidPadSample must stay false one tick before next HID pad period");
+    host.AdvanceSystemTicks(1U);
+    Require(host.HasDueHidPadSample(),
+            "HasDueHidPadSample must become true once the next HID pad tick arrives");
     const auto secondHidUpdate =
         host.AdvanceHidToCurrentTick(memory, NativeA32HidState{});
+    Require(!host.HasDueHidPadSample(),
+            "HasDueHidPadSample must reset to false after AdvanceHidToCurrentTick drains due samples");
     Require(secondHidUpdate.Status ==
                     NativeA32CtrHidUpdateStatus::Updated &&
                 secondHidUpdate.SamplesWritten == 1U &&

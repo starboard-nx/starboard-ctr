@@ -93,7 +93,9 @@ Sm3dlNativeGame::NativeGuestClockDeadlineResolution AdvanceGuestClockTo(
     uint64_t deadline, uint32_t wholeAotBlockBudget,
     const std::chrono::steady_clock::time_point *secondaryDeadline = nullptr,
     const std::chrono::steady_clock::time_point *foregroundWallDeadline = nullptr,
-    bool *foregroundSpinYieldedOut = nullptr) {
+    bool *foregroundSpinYieldedOut = nullptr,
+    void (*preWakeFlush)(void *) = nullptr,
+    void *preWakeFlushUser = nullptr) {
   auto resolution = Sm3dlNativeGame::ResolveNativeGuestClockDeadline(
       hostServices.SystemTicks(), deadline);
   if (resolution.OvershootTicks != 0U) {
@@ -108,6 +110,9 @@ Sm3dlNativeGame::NativeGuestClockDeadlineResolution AdvanceGuestClockTo(
     const uint64_t currentTick = hostServices.SystemTicks();
     hostServices.AdvanceSystemTicks(
         *wakeTick > currentTick ? *wakeTick - currentTick : 0U);
+    if (preWakeFlush != nullptr && hostServices.HasDueHidPadSample()) {
+      preWakeFlush(preWakeFlushUser);
+    }
     const uint32_t bgQuantum =
         StarboardCtr::GetTitleHooks().Native60Hz
             ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
@@ -561,13 +566,147 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       std::chrono::steady_clock::now() +
       (previousRefreshHadHeavyDraws ? std::chrono::microseconds(500)
                                     : std::chrono::microseconds(2000));
+  auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
+  const bool liveInputActive =
+      gStepInputTransform.Valid && !inputTimeline.Enabled() &&
+      !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput() &&
+      (gui == nullptr ||
+       (!gui->GetMenuOrMenubarVisible() && !gui->GetAnyGuiWindowVisible()));
+#if defined(__SWITCH__)
+  // SwitchNpadFifoReader reads Horizon's 200 Hz lock-free Npad shared memory
+  // without taking SDL's joystick mutex (~5 us), so a tighter 0.10 ms refresh
+  // window keeps guest hid:USER state sub-0.1 ms fresh right before read.
+  constexpr double kLateHidRefreshElapsedThresholdSec = 0.00010;
+#else
+  constexpr double kLateHidRefreshElapsedThresholdSec = 0.00025;
+#endif
+  bool anyHidEventsSignaled = false;
+  uint32_t deliveredSubStepRepressMask = 0U;
+  auto flushHidSample = [&](bool forceLateRefresh) {
+    const double elapsedSincePollSec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      CurrentStepPollTime())
+            .count();
+    if (liveInputActive &&
+        (forceLateRefresh ||
+         elapsedSincePollSec > kLateHidRefreshElapsedThresholdSec)) {
+      uint32_t freshResolved = 0U;
+      if (RefreshLivePadButtonsForHid(nativeControlPollingState, &freshResolved)) {
+        const uint32_t mutableMask =
+            edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
+        if (mutableMask != 0U) {
+          uint32_t nextButtons =
+              (inputFrame.Hid.Buttons & ~mutableMask) |
+              (freshResolved & mutableMask);
+          if (gStepInputTransform.MirrorZlZr) {
+            nextButtons = ApplyZlZrMirrorMask(nextButtons);
+          }
+          // Keep CrouchJumpBufferState coherent when the late clock refresh brings
+          // in fresh crouch/jump edges on this same refresh, so simultaneous crouch
+          // + jump never bypasses ApplyCrouchJumpBuffer into a normal jump.
+          if (gStepInputTransform.CrouchJumpBufferActive) {
+            const uint32_t suppressedJump =
+                Sm3dlNativeGame::ReconcileLateCrouchJumpBuffer(
+                    nextButtons, crouchJumpBufferState, true);
+            if (suppressedJump != 0U) {
+              edgeRuntime.LastDeliveredButtons &= ~suppressedJump;
+              gStepInputTransform.LockedBitsMask |= suppressedJump;
+            }
+          }
+          inputFrame.Hid.Buttons = nextButtons;
+        }
+        RefreshLivePadSticksForHid(
+            nativeControlPollingState, gStepInputTransform.AimTransform,
+            gStepInputTransform.AllowLateLeftStick,
+            gStepInputTransform.AllowLateCStick, inputFrame);
+        CurrentStepPollTime() = std::chrono::steady_clock::now();
+      }
+    }
+    uint32_t subStepRepressMask = 0U;
+    if (liveInputActive) {
+      const uint32_t mutableMask =
+          edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
+      const uint32_t repressEligibleMask =
+          ThreeDsRecomp::Input::kStandardHidButtonMask |
+          (gStepInputTransform.MirrorZlZr
+               ? (Sm3dlNativeGame::NativeA32HidButtonMask(
+                      Sm3dlNativeGame::NativeA32HidButton::Zl) |
+                  Sm3dlNativeGame::NativeA32HidButtonMask(
+                      Sm3dlNativeGame::NativeA32HidButton::Zr))
+               : 0U);
+      const uint32_t rawRepress =
+          edgeRuntime.Latch.PendingRePressMask(
+              edgeRuntime.LastRawPhysicalButtons,
+              edgeRuntime.LastEligibleMask) &
+          mutableMask & repressEligibleMask & ~deliveredSubStepRepressMask;
+      if (rawRepress != 0U) {
+        const auto hidProfile = hostServices.HidRuntimeProfile();
+        const uint64_t nowTicks = hostServices.SystemTicks();
+        const bool hasSubStepRingSlots =
+            hidProfile.SharedMemoryMapped && hidProfile.SamplesWritten > 0U &&
+            nowTicks >= hidProfile.LastSampleTick &&
+            (nowTicks - hidProfile.LastSampleTick) >=
+                (2ULL * Sm3dlNativeGame::NativeA32CtrHostServices::HidPadUpdateTicks);
+        if (hasSubStepRingSlots) {
+          subStepRepressMask = rawRepress;
+          inputFrame.Hid.Buttons |= subStepRepressMask;
+          if (gStepInputTransform.MirrorZlZr) {
+            Sm3dlNativeGame::MirrorZlZrToShoulders(inputFrame);
+          }
+        }
+      }
+    }
+    const uint32_t subStepRepressClearMask =
+        gStepInputTransform.MirrorZlZr ? ApplyZlZrMirrorMask(subStepRepressMask)
+                                       : subStepRepressMask;
+    std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
+        sanitizedSubFrame{};
+    std::span<const uint32_t> subFrameSpan{};
+    if (liveInputActive && edgeRuntime.SubFrameCount > 0U) {
+      const size_t count =
+          std::min(edgeRuntime.SubFrameCount, sanitizedSubFrame.size());
+      for (size_t i = 0U; i < count; ++i) {
+        uint32_t sub = edgeRuntime.SubFrameButtons[i];
+        if (gStepInputTransform.MirrorZlZr) {
+          sub = ApplyZlZrMirrorMask(sub);
+        }
+        sub = (sub & ~gStepInputTransform.LockedBitsMask) |
+              (inputFrame.Hid.Buttons & gStepInputTransform.LockedBitsMask);
+        if (subStepRepressClearMask != 0U) {
+          sub &= ~subStepRepressClearMask;
+        }
+        sanitizedSubFrame[i] = sub;
+      }
+      subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), count);
+    } else if (subStepRepressClearMask != 0U) {
+      sanitizedSubFrame[0] = inputFrame.Hid.Buttons & ~subStepRepressClearMask;
+      subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), 1U);
+    }
+    edgeRuntime.SubFrameCount = 0U;
+    const auto extraHid = ThreeDsRecomp::Input::ProjectExtraHid(
+        inputFrame, ThreeDsRecomp::Input::HardwareProfile::New3ds);
+    const auto hidUpdate = hostServices.AdvanceHidToCurrentTick(
+        process.Memory(), inputFrame.Hid, extraHid, subFrameSpan);
+    if (hidUpdate.Status ==
+        Sm3dlNativeGame::NativeA32CtrHidUpdateStatus::Failed) {
+      throw std::runtime_error(
+          "native HID sample could not be written to shared memory");
+    }
+    if (hidUpdate.SamplesWritten >= 2U && subStepRepressMask != 0U) {
+      deliveredSubStepRepressMask |= subStepRepressMask;
+    }
+    anyHidEventsSignaled = anyHidEventsSignaled || hidUpdate.EventsSignaled;
+  };
+  using FlushHidFn = decltype(flushHidSample);
   const auto clockStart = FastClockNow();
   const auto clockResolution = AdvanceGuestClockTo(
       process, hostServices, processResult, nextVblankTick,
       launch.WholeAotBlockBudget,
       capServiceSecondary ? &serviceSecondaryDeadline : nullptr,
       activeHostFrameGuestDeadlinePtr,
-      &refreshAuxForegroundSpinYielded);
+      &refreshAuxForegroundSpinYielded,
+      [](void *user) { (*static_cast<FlushHidFn *>(user))(false); },
+      &flushHidSample);
   const double clockSeconds = FastSecondsSince(clockStart);
   phaseTiming.GuestClockSeconds += clockSeconds;
   phaseTiming.GuestSeconds += clockSeconds;
@@ -578,132 +717,9 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
         std::max(maximumVblankDeadlineOvershootTicks,
                  clockResolution.OvershootTicks);
   }
-  auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
-  const bool liveInputActive =
-      gStepInputTransform.Valid && !inputTimeline.Enabled() &&
-      !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput() &&
-      (gui == nullptr ||
-       (!gui->GetMenuOrMenubarVisible() && !gui->GetAnyGuiWindowVisible()));
-  const double elapsedSincePollSec =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                    CurrentStepPollTime())
-          .count();
-#if defined(__SWITCH__)
-  // SwitchNpadFifoReader reads Horizon's 200 Hz lock-free Npad shared memory
-  // without taking SDL's joystick mutex (~5 us), so a tighter 0.10 ms refresh
-  // window keeps guest hid:USER state sub-0.1 ms fresh right before read.
-  constexpr double kLateHidRefreshElapsedThresholdSec = 0.00010;
-#else
-  constexpr double kLateHidRefreshElapsedThresholdSec = 0.00025;
-#endif
-  if (liveInputActive &&
-      (clockSeconds > 0.00015 ||
-       elapsedSincePollSec > kLateHidRefreshElapsedThresholdSec)) {
-    uint32_t freshResolved = 0U;
-    if (RefreshLivePadButtonsForHid(nativeControlPollingState, &freshResolved)) {
-      const uint32_t mutableMask =
-          edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
-      if (mutableMask != 0U) {
-        uint32_t nextButtons =
-            (inputFrame.Hid.Buttons & ~mutableMask) |
-            (freshResolved & mutableMask);
-        if (gStepInputTransform.MirrorZlZr) {
-          nextButtons = ApplyZlZrMirrorMask(nextButtons);
-        }
-        // Keep CrouchJumpBufferState coherent when the late clock refresh brings
-        // in fresh crouch/jump edges on this same refresh, so simultaneous crouch
-        // + jump never bypasses ApplyCrouchJumpBuffer into a normal jump.
-        if (gStepInputTransform.CrouchJumpBufferActive) {
-          const uint32_t suppressedJump =
-              Sm3dlNativeGame::ReconcileLateCrouchJumpBuffer(
-                  nextButtons, crouchJumpBufferState, true);
-          if (suppressedJump != 0U) {
-            edgeRuntime.LastDeliveredButtons &= ~suppressedJump;
-            gStepInputTransform.LockedBitsMask |= suppressedJump;
-          }
-        }
-        inputFrame.Hid.Buttons = nextButtons;
-      }
-      RefreshLivePadSticksForHid(
-          nativeControlPollingState, gStepInputTransform.AimTransform,
-          gStepInputTransform.AllowLateLeftStick,
-          gStepInputTransform.AllowLateCStick, inputFrame);
-      CurrentStepPollTime() = std::chrono::steady_clock::now();
-    }
-  }
-  uint32_t subStepRepressMask = 0U;
-  if (liveInputActive) {
-    const uint32_t mutableMask =
-        edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
-    const uint32_t repressEligibleMask =
-        ThreeDsRecomp::Input::kStandardHidButtonMask |
-        (gStepInputTransform.MirrorZlZr
-             ? (Sm3dlNativeGame::NativeA32HidButtonMask(
-                    Sm3dlNativeGame::NativeA32HidButton::Zl) |
-                Sm3dlNativeGame::NativeA32HidButtonMask(
-                    Sm3dlNativeGame::NativeA32HidButton::Zr))
-             : 0U);
-    const uint32_t rawRepress =
-        edgeRuntime.Latch.PendingRePressMask(
-            edgeRuntime.LastRawPhysicalButtons,
-            edgeRuntime.LastEligibleMask) &
-        mutableMask & repressEligibleMask;
-    if (rawRepress != 0U) {
-      const auto hidProfile = hostServices.HidRuntimeProfile();
-      const uint64_t nowTicks = hostServices.SystemTicks();
-      const bool hasSubStepRingSlots =
-          hidProfile.SharedMemoryMapped && hidProfile.SamplesWritten > 0U &&
-          nowTicks >= hidProfile.LastSampleTick &&
-          (nowTicks - hidProfile.LastSampleTick) >=
-              (2ULL * Sm3dlNativeGame::NativeA32CtrHostServices::HidPadUpdateTicks);
-      if (hasSubStepRingSlots) {
-        subStepRepressMask = rawRepress;
-        inputFrame.Hid.Buttons |= subStepRepressMask;
-        if (gStepInputTransform.MirrorZlZr) {
-          Sm3dlNativeGame::MirrorZlZrToShoulders(inputFrame);
-        }
-      }
-    }
-  }
-  const uint32_t subStepRepressClearMask =
-      gStepInputTransform.MirrorZlZr ? ApplyZlZrMirrorMask(subStepRepressMask)
-                                     : subStepRepressMask;
-  std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
-      sanitizedSubFrame{};
-  std::span<const uint32_t> subFrameSpan{};
-  if (liveInputActive && edgeRuntime.SubFrameCount > 0U) {
-    const size_t count =
-        std::min(edgeRuntime.SubFrameCount, sanitizedSubFrame.size());
-    for (size_t i = 0U; i < count; ++i) {
-      uint32_t sub = edgeRuntime.SubFrameButtons[i];
-      if (gStepInputTransform.MirrorZlZr) {
-        sub = ApplyZlZrMirrorMask(sub);
-      }
-      sub = (sub & ~gStepInputTransform.LockedBitsMask) |
-            (inputFrame.Hid.Buttons & gStepInputTransform.LockedBitsMask);
-      if (subStepRepressClearMask != 0U) {
-        sub &= ~subStepRepressClearMask;
-      }
-      sanitizedSubFrame[i] = sub;
-    }
-    subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), count);
-  } else if (subStepRepressClearMask != 0U) {
-    sanitizedSubFrame[0] = inputFrame.Hid.Buttons & ~subStepRepressClearMask;
-    subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), 1U);
-  }
-  edgeRuntime.SubFrameCount = 0U;
-  const auto extraHid = ThreeDsRecomp::Input::ProjectExtraHid(
-      inputFrame, ThreeDsRecomp::Input::HardwareProfile::New3ds);
-  const auto hidUpdate = hostServices.AdvanceHidToCurrentTick(
-      process.Memory(), inputFrame.Hid, extraHid, subFrameSpan);
-  if (hidUpdate.Status ==
-      Sm3dlNativeGame::NativeA32CtrHidUpdateStatus::Failed) {
-    throw std::runtime_error(
-        "native HID sample could not be written to shared memory");
-  }
-  edgeRuntime.LastSubStepRePressMask =
-      (hidUpdate.SamplesWritten >= 2U) ? subStepRepressMask : 0U;
-  if (hidUpdate.EventsSignaled &&
+  flushHidSample(clockSeconds > 0.00015);
+  edgeRuntime.LastSubStepRePressMask = deliveredSubStepRepressMask;
+  if (anyHidEventsSignaled &&
       processResult.Kind !=
           Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated) {
     phaseStart = FastClockNow();

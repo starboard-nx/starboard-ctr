@@ -497,6 +497,11 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     onGpuResult(result, false, suppressDrsNow);
   });
   for (Fast::Deko3dGpuFrame frame; deko3dTiming && Fast::Deko3dTakeGpuFrame(frame);) {
+    if (frame.Kind < lastMeasuredTailWallSlackMs.size() &&
+        (frame.TailWallSlackMs >= 0.0 || frame.TailLate)) {
+      lastMeasuredTailWallSlackMs[frame.Kind] =
+          frame.TailLate ? 0.0 : frame.TailWallSlackMs;
+    }
     const bool frameSuppressDrs =
         suppressDrsNow || (frame.Variant & kDeko3dVariantSuppressDrs) != 0U;
     // config/depth_prepass = auto: feed max(gpu_ms, rt_ms) so a GPU prepass

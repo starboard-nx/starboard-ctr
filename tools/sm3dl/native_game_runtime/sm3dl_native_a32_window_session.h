@@ -502,6 +502,8 @@ private:
   // Milliseconds the controller read waited (config/input_frame_delay) since
   // the last perf window.
   double inputFrameDelayTotalMs = 0.0;
+  double inputFrameDelayStepTotalMs = 0.0;
+  uint64_t inputFrameDelayStepPasses = 0U;
   // Milliseconds the game thread waited at the frame-ending submit (a free
   // frame slot) since the last perf window: slack a late read could use.
   double frameSlotWaitTotalMs = 0.0;
@@ -881,6 +883,8 @@ private:
   uint8_t renderFrameKind = 0U;
   double renderFrameCpuMs = 0.0;
   double lastSwapMs = 0.0;
+  std::array<double, Sm3dlNativeGame::kRenderFrameKindCount>
+      lastMeasuredTailWallSlackMs{-1.0, -1.0, -1.0, -1.0, -1.0};
   // The transfer and namespace of the last presented visual sample: a
   // dropped in-between frame presents it again.
   std::optional<std::pair<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission,

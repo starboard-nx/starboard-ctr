@@ -599,10 +599,16 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
       realtimePacer.TargetRateHz() > 0U
           ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
           : 1000.0 / 60.0;
+  const double pairedMeasuredTailWallSlackMs =
+      !pairedGpuOnTime
+          ? 0.0
+          : (presentedKind < lastMeasuredTailWallSlackMs.size()
+                 ? lastMeasuredTailWallSlackMs[presentedKind]
+                 : -1.0);
   const double pairedGpuWallSlackMs =
       Sm3dlNativeGame::ComputeRenderGpuWallSlackMs(
           pairedPeriodMs, 0.0, spikeRenderBusyMs, spikeGpuMs, pacerWaitMs,
-          pairedSwapMs);
+          pairedSwapMs, pairedMeasuredTailWallSlackMs);
   retiredVisualFrame.reset();
   gPresentedTimestamps.PushNow();
   const uint64_t pairedLateStepsBefore = cadenceGovernor.Stats().LateSteps;

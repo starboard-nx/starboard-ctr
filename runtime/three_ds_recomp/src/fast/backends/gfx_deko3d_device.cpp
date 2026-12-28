@@ -1540,6 +1540,7 @@ void Device::BeginFrame() {
     slot.CpuAcquireReturnNs = 0;
     slot.CpuAcquireWaitMs = 0.0;
     slot.TailSubmitGpuTicks = 0;
+    slot.PresentGpuTicks = 0;
     mWindowSlot = -1;
     mRecorded = false;
     mRenderTargetDirty = false;
@@ -1845,6 +1846,9 @@ void Device::EndFrame(AcquireHook hook) {
     slot.TailFinishedBeforeSwap = tailOnTime;
     mLastTailFinishedBeforeSwap = tailOnTime;
     SetLastTailFinishedBeforeSwap(tailOnTime);
+    if (mTimestamps != nullptr && slot.TailFenceArmed && !mMailbox) {
+        slot.PresentGpuTicks = dkDeviceGetCurrentTimestamp(mDevice);
+    }
     if (slot.TailFenceArmed) {
         if (tailOnTime) {
             gPerfEarlyTailOnTime.fetch_add(1, std::memory_order_relaxed);
@@ -2260,6 +2264,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const double cpuAcquireWaitMs = std::exchange(slot.CpuAcquireWaitMs, 0.0);
     const int64_t cpuAcquireReturnNs = std::exchange(slot.CpuAcquireReturnNs, 0);
     const uint64_t tailSubmitGpuTicks = std::exchange(slot.TailSubmitGpuTicks, 0ULL);
+    const uint64_t presentGpuTicks = std::exchange(slot.PresentGpuTicks, 0ULL);
     SetLastCpuAcquireWaitMs(cpuAcquireWaitMs);
     const auto feedCpuAcquireFallback = [&]() {
         if (gpuAcquireCb != nullptr && cpuAcquireWaitMs >= 1.5 &&
@@ -2381,12 +2386,24 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     gPerfSplitFrames.fetch_add(1, std::memory_order_relaxed);
     StoreMax(gPerfBusyMaxNs, scene + tail);
     if (slot.Tag.Set) {
+        double tailWallSlackMs = -1.0;
+        if (slot.TailFenceArmed && !mMailbox && presentGpuTicks != 0ULL) {
+            if (!slot.TailFinishedBeforeSwap) {
+                tailWallSlackMs = 0.0;
+            } else if (presentGpuTicks >= t[3]) {
+                const uint64_t slackNs = GpuTicksToNs(presentGpuTicks - t[3]);
+                if (slackNs <= 100'000'000ULL) {
+                    tailWallSlackMs = static_cast<double>(slackNs) / 1.0e6;
+                }
+            }
+        }
         Fast::Deko3dGpuFrame frame;
         frame.Kind = slot.Tag.Kind;
         frame.Variant = slot.Tag.Variant;
         frame.TailLate = tailLate;
         frame.Milliseconds = static_cast<double>(actualBusyNs) / 1.0e6;
         frame.CpuMilliseconds = slot.Tag.CpuMilliseconds;
+        frame.TailWallSlackMs = tailWallSlackMs;
         gGpuFrames[(gGpuFrameHead + gGpuFrameCount) % kGpuFrameRing] = frame;
         if (gGpuFrameCount < kGpuFrameRing) {
             ++gGpuFrameCount;

@@ -325,6 +325,7 @@ class Device {
         int64_t CpuAcquireReturnNs = 0;
         double CpuAcquireWaitMs = 0.0;
         uint64_t TailSubmitGpuTicks = 0;
+        uint64_t PresentGpuTicks = 0;
         // GPU marks of the scene (Mark): the phase each one ended.
         uint8_t MarkKinds[kMaxGpuMarks] = {};
         uint32_t MarkCount = 0;
