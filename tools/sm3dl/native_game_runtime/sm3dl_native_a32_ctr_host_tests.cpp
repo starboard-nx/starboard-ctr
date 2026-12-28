@@ -1960,6 +1960,190 @@ void TestGspReadHardwareRegisters() {
             "ReadHWRegs did not reject a misaligned or out-of-range request as Azahar");
 }
 
+// Async WriteHWRegs / WriteHWRegsWithMask while the GX worker is busy: queues
+// inline hardware register write jobs without stalling Core 0 on WaitIdle(),
+// keeps ReadHWRegs immediately coherent via mGspHardwareRegisters, applies
+// exact values to Sm3dlNativePicaFrontend on SynchronizePicaAsync, and keeps
+// synchronous error reporting for out-of-range or misaligned writes.
+void TestGspAsyncHardwareRegisterWrites() {
+    class BusyHwRegPicaAsync final : public NativeA32CtrPicaAsync {
+      public:
+        explicit BusyHwRegPicaAsync(Sm3dlNativePicaFrontend& frontend)
+            : mFrontend(frontend) {}
+        [[nodiscard]] bool Accepts() const noexcept override { return Accept; }
+        void Submit(NativePicaGxJob job) override { Jobs.push_back(std::move(job)); }
+        void WaitIdle() override {
+            ++WaitIdleCalls;
+            for (const auto& job : Jobs) {
+                if (!job.IsHardwareRegisterWrite) {
+                    continue;
+                }
+                NativePicaGxFinishedJob finished;
+                finished.IsHardwareRegisterWrite = true;
+                const size_t count =
+                    std::min<size_t>(job.HwRegWordCount, job.HwRegValues.size());
+                const std::span<const uint32_t> vals(job.HwRegValues.data(), count);
+                if (job.HwRegHasMasks) {
+                    const std::span<const uint32_t> msks(job.HwRegMasks.data(), count);
+                    finished.Submitted = mFrontend.WriteHardwareRegistersWithMask(
+                        job.HwRegBaseOffset, vals, msks, &finished.Error);
+                } else {
+                    finished.Submitted = mFrontend.WriteHardwareRegisters(
+                        job.HwRegBaseOffset, vals, &finished.Error);
+                }
+                if (!finished.Submitted) {
+                    Finished.push_back(std::move(finished));
+                }
+            }
+            Jobs.clear();
+            BusyFlag = false;
+        }
+        [[nodiscard]] bool Busy() const noexcept override { return BusyFlag; }
+        [[nodiscard]] bool FinishedPending() const noexcept override {
+            return !Finished.empty();
+        }
+        void HoldForRefreshes(uint32_t) noexcept override {}
+        void TakeFinished(std::vector<NativePicaGxFinishedJob>& out) override {
+            for (auto& finished : Finished) {
+                out.push_back(std::move(finished));
+            }
+            Finished.clear();
+        }
+
+        Sm3dlNativePicaFrontend& mFrontend;
+        bool Accept = true;
+        bool BusyFlag = true;
+        unsigned WaitIdleCalls = 0U;
+        std::vector<NativePicaGxJob> Jobs;
+        std::vector<NativePicaGxFinishedJob> Finished;
+    };
+
+    Sm3dlNativePicaFrontend picaFrontend;
+    BusyHwRegPicaAsync picaAsync(picaFrontend);
+    NativeA32CtrHostConfig config = MakeConfig();
+    config.PicaFrontend = &picaFrontend;
+    config.PicaAsync = &picaAsync;
+    NativeA32CtrHostServices host(std::move(config));
+    const sm3dl::recomp::a32::Registry registry{};
+    NativeA32Process process(registry, host);
+    MakeGuestThreads(process);
+    GuestThreads guest{host, process};
+    auto& memory = process.Memory();
+    const uint32_t srv = OpenSrv(guest);
+    uint32_t gsp = 0U;
+    Require(GetServiceHandle(guest, srv, "gsp::Gpu", &gsp) == NativeA32HostAction::Resume &&
+                gsp != 0U,
+            "gsp::Gpu open failed for async HWRegs test");
+    constexpr uint32_t valuesAddr = 0x0FF00400U;
+    constexpr uint32_t masksAddr = 0x0FF00440U;
+    constexpr uint32_t outputAddr = 0x0FF00500U;
+    const auto sendGsp = [&](std::vector<uint32_t> words) {
+        for (size_t i = 0; i < words.size(); ++i) {
+            Require(memory.Write32(0x1FF82080U + static_cast<uint32_t>(i * 4U), words[i]),
+                    "cannot write async HWRegs command");
+        }
+        guest.State(0).r[0] = gsp;
+        return guest.Svc(0, 0x32);
+    };
+    const auto replyWord = [&](uint32_t index) {
+        uint32_t v = 0U;
+        Require(memory.Read32(0x1FF82080U + index * 4U, &v), "cannot read async HWRegs reply");
+        return v;
+    };
+
+    // 1. Busy GX worker: WriteHWRegs and WriteHWRegsWithMask queue inline jobs
+    //    with 0 WaitIdle() calls while updating mGspHardwareRegisters immediately.
+    Require(memory.Write32(valuesAddr, 0x11223344U) &&
+                memory.Write32(valuesAddr + 4U, 0x55667788U) &&
+                sendGsp({0x00010082U, 0x400050U, 8U, (8U << 14U) | 2U, valuesAddr}) ==
+                    NativeA32HostAction::Resume &&
+                replyWord(1) == 0U,
+            "async WriteHWRegs while busy failed");
+    Require(picaAsync.WaitIdleCalls == 0U && picaAsync.Jobs.size() == 1U &&
+                picaAsync.Jobs[0].IsHardwareRegisterWrite &&
+                !picaAsync.Jobs[0].HwRegHasMasks &&
+                picaAsync.Jobs[0].HwRegBaseOffset == 0x400050U &&
+                picaAsync.Jobs[0].HwRegWordCount == 2U &&
+                !picaFrontend.ReadHardwareRegister(0x400050U).has_value(),
+            "WriteHWRegs did not queue asynchronously without WaitIdle");
+
+    Require(memory.Write32(valuesAddr, 0xABCD0000U) &&
+                memory.Write32(masksAddr, 0xFFFF0000U) &&
+                sendGsp({0x00020084U, 0x400054U, 4U, (4U << 14U) | 2U, valuesAddr,
+                         (4U << 14U) | (1U << 10U) | 2U, masksAddr}) ==
+                    NativeA32HostAction::Resume &&
+                replyWord(1) == 0U,
+            "async WriteHWRegsWithMask while busy failed");
+    Require(picaAsync.WaitIdleCalls == 0U && picaAsync.Jobs.size() == 2U &&
+                picaAsync.Jobs[1].IsHardwareRegisterWrite &&
+                picaAsync.Jobs[1].HwRegHasMasks &&
+                picaAsync.Jobs[1].HwRegBaseOffset == 0x400054U &&
+                picaAsync.Jobs[1].HwRegWordCount == 1U,
+            "WriteHWRegsWithMask did not queue asynchronously without WaitIdle");
+
+    // Immediate ReadHWRegs coherence while worker is still busy.
+    Require(memory.Write32(0x1FF82180U, (0x80U << 14U) | 2U) &&
+                memory.Write32(0x1FF82184U, outputAddr) &&
+                sendGsp({0x00040080U, 0x400050U, 8U}) == NativeA32HostAction::Resume &&
+                replyWord(1) == 0U,
+            "ReadHWRegs while GX worker busy failed");
+    uint32_t read0 = 0U, read1 = 0U;
+    Require(memory.Read32(outputAddr, &read0) && memory.Read32(outputAddr + 4U, &read1) &&
+                read0 == 0x11223344U && read1 == 0xABCD7788U,
+            "ReadHWRegs did not immediately observe queued WriteHWRegs/WriteHWRegsWithMask values");
+    Require(picaAsync.WaitIdleCalls == 0U, "ReadHWRegs unexpectedly stalled on WaitIdle");
+
+    // SynchronizePicaAsync drains queued register writes into Sm3dlNativePicaFrontend.
+    host.SynchronizePicaAsync(memory);
+    Require(picaAsync.WaitIdleCalls == 1U &&
+                picaFrontend.ReadHardwareRegister(0x400050U) == 0x11223344U &&
+                picaFrontend.ReadHardwareRegister(0x400054U) == 0xABCD7788U,
+            "SynchronizePicaAsync did not commit exact hardware register values to frontend");
+
+    // 2. Idle GX worker: writes go synchronously directly to frontend without queuing.
+    Require(!picaAsync.Busy() &&
+                memory.Write32(valuesAddr, 0xCAFEBABEU) &&
+                sendGsp({0x00010082U, 0x400060U, 4U, (4U << 14U) | 2U, valuesAddr}) ==
+                    NativeA32HostAction::Resume &&
+                replyWord(1) == 0U && picaAsync.Jobs.empty() &&
+                picaFrontend.ReadHardwareRegister(0x400060U) == 0xCAFEBABEU,
+            "idle WriteHWRegs did not execute synchronously onto frontend");
+
+    // 3. Invalid bounds while busy still take the synchronous error path.
+    picaAsync.BusyFlag = true;
+    const unsigned waitsBeforeInvalid = picaAsync.WaitIdleCalls;
+    Require(sendGsp({0x00010082U, 0x420000U, 4U, (4U << 14U) | 2U, valuesAddr}) !=
+                    NativeA32HostAction::Resume &&
+                picaAsync.WaitIdleCalls == waitsBeforeInvalid + 1U &&
+                picaAsync.Jobs.empty(),
+            "out-of-range WriteHWRegs while busy did not fall back to synchronous error path");
+
+    // 4. DeliverFinishedPicaJobs skips FinishGspCommandPacket for successful
+    //    hardware register writes and throws for failed ones.
+    {
+        NativePicaGxFinishedJob okJob;
+        okJob.IsHardwareRegisterWrite = true;
+        okJob.Submitted = true;
+        picaAsync.Finished.push_back(okJob);
+        Require(host.DeliverFinishedPicaJobs(memory) == 0U &&
+                    !picaAsync.FinishedPending(),
+                "DeliverFinishedPicaJobs did not skip FinishGspCommandPacket for HwReg write");
+
+        NativePicaGxFinishedJob badJob;
+        badJob.IsHardwareRegisterWrite = true;
+        badJob.Submitted = false;
+        badJob.Error = "simulated hwreg failure";
+        picaAsync.Finished.push_back(badJob);
+        bool threw = false;
+        try {
+            (void)host.DeliverFinishedPicaJobs(memory);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw, "DeliverFinishedPicaJobs did not throw on failed HwReg write");
+    }
+}
+
 void TestGspLibraryAppletCommands() {
     NativeA32CtrHostServices host(MakeConfig());
     const sm3dl::recomp::a32::Registry registry{};
@@ -4751,6 +4935,7 @@ int main() {
     TestGspInterruptBeforeRelayQueue();
     TestGspLibraryAppletCommands();
     TestGspReadHardwareRegisters();
+    TestGspAsyncHardwareRegisterWrites();
     TestNamedCacheAndDaemonCommands();
     TestQueryMemory();
     TestControlMemoryMapAndFree();

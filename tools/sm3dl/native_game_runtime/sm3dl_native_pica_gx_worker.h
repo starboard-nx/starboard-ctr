@@ -21,8 +21,9 @@
 // the memory object's tables and never signals a guest event. The game thread
 // keeps to that from its side: it waits for the worker (WaitIdle) before
 // anything else uses the frontend (a request kind that stays synchronous, a
-// hardware register write, a savestate) and before it changes the layout of
-// guest memory (GuestMemoryExclusiveAccess in sm3dl_native_a32_memory.cpp).
+// synchronous hardware register write, a savestate) and before it changes the
+// layout of guest memory (GuestMemoryExclusiveAccess in
+// sm3dl_native_a32_memory.cpp).
 
 #include "sm3dl_native_a32_ctr_pica_bridge.h"
 #include "sm3dl_native_pica_frontend.h"
@@ -63,6 +64,15 @@ struct NativePicaGxJob {
     // The raw-copy destination spans were already registered with the guest
     // write observer on the game thread before this job was queued.
     bool RawCopyObserved = false;
+    // Inline, zero-heap-allocation hardware register write queued behind
+    // in-flight GX work so WriteHWRegs / WriteHWRegsWithMask avoids stalling
+    // Core 0 on WaitIdle().
+    bool IsHardwareRegisterWrite = false;
+    uint32_t HwRegBaseOffset = 0U;
+    uint8_t HwRegWordCount = 0U;
+    bool HwRegHasMasks = false;
+    std::array<uint32_t, 32> HwRegValues{};
+    std::array<uint32_t, 32> HwRegMasks{};
 };
 
 struct NativePicaGxFinishedJob {
@@ -70,6 +80,7 @@ struct NativePicaGxFinishedJob {
     // The game thread already wrote this memory fill to guest memory when it
     // queued the request (NativePicaGxJob::CpuFillDone).
     bool CpuFillDone = false;
+    bool IsHardwareRegisterWrite = false;
     NativeA32CtrPicaSubmissionResult Result;
     // The interrupts the frontend left pending after the request.
     // The usual 0..8 interrupts live inline to avoid per-job heap allocations;

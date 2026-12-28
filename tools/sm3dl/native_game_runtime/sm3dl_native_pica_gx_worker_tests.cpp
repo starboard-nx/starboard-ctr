@@ -226,6 +226,50 @@ int main() {
                     "suppressed DisplayTransfer must raise host Attention immediately while later jobs still run");
         }
 
+        // Inline hardware register writes execute in FIFO order on the worker
+        // thread without needlessly raising Attention on success, while still
+        // surfacing failures via FinishedPending + Attention.
+        {
+            worker.Attention().store(false, std::memory_order_release);
+            NativePicaGxJob regWrite;
+            regWrite.IsHardwareRegisterWrite = true;
+            regWrite.HwRegBaseOffset = 0x400050U;
+            regWrite.HwRegWordCount = 2U;
+            regWrite.HwRegHasMasks = false;
+            regWrite.HwRegValues[0] = 0x12345678U;
+            regWrite.HwRegValues[1] = 0x9ABCDEF0U;
+            NativePicaGxJob regMaskWrite;
+            regMaskWrite.IsHardwareRegisterWrite = true;
+            regMaskWrite.HwRegBaseOffset = 0x400054U;
+            regMaskWrite.HwRegWordCount = 1U;
+            regMaskWrite.HwRegHasMasks = true;
+            regMaskWrite.HwRegValues[0] = 0xFACE0000U;
+            regMaskWrite.HwRegMasks[0] = 0xFFFF0000U;
+            worker.Submit(regWrite);
+            worker.Submit(regMaskWrite);
+            worker.WaitIdle();
+            Require(!worker.FinishedPending() &&
+                        !worker.Attention().load(std::memory_order_acquire) &&
+                        frontend->ReadHardwareRegister(0x400050U) == 0x12345678U &&
+                        frontend->ReadHardwareRegister(0x400054U) == 0xFACEDEF0U,
+                    "inline hardware register writes did not apply cleanly on the GX worker");
+
+            NativePicaGxJob badRegWrite;
+            badRegWrite.IsHardwareRegisterWrite = true;
+            badRegWrite.HwRegBaseOffset = 0x420000U;
+            badRegWrite.HwRegWordCount = 1U;
+            badRegWrite.HwRegValues[0] = 1U;
+            worker.Submit(badRegWrite);
+            worker.WaitIdle();
+            finished.clear();
+            worker.TakeFinished(finished);
+            Require(worker.Attention().load(std::memory_order_acquire) &&
+                        finished.size() == 1U &&
+                        finished[0].IsHardwareRegisterWrite &&
+                        !finished[0].Submitted && !finished[0].Error.empty(),
+                    "failed inline hardware register write did not raise Attention and deliver error");
+        }
+
         // Turned off: nothing is accepted, queued work is still finished.
         worker.Submit(FillJob(2000U));
         worker.SetEnabled(false);

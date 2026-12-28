@@ -4,7 +4,9 @@
 #include "sm3dl_native_pica_gx_worker.h"
 #endif
 
+#include <algorithm>
 #include <array>
+#include <limits>
 #include <span>
 #include <stdexcept>
 
@@ -239,6 +241,16 @@ size_t NativeA32CtrHostServices::DeliverFinishedPicaJobs(
     size_t delivered = 0U;
     bool sawDeferredRawCopy = false;
     for (const auto& finished : finishedJobs) {
+        if (finished.IsHardwareRegisterWrite) {
+            if (!finished.Submitted) {
+                const std::string message = finished.Error;
+                finishedJobs.clear();
+                throw std::runtime_error(
+                    "GX hardware register write run by the GX worker failed: " +
+                    message);
+            }
+            continue;
+        }
         const uint32_t cmdId = finished.Packet.Control & 0xFFU;
         const bool needsCpuRead =
             cmdId == static_cast<uint32_t>(Sm3dlGspCommandId::RequestDma) ||
@@ -923,36 +935,78 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
             (maskDescriptor & 0xFU) == 2U &&
             ((maskDescriptor >> 10U) & 0xFU) == 1U &&
             (maskDescriptor >> 14U) >= size && (size & 3U) == 0U) {
-            std::vector<uint32_t> values(size / sizeof(uint32_t));
-            std::vector<uint32_t> masks(values.size());
+            const size_t wordCount = size / sizeof(uint32_t);
+            std::array<uint32_t, 32> stackValues{};
+            std::array<uint32_t, 32> stackMasks{};
+            std::vector<uint32_t> heapValues;
+            std::vector<uint32_t> heapMasks;
+            uint32_t* valueData = stackValues.data();
+            uint32_t* maskData = stackMasks.data();
+            if (wordCount > stackValues.size()) {
+                heapValues.resize(wordCount);
+                heapMasks.resize(wordCount);
+                valueData = heapValues.data();
+                maskData = heapMasks.data();
+            }
             bool readable = true;
-            for (size_t index = 0; index < values.size(); ++index) {
+            for (size_t index = 0; index < wordCount; ++index) {
                 const uint32_t byteOffset =
                     static_cast<uint32_t>(index * sizeof(uint32_t));
                 readable = readable &&
                            memory.Read32(valueAddress + byteOffset,
-                                         &values[index]) &&
+                                         &valueData[index]) &&
                            memory.Read32(maskAddress + byteOffset,
-                                         &masks[index]);
+                                         &maskData[index]);
             }
             std::string picaError;
-            // The frontend is the GX worker's while it has requests.
-            SynchronizePicaAsync(memory);
-            if (readable &&
-                WritePicaHardwareRegisters(baseOffset, values, masks,
-                                           &picaError) &&
+            bool hwRegWritten = false;
+            const std::span<const uint32_t> valuesSpan(valueData, wordCount);
+            const std::span<const uint32_t> masksSpan(maskData, wordCount);
+#if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
+            const bool validHwRegBounds =
+                (baseOffset & 3U) == 0U && baseOffset < 0x420000U &&
+                size <= 0x80U &&
+                (size / 4U) <=
+                    (std::numeric_limits<uint32_t>::max() - baseOffset) / 4U;
+            if (readable && validHwRegBounds &&
+                mConfig.PicaAsync != nullptr &&
+                mConfig.PicaFrontend != nullptr &&
+                mConfig.PicaAsync->Accepts() && mConfig.PicaAsync->Busy()) {
+                NativePicaGxJob job;
+                job.IsHardwareRegisterWrite = true;
+                job.HwRegBaseOffset = baseOffset;
+                job.HwRegWordCount = static_cast<uint8_t>(wordCount);
+                job.HwRegHasMasks = true;
+                std::copy_n(valueData, wordCount, job.HwRegValues.begin());
+                std::copy_n(maskData, wordCount, job.HwRegMasks.begin());
+                mConfig.PicaAsync->Submit(std::move(job));
+                hwRegWritten = true;
+            } else
+#endif
+            {
+                // The frontend is the GX worker's while it has requests.
+                SynchronizePicaAsync(memory);
+                hwRegWritten =
+                    readable &&
+                    WritePicaHardwareRegisters(baseOffset, valuesSpan, masksSpan,
+                                               &picaError);
+            }
+            if (hwRegWritten &&
                 memory.Write32(commandBuffer,
                                kGspWriteHwRegsWithMaskResponse) &&
                 memory.Write32(commandBuffer + 4U, kResultSuccess)) {
                 state.r[0] = kResultSuccess;
-                for (size_t index = 0; index < values.size(); ++index) {
+                for (size_t index = 0; index < wordCount; ++index) {
                     uint32_t& value = mGspHardwareRegisters[baseOffset + static_cast<uint32_t>(index * 4U)];
-                    value = (value & ~masks[index]) | (values[index] & masks[index]);
+                    value = (value & ~maskData[index]) | (valueData[index] & maskData[index]);
                 }
-                std::ostringstream detail;
-                detail << ":WriteHWRegsWithMask:base=0x" << std::hex
-                       << baseOffset << ":size=0x" << size;
-                event.Name += detail.str();
+                event.Name += ":WriteHWRegsWithMask";
+                if (mConfig.DetailedSvcDiagnostics) {
+                    std::ostringstream detail;
+                    detail << ":base=0x" << std::hex
+                           << baseOffset << ":size=0x" << size;
+                    event.Name += detail.str();
+                }
                 event.Detail = size;
                 event.Handled = true;
                 mSvcEvents.push_back(std::move(event));
@@ -1004,10 +1058,13 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
             }
             if (written) {
                 state.r[0] = kResultSuccess;
-                std::ostringstream detail;
-                detail << ":ReadHWRegs:base=0x" << std::hex << baseOffset << ":size=0x" << size;
-                if (result != kResultSuccess) detail << ":result=0x" << result;
-                event.Name += detail.str();
+                event.Name += ":ReadHWRegs";
+                if (mConfig.DetailedSvcDiagnostics) {
+                    std::ostringstream detail;
+                    detail << ":base=0x" << std::hex << baseOffset << ":size=0x" << size;
+                    if (result != kResultSuccess) detail << ":result=0x" << result;
+                    event.Name += detail.str();
+                }
                 event.Detail = size;
                 event.Handled = true;
                 mSvcEvents.push_back(std::move(event));
@@ -1027,33 +1084,69 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
             (descriptor & 0xFU) == 2U &&
             ((descriptor >> 10U) & 0xFU) == 0U &&
             (descriptor >> 14U) >= size && (size & 3U) == 0U) {
-            std::vector<uint32_t> values(size / sizeof(uint32_t));
+            const size_t wordCount = size / sizeof(uint32_t);
+            std::array<uint32_t, 32> stackValues{};
+            std::vector<uint32_t> heapValues;
+            uint32_t* valueData = stackValues.data();
+            if (wordCount > stackValues.size()) {
+                heapValues.resize(wordCount);
+                valueData = heapValues.data();
+            }
             bool readable = true;
-            for (size_t index = 0; index < values.size(); ++index) {
+            for (size_t index = 0; index < wordCount; ++index) {
                 readable =
                     readable &&
                     memory.Read32(sourceAddress +
                                       static_cast<uint32_t>(
                                           index * sizeof(uint32_t)),
-                                  &values[index]);
+                                  &valueData[index]);
             }
             std::string picaError;
-            // The frontend is the GX worker's while it has requests.
-            SynchronizePicaAsync(memory);
-            if (readable &&
-                WritePicaHardwareRegisters(baseOffset, values, {},
-                                           &picaError) &&
+            bool hwRegWritten = false;
+            const std::span<const uint32_t> valuesSpan(valueData, wordCount);
+#if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
+            const bool validHwRegBounds =
+                (baseOffset & 3U) == 0U && baseOffset < 0x420000U &&
+                size <= 0x80U &&
+                (size / 4U) <=
+                    (std::numeric_limits<uint32_t>::max() - baseOffset) / 4U;
+            if (readable && validHwRegBounds &&
+                mConfig.PicaAsync != nullptr &&
+                mConfig.PicaFrontend != nullptr &&
+                mConfig.PicaAsync->Accepts() && mConfig.PicaAsync->Busy()) {
+                NativePicaGxJob job;
+                job.IsHardwareRegisterWrite = true;
+                job.HwRegBaseOffset = baseOffset;
+                job.HwRegWordCount = static_cast<uint8_t>(wordCount);
+                job.HwRegHasMasks = false;
+                std::copy_n(valueData, wordCount, job.HwRegValues.begin());
+                mConfig.PicaAsync->Submit(std::move(job));
+                hwRegWritten = true;
+            } else
+#endif
+            {
+                // The frontend is the GX worker's while it has requests.
+                SynchronizePicaAsync(memory);
+                hwRegWritten =
+                    readable &&
+                    WritePicaHardwareRegisters(baseOffset, valuesSpan, {},
+                                               &picaError);
+            }
+            if (hwRegWritten &&
                 memory.Write32(commandBuffer,
                                kGspWriteHwRegsResponse) &&
                 memory.Write32(commandBuffer + 4U, kResultSuccess)) {
                 state.r[0] = kResultSuccess;
-                for (size_t index = 0; index < values.size(); ++index) {
-                    mGspHardwareRegisters[baseOffset + static_cast<uint32_t>(index * 4U)] = values[index];
+                for (size_t index = 0; index < wordCount; ++index) {
+                    mGspHardwareRegisters[baseOffset + static_cast<uint32_t>(index * 4U)] = valueData[index];
                 }
-                std::ostringstream detail;
-                detail << ":WriteHWRegs:base=0x" << std::hex
-                       << baseOffset << ":size=0x" << size;
-                event.Name += detail.str();
+                event.Name += ":WriteHWRegs";
+                if (mConfig.DetailedSvcDiagnostics) {
+                    std::ostringstream detail;
+                    detail << ":base=0x" << std::hex
+                           << baseOffset << ":size=0x" << size;
+                    event.Name += detail.str();
+                }
                 event.Detail = size;
                 event.Handled = true;
                 mSvcEvents.push_back(std::move(event));

@@ -181,70 +181,95 @@ void NativePicaGxWorker::Loop() {
         NativePicaGxFinishedJob finished;
         finished.Packet = job.Packet;
         finished.CpuFillDone = job.CpuFillDone;
-        if (job.CompositionDomain.has_value()) {
-            mFrontend.SetCommandListCompositionDomain(*job.CompositionDomain);
-        }
-        // An exception out of the frontend or the sink becomes a failed
-        // request: the game thread reports it where it would have been
-        // thrown without the worker (DeliverFinishedPicaJobs), instead of
-        // the process ending on this thread.
-        try {
-            struct PreObservedResetGuard {
-                Sm3dlNativePicaFrontend& Frontend;
-                bool Active = false;
-                ~PreObservedResetGuard() noexcept {
-                    if (Active) {
-                        Frontend.SetNextRawCopyPreObserved(false);
-                    }
+        finished.IsHardwareRegisterWrite = job.IsHardwareRegisterWrite;
+        if (job.IsHardwareRegisterWrite) {
+            try {
+                const size_t wordCount =
+                    std::min<size_t>(job.HwRegWordCount, job.HwRegValues.size());
+                const std::span<const uint32_t> values(
+                    job.HwRegValues.data(), wordCount);
+                if (job.HwRegHasMasks) {
+                    const std::span<const uint32_t> masks(
+                        job.HwRegMasks.data(), wordCount);
+                    finished.Submitted = mFrontend.WriteHardwareRegistersWithMask(
+                        job.HwRegBaseOffset, values, masks, &finished.Error);
+                } else {
+                    finished.Submitted = mFrontend.WriteHardwareRegisters(
+                        job.HwRegBaseOffset, values, &finished.Error);
                 }
-            } preObservedGuard{mFrontend, job.RawCopyObserved};
-            if (job.RawCopyObserved) {
-                mFrontend.SetNextRawCopyPreObserved(true);
-            }
-            std::string compositionError;
-            if (job.HasCompositionSpans &&
-                !mFrontend.SetNextCommandListCompositionSpans(
-                    job.Packet.Parameters[0], job.Packet.Parameters[1],
-                    job.CompositionSpans, &compositionError)) {
+            } catch (const std::exception& exception) {
                 finished.Submitted = false;
-                finished.Error = compositionError;
-            } else {
-                const size_t commandListWords =
-                    job.CommandListWords != 0U
-                        ? std::min(job.CommandListWords, job.CommandList.size())
-                        : job.CommandList.size();
-                finished.Submitted = mFrontend.SubmitGspCommand(
-                    job.Packet,
-                    std::span<const uint32_t>(job.CommandList.data(),
-                                              commandListWords),
-                    &finished.Error,
-                    &finished.Result.DisplayTransferDeferredToGpu,
-                    &finished.Result.MemoryFillDeferredToGpu,
-                    &finished.Result.DisplayTransferCpuCopySuppressed);
+                finished.Error = exception.what();
             }
-            finished.InlineInterruptCount = static_cast<uint8_t>(
-                mFrontend.DrainPendingInterrupts(
-                    finished.InlineInterrupts.data(),
-                    finished.InlineInterrupts.size(), &finished.Interrupts));
-        } catch (const std::exception& exception) {
-            finished.Submitted = false;
-            finished.Error = exception.what();
+        } else {
+            if (job.CompositionDomain.has_value()) {
+                mFrontend.SetCommandListCompositionDomain(*job.CompositionDomain);
+            }
+            // An exception out of the frontend or the sink becomes a failed
+            // request: the game thread reports it where it would have been
+            // thrown without the worker (DeliverFinishedPicaJobs), instead of
+            // the process ending on this thread.
+            try {
+                struct PreObservedResetGuard {
+                    Sm3dlNativePicaFrontend& Frontend;
+                    bool Active = false;
+                    ~PreObservedResetGuard() noexcept {
+                        if (Active) {
+                            Frontend.SetNextRawCopyPreObserved(false);
+                        }
+                    }
+                } preObservedGuard{mFrontend, job.RawCopyObserved};
+                if (job.RawCopyObserved) {
+                    mFrontend.SetNextRawCopyPreObserved(true);
+                }
+                std::string compositionError;
+                if (job.HasCompositionSpans &&
+                    !mFrontend.SetNextCommandListCompositionSpans(
+                        job.Packet.Parameters[0], job.Packet.Parameters[1],
+                        job.CompositionSpans, &compositionError)) {
+                    finished.Submitted = false;
+                    finished.Error = compositionError;
+                } else {
+                    const size_t commandListWords =
+                        job.CommandListWords != 0U
+                            ? std::min(job.CommandListWords, job.CommandList.size())
+                            : job.CommandList.size();
+                    finished.Submitted = mFrontend.SubmitGspCommand(
+                        job.Packet,
+                        std::span<const uint32_t>(job.CommandList.data(),
+                                                  commandListWords),
+                        &finished.Error,
+                        &finished.Result.DisplayTransferDeferredToGpu,
+                        &finished.Result.MemoryFillDeferredToGpu,
+                        &finished.Result.DisplayTransferCpuCopySuppressed);
+                }
+                finished.InlineInterruptCount = static_cast<uint8_t>(
+                    mFrontend.DrainPendingInterrupts(
+                        finished.InlineInterrupts.data(),
+                        finished.InlineInterrupts.size(), &finished.Interrupts));
+            } catch (const std::exception& exception) {
+                finished.Submitted = false;
+                finished.Error = exception.what();
+            }
         }
         const uint64_t nanoseconds = NanosecondsSince(start);
         const bool commandList =
+            !job.IsHardwareRegisterWrite &&
             (job.Packet.Control & 0xFFU) ==
-            static_cast<uint32_t>(Sm3dlGspCommandId::SubmitCommandList);
+                static_cast<uint32_t>(Sm3dlGspCommandId::SubmitCommandList);
 
         const uint32_t finishedCmdId = finished.Packet.Control & 0xFFU;
         const bool needsHostAttentionNow =
-            !finished.Submitted || finished.InlineInterruptCount != 0U ||
-            !finished.Interrupts.empty() ||
-            (finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::MemoryFill) &&
-             !finished.Result.MemoryFillDeferredToGpu) ||
-            ((finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) ||
-              finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy)) &&
-             (!finished.Result.DisplayTransferDeferredToGpu ||
-              finished.Result.DisplayTransferCpuCopySuppressed));
+            job.IsHardwareRegisterWrite
+                ? !finished.Submitted
+                : (!finished.Submitted || finished.InlineInterruptCount != 0U ||
+                   !finished.Interrupts.empty() ||
+                   (finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::MemoryFill) &&
+                    !finished.Result.MemoryFillDeferredToGpu) ||
+                   ((finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) ||
+                     finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy)) &&
+                    (!finished.Result.DisplayTransferDeferredToGpu ||
+                     finished.Result.DisplayTransferCpuCopySuppressed)));
 
         lock.lock();
         if (!job.CommandList.empty() &&
@@ -258,12 +283,14 @@ void NativePicaGxWorker::Loop() {
             job.CompositionSpans.clear();
             mFreeCompositionSpans.push_back(std::move(job.CompositionSpans));
         }
-        mFinished.push_back(std::move(finished));
-        mFinishedPending.store(true, std::memory_order_release);
+        if (!job.IsHardwareRegisterWrite || !finished.Submitted) {
+            mFinished.push_back(std::move(finished));
+            mFinishedPending.store(true, std::memory_order_release);
+        }
         ++mStats.Jobs;
         mStats.CommandLists += commandList ? 1U : 0U;
         mStats.WorkNanoseconds += nanoseconds;
-        if (needsHostAttentionNow || mJobs.empty()) {
+        if (needsHostAttentionNow || (mJobs.empty() && !mFinished.empty())) {
             mAttention.store(true, std::memory_order_release);
         }
         if (mPending.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
