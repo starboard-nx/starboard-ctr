@@ -61,6 +61,30 @@ public:
     SourceStatus::Status Tick(SourceConfiguration::Configuration& config,
                               const s16_le (&adpcm_coeffs)[16]);
 
+    /// Fast path when config.dirty_raw == 0: skips ParseConfig and only generates audio if enabled.
+    [[nodiscard]] SourceStatus::Status TickNoConfigUpdate();
+
+    /// Returns whether this voice is currently enabled.
+    [[nodiscard]] bool IsEnabled() const noexcept {
+        return state.enabled;
+    }
+
+    /// Generates a SourceStatus::Status based on our internal state (clearing buffer_update).
+    [[nodiscard]] SourceStatus::Status GetCurrentStatus() noexcept {
+        SourceStatus::Status ret{};
+        // Applications depend on the correct emulation of
+        // current_buffer_id_dirty and current_buffer_id to synchronise
+        // audio with video.
+        ret.is_enabled = static_cast<u8>(state.enabled ? 1U : 0U);
+        ret.current_buffer_id_dirty = static_cast<u8>(state.buffer_update ? 1U : 0U);
+        state.buffer_update = false;
+        ret.sync_count = state.sync_count;
+        ret.buffer_position = state.current_sample_number;
+        ret.current_buffer_id = state.current_buffer_id;
+        ret.last_buffer_id = state.last_buffer_id;
+        return ret;
+    }
+
     /**
      * Mix this source's output into dest, using the gains for the `intermediate_mix_id`-th
      * intermediate mixer.
@@ -235,8 +259,6 @@ private:
     /// INTERNAL: Dequeues a buffer and does preprocessing on it (decoding, resampling). Puts it
     /// into current_buffer.
     bool DequeueBuffer();
-    /// INTERNAL: Generates a SourceStatus::Status based on our internal state.
-    SourceStatus::Status GetCurrentStatus();
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {

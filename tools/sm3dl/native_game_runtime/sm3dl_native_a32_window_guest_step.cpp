@@ -846,6 +846,8 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
   std::vector<int16_t> &audioSamples = refreshAudioSamples;
   audioSamples.clear();
   audioSamples.reserve(static_cast<size_t>(dspAudioFrames) * 320U);
+  const bool recordDspDiagnostics =
+      !launch.Host.OutputPath.empty() || launch.ExtendedDiagnostics;
   const bool dspNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
   const bool capDspSecondary = dspNative60Hz && loadBoost.Enabled();
   const uint32_t dspBgQuantum =
@@ -878,9 +880,11 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
     }
     phaseTiming.DspMixSeconds += FastSecondsSince(dspMixStart);
     cpuDsp.Stop();
-    pcmContinuityDiagnostics.ObserveFrame(
-        dspStats.FramesMixed, std::span<const int16_t>(audioSamples)
-                            .subspan(frameSampleOffset));
+    if (recordDspDiagnostics) {
+      pcmContinuityDiagnostics.ObserveFrame(
+          dspStats.FramesMixed, std::span<const int16_t>(audioSamples)
+                                    .subspan(frameSampleOffset));
+    }
     ++dspStats.FramesMixed;
     dspStats.FramesSuppressed += launch.DisableAudio ? 1U : 0U;
     if (!hostServices.SignalDspAudioFrame()) {
@@ -902,15 +906,17 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
     refreshAuxGuestSeconds += dspGuestSeconds;
     RequireRunnableGuest(processResult);
   }
-  for (const int16_t sample : audioSamples) {
-    const int32_t magnitude = std::abs(static_cast<int32_t>(sample));
-    dspStats.PeakMagnitude = std::max(dspStats.PeakMagnitude, magnitude);
-    dspStats.NonzeroSamples += sample != 0 ? 1U : 0U;
-    const uint16_t bits = static_cast<uint16_t>(sample);
-    dspStats.PcmFnv1a64 ^= static_cast<uint8_t>(bits);
-    dspStats.PcmFnv1a64 *= 1099511628211ULL;
-    dspStats.PcmFnv1a64 ^= static_cast<uint8_t>(bits >> 8U);
-    dspStats.PcmFnv1a64 *= 1099511628211ULL;
+  if (recordDspDiagnostics) {
+    for (const int16_t sample : audioSamples) {
+      const int32_t magnitude = std::abs(static_cast<int32_t>(sample));
+      dspStats.PeakMagnitude = std::max(dspStats.PeakMagnitude, magnitude);
+      dspStats.NonzeroSamples += sample != 0 ? 1U : 0U;
+      const uint16_t bits = static_cast<uint16_t>(sample);
+      dspStats.PcmFnv1a64 ^= static_cast<uint8_t>(bits);
+      dspStats.PcmFnv1a64 *= 1099511628211ULL;
+      dspStats.PcmFnv1a64 ^= static_cast<uint8_t>(bits >> 8U);
+      dspStats.PcmFnv1a64 *= 1099511628211ULL;
+    }
   }
   dspStats.SamplesMixed += audioSamples.size() / 2U;
   if (!launch.AudioPcmDumpPath.empty()) {

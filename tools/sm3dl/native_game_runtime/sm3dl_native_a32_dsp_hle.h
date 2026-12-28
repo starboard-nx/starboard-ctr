@@ -93,6 +93,25 @@ class NativeA32DspHle {
     std::span<const NativeA32DspPhysicalRegion> PhysicalRegions() const;
 
   private:
+    static constexpr size_t kSharedMemoryRegionBytes = 0x8000U;
+
+    struct FastMemoryAccess {
+        void* Context = nullptr;
+        bool (*Read)(void* context, uint32_t address,
+                     std::span<uint8_t> output) = nullptr;
+        bool (*Write)(void* context, uint32_t address,
+                      std::span<const uint8_t> input) = nullptr;
+        const uint8_t* (*ResolvePhysical)(void* context,
+                                          uint32_t physicalAddress,
+                                          size_t size) = nullptr;
+        const uint8_t* Region0ReadPtr = nullptr;
+        const uint8_t* Region1ReadPtr = nullptr;
+    };
+
+    bool ProcessFrameInternal(const FastMemoryAccess& memory,
+                              std::vector<int16_t>& interleavedStereo,
+                              std::string* error);
+
     struct Impl;
     std::unique_ptr<Impl> mImpl;
 };

@@ -345,6 +345,8 @@ sm3dl_target_defaults(sm3dl_native_a32_product_library_native_tests FOLDER Tests
 add_executable(sm3dl_native_a32_ctr_host_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_ctr_host_tests.cpp
 )
+target_include_directories(sm3dl_native_a32_ctr_host_tests PRIVATE
+    tools/sm3dl/third_party/azahar_audio)
 target_link_libraries(sm3dl_native_a32_ctr_host_tests PRIVATE
     sm3dl_native_a32_ctr_host)
 sm3dl_target_defaults(sm3dl_native_a32_ctr_host_tests FOLDER Tests)

@@ -6,6 +6,7 @@
 #include "sm3dl_native_a32_ctr_host_internal.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_a32_dsp_hle.h"
+#include "audio_core/hle/shared_memory.h"
 #include "sm3dl_native_a32_guest_state_dump.h"
 #include "sm3dl_native_hid_edge_capture.h"
 #include "sm3dl_native_pica_frontend.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +27,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -7643,6 +7646,537 @@ int main() {
         const auto gameplayPaced = NativeA32CtrHostServices::ResolveBootRomFsWarmPolicy(1500U, 120U, false);
         Require(!gameplayPaced.Defer && !gameplayPaced.FastMode,
                 "active 3D gameplay (>= 900 frames and > 48 draws) runs normal paced RomFS warm");
+    }
+
+    // Wave B #2: direct-view DSP HLE bit-exact equivalence, CoW rollback safety, and microbenchmark.
+    {
+        using AudioCore::HLE::DspConfiguration;
+        using AudioCore::HLE::IntermediateMixSamples;
+        using AudioCore::HLE::SharedMemory;
+        using AudioCore::HLE::SourceConfiguration;
+        using SourceConfig = SourceConfiguration::Configuration;
+
+        constexpr uint32_t kDspRamBase = 0x1FF00000U;
+        constexpr size_t kDspRamBytes = 0x80000U;
+        constexpr uint32_t kRegion0Addr = 0x1FF50000U;
+        constexpr uint32_t kRegion1Addr = 0x1FF70000U;
+        constexpr uint32_t kSamplePhysBase = 0x20000000U;
+        constexpr uint32_t kSampleVirtBase = 0x14000000U;
+        constexpr size_t kSampleBytes = 0x100000U;
+        constexpr std::array<int16_t, 16> kTestAdpcmCoeffs = {
+            0, 0, 2048, 0, 0, 2048, 1024, 1024,
+            3900, -1950, 3584, -1536, 2048, -1024, 3000, -1200};
+
+        std::mt19937 rng(0x5A3D1234U);
+        std::vector<uint8_t> initDspRam(kDspRamBytes);
+        for (auto& b : initDspRam) b = static_cast<uint8_t>(rng());
+        auto initRegion = [&](uint32_t regionAddr) {
+            SharedMemory sh{};
+            std::memcpy(&sh, initDspRam.data() + (regionAddr - kDspRamBase), sizeof(sh));
+            std::memset(&sh.source_configurations, 0, sizeof(sh.source_configurations));
+            std::memset(&sh.dsp_configuration, 0, sizeof(sh.dsp_configuration));
+            for (auto& cfg : sh.source_configurations.config) {
+                cfg.format.Assign(SourceConfig::Format::PCM16);
+                cfg.mono_or_stereo.Assign(SourceConfig::MonoOrStereo::Mono);
+            }
+            sh.frame_counter = 0U;
+            std::memcpy(initDspRam.data() + (regionAddr - kDspRamBase), &sh, sizeof(sh));
+        };
+        initRegion(kRegion0Addr);
+        initRegion(kRegion1Addr);
+
+        std::vector<uint8_t> initSamples(kSampleBytes);
+        for (size_t i = 0; i < kSampleBytes / 4U; i += 2U) {
+            const int16_t sample = static_cast<int16_t>(
+                ((static_cast<int32_t>(i * 37U) & 0x7FFF) - 16384) / 2);
+            std::memcpy(initSamples.data() + i, &sample, sizeof(sample));
+        }
+        for (size_t i = kSampleBytes / 4U; i < kSampleBytes / 2U; ++i) {
+            initSamples[i] = static_cast<uint8_t>((i * 19U) & 0xFFU);
+        }
+        for (size_t frame = 0; frame * 8U < kSampleBytes / 2U; ++frame) {
+            const size_t base = kSampleBytes / 2U + frame * 8U;
+            const uint8_t pred = static_cast<uint8_t>(frame & 7U);
+            const uint8_t shift = static_cast<uint8_t>(frame % 9U);
+            initSamples[base] = static_cast<uint8_t>((pred << 4U) | shift);
+            for (size_t j = 1U; j < 8U; ++j) {
+                initSamples[base + j] = static_cast<uint8_t>(rng());
+            }
+        }
+
+        const std::vector<NativeA32DspPhysicalRegion> physRegions{
+            {kSamplePhysBase, kSampleVirtBase, kSampleBytes}};
+
+        auto makeMemory = [&]() {
+            NativeA32Memory mem;
+            std::string mapErr;
+            Require(mem.MapRegion({"ctr_dsp_ram", kDspRamBase, kDspRamBytes, true, false,
+                                   initDspRam},
+                                  &mapErr),
+                    "map ctr_dsp_ram for DSP fast-path test");
+            Require(mem.MapRegion({"linear_heap", kSampleVirtBase, kSampleBytes, true, false,
+                                   initSamples},
+                                  &mapErr),
+                    "map linear_heap for DSP fast-path test");
+            return mem;
+        };
+
+        auto makeGenericAccess = [&](NativeA32Memory& mem) {
+            NativeDspMemoryAccess access;
+            access.Read = [&mem](uint32_t addr, std::span<uint8_t> out) {
+                return mem.ReadBytes(addr, out);
+            };
+            access.Write = [&mem](uint32_t addr, std::span<const uint8_t> in) {
+                return mem.WriteBytes(addr, in);
+            };
+            access.ResolvePhysical = [&mem, &physRegions](uint32_t physAddr, size_t size) {
+                for (const auto& r : physRegions) {
+                    if (physAddr < r.PhysicalAddress) continue;
+                    const uint64_t offset = physAddr - r.PhysicalAddress;
+                    if (offset < r.Size && size <= r.Size - offset) {
+                        return mem.SynchronousReadView(
+                                      r.VirtualAddress + static_cast<uint32_t>(offset), size)
+                            .data();
+                    }
+                }
+                return static_cast<const uint8_t*>(nullptr);
+            };
+            return access;
+        };
+
+        auto applyGuestFrame = [&](NativeA32Memory& mem, uint32_t frameIdx, uint16_t frameCounter,
+                                   uint32_t seedSalt) {
+            const uint32_t regionAddr = (frameIdx & 1U) == 0U ? kRegion0Addr : kRegion1Addr;
+            SharedMemory sh{};
+            Require(mem.ReadBytes(
+                        regionAddr,
+                        std::span<uint8_t>(reinterpret_cast<uint8_t*>(&sh), sizeof(sh))),
+                    "read DSP region for guest frame update");
+            sh.frame_counter = frameCounter;
+
+            auto& dsp = sh.dsp_configuration;
+            if (frameIdx == 0U) {
+                dsp.master_volume = 1.0f;
+                dsp.master_volume_dirty.Assign(1);
+                dsp.aux_return_volume[0] = 0.55f;
+                dsp.aux_return_volume_0_dirty.Assign(1);
+                dsp.aux_return_volume[1] = 0.35f;
+                dsp.aux_return_volume_1_dirty.Assign(1);
+                dsp.aux_bus_enable[0] = 1U;
+                dsp.aux_bus_enable_0_dirty.Assign(1);
+                dsp.aux_bus_enable[1] = 0U;
+                dsp.aux_bus_enable_1_dirty.Assign(1);
+                dsp.output_format = DspConfiguration::OutputFormat::Stereo;
+                dsp.output_format_dirty.Assign(1);
+
+                for (size_t v = 0U; v < 12U; ++v) {
+                    auto& cfg = sh.source_configurations.config[v];
+                    cfg.enable = 1U;
+                    cfg.enable_dirty.Assign(1);
+                    cfg.rate_multiplier = (v == 0U) ? 1.0f : (0.55f + 0.09f * static_cast<float>(v));
+                    cfg.rate_multiplier_dirty.Assign(1);
+                    cfg.interpolation_mode = (v % 3U == 0U)
+                                                 ? SourceConfig::InterpolationMode::Polyphase
+                                                 : (v % 3U == 1U)
+                                                       ? SourceConfig::InterpolationMode::Linear
+                                                       : SourceConfig::InterpolationMode::None;
+                    cfg.interpolation_dirty.Assign(1);
+                    const auto fmt = (v == 0U || v == 10U)
+                                         ? SourceConfig::Format::PCM16
+                                         : (v == 11U) ? SourceConfig::Format::PCM8
+                                                      : SourceConfig::Format::ADPCM;
+                    cfg.format.Assign(fmt);
+                    cfg.format_dirty.Assign(1);
+                    cfg.mono_or_stereo.Assign((v == 0U) ? SourceConfig::MonoOrStereo::Stereo
+                                                        : SourceConfig::MonoOrStereo::Mono);
+                    cfg.mono_or_stereo_dirty.Assign(1);
+                    for (size_t c = 0U; c < 4U; ++c) {
+                        cfg.gain[0][c] = 0.25f + 0.02f * static_cast<float>(v);
+                        cfg.gain[1][c] = (v % 2U == 0U) ? 0.15f : 0.0f;
+                        cfg.gain[2][c] = (v % 3U == 0U) ? 0.10f : 0.0f;
+                    }
+                    cfg.gain_0_dirty.Assign(1);
+                    cfg.gain_1_dirty.Assign(1);
+                    cfg.gain_2_dirty.Assign(1);
+                    if (fmt == SourceConfig::Format::ADPCM) {
+                        for (size_t k = 0U; k < 16U; ++k) {
+                            sh.adpcm_coefficients.coeff[v][k] = kTestAdpcmCoeffs[k];
+                        }
+                        cfg.adpcm_coefficients_dirty.Assign(1);
+                    }
+                    if (v % 4U == 1U) {
+                        cfg.simple_filter_enabled.Assign(1);
+                        cfg.biquad_filter_enabled.Assign(v == 5U ? 1 : 0);
+                        cfg.filters_enabled_dirty.Assign(1);
+                        cfg.simple_filter.b0 = 20000;
+                        cfg.simple_filter.a1 = 12000;
+                        cfg.simple_filter_dirty.Assign(1);
+                        cfg.biquad_filter.b0 = 9000;
+                        cfg.biquad_filter.b1 = 4000;
+                        cfg.biquad_filter.b2 = 2000;
+                        cfg.biquad_filter.a1 = 3000;
+                        cfg.biquad_filter.a2 = -1000;
+                        cfg.biquad_filter_dirty.Assign(1);
+                    }
+                    if (v == 0U) {
+                        cfg.buffers[0].physical_address = kSamplePhysBase;
+                        cfg.buffers[0].length = 4096U;
+                        cfg.buffers[0].is_looping = 0U;
+                        cfg.buffers[0].buffer_id = 1U;
+                        cfg.buffers[1].physical_address = kSamplePhysBase + 16384U;
+                        cfg.buffers[1].length = 4096U;
+                        cfg.buffers[1].is_looping = 1U;
+                        cfg.buffers[1].buffer_id = 2U;
+                        cfg.buffers_dirty = 0x3U;
+                        cfg.buffer_queue_dirty.Assign(1);
+                    } else {
+                        const uint32_t offset =
+                            (fmt == SourceConfig::Format::PCM16)
+                                ? static_cast<uint32_t>(v * 4096U)
+                                : (fmt == SourceConfig::Format::PCM8)
+                                      ? static_cast<uint32_t>(kSampleBytes / 4U + v * 2048U)
+                                      : static_cast<uint32_t>(kSampleBytes / 2U + v * 4096U);
+                        cfg.physical_address = kSamplePhysBase + offset;
+                        cfg.length = 2800U + static_cast<uint32_t>(v * 256U);
+                        cfg.is_looping.Assign(v < 8U ? 1 : 0);
+                        cfg.adpcm_dirty.Assign(1);
+                        cfg.buffer_id = static_cast<uint16_t>(10U + v);
+                        cfg.embedded_buffer_dirty.Assign(1);
+                    }
+                }
+            } else {
+                if (frameIdx == 80U) {
+                    dsp.aux_bus_enable[1] = 1U;
+                    dsp.aux_bus_enable_1_dirty.Assign(1);
+                } else if (frameIdx == 160U) {
+                    dsp.aux_bus_enable[0] = 0U;
+                    dsp.aux_bus_enable_0_dirty.Assign(1);
+                    dsp.aux_bus_enable[1] = 0U;
+                    dsp.aux_bus_enable_1_dirty.Assign(1);
+                }
+                if (frameIdx % 12U == 0U) {
+                    const size_t sfxVoice = 8U + ((frameIdx / 12U) % 4U);
+                    auto& cfg = sh.source_configurations.config[sfxVoice];
+                    cfg.enable = 1U;
+                    cfg.enable_dirty.Assign(1);
+                    cfg.physical_address =
+                        kSamplePhysBase +
+                        static_cast<uint32_t>(kSampleBytes / 2U +
+                                              ((frameIdx * 64U + seedSalt) & 0x3FFF8U));
+                    cfg.length = 1200U;
+                    cfg.is_looping.Assign(0);
+                    cfg.adpcm_dirty.Assign(1);
+                    cfg.buffer_id = static_cast<uint16_t>(100U + frameIdx);
+                    cfg.embedded_buffer_dirty.Assign(1);
+                    for (size_t k = 0U; k < 16U; ++k) {
+                        sh.adpcm_coefficients.coeff[sfxVoice][k] =
+                            static_cast<int16_t>(kTestAdpcmCoeffs[k] +
+                                                 static_cast<int16_t>((frameIdx + k) & 7U));
+                    }
+                    cfg.adpcm_coefficients_dirty.Assign(1);
+                }
+                if (frameIdx == 40U) {
+                    // Briefly activate idle voice 15, then disable on frame 46.
+                    auto& cfg = sh.source_configurations.config[15];
+                    cfg.enable = 1U;
+                    cfg.enable_dirty.Assign(1);
+                    cfg.format.Assign(SourceConfig::Format::PCM16);
+                    cfg.format_dirty.Assign(1);
+                    cfg.mono_or_stereo.Assign(SourceConfig::MonoOrStereo::Mono);
+                    cfg.mono_or_stereo_dirty.Assign(1);
+                    cfg.gain[0][0] = 0.4f;
+                    cfg.gain[0][1] = 0.4f;
+                    cfg.gain_0_dirty.Assign(1);
+                    cfg.rate_multiplier = 1.0f;
+                    cfg.rate_multiplier_dirty.Assign(1);
+                    cfg.physical_address = kSamplePhysBase + 2048U;
+                    cfg.length = 2048U;
+                    cfg.is_looping.Assign(0);
+                    cfg.buffer_id = 300U;
+                    cfg.embedded_buffer_dirty.Assign(1);
+                } else if (frameIdx == 46U) {
+                    auto& cfg = sh.source_configurations.config[15];
+                    cfg.enable = 0U;
+                    cfg.enable_dirty.Assign(1);
+                } else if (frameIdx == 100U) {
+                    auto& cfg = sh.source_configurations.config[9];
+                    cfg.reset_flag.Assign(1);
+                }
+            }
+
+            // Simulate ARM11 aux processing in place.
+            for (size_t ch = 0U; ch < 4U; ++ch) {
+                for (size_t s = 0U; s < AudioCore::samples_per_frame; ++s) {
+                    sh.intermediate_mix_samples.mix1.pcm32[ch][s] =
+                        static_cast<int32_t>(sh.intermediate_mix_samples.mix1.pcm32[ch][s]) / 2 +
+                        static_cast<int32_t>((frameIdx + ch + s) & 31U);
+                    sh.intermediate_mix_samples.mix2.pcm32[ch][s] =
+                        static_cast<int32_t>(sh.intermediate_mix_samples.mix2.pcm32[ch][s]) -
+                        (static_cast<int32_t>(sh.intermediate_mix_samples.mix2.pcm32[ch][s]) >> 3);
+                }
+            }
+
+            Require(mem.WriteBytes(
+                        regionAddr,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&sh),
+                                                 sizeof(sh))),
+                    "write DSP region for guest frame update");
+        };
+
+        // 1. Bit-exact equivalence across 240 frames (dirty/idle/ADPCM/PCM/aux/wraparound).
+        NativeA32Memory directMem = makeMemory();
+        NativeA32Memory genericMem = makeMemory();
+        NativeA32DspHle directHle(physRegions);
+        NativeA32DspHle genericHle(physRegions);
+        std::vector<int16_t> directPcm;
+        std::vector<int16_t> genericPcm;
+        std::vector<uint8_t> directRegion0(sizeof(SharedMemory));
+        std::vector<uint8_t> directRegion1(sizeof(SharedMemory));
+        std::vector<uint8_t> genericRegion0(sizeof(SharedMemory));
+        std::vector<uint8_t> genericRegion1(sizeof(SharedMemory));
+        uint64_t totalEnergy = 0U;
+        for (uint32_t f = 0U; f < 240U; ++f) {
+            const uint16_t counter = static_cast<uint16_t>(0xFFF8U + f);
+            applyGuestFrame(directMem, f, counter, 0U);
+            applyGuestFrame(genericMem, f, counter, 0U);
+
+            directPcm.clear();
+            genericPcm.clear();
+            std::string dspErr;
+            Require(directHle.ProcessFrame(directMem, directPcm, &dspErr),
+                    "direct DSP ProcessFrame failed: " + dspErr);
+            const auto genericAccess = makeGenericAccess(genericMem);
+            Require(genericHle.ProcessFrame(genericAccess, genericPcm, &dspErr),
+                    "generic DSP ProcessFrame failed: " + dspErr);
+
+            Require(directPcm.size() == AudioCore::samples_per_frame * 2U &&
+                        directPcm == genericPcm,
+                    "direct-view DSP PCM differed from generic callback path at frame " +
+                        std::to_string(f));
+            for (const int16_t sample : directPcm) {
+                totalEnergy += static_cast<uint64_t>(std::abs(static_cast<int32_t>(sample)));
+            }
+
+            Require(directMem.ReadBytes(kRegion0Addr, directRegion0) &&
+                        directMem.ReadBytes(kRegion1Addr, directRegion1) &&
+                        genericMem.ReadBytes(kRegion0Addr, genericRegion0) &&
+                        genericMem.ReadBytes(kRegion1Addr, genericRegion1),
+                    "read DSP shared memory regions for equivalence check");
+            Require(directRegion0 == genericRegion0 && directRegion1 == genericRegion1,
+                    "direct-view DSP shared memory differed from generic callback path at frame " +
+                        std::to_string(f));
+        }
+        Require(totalEnergy > 0U, "DSP equivalence test produced silent output");
+        Require(directHle.CaptureState() == genericHle.CaptureState(),
+                "direct-view DSP CaptureState differed from generic callback path");
+
+        // Verify RangeWatch fallback preserves byte-read watch counters and bit-exactness.
+        const std::array<std::pair<uint32_t, uint32_t>, 1> dspWatch{
+            std::pair<uint32_t, uint32_t>{kRegion0Addr, kRegion0Addr + sizeof(SharedMemory)}};
+        directMem.SetRangeWatch(dspWatch);
+        for (uint32_t f = 240U; f < 242U; ++f) {
+            const uint16_t counter = static_cast<uint16_t>(0xFFF8U + f);
+            applyGuestFrame(directMem, f, counter, 0U);
+            applyGuestFrame(genericMem, f, counter, 0U);
+            directPcm.clear();
+            genericPcm.clear();
+            std::string dspErr;
+            Require(directHle.ProcessFrame(directMem, directPcm, &dspErr),
+                    "watched direct DSP ProcessFrame failed");
+            Require(genericHle.ProcessFrame(makeGenericAccess(genericMem), genericPcm, &dspErr),
+                    "watched generic DSP ProcessFrame failed");
+            Require(directPcm == genericPcm, "watched DSP ProcessFrame PCM mismatch");
+        }
+        Require(directMem.WatchCounters().ByteReads > 0U,
+                "DSP ProcessFrame bypassed RangeWatch byte read counters");
+        directMem.ClearRangeWatch();
+
+        // 2. CoW rollback safety: ProcessFrame(NativeA32Memory&) must route all writes
+        // through NativeA32Memory::WriteBytes so RollbackToCheckpoint restores DSP RAM bit-exactly.
+        std::vector<uint8_t> dspBeforeRollback(kDspRamBytes);
+        Require(directMem.ReadBytes(kDspRamBase, dspBeforeRollback),
+                "snapshot DSP RAM before CoW rollback checkpoint");
+        Require(directMem.BeginRollbackCheckpoint(),
+                "BeginRollbackCheckpoint failed before DSP HLE test");
+        for (uint32_t f = 0U; f < 4U; ++f) {
+            const uint32_t regionAddr = (f & 1U) == 0U ? kRegion0Addr : kRegion1Addr;
+            SharedMemory sh{};
+            Require(directMem.ReadBytes(
+                        regionAddr,
+                        std::span<uint8_t>(reinterpret_cast<uint8_t*>(&sh), sizeof(sh))),
+                    "read DSP region during CoW rollback test");
+            sh.frame_counter = static_cast<uint16_t>(0x1000U + f);
+            sh.dsp_configuration.aux_bus_enable[0] = 1U;
+            sh.dsp_configuration.aux_bus_enable_0_dirty.Assign(1);
+            sh.dsp_configuration.aux_bus_enable[1] = 1U;
+            sh.dsp_configuration.aux_bus_enable_1_dirty.Assign(1);
+            auto& v0 = sh.source_configurations.config[0];
+            v0.buffers[0].physical_address = kSamplePhysBase;
+            v0.buffers[0].length = 2048U;
+            v0.buffers[0].buffer_id = static_cast<uint16_t>(500U + f);
+            v0.buffers_dirty = 0x1U;
+            v0.buffer_queue_dirty.Assign(1);
+            auto& v1 = sh.source_configurations.config[1];
+            v1.enable = 1U;
+            v1.enable_dirty.Assign(1);
+            v1.adpcm_coefficients_dirty.Assign(1);
+            Require(directMem.WriteBytes(
+                        regionAddr,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&sh),
+                                                 sizeof(sh))),
+                    "write DSP region during CoW rollback test");
+            directPcm.clear();
+            std::string dspErr;
+            Require(directHle.ProcessFrame(directMem, directPcm, &dspErr),
+                    "direct DSP ProcessFrame during CoW rollback test failed");
+        }
+        std::vector<uint8_t> dspAfterMutations(kDspRamBytes);
+        Require(directMem.ReadBytes(kDspRamBase, dspAfterMutations),
+                "read DSP RAM after mutations");
+        Require(dspAfterMutations != dspBeforeRollback,
+                "DSP RAM did not change during CoW rollback test");
+        Require(directMem.CanRollback() && !directMem.RollbackCheckpointAborted() &&
+                    directMem.CurrentRollbackStats().SavedPages > 0U,
+                "DSP ProcessFrame aborted CoW rollback checkpoint or failed to save pages");
+        Require(directMem.RollbackToCheckpoint(),
+                "RollbackToCheckpoint failed after DSP HLE ProcessFrame");
+        std::vector<uint8_t> dspAfterRollback(kDspRamBytes);
+        Require(directMem.ReadBytes(kDspRamBase, dspAfterRollback),
+                "read DSP RAM after CoW rollback");
+        Require(dspAfterRollback == dspBeforeRollback,
+                "CoW rollback did not restore DSP RAM bit-exactly after direct ProcessFrame");
+
+        // 3. Microbenchmark: generic callback path vs direct-view fast path (8 active / 16 idle, aux0).
+        constexpr uint32_t kBenchFrames = 1200U;
+        auto runBench = [&](bool useDirect, uint64_t& checksumOut) {
+            NativeA32Memory mem = makeMemory();
+            NativeA32DspHle hle(physRegions);
+            // Seed 8 active voices + 16 idle voices + aux0 enabled on frame 0.
+            SharedMemory r0{};
+            Require(mem.ReadBytes(
+                        kRegion0Addr,
+                        std::span<uint8_t>(reinterpret_cast<uint8_t*>(&r0), sizeof(r0))),
+                    "read bench region 0");
+            r0.frame_counter = 1U;
+            r0.dsp_configuration.master_volume = 1.0f;
+            r0.dsp_configuration.master_volume_dirty.Assign(1);
+            r0.dsp_configuration.aux_return_volume[0] = 0.6f;
+            r0.dsp_configuration.aux_return_volume_0_dirty.Assign(1);
+            r0.dsp_configuration.aux_bus_enable[0] = 1U;
+            r0.dsp_configuration.aux_bus_enable_0_dirty.Assign(1);
+            r0.dsp_configuration.output_format = DspConfiguration::OutputFormat::Stereo;
+            r0.dsp_configuration.output_format_dirty.Assign(1);
+            for (size_t v = 0U; v < 8U; ++v) {
+                auto& cfg = r0.source_configurations.config[v];
+                const bool stream = (v == 0U);
+                cfg.enable = 1U;
+                cfg.enable_dirty.Assign(1);
+                cfg.rate_multiplier = stream ? 1.0f : (0.65f + 0.08f * static_cast<float>(v));
+                cfg.rate_multiplier_dirty.Assign(1);
+                cfg.interpolation_mode = SourceConfig::InterpolationMode::Polyphase;
+                cfg.interpolation_dirty.Assign(1);
+                cfg.format.Assign(stream ? SourceConfig::Format::PCM16
+                                         : SourceConfig::Format::ADPCM);
+                cfg.format_dirty.Assign(1);
+                cfg.mono_or_stereo.Assign(stream ? SourceConfig::MonoOrStereo::Stereo
+                                                 : SourceConfig::MonoOrStereo::Mono);
+                cfg.mono_or_stereo_dirty.Assign(1);
+                for (size_t k = 0U; k < 16U; ++k) {
+                    r0.adpcm_coefficients.coeff[v][k] = kTestAdpcmCoeffs[k];
+                }
+                cfg.adpcm_coefficients_dirty.Assign(1);
+                for (size_t c = 0U; c < 4U; ++c) {
+                    cfg.gain[0][c] = 0.35f;
+                    cfg.gain[1][c] = (v % 2U == 0U) ? 0.2f : 0.0f;
+                    cfg.gain[2][c] = 0.0f;
+                }
+                cfg.gain_0_dirty.Assign(1);
+                cfg.gain_1_dirty.Assign(1);
+                cfg.gain_2_dirty.Assign(1);
+                cfg.physical_address =
+                    kSamplePhysBase +
+                    (stream ? 0U : static_cast<uint32_t>(kSampleBytes / 2U)) +
+                    static_cast<uint32_t>(v * 4096U);
+                cfg.length = stream ? 8192U : 4096U;
+                cfg.is_looping.Assign(1);
+                cfg.adpcm_dirty.Assign(1);
+                cfg.embedded_buffer_dirty.Assign(1);
+            }
+            Require(mem.WriteBytes(
+                        kRegion0Addr,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&r0),
+                                                 sizeof(r0))),
+                    "write bench region 0");
+
+            std::vector<int16_t> pcm;
+            pcm.reserve(AudioCore::samples_per_frame * 2U);
+            uint64_t sink = 0U;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (uint32_t frame = 0U; frame < kBenchFrames; ++frame) {
+                const uint32_t regionAddr = (frame & 1U) == 0U ? kRegion0Addr : kRegion1Addr;
+                const uint16_t counter = static_cast<uint16_t>(frame + 1U);
+                Require(mem.WriteBytes(
+                            regionAddr + static_cast<uint32_t>(offsetof(SharedMemory, frame_counter)),
+                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&counter),
+                                                     sizeof(counter))),
+                        "write bench frame_counter");
+                if (frame > 0U && frame % 20U == 0U) {
+                    const size_t sfxVoice = 5U + ((frame / 20U) % 3U);
+                    SourceConfig cfg{};
+                    cfg.enable = 1U;
+                    cfg.enable_dirty.Assign(1);
+                    cfg.format.Assign(SourceConfig::Format::ADPCM);
+                    cfg.mono_or_stereo.Assign(SourceConfig::MonoOrStereo::Mono);
+                    cfg.physical_address =
+                        kSamplePhysBase +
+                        static_cast<uint32_t>(kSampleBytes / 2U + ((frame * 128U) & 0x3FFF8U));
+                    cfg.length = 2048U;
+                    cfg.is_looping.Assign(1);
+                    cfg.buffer_id = static_cast<uint16_t>(frame);
+                    cfg.embedded_buffer_dirty.Assign(1);
+                    const uint32_t cfgAddr =
+                        regionAddr +
+                        static_cast<uint32_t>(offsetof(SharedMemory, source_configurations) +
+                                              sfxVoice * sizeof(SourceConfig));
+                    Require(mem.WriteBytes(
+                                cfgAddr,
+                                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&cfg),
+                                                         sizeof(cfg))),
+                            "write bench sfx config");
+                }
+                pcm.clear();
+                if (useDirect) {
+                    Require(hle.ProcessFrame(mem, pcm), "bench direct ProcessFrame failed");
+                } else {
+                    const auto genericAccess = makeGenericAccess(mem);
+                    Require(hle.ProcessFrame(genericAccess, pcm),
+                            "bench generic ProcessFrame failed");
+                }
+                sink = (sink * 1315423911ULL) ^
+                       static_cast<uint16_t>(pcm[frame % pcm.size()]);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            checksumOut = sink;
+            return std::chrono::duration<double, std::micro>(t1 - t0).count() /
+                   static_cast<double>(kBenchFrames);
+        };
+
+        double bestGenericUs = 1e9;
+        double bestDirectUs = 1e9;
+        uint64_t sinkGeneric = 0U;
+        uint64_t sinkDirect = 0U;
+        for (int round = 0; round < 3; ++round) {
+            bestGenericUs = std::min(bestGenericUs, runBench(false, sinkGeneric));
+            bestDirectUs = std::min(bestDirectUs, runBench(true, sinkDirect));
+        }
+        Require(sinkGeneric == sinkDirect,
+                "DSP microbenchmark generic vs direct checksum mismatch");
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[dsp_hle_bench] generic=" << bestGenericUs
+                  << " us/frame direct=" << bestDirectUs
+                  << " us/frame speedup="
+                  << (bestDirectUs > 0.0 ? (bestGenericUs / bestDirectUs) : 0.0)
+                  << "x (8 active / 16 idle, aux0)\n";
     }
 
     std::cout << "sm3dl_native_a32_ctr_host_tests: ok\n";

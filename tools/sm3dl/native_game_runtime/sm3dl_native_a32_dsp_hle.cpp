@@ -38,23 +38,6 @@ size_t CurrentRegionIndex(uint16_t frame0, uint16_t frame1) noexcept {
     return frame0 > frame1 ? 0U : 1U;
 }
 
-template <typename T>
-bool ReadSlice(const NativeDspMemoryAccess& memory, uint32_t baseAddress,
-               size_t offset, T& dst) {
-    return memory.Read(
-        baseAddress + static_cast<uint32_t>(offset),
-        std::span<uint8_t>(reinterpret_cast<uint8_t*>(&dst), sizeof(T)));
-}
-
-template <typename T>
-bool WriteSlice(const NativeDspMemoryAccess& memory, uint32_t baseAddress,
-                size_t offset, const T& src) {
-    return memory.Write(
-        baseAddress + static_cast<uint32_t>(offset),
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&src),
-                                 sizeof(T)));
-}
-
 struct WriteOutputBlock {
     AudioCore::HLE::FinalMixSamples FinalSamples;
     AudioCore::HLE::SourceStatus SourceStatuses;
@@ -77,8 +60,10 @@ struct NativeA32DspHle::Impl {
         for (size_t index = 0; index < AudioCore::HLE::num_sources; ++index) {
             Sources.emplace_back(index);
             Sources.back().SetMemoryResolver([this](uint32_t address, size_t size) {
-                return CurrentMemory != nullptr && CurrentMemory->ResolvePhysical
-                           ? CurrentMemory->ResolvePhysical(address, size)
+                return CurrentMemory != nullptr &&
+                               CurrentMemory->ResolvePhysical != nullptr
+                           ? CurrentMemory->ResolvePhysical(
+                                 CurrentMemory->Context, address, size)
                            : nullptr;
             });
         }
@@ -87,7 +72,7 @@ struct NativeA32DspHle::Impl {
     std::vector<NativeA32DspPhysicalRegion> PhysicalRegions;
     std::vector<AudioCore::HLE::Source> Sources;
     AudioCore::HLE::Mixers Mixers;
-    const NativeDspMemoryAccess* CurrentMemory = nullptr;
+    const FastMemoryAccess* CurrentMemory = nullptr;
     // Active slices of DSP shared memory reused across frames instead of
     // copying both full 32 KiB regions (128 KiB total) every DSP frame.
     AudioCore::HLE::DspConfiguration DspConfig{};
@@ -157,6 +142,33 @@ bool NativeA32DspHle::ProcessFrame(
         SetError(error, "native DSP memory contract is incomplete");
         return false;
     }
+    FastMemoryAccess fast{};
+    fast.Context = const_cast<NativeDspMemoryAccess*>(&memory);
+    fast.Read = [](void* rawCtx, uint32_t address, std::span<uint8_t> output) {
+        return static_cast<const NativeDspMemoryAccess*>(rawCtx)->Read(address,
+                                                                       output);
+    };
+    fast.Write = [](void* rawCtx, uint32_t address,
+                    std::span<const uint8_t> input) {
+        return static_cast<const NativeDspMemoryAccess*>(rawCtx)->Write(address,
+                                                                        input);
+    };
+    fast.ResolvePhysical = [](void* rawCtx, uint32_t physicalAddress,
+                              size_t size) {
+        return static_cast<const NativeDspMemoryAccess*>(rawCtx)
+            ->ResolvePhysical(physicalAddress, size);
+    };
+    return ProcessFrameInternal(fast, interleavedStereo, error);
+}
+
+bool NativeA32DspHle::ProcessFrameInternal(
+    const FastMemoryAccess& memory,
+    std::vector<int16_t>& interleavedStereo, std::string* error) {
+    if (memory.Read == nullptr || memory.Write == nullptr ||
+        memory.ResolvePhysical == nullptr) {
+        SetError(error, "native DSP memory contract is incomplete");
+        return false;
+    }
 
     using AudioCore::HLE::DspConfiguration;
     using AudioCore::HLE::DspStatus;
@@ -165,17 +177,42 @@ bool NativeA32DspHle::ProcessFrame(
     using AudioCore::HLE::SourceConfiguration;
     using SourceConfig = SourceConfiguration::Configuration;
 
+    static_assert(kSharedMemoryRegionBytes == sizeof(SharedMemory));
     static_assert(offsetof(DspConfiguration, dirty_raw) == 0U);
     static_assert(offsetof(SourceConfig, dirty_raw) == 0U);
     static_assert(offsetof(DspStatus, unknown) == 0U);
     static_assert(offsetof(DspStatus, dropped_frames) == 2U);
 
+    const auto readSlice = [&memory](uint32_t baseAddress, size_t offset,
+                                     auto& dst) -> bool {
+        return memory.Read(
+            memory.Context, baseAddress + static_cast<uint32_t>(offset),
+            std::span<uint8_t>(reinterpret_cast<uint8_t*>(&dst), sizeof(dst)));
+    };
+    const auto writeSlice = [&memory](uint32_t baseAddress, size_t offset,
+                                      const auto& src) -> bool {
+        return memory.Write(
+            memory.Context, baseAddress + static_cast<uint32_t>(offset),
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&src),
+                                     sizeof(src)));
+    };
+
+    const bool hasDirectRegions =
+        memory.Region0ReadPtr != nullptr && memory.Region1ReadPtr != nullptr;
+
     u16_le frame0{};
     u16_le frame1{};
-    if (!ReadSlice(memory, kDspRegion0Address,
-                   offsetof(SharedMemory, frame_counter), frame0) ||
-        !ReadSlice(memory, kDspRegion1Address,
-                   offsetof(SharedMemory, frame_counter), frame1)) {
+    if (hasDirectRegions) {
+        std::memcpy(&frame0,
+                    memory.Region0ReadPtr + offsetof(SharedMemory, frame_counter),
+                    sizeof(frame0));
+        std::memcpy(&frame1,
+                    memory.Region1ReadPtr + offsetof(SharedMemory, frame_counter),
+                    sizeof(frame1));
+    } else if (!readSlice(kDspRegion0Address,
+                          offsetof(SharedMemory, frame_counter), frame0) ||
+               !readSlice(kDspRegion1Address,
+                          offsetof(SharedMemory, frame_counter), frame1)) {
         SetError(error, "native DSP shared memory is not mapped");
         return false;
     }
@@ -185,38 +222,90 @@ bool NativeA32DspHle::ProcessFrame(
         readIndex == 0U ? kDspRegion0Address : kDspRegion1Address;
     const uint32_t writeAddress =
         readIndex == 0U ? kDspRegion1Address : kDspRegion0Address;
+    const uint8_t* const readRegionPtr =
+        hasDirectRegions
+            ? (readIndex == 0U ? memory.Region0ReadPtr : memory.Region1ReadPtr)
+            : nullptr;
 
     DspConfiguration& dspConfig = mImpl->DspConfig;
     SourceConfiguration& sourceConfigs = mImpl->SourceConfigs;
-    if (!ReadSlice(memory, readAddress,
-                   offsetof(SharedMemory, dsp_configuration), dspConfig) ||
-        !ReadSlice(memory, readAddress,
-                   offsetof(SharedMemory, source_configurations),
-                   sourceConfigs)) {
-        SetError(error, "native DSP shared memory is not mapped");
-        return false;
-    }
-
     uint32_t dirtySourcesMask = 0U;
     uint32_t queueDirtyMask = 0U;
     uint32_t adpcmDirtyMask = 0U;
-    for (size_t i = 0; i < AudioCore::HLE::num_sources; ++i) {
-        const SourceConfig& cfg = sourceConfigs.config[i];
-        if (cfg.dirty_raw != 0U) {
-            const uint32_t bit = uint32_t{1} << i;
-            dirtySourcesMask |= bit;
-            if (cfg.buffer_queue_dirty) {
-                queueDirtyMask |= bit;
+    bool dspConfigDirty = false;
+
+    if (readRegionPtr != nullptr) {
+        u32_le dspDirtyRaw = 0U;
+        std::memcpy(&dspDirtyRaw,
+                    readRegionPtr + offsetof(SharedMemory, dsp_configuration),
+                    sizeof(dspDirtyRaw));
+        dspConfigDirty = dspDirtyRaw != 0U;
+        if (dspConfigDirty) {
+            std::memcpy(&dspConfig,
+                        readRegionPtr + offsetof(SharedMemory, dsp_configuration),
+                        sizeof(DspConfiguration));
+        } else {
+            dspConfig.dirty_raw = 0U;
+        }
+
+        const uint8_t* const configsBase =
+            readRegionPtr + offsetof(SharedMemory, source_configurations);
+        for (size_t i = 0; i < AudioCore::HLE::num_sources; ++i) {
+            u32_le dirtyRaw = 0U;
+            std::memcpy(&dirtyRaw, configsBase + i * sizeof(SourceConfig),
+                        sizeof(dirtyRaw));
+            if (dirtyRaw != 0U) {
+                SourceConfig& cfg = sourceConfigs.config[i];
+                std::memcpy(&cfg, configsBase + i * sizeof(SourceConfig),
+                            sizeof(SourceConfig));
+                const uint32_t bit = uint32_t{1} << i;
+                dirtySourcesMask |= bit;
+                if (cfg.buffer_queue_dirty) {
+                    queueDirtyMask |= bit;
+                }
+                if (cfg.adpcm_coefficients_dirty) {
+                    adpcmDirtyMask |= bit;
+                }
             }
-            if (cfg.adpcm_coefficients_dirty) {
-                adpcmDirtyMask |= bit;
+        }
+    } else {
+        if (!readSlice(readAddress, offsetof(SharedMemory, dsp_configuration),
+                       dspConfig) ||
+            !readSlice(readAddress,
+                       offsetof(SharedMemory, source_configurations),
+                       sourceConfigs)) {
+            SetError(error, "native DSP shared memory is not mapped");
+            return false;
+        }
+        dspConfigDirty = dspConfig.dirty_raw != 0U;
+        for (size_t i = 0; i < AudioCore::HLE::num_sources; ++i) {
+            const SourceConfig& cfg = sourceConfigs.config[i];
+            if (cfg.dirty_raw != 0U) {
+                const uint32_t bit = uint32_t{1} << i;
+                dirtySourcesMask |= bit;
+                if (cfg.buffer_queue_dirty) {
+                    queueDirtyMask |= bit;
+                }
+                if (cfg.adpcm_coefficients_dirty) {
+                    adpcmDirtyMask |= bit;
+                }
             }
         }
     }
 
     if (adpcmDirtyMask != 0U) {
-        if (std::popcount(adpcmDirtyMask) > 4) {
-            if (!ReadSlice(memory, readAddress,
+        if (readRegionPtr != nullptr) {
+            const uint8_t* const adpcmBase =
+                readRegionPtr + offsetof(SharedMemory, adpcm_coefficients);
+            for (uint32_t mask = adpcmDirtyMask; mask != 0U;
+                 mask &= mask - 1U) {
+                const size_t i = static_cast<size_t>(std::countr_zero(mask));
+                std::memcpy(&mImpl->AdpcmCoeffs.coeff[i],
+                            adpcmBase + i * sizeof(mImpl->AdpcmCoeffs.coeff[0]),
+                            sizeof(mImpl->AdpcmCoeffs.coeff[0]));
+            }
+        } else if (std::popcount(adpcmDirtyMask) > 4) {
+            if (!readSlice(readAddress,
                            offsetof(SharedMemory, adpcm_coefficients),
                            mImpl->AdpcmCoeffs)) {
                 SetError(error, "native DSP shared memory is not mapped");
@@ -226,8 +315,8 @@ bool NativeA32DspHle::ProcessFrame(
             for (uint32_t mask = adpcmDirtyMask; mask != 0U;
                  mask &= mask - 1U) {
                 const size_t i = static_cast<size_t>(std::countr_zero(mask));
-                if (!ReadSlice(
-                        memory, readAddress,
+                if (!readSlice(
+                        readAddress,
                         offsetof(SharedMemory, adpcm_coefficients) +
                             i * sizeof(mImpl->AdpcmCoeffs.coeff[0]),
                         mImpl->AdpcmCoeffs.coeff[i])) {
@@ -238,7 +327,6 @@ bool NativeA32DspHle::ProcessFrame(
         }
     }
 
-    const bool dspConfigDirty = dspConfig.dirty_raw != 0U;
     const bool aux0 =
         (dspConfigDirty && dspConfig.aux_bus_enable_0_dirty)
             ? (dspConfig.aux_bus_enable[0] != 0U)
@@ -248,24 +336,52 @@ bool NativeA32DspHle::ProcessFrame(
             ? (dspConfig.aux_bus_enable[1] != 0U)
             : mImpl->Mixers.AuxBusEnabled(1U);
 
-    if (aux0 &&
-        !ReadSlice(memory, readAddress,
-                   offsetof(SharedMemory, intermediate_mix_samples) +
-                       offsetof(IntermediateMixSamples, mix1),
-                   mImpl->ReadMix.mix1)) {
-        SetError(error, "native DSP shared memory is not mapped");
-        return false;
-    }
-    if (aux1 &&
-        !ReadSlice(memory, readAddress,
-                   offsetof(SharedMemory, intermediate_mix_samples) +
-                       offsetof(IntermediateMixSamples, mix2),
-                   mImpl->ReadMix.mix2)) {
-        SetError(error, "native DSP shared memory is not mapped");
-        return false;
+    const IntermediateMixSamples* readMixPtr = &mImpl->ReadMix;
+    if (readRegionPtr != nullptr) {
+        if (aux0 || aux1) {
+            const uint8_t* const mixBase =
+                readRegionPtr + offsetof(SharedMemory, intermediate_mix_samples);
+            if ((reinterpret_cast<uintptr_t>(mixBase) %
+                 alignof(IntermediateMixSamples)) == 0U) {
+                readMixPtr =
+                    reinterpret_cast<const IntermediateMixSamples*>(mixBase);
+            } else {
+                if (aux0) {
+                    std::memcpy(&mImpl->ReadMix.mix1,
+                                mixBase + offsetof(IntermediateMixSamples, mix1),
+                                sizeof(mImpl->ReadMix.mix1));
+                }
+                if (aux1) {
+                    std::memcpy(&mImpl->ReadMix.mix2,
+                                mixBase + offsetof(IntermediateMixSamples, mix2),
+                                sizeof(mImpl->ReadMix.mix2));
+                }
+            }
+        }
+    } else {
+        if (aux0 &&
+            !readSlice(readAddress,
+                       offsetof(SharedMemory, intermediate_mix_samples) +
+                           offsetof(IntermediateMixSamples, mix1),
+                       mImpl->ReadMix.mix1)) {
+            SetError(error, "native DSP shared memory is not mapped");
+            return false;
+        }
+        if (aux1 &&
+            !readSlice(readAddress,
+                       offsetof(SharedMemory, intermediate_mix_samples) +
+                           offsetof(IntermediateMixSamples, mix2),
+                       mImpl->ReadMix.mix2)) {
+            SetError(error, "native DSP shared memory is not mapped");
+            return false;
+        }
     }
 
     mImpl->CurrentMemory = &memory;
+    struct CurrentMemoryResetGuard {
+        Impl* Target;
+        ~CurrentMemoryResetGuard() { Target->CurrentMemory = nullptr; }
+    } currentMemoryGuard{mImpl.get()};
 
     std::array<AudioCore::QuadFrame32*, 3> mixTargets{};
     mImpl->Mixers.BeginFrame(dspConfig, mixTargets, mImpl->AuxScratch);
@@ -300,8 +416,8 @@ bool NativeA32DspHle::ProcessFrame(
         }
         const size_t probeBytes = std::min<size_t>(64U, encodedBytes);
         if (probeBytes == 0U) return 0ULL;
-        const uint8_t* raw =
-            memory.ResolvePhysical(physicalAddress & 0xFFFFFFFCU, probeBytes);
+        const uint8_t* raw = memory.ResolvePhysical(
+            memory.Context, physicalAddress & 0xFFFFFFFCU, probeBytes);
         if (raw == nullptr) return 0ULL;
         const auto& coeffs = src.AdpcmCoeffs();
         return StarboardCtr::ComputeDspWaveformHash(
@@ -353,11 +469,44 @@ bool NativeA32DspHle::ProcessFrame(
     };
     for (size_t sourceIndex = 0; sourceIndex < mImpl->Sources.size();
          ++sourceIndex) {
-        std::array<Impl::PendingHapticStart, 5> pendingStarts{};
+        const bool isDirty =
+            (dirtySourcesMask & (uint32_t{1} << sourceIndex)) != 0U;
+        auto& source = mImpl->Sources[sourceIndex];
+        if (!isDirty && !source.IsEnabled()) {
+            mImpl->OutputBlock.SourceStatuses.status[sourceIndex] =
+                source.GetCurrentStatus();
+            if (mImpl->WasVoiceEnabled[sourceIndex]) [[unlikely]] {
+                mImpl->DeferredHaptics[sourceIndex].Clear();
+                mImpl->QueuedBufferSubmits[sourceIndex] = 0U;
+                mImpl->SawLoopingBuffer[sourceIndex] = false;
+                mImpl->IsStreamVoice[sourceIndex] = false;
+                mImpl->IsMusicWaveVoice[sourceIndex] = false;
+                mImpl->WasVoiceEnabled[sourceIndex] = false;
+            }
+            if (mImpl->DeferredHaptics[sourceIndex].Count != 0U) [[unlikely]] {
+                if (observeHaptics) {
+                    auto& deferredQueue = mImpl->DeferredHaptics[sourceIndex];
+                    size_t kept = 0U;
+                    for (size_t d = 0U; d < deferredQueue.Count; ++d) {
+                        auto& entry = deferredQueue.Entries[d];
+                        if (entry.RemainingTicks > 1U) {
+                            entry.RemainingTicks =
+                                static_cast<uint8_t>(entry.RemainingTicks - 1U);
+                            deferredQueue.Entries[kept++] = entry;
+                        }
+                    }
+                    deferredQueue.Count = kept;
+                } else {
+                    mImpl->DeferredHaptics[sourceIndex].Clear();
+                }
+            }
+            continue;
+        }
+        std::array<Impl::PendingHapticStart, 5> pendingStarts;
         size_t pendingCount = 0U;
         uint32_t musicProbeAddr = 0U;
         uint32_t musicProbeLen = 0U;
-        if ((dirtySourcesMask & (uint32_t{1} << sourceIndex)) != 0U) {
+        if (isDirty) {
             const auto& cfg = sourceConfigs.config[sourceIndex];
             if (cfg.reset_flag) {
                 mImpl->DeferredHaptics[sourceIndex].Clear();
@@ -478,9 +627,10 @@ bool NativeA32DspHle::ProcessFrame(
                 }
             }
         }
-        const auto status = mImpl->Sources[sourceIndex].Tick(
-            sourceConfigs.config[sourceIndex],
-            mImpl->AdpcmCoeffs.coeff[sourceIndex]);
+        const auto status =
+            isDirty ? source.Tick(sourceConfigs.config[sourceIndex],
+                                  mImpl->AdpcmCoeffs.coeff[sourceIndex])
+                    : source.TickNoConfigUpdate();
         mImpl->OutputBlock.SourceStatuses.status[sourceIndex] = status;
         if (musicProbeLen != 0U && !mImpl->IsStreamVoice[sourceIndex]) {
             if (isMusicWaveHash(computeVoiceHash(sourceIndex, musicProbeAddr, musicProbeLen, nullptr))) {
@@ -561,7 +711,7 @@ bool NativeA32DspHle::ProcessFrame(
     StarboardCtr::HdRumble::FlushDspTick();
 
     const DspStatus dspStatus =
-        mImpl->Mixers.FinishFrame(mImpl->ReadMix, mImpl->WriteMix,
+        mImpl->Mixers.FinishFrame(*readMixPtr, mImpl->WriteMix,
                                   mImpl->AuxScratch);
     // The mixer's frame is already interleaved stereo s16: both destinations
     // are byte copies (s16_le is the host order on every target).
@@ -576,8 +726,7 @@ bool NativeA32DspHle::ProcessFrame(
                 sizeof(output));
 
     if (dspConfigDirty &&
-        !WriteSlice(memory, readAddress,
-                    offsetof(SharedMemory, dsp_configuration),
+        !writeSlice(readAddress, offsetof(SharedMemory, dsp_configuration),
                     dspConfig.dirty_raw)) {
         SetError(error, "native DSP shared memory is not writable");
         return false;
@@ -587,13 +736,13 @@ bool NativeA32DspHle::ProcessFrame(
         const size_t configOffset =
             offsetof(SharedMemory, source_configurations) +
             i * sizeof(SourceConfig);
-        if (!WriteSlice(memory, readAddress, configOffset,
+        if (!writeSlice(readAddress, configOffset,
                         sourceConfigs.config[i].dirty_raw)) {
             SetError(error, "native DSP shared memory is not writable");
             return false;
         }
         if ((queueDirtyMask & (uint32_t{1} << i)) != 0U &&
-            !WriteSlice(memory, readAddress,
+            !writeSlice(readAddress,
                         configOffset + offsetof(SourceConfig, buffers_dirty),
                         sourceConfigs.config[i].buffers_dirty)) {
             SetError(error, "native DSP shared memory is not writable");
@@ -603,15 +752,15 @@ bool NativeA32DspHle::ProcessFrame(
 
     const std::array<u16_le, 2> statusHeader{dspStatus.unknown,
                                              dspStatus.dropped_frames};
-    if (!WriteSlice(memory, writeAddress, offsetof(SharedMemory, dsp_status),
+    if (!writeSlice(writeAddress, offsetof(SharedMemory, dsp_status),
                     statusHeader) ||
-        !WriteSlice(memory, writeAddress, offsetof(SharedMemory, final_samples),
+        !writeSlice(writeAddress, offsetof(SharedMemory, final_samples),
                     mImpl->OutputBlock)) {
         SetError(error, "native DSP shared memory is not writable");
         return false;
     }
     if (aux0 &&
-        !WriteSlice(memory, writeAddress,
+        !writeSlice(writeAddress,
                     offsetof(SharedMemory, intermediate_mix_samples) +
                         offsetof(IntermediateMixSamples, mix1),
                     mImpl->WriteMix.mix1)) {
@@ -619,7 +768,7 @@ bool NativeA32DspHle::ProcessFrame(
         return false;
     }
     if (aux1 &&
-        !WriteSlice(memory, writeAddress,
+        !writeSlice(writeAddress,
                     offsetof(SharedMemory, intermediate_mix_samples) +
                         offsetof(IntermediateMixSamples, mix2),
                     mImpl->WriteMix.mix2)) {
@@ -665,8 +814,9 @@ bool NativeA32DspHle::RestoreRawStateSnapshot(const RawStateSnapshot& snapshot) 
         mImpl->Sources.back().SetMemoryResolver([impl = mImpl.get()](
                                                     uint32_t address, size_t size) {
             return impl->CurrentMemory != nullptr &&
-                           impl->CurrentMemory->ResolvePhysical
-                       ? impl->CurrentMemory->ResolvePhysical(address, size)
+                           impl->CurrentMemory->ResolvePhysical != nullptr
+                       ? impl->CurrentMemory->ResolvePhysical(
+                             impl->CurrentMemory->Context, address, size)
                        : nullptr;
         });
         mImpl->DeferredHaptics[index].Clear();
@@ -759,8 +909,9 @@ bool NativeA32DspHle::RestoreState(const nlohmann::json& state,
             restoredSources.back().SetMemoryResolver([impl = mImpl.get()](
                                                           uint32_t address, size_t size) {
                 return impl->CurrentMemory != nullptr &&
-                               impl->CurrentMemory->ResolvePhysical
-                           ? impl->CurrentMemory->ResolvePhysical(address, size)
+                               impl->CurrentMemory->ResolvePhysical != nullptr
+                           ? impl->CurrentMemory->ResolvePhysical(
+                                 impl->CurrentMemory->Context, address, size)
                            : nullptr;
             });
             if (!restoredSources.back().RestoreState(sources[index], error)) {

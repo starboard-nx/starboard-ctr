@@ -66,6 +66,14 @@ SourceStatus::Status Source::Tick(SourceConfiguration::Configuration& config,
     return GetCurrentStatus();
 }
 
+SourceStatus::Status Source::TickNoConfigUpdate() {
+    if (state.enabled) {
+        GenerateFrame();
+    }
+
+    return GetCurrentStatus();
+}
+
 void Source::MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id, float scale) const {
     if (!state.enabled || scale <= 0.0f)
         return;
@@ -1090,23 +1098,6 @@ bool Source::DequeueBuffer() {
               source_id, buf.buffer_id, buf.from_queue, state.current_buffer.size(), buf.has_played,
               buf.play_position);
     return true;
-}
-
-SourceStatus::Status Source::GetCurrentStatus() {
-    SourceStatus::Status ret;
-
-    // Applications depend on the correct emulation of
-    // current_buffer_id_dirty and current_buffer_id to synchronise
-    // audio with video.
-    ret.is_enabled = state.enabled;
-    ret.current_buffer_id_dirty = state.buffer_update ? 1 : 0;
-    state.buffer_update = false;
-    ret.sync_count = state.sync_count;
-    ret.buffer_position = state.current_sample_number;
-    ret.current_buffer_id = state.current_buffer_id;
-    ret.last_buffer_id = state.last_buffer_id;
-
-    return ret;
 }
 
 } // namespace AudioCore::HLE
