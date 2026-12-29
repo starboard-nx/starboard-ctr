@@ -71,6 +71,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaNoEffectSkipped = 0;
     uint64_t PicaDepthOnlyDraws = 0; // config/depth_prepass
     Deko3d::PicaNormquatGsCensus PicaNormquatGs; // embedded pica_normquat alignment GS decision on lit draws, by reason
+    Deko3d::PicaCutoutTwoPassCensus PicaCutoutTwoPass; // config/deko3d_cutout_prepass decision on depth-writing cutouts
     uint64_t PicaTransfers = 0;
     uint64_t PicaTransfersRepeated = 0; // identical copy of an unchanged source (GL lean)
     uint64_t PicaTransfersDirect = 0;   // no copy: the scanout samples the target itself
@@ -261,6 +262,22 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // Strictly ready-only lookup for the precompiled ropAlphaTestHandled=true
     // Early-Z fragment variant (never compiles on console, never uses uber).
     bool TryResolveNoDiscardFragment(const GfxNativePicaDrawView& draw, PicaProgram& program);
+    // config/deko3d_cutout_prepass: the fragment stages of the two passes of a
+    // depth-writing alpha cutout. Both set, or both nullptr (single pass).
+    struct PicaCutoutStages {
+        const DkShader* AlphaOnly = nullptr; // pass 1: AlphaOnlyDiscard stage cut from the draw's own stage
+        const DkShader* Color = nullptr;     // pass 2: precompiled no-discard early-Z color stage
+    };
+    // Everything PlanPicaCutoutTwoPass() needs but the bound depth buffer,
+    // alpha-to-coverage and the stage readiness.
+    [[nodiscard]] Deko3d::PicaCutoutTwoPassInfo MakePicaCutoutTwoPassInfo(
+        const GfxNativePicaDrawView& draw, const PicaProgram& program, const Deko3d::PicaOutputMergerPlan& merger,
+        bool noColorShader, bool alphaAlwaysPass) const noexcept;
+    // Ready-only for the color stage; the AlphaOnlyDiscard stage is derived
+    // once per fragment identity and compiled in the background (never in the
+    // DKP1 pack), so the draw stays single-pass until it is ready.
+    void ResolvePicaCutoutStages(const GfxNativePicaDrawView& draw, const PicaProgram& program,
+                                 PicaCutoutStages& stages);
     [[nodiscard]] bool IsPlainNoSideEffectFragment(const GfxNativePicaDrawView& draw) noexcept;
     Deko3d::PicaStageEntry<DkShader> ResolvePicaStage(Deko3d::ShaderStage stage, std::string_view canonical,
                                                       Renderer3ds::PicaShaderSourceIdentity identity, bool block = true,
@@ -301,7 +318,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
                         bool noColorShader = false, bool repaintsPassedScene = false,
                         uint64_t targetNamespace = 0U,
-                        Deko3d::PicaAlphaTestEvaluation alphaEval = {});
+                        Deko3d::PicaAlphaTestEvaluation alphaEval = {},
+                        PicaCutoutStages cutoutStages = {});
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
     // Clean-room analytical SMAA 1x: runs Pass 1 (edge) + Pass 2 (2-texel linear
     // weights), plus Pass 3 (blend into FxaaAlt + swap) only when !fuseWithPost.
@@ -463,6 +481,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     const DkShader* mPicaNormquatAlignGeometry = nullptr; // embedded normquat alignment GS
     uint8_t mNormquatGsMode = Deko3d::kDeko3dNormquatGsModeAuto; // config/deko3d_normquat_gs
+    bool mCutoutPrepass = false; // config/deko3d_cutout_prepass (two-pass early-Z alpha cutouts; off by default)
     // Tracks whether the GPU queue currently has a geometry shader bound.
     // Deko3D queue shader state persists across command list submissions, so
     // this MUST only be cleared when UnbindPicaGeometryShaderIfActive() emits
@@ -723,6 +742,20 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, NoDiscardFragmentCacheEntry,
                        Deko3d::PicaShaderIdentityHash>
         mNoDiscardFragmentCache;
+    // config/deko3d_cutout_prepass: the AlphaOnlyDiscard stage per fragment
+    // stage identity. Entries are never erased (the canonical text must
+    // outlive a pending compile); a full cache keeps new states single-pass.
+    struct CutoutStageCacheEntry {
+        bool Unavailable = false; // not derivable, alpha not preserved by the color stage, or the compile failed
+        std::string AlphaOnlyCanonical;
+        Renderer3ds::PicaShaderSourceIdentity AlphaOnlyIdentity;
+        const DkShader* AlphaOnly = nullptr;
+        size_t AlphaOnlyUsedBytes = static_cast<size_t>(-1);
+        uint8_t AlphaOnlyStageFlags = 0U;
+    };
+    std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, CutoutStageCacheEntry,
+                       Deko3d::PicaShaderIdentityHash>
+        mCutoutStageCache;
     // Stages the console compiler is working on (identity -> key, used uniform
     // bytes, and optional ready fallback shader): looked at before the stage cache.
     using PendingStage = Deko3d::PicaPendingStage<DkShader>;

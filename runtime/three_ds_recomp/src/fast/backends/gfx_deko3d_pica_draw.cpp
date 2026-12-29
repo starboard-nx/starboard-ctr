@@ -448,6 +448,15 @@ void GfxRenderingAPIDeko3d::InitPica() {
     Deko3d::Log("pica: normquat_gs mode=%s ready=%d",
                 Deko3d::Deko3dNormquatGsModeName(mNormquatGsMode),
                 mPicaNormquatAlignGeometry != nullptr ? 1 : 0);
+    {
+        // An empty file opts in too (ReadConfigFirstLine gives nothing for it).
+        const bool cutoutPresent = ConfigFilePresent("deko3d_cutout_prepass") &&
+                                   std::ifstream(SwitchPath("config/deko3d_cutout_prepass")).good();
+        const auto cutoutLine = cutoutPresent ? ReadConfigFirstLine("deko3d_cutout_prepass") : std::nullopt;
+        mCutoutPrepass = Deko3d::ResolveDeko3dCutoutPrepass(
+            cutoutPresent, cutoutLine.has_value() ? std::string_view(*cutoutLine) : std::string_view{});
+    }
+    Deko3d::Log("pica: cutout_prepass=%s", mCutoutPrepass ? "on" : "off");
     gLeanSmaaPostPasses.store(0U, std::memory_order_relaxed);
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
@@ -2167,8 +2176,23 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
+    // config/deko3d_cutout_prepass (off by default): look for the two stages of
+    // the two-pass early-Z cutout only when the draw itself qualifies. Off,
+    // nothing here runs and RecordPicaDraw() only counts the candidates.
+    PicaCutoutStages cutoutStages;
+    if (mCutoutPrepass) [[unlikely]] {
+        Deko3d::PicaCutoutTwoPassInfo probe = MakePicaCutoutTwoPassInfo(
+            draw, program, merger, noColorShader, alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysPass);
+        probe.HasDepth = depth != nullptr;
+        probe.AlphaOnlyStageReady = true;
+        probe.ColorStageReady = true;
+        if (Deko3d::PlanPicaCutoutTwoPass(probe).Use) {
+            ResolvePicaCutoutStages(draw, program, cutoutStages);
+        }
+    }
     if (RecordPicaDraw(draw, program, merger, *target, depth, anyCopyReference, copySourceUnprocessed3d,
-                       needFxaaClass, is2dUi, noColorShader, repaintScene, colorKey.Namespace, alphaEval)) {
+                       needFxaaClass, is2dUi, noColorShader, repaintScene, colorKey.Namespace, alphaEval,
+                       cutoutStages)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
@@ -2179,12 +2203,41 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     return true;
 }
 
+Deko3d::PicaCutoutTwoPassInfo GfxRenderingAPIDeko3d::MakePicaCutoutTwoPassInfo(
+    const GfxNativePicaDrawView& draw, const PicaProgram& program, const Deko3d::PicaOutputMergerPlan& merger,
+    bool noColorShader, bool alphaAlwaysPass) const noexcept {
+    Deko3d::PicaCutoutTwoPassInfo info{};
+    info.Enabled = mCutoutPrepass;
+    info.NoColorShader = noColorShader;
+    info.DepthTestEnabled = draw.DepthTestEnabled;
+    info.DepthWriteEnabled = draw.DepthWriteEnabled;
+    info.DepthCompare = draw.DepthCompare;
+    info.AlphaTestEnabled = draw.AlphaTestEnabled;
+    info.AlphaCompare = draw.AlphaCompare;
+    info.AlphaReference = static_cast<uint8_t>(draw.AlphaReference);
+    info.AlphaAlwaysPass = alphaAlwaysPass;
+    info.FragmentLightingEnabled =
+        draw.FragmentLightingEnabled || draw.FragmentFeatures.FragmentLightingEnabled;
+    info.ProgramSpecialized = program.Pick == Deko3d::PicaProgramPick::Specialized;
+    info.ShaderHasDiscard = (program.FragmentStageFlags & Deko3d::kShaderStageFlagNoDiscard) == 0U;
+    info.ShaderWritesFragDepth = (program.FragmentStageFlags & Deko3d::kShaderStageFlagNoFragDepth) == 0U;
+    info.ShaderStoresImage = (program.FragmentStageFlags & Deko3d::kShaderStageFlagNoImageStore) == 0U;
+    info.StencilEnabled = draw.Stencil.Enabled;
+    info.BlendEnable = merger.BlendEnable;
+    info.LogicOpIsCopy = merger.LogicOp == Deko3d::kDekoLogicOpCopy;
+    info.ColorMask = static_cast<uint8_t>(merger.ColorMask);
+    info.FragmentOperationMode = static_cast<uint8_t>(draw.FragmentOperationMode);
+    info.GlyphOutlineActive = !(draw.GlyphOutline == 0.0F);
+    return info;
+}
+
 bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
                                            const Deko3d::PicaOutputMergerPlan& merger,
                                            PicaTarget& target, PicaDepthTarget* depth, bool anyCopyReference,
                                            bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
                                            bool noColorShader, bool repaintsPassedScene, uint64_t targetNamespace,
-                                           Deko3d::PicaAlphaTestEvaluation alphaEval) {
+                                           Deko3d::PicaAlphaTestEvaluation alphaEval,
+                                           PicaCutoutStages cutoutStages) {
     // Compute viewport and scissor up front so zero-area draws return before
     // mutating bound GPU state.
     const bool shaderWritesFragDepth =
@@ -2633,6 +2686,16 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     const bool wantAlphaToCoverage = Deko3d::ShouldEnablePicaMsaaAlphaToCoverage(
         effectiveDrawSamples, draw.DepthOnly, merger.ColorMask, draw.AlphaTestEnabled,
         draw.AlphaCompare, merger.BlendEnable, is2dUi, draw.FragmentOperationMode);
+    // config/deko3d_cutout_prepass: the final two-pass decision of this draw,
+    // now that its depth binding and alpha-to-coverage are known.
+    Deko3d::PicaCutoutTwoPassInfo cutoutInfo = MakePicaCutoutTwoPassInfo(
+        draw, program, merger, noColorShader, alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysPass);
+    cutoutInfo.HasDepth = depth != nullptr && !bindDepthless;
+    cutoutInfo.AlphaToCoverage = wantAlphaToCoverage;
+    cutoutInfo.AlphaOnlyStageReady = cutoutStages.AlphaOnly != nullptr;
+    cutoutInfo.ColorStageReady = cutoutStages.Color != nullptr;
+    const Deko3d::PicaCutoutTwoPassPlan cutoutPlan = Deko3d::PlanPicaCutoutTwoPass(cutoutInfo);
+    mCounters.PicaCutoutTwoPass.NoteDraw(cutoutPlan.Reason, draw.VertexCount);
     if (Deko3d::ShouldBindPicaDepthOnlyForDraw(noColorShader, depth != nullptr)) {
         const bool depthUseMsaa =
             effectiveDrawSamples > 1U && depth->MsaaSamples > 1U && depth->MsaaMemory != nullptr;
@@ -3066,12 +3129,68 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     }
     mCounters.PicaZcull.NoteDraw(zcullActions);
 
-    const auto issueDraw = [&]() {
+    const auto issueSinglePass = [&]() {
         if (draw.Indexed) {
             dkCmdBufDrawIndexed(cmd, primitive, res.IndexBytes / indexSize, 1, 0, draw.BaseVertex, 0);
         } else {
             dkCmdBufDraw(cmd, primitive, draw.VertexCount, 1, 0, 0);
         }
+    };
+    const auto issueDraw = [&]() {
+        if (!cutoutPlan.Use) [[likely]] {
+            issueSinglePass();
+            return;
+        }
+        // config/deko3d_cutout_prepass, pass 1: depth only. Everything bound
+        // above is the single-pass state of the draw (its depth test and depth
+        // write, no blending, ROP alpha test off); only the fragment stage and
+        // the color mask change. The AlphaOnlyDiscard stage kills the
+        // fragments the draw's own stage kills, without lighting them.
+        dkCmdBufBindShaders(cmd, DkStageFlag_Fragment, &cutoutStages.AlphaOnly, 1);
+        DkColorWriteState cutoutWrite;
+        dkColorWriteStateDefaults(&cutoutWrite);
+        dkColorWriteStateSetMask(&cutoutWrite, 0, 0U);
+        dkCmdBufBindColorWriteState(cmd, &cutoutWrite);
+        issueSinglePass();
+        // Pass 2: the no-discard early-Z color stage on the depth of pass 1
+        // (EQUAL, no depth write), with the exact ROP alpha test in place of
+        // the discard. Same vertex/geometry stages, viewport and depth bias,
+        // so the depth is bit-identical.
+        dkCmdBufBindShaders(cmd, DkStageFlag_Fragment, &cutoutStages.Color, 1);
+        dkColorWriteStateSetMask(&cutoutWrite, 0, merger.ColorMask);
+        dkCmdBufBindColorWriteState(cmd, &cutoutWrite);
+        DkDepthStencilState cutoutDepth;
+        dkDepthStencilStateDefaults(&cutoutDepth);
+        cutoutDepth.depthTestEnable = true;
+        cutoutDepth.depthWriteEnable = false;
+        cutoutDepth.depthCompareOp = static_cast<DkCompareOp>(cutoutPlan.Pass2DkDepthCompareOp);
+        cutoutDepth.stencilTestEnable = false;
+        dkCmdBufBindDepthStencilState(cmd, &cutoutDepth);
+        DkColorState cutoutColor;
+        dkColorStateDefaults(&cutoutColor);
+        cutoutColor.logicOp = static_cast<DkLogicOp>(merger.LogicOp);
+        cutoutColor.alphaCompareOp = static_cast<DkCompareOp>(cutoutPlan.Pass2DkAlphaCompareOp);
+        dkCmdBufBindColorState(cmd, &cutoutColor);
+        dkCmdBufSetAlphaRef(cmd, cutoutPlan.Pass2AlphaRef);
+        // Pass 2 is a draw of its own for the ZCULL hazard tracker.
+        Deko3d::PicaZcullDrawInfo cutoutZcull = zcullInfo;
+        cutoutZcull.DepthTestEnabled = true;
+        cutoutZcull.DepthWriteEnabled = false;
+        cutoutZcull.DkDepthCompareOp = cutoutPlan.Pass2DkDepthCompareOp;
+        const Deko3d::PicaZcullDrawActions cutoutZcullActions = mZcullTracker.PrepareDraw(cutoutZcull);
+        if (cutoutZcullActions.InvalidateBefore) {
+            dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
+        }
+        mCounters.PicaZcull.NoteDraw(cutoutZcullActions);
+        issueSinglePass();
+        // What is bound now, for the next draw's redundant-state checks.
+        mDrawState.FragmentShader = cutoutStages.Color;
+        mDrawState.ColorMask = merger.ColorMask;
+        mDrawState.DepthStencilKey =
+            1ULL | (static_cast<uint64_t>(cutoutPlan.Pass2DkDepthCompareOp) << 2U);
+        mDrawState.AlphaCompareOp = cutoutPlan.Pass2DkAlphaCompareOp;
+        mDrawState.LastAlphaRef = cutoutPlan.Pass2AlphaRef;
+        mDrawState.AlphaRefValid = true;
     };
     const PicaGlyphOutlinePlan outlinePlan =
         PlanPicaGlyphOutline(draw.GlyphOutline, scale, merger, draw.Blend, draw.DepthOnly,

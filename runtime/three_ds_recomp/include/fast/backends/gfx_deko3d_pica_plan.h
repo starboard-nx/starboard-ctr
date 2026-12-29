@@ -6903,4 +6903,237 @@ struct PicaNormquatGsCensus {
     }
 };
 
+// ---- two-pass early-Z alpha-cutout prepass (config/deko3d_cutout_prepass) ---
+//
+// A lit, depth-writing alpha cutout runs its whole fragment stage (lighting
+// and every TEV stage) late-Z, because its `discard` must come before the
+// depth write. The two-pass prepass splits such a draw:
+//   pass 1: the AlphaOnlyDiscard stage (BuildPicaAlphaOnlyDiscardFragmentSource,
+//           gfx_deko3d_shader_pack.h), color mask 0, the draw's own depth
+//           test and depth write. Cheap: alpha only, no lighting.
+//   pass 2: the draw's precompiled no-discard early-Z color stage, depth write
+//           off, depth compare EQUAL, and the exact 256-entry ROP alpha test
+//           (PlanPicaRopAlphaTest) standing in for the `discard`.
+// Both passes use the same vertex stage, geometry stage, viewport and depth
+// bias, so they rasterize bit-identical depth.
+//
+// Off by default. The file opts in: empty, "1", "on", "true", "yes",
+// "enable", "enabled" (first line, case-insensitive). Anything else, and a
+// missing file, keeps every draw single-pass.
+[[nodiscard]] constexpr bool ResolveDeko3dCutoutPrepass(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return false;
+    }
+    std::string_view line = TrimAsciiWhitespace(text);
+    const size_t newline = line.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        line = TrimAsciiWhitespace(line.substr(0U, newline));
+    }
+    if (line.empty()) {
+        return true;
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (line.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = line[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return is("1") || is("on") || is("true") || is("yes") || is("enable") || is("enabled");
+}
+
+// Whether a canonical no-discard fragment stage writes the alpha the PICA
+// alpha test looks at (combiner_output.a, unrounded) to the color output, so
+// the ROP alpha test of pass 2 kills what the `discard` of pass 1 killed. A
+// stage that forces alpha to 1.0 or byte-rounds it does not qualify, and
+// neither does an unknown (empty) text.
+[[nodiscard]] constexpr bool PicaNoDiscardFragmentKeepsTestAlpha(std::string_view canonical) noexcept {
+    constexpr size_t npos = std::string_view::npos;
+    if (canonical.empty() || canonical.find("discard") != npos || canonical.find("gl_FragDepth") != npos) {
+        return false;
+    }
+    return canonical.find("    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n") != npos ||
+           canonical.find("    pica_color = vec4(byteround3(combiner_output.rgb), combiner_output.a);\n") != npos;
+}
+
+// Why a depth-writing alpha cutout was split in two passes (or was not). One
+// reason per candidate draw; None for a draw that is no candidate: no color
+// shader, no effective alpha test (off, Always, or proven always-pass), no
+// depth buffer, or no depth write.
+enum class PicaCutoutTwoPassReason : uint8_t {
+    None = 0,
+    TwoPass,          // split: depth-only alpha pass, then early-Z color pass
+    SkippedOff,       // config/deko3d_cutout_prepass is off (the default)
+    SkippedUnlit,     // no fragment lighting: the single pass is already cheap
+    SkippedProgram,   // uber/unspecialized program, or a stage without discard, with gl_FragDepth or an image store
+    SkippedState,     // stencil, blending, a logic op, color mask 0, a fragment operation mode, glyph outline,
+                      // or MSAA alpha-to-coverage
+    SkippedDepthFunc, // depth compare is not LessOrEqual / GreaterOrEqual (or the depth test is off)
+    SkippedAlphaFunc, // alpha compare has no exact ROP threshold (Equal, NotEqual, Never, degenerate references)
+    SkippedNoShader,  // the AlphaOnlyDiscard stage or the no-discard color stage is not ready (yet)
+};
+
+struct PicaCutoutTwoPassInfo {
+    bool Enabled = false;       // config/deko3d_cutout_prepass
+    bool NoColorShader = false; // depth-only copy or the empty depth-only fragment stage
+    bool HasDepth = false;      // the draw is bound with a depth buffer
+    bool DepthTestEnabled = false;
+    bool DepthWriteEnabled = false;
+    Renderer3ds::PicaCompareFunction DepthCompare = Renderer3ds::PicaCompareFunction::Always;
+    bool AlphaTestEnabled = false;
+    Renderer3ds::PicaCompareFunction AlphaCompare = Renderer3ds::PicaCompareFunction::Always;
+    uint8_t AlphaReference = 0U;
+    bool AlphaAlwaysPass = false; // the alpha test is proven always-pass for this draw
+    bool FragmentLightingEnabled = false;
+    bool ProgramSpecialized = false; // PicaProgramPick::Specialized (not the uber fallback)
+    // The draw's own single-pass fragment stage:
+    bool ShaderHasDiscard = false;
+    bool ShaderWritesFragDepth = false;
+    bool ShaderStoresImage = false;
+    bool StencilEnabled = false;
+    bool BlendEnable = false;
+    bool LogicOpIsCopy = false;
+    uint8_t ColorMask = 0U;
+    uint8_t FragmentOperationMode = 0U;
+    bool GlyphOutlineActive = false;
+    bool AlphaToCoverage = false;
+    bool AlphaOnlyStageReady = false; // pass 1 stage loaded and compatible with the prepared draw resources
+    bool ColorStageReady = false;     // pass 2 stage loaded, alpha-preserving and compatible
+};
+
+inline constexpr uint8_t kPicaCutoutPass2DkDepthCompareOp = 3U; // DkCompareOp_Equal
+
+struct PicaCutoutTwoPassPlan {
+    bool Use = false;
+    PicaCutoutTwoPassReason Reason = PicaCutoutTwoPassReason::None;
+    // Pass 1: color mask 0, depth test + write with the draw's own compare.
+    uint8_t Pass1DkDepthCompareOp = 8U; // DkCompareOp_Always
+    // Pass 2: the draw's color mask, depth write off.
+    uint8_t Pass2DkDepthCompareOp = 8U;
+    uint8_t Pass2DkAlphaCompareOp = 8U;
+    float Pass2AlphaRef = 0.0F;
+
+    bool operator==(const PicaCutoutTwoPassPlan&) const = default;
+};
+
+// Plans one draw. The split is taken only where it is exact:
+//   - Depth compare LessOrEqual / GreaterOrEqual. Per pixel, the single pass
+//     ends with the depth m = the extreme of the old depth and of the
+//     surviving fragments, and with the color of the last surviving fragment
+//     at depth m. Pass 1 leaves the same m, and pass 2 (EQUAL, alpha test)
+//     passes exactly the surviving fragments at depth m, in the same order.
+//     With a strict compare an equal depth that was already in the buffer
+//     would pass EQUAL although the single pass rejects it: not split.
+//   - Pass 2 keeps an alpha test. A killed fragment that is coplanar with a
+//     surviving one (or with an earlier pass of the same mesh) would pass
+//     EQUAL otherwise. Only compares with an exact ROP threshold are split.
+//   - No stencil (its ops would run twice), no blending or logic op (the
+//     single pass blends every passing fragment, pass 2 only the last), no
+//     alpha-to-coverage (pass 1 writes alpha 0), no fragment operation mode,
+//     no gl_FragDepth, no image store.
+[[nodiscard]] inline PicaCutoutTwoPassPlan PlanPicaCutoutTwoPass(const PicaCutoutTwoPassInfo& info) noexcept {
+    using C = Renderer3ds::PicaCompareFunction;
+    using R = PicaCutoutTwoPassReason;
+    const auto skipped = [](R reason) noexcept {
+        PicaCutoutTwoPassPlan plan;
+        plan.Reason = reason;
+        return plan;
+    };
+    const bool effectiveAlphaTest =
+        info.AlphaTestEnabled && info.AlphaCompare != C::Always && !info.AlphaAlwaysPass;
+    if (info.NoColorShader || !effectiveAlphaTest || !info.HasDepth || !info.DepthWriteEnabled) {
+        return skipped(R::None);
+    }
+    if (!info.Enabled) {
+        return skipped(R::SkippedOff);
+    }
+    if (!info.FragmentLightingEnabled) {
+        return skipped(R::SkippedUnlit);
+    }
+    if (!info.ProgramSpecialized || !info.ShaderHasDiscard || info.ShaderWritesFragDepth ||
+        info.ShaderStoresImage) {
+        return skipped(R::SkippedProgram);
+    }
+    if (info.StencilEnabled || info.BlendEnable || !info.LogicOpIsCopy || info.ColorMask == 0U ||
+        info.FragmentOperationMode != 0U || info.GlyphOutlineActive || info.AlphaToCoverage) {
+        return skipped(R::SkippedState);
+    }
+    uint8_t pass1DepthCompare = 8U;
+    if (info.DepthTestEnabled && info.DepthCompare == C::LessOrEqual) {
+        pass1DepthCompare = 4U; // DkCompareOp_Lequal
+    } else if (info.DepthTestEnabled && info.DepthCompare == C::GreaterOrEqual) {
+        pass1DepthCompare = 7U; // DkCompareOp_Gequal
+    } else {
+        return skipped(R::SkippedDepthFunc);
+    }
+    // Pass 2 is a read-only-Z draw of a no-discard stage: the ROP alpha test.
+    const PicaRopAlphaTestPlan rop = PlanPicaRopAlphaTest(
+        /*shaderHasNoDiscard=*/true, /*alphaTestEnabled=*/true, info.AlphaCompare, info.AlphaReference,
+        /*depthWriteEnabled=*/false, /*stencilWrites=*/false, /*fragmentOperationMode=*/0U,
+        /*alphaZeroDropActive=*/false);
+    if (!rop.HandledByRop ||
+        (rop.DkAlphaCompareOp != 2U /* Less */ && rop.DkAlphaCompareOp != 7U /* Gequal */)) {
+        return skipped(R::SkippedAlphaFunc);
+    }
+    if (!info.AlphaOnlyStageReady || !info.ColorStageReady) {
+        return skipped(R::SkippedNoShader);
+    }
+    PicaCutoutTwoPassPlan plan;
+    plan.Use = true;
+    plan.Reason = R::TwoPass;
+    plan.Pass1DkDepthCompareOp = pass1DepthCompare;
+    plan.Pass2DkDepthCompareOp = kPicaCutoutPass2DkDepthCompareOp;
+    plan.Pass2DkAlphaCompareOp = rop.DkAlphaCompareOp;
+    plan.Pass2AlphaRef = rop.AlphaRef;
+    return plan;
+}
+
+// Per-reason census of the two-pass cutout decision on depth-writing alpha
+// cutouts (deko3d.txt "pica census"). With the config off every candidate
+// counts as SkippedOff, which shows on device how many draws it could reach.
+struct PicaCutoutTwoPassCensus {
+    uint64_t TwoPass = 0U;
+    uint64_t TwoPassVertices = 0U;
+    uint64_t SkippedOff = 0U;
+    uint64_t SkippedUnlit = 0U;
+    uint64_t SkippedProgram = 0U;
+    uint64_t SkippedState = 0U;
+    uint64_t SkippedDepthFunc = 0U;
+    uint64_t SkippedAlphaFunc = 0U;
+    uint64_t SkippedNoShader = 0U;
+
+    // Candidates that stayed single-pass.
+    [[nodiscard]] constexpr uint64_t Skipped() const noexcept {
+        return SkippedOff + SkippedUnlit + SkippedProgram + SkippedState + SkippedDepthFunc + SkippedAlphaFunc +
+               SkippedNoShader;
+    }
+
+    // Depth-writing alpha cutouts seen.
+    [[nodiscard]] constexpr uint64_t Candidates() const noexcept { return TwoPass + Skipped(); }
+
+    // Accounts for one PlanPicaCutoutTwoPass() result.
+    constexpr void NoteDraw(PicaCutoutTwoPassReason reason, uint64_t vertexCount = 0U) noexcept {
+        switch (reason) {
+        case PicaCutoutTwoPassReason::TwoPass:
+            ++TwoPass;
+            TwoPassVertices += vertexCount;
+            break;
+        case PicaCutoutTwoPassReason::SkippedOff: ++SkippedOff; break;
+        case PicaCutoutTwoPassReason::SkippedUnlit: ++SkippedUnlit; break;
+        case PicaCutoutTwoPassReason::SkippedProgram: ++SkippedProgram; break;
+        case PicaCutoutTwoPassReason::SkippedState: ++SkippedState; break;
+        case PicaCutoutTwoPassReason::SkippedDepthFunc: ++SkippedDepthFunc; break;
+        case PicaCutoutTwoPassReason::SkippedAlphaFunc: ++SkippedAlphaFunc; break;
+        case PicaCutoutTwoPassReason::SkippedNoShader: ++SkippedNoShader; break;
+        case PicaCutoutTwoPassReason::None: break;
+        }
+    }
+};
+
 } // namespace Fast::Deko3d

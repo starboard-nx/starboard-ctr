@@ -526,6 +526,97 @@ inline constexpr uint8_t kShaderStageFlagPlainNoSideEffect =
     return flags;
 }
 
+// ---- AlphaOnlyDiscard pass-1 fragment stage (config/deko3d_cutout_prepass) --
+//
+// The specialized v10 Deko3D generator hoists the alpha test of a lit
+// depth-writing cutout in front of fragment lighting and the RGB TEV stages
+// (CanHoistPicaEarlyAlphaKill): main() opens with the primary-color rounding,
+// the combiner registers, every live texture sample (uniform control flow, so
+// implicit mip gradients stay exact), the alpha TEV stages, and then
+//
+//     float pica_early_alpha = combiner_output.a;
+//     int alpha_byte = int(pica_early_alpha * 255.0);
+//     if (<alpha compare>) discard;
+//
+// Everything after that line (lighting, RGB TEV, fog, color output) never
+// feeds the discard. The AlphaOnlyDiscard stage is that canonical text cut
+// right after the hoisted discard and closed with a constant color write: the
+// alpha test of the depth-only first pass of the two-pass cutout prepass,
+// evaluated by token-identical statements and without the lighting cost.
+//
+// Deriving the stage from the canonical text (instead of adding a generator
+// mode) leaves the generator, every existing canonical text, every fragment
+// state key and the DKP1 pack format untouched. Declarations are kept
+// verbatim, so the derived stage has the uniform block layout and the stage
+// flags of the stage it was cut from and runs with that stage's bindings.
+inline constexpr std::string_view kPicaAlphaOnlyDiscardMarker =
+    "    float pica_early_alpha = combiner_output.a;\n"
+    "    int alpha_byte = int(pica_early_alpha * 255.0);\n"
+    "    if (";
+inline constexpr std::string_view kPicaAlphaOnlyDiscardKill = ") discard;\n";
+inline constexpr std::string_view kPicaAlphaOnlyDiscardEpilogue = "    pica_color = vec4(0.0);\n}\n";
+
+// Builds the AlphaOnlyDiscard stage of a canonical specialized fragment
+// stage. Fails (and leaves `out` empty) unless the text has exactly the
+// hoisted shape: one main(), one discard (the hoisted one, at main's top
+// brace level), the color output declared ahead of it, and neither
+// early_fragment_tests nor a depth or image write anywhere.
+[[nodiscard]] inline bool BuildPicaAlphaOnlyDiscardFragmentSource(std::string_view canonical, std::string& out) {
+    constexpr size_t npos = std::string_view::npos;
+    constexpr std::string_view kMain = "void main() {\n";
+    out.clear();
+    const auto occurrences = [&](std::string_view needle) noexcept {
+        size_t count = 0U;
+        for (size_t at = canonical.find(needle); at != npos; at = canonical.find(needle, at + 1U)) {
+            ++count;
+        }
+        return count;
+    };
+    if (occurrences(kPicaAlphaOnlyDiscardMarker) != 1U || occurrences("discard") != 1U ||
+        occurrences(kMain) != 1U) {
+        return false;
+    }
+    if (canonical.find("gl_FragDepth") != npos || canonical.find("imageStore") != npos ||
+        canonical.find("imageAtomic") != npos || canonical.find("early_fragment_tests") != npos) {
+        return false;
+    }
+    const size_t marker = canonical.find(kPicaAlphaOnlyDiscardMarker);
+    const size_t conditionBegin = marker + kPicaAlphaOnlyDiscardMarker.size();
+    const size_t lineEnd = canonical.find('\n', conditionBegin);
+    if (lineEnd == npos) {
+        return false;
+    }
+    // The only discard closes the marker's own `if (` line.
+    const std::string_view killLine = canonical.substr(conditionBegin, lineEnd + 1U - conditionBegin);
+    if (killLine.size() <= kPicaAlphaOnlyDiscardKill.size() || !killLine.ends_with(kPicaAlphaOnlyDiscardKill)) {
+        return false;
+    }
+    const size_t mainBegin = canonical.find(kMain);
+    const size_t colorOutput = canonical.find("out vec4 pica_color;");
+    if (mainBegin > marker || colorOutput == npos || colorOutput > mainBegin) {
+        return false;
+    }
+    // The cut must sit at main's top brace level so the epilogue closes main.
+    int depth = 0;
+    for (size_t at = mainBegin; at <= lineEnd; ++at) {
+        const char c = canonical[at];
+        if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            if (--depth < 1) {
+                return false;
+            }
+        }
+    }
+    if (depth != 1) {
+        return false;
+    }
+    out.reserve(lineEnd + 1U + kPicaAlphaOnlyDiscardEpilogue.size());
+    out.append(canonical.substr(0U, lineEnd + 1U));
+    out.append(kPicaAlphaOnlyDiscardEpilogue);
+    return true;
+}
+
 [[nodiscard]] constexpr uint32_t EncodeShaderStateHeaderDialectFlags(bool fastMath, bool fastMathV8,
                                                                      bool fastMathV9 = false,
                                                                      bool fastMathV10 = false) noexcept {

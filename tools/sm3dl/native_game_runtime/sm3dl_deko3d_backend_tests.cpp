@@ -11666,6 +11666,566 @@ int main() {
       }
     }
   }
+  // Track 1 Wave B2: config-gated two-pass early-Z alpha-cutout prepass (config/deko3d_cutout_prepass).
+  {
+    using Fast::Deko3d::BuildPicaAlphaOnlyDiscardFragmentSource;
+    using Fast::Deko3d::ComputeCanonicalShaderStageFlags;
+    using Fast::Deko3d::PicaCutoutTwoPassCensus;
+    using Fast::Deko3d::PicaCutoutTwoPassInfo;
+    using Fast::Deko3d::PicaCutoutTwoPassPlan;
+    using Fast::Deko3d::PicaCutoutTwoPassReason;
+    using Fast::Deko3d::PicaNoDiscardFragmentKeepsTestAlpha;
+    using Fast::Deko3d::PicaRopAlphaTestPlan;
+    using Fast::Deko3d::PlanPicaCutoutTwoPass;
+    using Fast::Deko3d::PlanPicaRopAlphaTest;
+    using Fast::Deko3d::ResolveDeko3dCutoutPrepass;
+    using R = PicaCutoutTwoPassReason;
+    using C = decltype(PicaCutoutTwoPassInfo{}.DepthCompare);
+
+    // 1) config/deko3d_cutout_prepass: off unless the file opts in.
+    static_assert(!ResolveDeko3dCutoutPrepass(false, "") && !ResolveDeko3dCutoutPrepass(false, "1") &&
+                  !ResolveDeko3dCutoutPrepass(false, "on"));
+    static_assert(ResolveDeko3dCutoutPrepass(true, "") && ResolveDeko3dCutoutPrepass(true, " \r\n") &&
+                  ResolveDeko3dCutoutPrepass(true, "1") && ResolveDeko3dCutoutPrepass(true, "1\n") &&
+                  ResolveDeko3dCutoutPrepass(true, "  ON \r\n") && ResolveDeko3dCutoutPrepass(true, "true") &&
+                  ResolveDeko3dCutoutPrepass(true, "Yes") && ResolveDeko3dCutoutPrepass(true, "enable") &&
+                  ResolveDeko3dCutoutPrepass(true, "ENABLED") && ResolveDeko3dCutoutPrepass(true, "1\n0"));
+    static_assert(!ResolveDeko3dCutoutPrepass(true, "0") && !ResolveDeko3dCutoutPrepass(true, "off") &&
+                  !ResolveDeko3dCutoutPrepass(true, "false") && !ResolveDeko3dCutoutPrepass(true, "no") &&
+                  !ResolveDeko3dCutoutPrepass(true, "2") && !ResolveDeko3dCutoutPrepass(true, "11") &&
+                  !ResolveDeko3dCutoutPrepass(true, "garbage") && !ResolveDeko3dCutoutPrepass(true, "on now") &&
+                  !ResolveDeko3dCutoutPrepass(true, "0\n1"));
+
+    // 2) Planner: a lit, specialized, opaque, LessOrEqual depth-writing cutout with both stages ready.
+    const auto good = []() noexcept {
+      PicaCutoutTwoPassInfo i;
+      i.Enabled = true;
+      i.HasDepth = true;
+      i.DepthTestEnabled = true;
+      i.DepthWriteEnabled = true;
+      i.DepthCompare = C::LessOrEqual;
+      i.AlphaTestEnabled = true;
+      i.AlphaCompare = C::GreaterOrEqual;
+      i.AlphaReference = 128U;
+      i.FragmentLightingEnabled = true;
+      i.ProgramSpecialized = true;
+      i.ShaderHasDiscard = true;
+      i.LogicOpIsCopy = true;
+      i.ColorMask = 0x0FU;
+      i.AlphaOnlyStageReady = true;
+      i.ColorStageReady = true;
+      return i;
+    };
+    const auto planWith = [&](auto&& mutate) {
+      PicaCutoutTwoPassInfo i = good();
+      mutate(i);
+      return PlanPicaCutoutTwoPass(i);
+    };
+    const auto skippedAs = [](const PicaCutoutTwoPassPlan& plan, R reason) noexcept {
+      PicaCutoutTwoPassPlan expected;
+      expected.Reason = reason;
+      return !plan.Use && plan == expected;
+    };
+    const auto& ropTable = Fast::Deko3d::PicaRopAlphaThresholdTable();
+    Require(skippedAs(PlanPicaCutoutTwoPass(PicaCutoutTwoPassInfo{}), R::None),
+            "Wave B2: a default draw is no cutout candidate and plans a single pass");
+    {
+      const PicaCutoutTwoPassPlan plan = PlanPicaCutoutTwoPass(good());
+      Require(plan.Use && plan.Reason == R::TwoPass && plan.Pass1DkDepthCompareOp == 4U &&
+                  plan.Pass2DkDepthCompareOp == 3U &&
+                  plan.Pass2DkDepthCompareOp == Fast::Deko3d::kPicaCutoutPass2DkDepthCompareOp &&
+                  plan.Pass2DkAlphaCompareOp == 7U && plan.Pass2AlphaRef == ropTable[128],
+              "Wave B2: LessOrEqual cutout splits into Lequal depth pass + EQUAL color pass with ROP Gequal alpha");
+      const PicaCutoutTwoPassPlan gequal = planWith([](PicaCutoutTwoPassInfo& i) {
+        i.DepthCompare = C::GreaterOrEqual;
+        i.AlphaCompare = C::Less;
+        i.AlphaReference = 64U;
+      });
+      Require(gequal.Use && gequal.Reason == R::TwoPass && gequal.Pass1DkDepthCompareOp == 7U &&
+                  gequal.Pass2DkDepthCompareOp == 3U && gequal.Pass2DkAlphaCompareOp == 2U &&
+                  gequal.Pass2AlphaRef == ropTable[64],
+              "Wave B2: GreaterOrEqual cutout splits into Gequal depth pass + EQUAL color pass with ROP Less alpha");
+    }
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.NoColorShader = true; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaTestEnabled = false; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaCompare = C::Always; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaAlwaysPass = true; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.HasDepth = false; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.DepthWriteEnabled = false; }), R::None),
+            "Wave B2: no color shader, no effective alpha test, no depth buffer or no depth write is no candidate");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.Enabled = false; }), R::SkippedOff),
+            "Wave B2: config off keeps a perfect candidate single-pass (SkippedOff)");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.FragmentLightingEnabled = false; }),
+                      R::SkippedUnlit),
+            "Wave B2: unlit cutouts stay single-pass");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ProgramSpecialized = false; }), R::SkippedProgram) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ShaderHasDiscard = false; }),
+                          R::SkippedProgram) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ShaderWritesFragDepth = true; }),
+                          R::SkippedProgram) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ShaderStoresImage = true; }),
+                          R::SkippedProgram),
+            "Wave B2: uber programs and stages without discard, with gl_FragDepth or image stores stay single-pass");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.StencilEnabled = true; }), R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.BlendEnable = true; }), R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.LogicOpIsCopy = false; }), R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ColorMask = 0U; }), R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.FragmentOperationMode = 3U; }),
+                          R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.GlyphOutlineActive = true; }),
+                          R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaToCoverage = true; }), R::SkippedState),
+            "Wave B2: stencil, blend, logic op, color mask 0, fragment op mode, outline and A2C stay single-pass");
+    for (const C func : {C::Never, C::Always, C::Equal, C::NotEqual, C::Less, C::Greater}) {
+      Require(skippedAs(planWith([func](PicaCutoutTwoPassInfo& i) { i.DepthCompare = func; }), R::SkippedDepthFunc),
+              "Wave B2: only LessOrEqual / GreaterOrEqual depth compares are split");
+    }
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.DepthTestEnabled = false; }), R::SkippedDepthFunc),
+            "Wave B2: depth write without depth test (Always) is not split");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaCompare = C::Equal; }), R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaCompare = C::NotEqual; }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaCompare = C::Never; }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaCompare = C::Greater;
+                            i.AlphaReference = 255U;
+                          }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaCompare = C::GreaterOrEqual;
+                            i.AlphaReference = 0U;
+                          }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaCompare = C::Less;
+                            i.AlphaReference = 0U;
+                          }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaCompare = C::LessOrEqual;
+                            i.AlphaReference = 255U;
+                          }),
+                          R::SkippedAlphaFunc),
+            "Wave B2: alpha compares without an exact ROP threshold stay single-pass");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaOnlyStageReady = false; }),
+                      R::SkippedNoShader) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ColorStageReady = false; }),
+                          R::SkippedNoShader) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaOnlyStageReady = false;
+                            i.ColorStageReady = false;
+                          }),
+                          R::SkippedNoShader),
+            "Wave B2: a missing pass-1 or pass-2 stage keeps the draw single-pass");
+    {
+      // Reason priority: Off > Unlit > Program > State > DepthFunc > AlphaFunc > NoShader.
+      PicaCutoutTwoPassInfo i = good();
+      i.Enabled = false;
+      i.FragmentLightingEnabled = false;
+      i.ProgramSpecialized = false;
+      i.StencilEnabled = true;
+      i.DepthCompare = C::Less;
+      i.AlphaCompare = C::Equal;
+      i.AlphaOnlyStageReady = false;
+      bool ordered = PlanPicaCutoutTwoPass(i).Reason == R::SkippedOff;
+      i.Enabled = true;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedUnlit;
+      i.FragmentLightingEnabled = true;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedProgram;
+      i.ProgramSpecialized = true;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedState;
+      i.StencilEnabled = false;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedDepthFunc;
+      i.DepthCompare = C::LessOrEqual;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedAlphaFunc;
+      i.AlphaCompare = C::GreaterOrEqual;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedNoShader;
+      i.AlphaOnlyStageReady = true;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::TwoPass;
+      Require(ordered, "Wave B2: reasons resolve in priority order Off > Unlit > Program > State > Depth > Alpha > Shader");
+    }
+
+    // 3) Exhaustive walk: 2^21 flag combinations x 4 depth compares x 3 alpha tests against a reference.
+    {
+      const auto refReason = [](const PicaCutoutTwoPassInfo& i) noexcept -> R {
+        const bool cutout = !i.NoColorShader && i.AlphaTestEnabled && i.AlphaCompare != C::Always &&
+                            !i.AlphaAlwaysPass && i.HasDepth && i.DepthWriteEnabled;
+        if (!cutout) {
+          return R::None;
+        }
+        if (!i.Enabled) {
+          return R::SkippedOff;
+        }
+        if (!i.FragmentLightingEnabled) {
+          return R::SkippedUnlit;
+        }
+        if (!i.ProgramSpecialized || !i.ShaderHasDiscard || i.ShaderWritesFragDepth || i.ShaderStoresImage) {
+          return R::SkippedProgram;
+        }
+        if (i.StencilEnabled || i.BlendEnable || !i.LogicOpIsCopy || i.ColorMask == 0U ||
+            i.FragmentOperationMode != 0U || i.GlyphOutlineActive || i.AlphaToCoverage) {
+          return R::SkippedState;
+        }
+        if (!i.DepthTestEnabled || (i.DepthCompare != C::LessOrEqual && i.DepthCompare != C::GreaterOrEqual)) {
+          return R::SkippedDepthFunc;
+        }
+        const PicaRopAlphaTestPlan rop =
+            PlanPicaRopAlphaTest(true, true, i.AlphaCompare, i.AlphaReference, false, false, 0U, false);
+        if (!rop.HandledByRop || (rop.DkAlphaCompareOp != 2U && rop.DkAlphaCompareOp != 7U)) {
+          return R::SkippedAlphaFunc;
+        }
+        if (!i.AlphaOnlyStageReady || !i.ColorStageReady) {
+          return R::SkippedNoShader;
+        }
+        return R::TwoPass;
+      };
+      struct AlphaCase {
+        C Func;
+        uint8_t Reference;
+      };
+      static constexpr std::array<C, 4> kDepthFuncs{C::Less, C::LessOrEqual, C::GreaterOrEqual, C::Always};
+      static constexpr std::array<AlphaCase, 3> kAlphaCases{
+          {{C::GreaterOrEqual, 128U}, {C::Equal, 128U}, {C::Always, 0U}}};
+      constexpr uint32_t kFlagBits = 21U;
+      uint64_t cases = 0U;
+      uint64_t refTwoPass = 0U;
+      uint64_t refCandidates = 0U;
+      bool matchesRef = true;
+      bool offNeverSplits = true;
+      bool splitIsSafe = true;
+      bool skippedPlansAreInert = true;
+      PicaCutoutTwoPassCensus walk;
+      for (uint32_t bits = 0U; bits < (1U << kFlagBits); ++bits) {
+        const auto bit = [bits](uint32_t n) noexcept { return ((bits >> n) & 1U) != 0U; };
+        PicaCutoutTwoPassInfo i;
+        i.Enabled = bit(0U);
+        i.NoColorShader = bit(1U);
+        i.HasDepth = bit(2U);
+        i.DepthTestEnabled = bit(3U);
+        i.DepthWriteEnabled = bit(4U);
+        i.AlphaTestEnabled = bit(5U);
+        i.AlphaAlwaysPass = bit(6U);
+        i.FragmentLightingEnabled = bit(7U);
+        i.ProgramSpecialized = bit(8U);
+        i.ShaderHasDiscard = bit(9U);
+        i.ShaderWritesFragDepth = bit(10U);
+        i.ShaderStoresImage = bit(11U);
+        i.StencilEnabled = bit(12U);
+        i.BlendEnable = bit(13U);
+        i.LogicOpIsCopy = bit(14U);
+        i.ColorMask = bit(15U) ? uint8_t{0x0FU} : uint8_t{0U};
+        i.FragmentOperationMode = bit(16U) ? uint8_t{3U} : uint8_t{0U};
+        i.GlyphOutlineActive = bit(17U);
+        i.AlphaToCoverage = bit(18U);
+        i.AlphaOnlyStageReady = bit(19U);
+        i.ColorStageReady = bit(20U);
+        for (const C depthFunc : kDepthFuncs) {
+          i.DepthCompare = depthFunc;
+          for (const AlphaCase& alpha : kAlphaCases) {
+            i.AlphaCompare = alpha.Func;
+            i.AlphaReference = alpha.Reference;
+            const PicaCutoutTwoPassPlan plan = PlanPicaCutoutTwoPass(i);
+            const R ref = refReason(i);
+            matchesRef = matchesRef && plan.Reason == ref && plan.Use == (ref == R::TwoPass);
+            offNeverSplits = offNeverSplits && (i.Enabled || !plan.Use);
+            if (plan.Use) {
+              splitIsSafe = splitIsSafe && i.Enabled && !i.NoColorShader && i.HasDepth && i.DepthTestEnabled &&
+                            i.DepthWriteEnabled && i.AlphaTestEnabled && !i.AlphaAlwaysPass &&
+                            i.FragmentLightingEnabled && i.ProgramSpecialized && i.ShaderHasDiscard &&
+                            !i.ShaderWritesFragDepth && !i.ShaderStoresImage && !i.StencilEnabled &&
+                            !i.BlendEnable && i.LogicOpIsCopy && i.ColorMask != 0U &&
+                            i.FragmentOperationMode == 0U && !i.GlyphOutlineActive && !i.AlphaToCoverage &&
+                            i.AlphaOnlyStageReady && i.ColorStageReady &&
+                            (i.DepthCompare == C::LessOrEqual || i.DepthCompare == C::GreaterOrEqual) &&
+                            plan.Pass1DkDepthCompareOp == (i.DepthCompare == C::LessOrEqual ? 4U : 7U) &&
+                            plan.Pass2DkDepthCompareOp == 3U &&
+                            (plan.Pass2DkAlphaCompareOp == 2U || plan.Pass2DkAlphaCompareOp == 7U);
+            } else {
+              skippedPlansAreInert = skippedPlansAreInert && plan.Pass1DkDepthCompareOp == 8U &&
+                                     plan.Pass2DkDepthCompareOp == 8U && plan.Pass2DkAlphaCompareOp == 8U &&
+                                     plan.Pass2AlphaRef == 0.0F;
+            }
+            walk.NoteDraw(plan.Reason, 3U);
+            refTwoPass += ref == R::TwoPass ? 1U : 0U;
+            refCandidates += ref != R::None ? 1U : 0U;
+            ++cases;
+          }
+        }
+      }
+      Require(cases == (uint64_t{1U} << kFlagBits) * 4U * 3U && matchesRef,
+              "Wave B2: PlanPicaCutoutTwoPass matches the reference over the 25165824-case exhaustive walk");
+      Require(offNeverSplits, "Wave B2: config off never plans two passes (zero regression by default)");
+      Require(splitIsSafe, "Wave B2: every planned split satisfies all exactness preconditions");
+      Require(skippedPlansAreInert, "Wave B2: a skipped plan carries no pass state");
+      Require(walk.TwoPass == refTwoPass && walk.TwoPass != 0U && walk.TwoPassVertices == 3U * refTwoPass &&
+                  walk.Candidates() == refCandidates && walk.Skipped() == refCandidates - refTwoPass &&
+                  walk.SkippedOff != 0U && walk.SkippedUnlit != 0U && walk.SkippedProgram != 0U &&
+                  walk.SkippedState != 0U && walk.SkippedDepthFunc != 0U && walk.SkippedAlphaFunc != 0U &&
+                  walk.SkippedNoShader != 0U,
+              "Wave B2: census totals add up over the exhaustive walk and reach every reason");
+    }
+
+    // 4) Pass 1 (shader discard on int(alpha * 255.0)) and pass 2 (ROP alpha test) kill the same fragments.
+    {
+      uint32_t splitAlphaStates = 0U;
+      uint64_t alphaSamples = 0U;
+      bool killsAgree = true;
+      for (const C func : {C::Never, C::Always, C::Equal, C::NotEqual, C::Less, C::LessOrEqual, C::Greater,
+                           C::GreaterOrEqual}) {
+        for (uint32_t ref = 0U; ref < 256U; ++ref) {
+          const PicaCutoutTwoPassPlan plan = planWith([func, ref](PicaCutoutTwoPassInfo& i) {
+            i.AlphaCompare = func;
+            i.AlphaReference = static_cast<uint8_t>(ref);
+          });
+          if (!plan.Use) {
+            continue;
+          }
+          ++splitAlphaStates;
+          const int refByte = static_cast<int>(ref);
+          for (uint32_t k = 0U; k < 256U; ++k) {
+            for (const float alpha : {ropTable[k], std::nextafterf(ropTable[k], -1.0F),
+                                      std::nextafterf(ropTable[k], 2.0F), static_cast<float>(k) / 255.0F}) {
+              if (alpha < 0.0F) {
+                continue;
+              }
+              const int alphaByte = static_cast<int>(alpha * 255.0F);
+              const bool shaderKeeps = func == C::Less             ? alphaByte < refByte
+                                       : func == C::LessOrEqual    ? alphaByte <= refByte
+                                       : func == C::Greater        ? alphaByte > refByte
+                                                                   : alphaByte >= refByte;
+              const bool ropKeeps = plan.Pass2DkAlphaCompareOp == 7U ? alpha >= plan.Pass2AlphaRef
+                                                                     : alpha < plan.Pass2AlphaRef;
+              killsAgree = killsAgree && shaderKeeps == ropKeeps;
+              ++alphaSamples;
+            }
+          }
+        }
+      }
+      Require(splitAlphaStates == 4U * 255U && alphaSamples != 0U && killsAgree,
+              "Wave B2: pass-1 discard and pass-2 ROP alpha test agree on every byte threshold of all 1020 states");
+    }
+
+    // 5) Per-pixel proof: two passes leave the depth and color of the single pass for every fragment
+    //    sequence (up to 4 fragments, 3 depths, alive/killed, 3 starting depths) with LessOrEqual /
+    //    GreaterOrEqual; a strict compare or a pass 2 without alpha test would not.
+    {
+      enum class Z { Lequal, Gequal, Less };
+      struct Pixel {
+        int Depth;
+        int Color; // index of the fragment that wrote the color; -1: untouched
+        bool operator==(const Pixel&) const = default;
+      };
+      const auto zPass = [](Z func, int z, int depth) noexcept {
+        return func == Z::Lequal ? z <= depth : func == Z::Gequal ? z >= depth : z < depth;
+      };
+      const auto singlePass = [&](Z func, int startDepth, uint32_t code, uint32_t count) noexcept {
+        Pixel pixel{startDepth, -1};
+        for (uint32_t f = 0U; f < count; ++f, code /= 6U) {
+          const uint32_t digit = code % 6U;
+          const int z = static_cast<int>(digit / 2U);
+          const bool alive = (digit & 1U) != 0U;
+          if (alive && zPass(func, z, pixel.Depth)) {
+            pixel.Depth = z;
+            pixel.Color = static_cast<int>(f);
+          }
+        }
+        return pixel;
+      };
+      const auto twoPass = [&](Z func, int startDepth, uint32_t code, uint32_t count,
+                               bool pass2AlphaTest) noexcept {
+        Pixel pixel{startDepth, -1};
+        uint32_t rest = code;
+        for (uint32_t f = 0U; f < count; ++f, rest /= 6U) {
+          const uint32_t digit = rest % 6U;
+          const int z = static_cast<int>(digit / 2U);
+          if ((digit & 1U) != 0U && zPass(func, z, pixel.Depth)) {
+            pixel.Depth = z; // pass 1: depth only
+          }
+        }
+        rest = code;
+        for (uint32_t f = 0U; f < count; ++f, rest /= 6U) {
+          const uint32_t digit = rest % 6U;
+          const int z = static_cast<int>(digit / 2U);
+          const bool alive = (digit & 1U) != 0U;
+          if ((alive || !pass2AlphaTest) && z == pixel.Depth) {
+            pixel.Color = static_cast<int>(f); // pass 2: EQUAL, no depth write
+          }
+        }
+        return pixel;
+      };
+      uint64_t sequences = 0U;
+      uint64_t lequalMismatches = 0U;
+      uint64_t gequalMismatches = 0U;
+      uint64_t strictMismatches = 0U;
+      uint64_t noAlphaTestMismatches = 0U;
+      uint32_t codes = 1U;
+      for (uint32_t count = 1U; count <= 4U; ++count) {
+        codes *= 6U;
+        for (uint32_t code = 0U; code < codes; ++code) {
+          for (int startDepth = 0; startDepth < 3; ++startDepth) {
+            ++sequences;
+            lequalMismatches += singlePass(Z::Lequal, startDepth, code, count) ==
+                                        twoPass(Z::Lequal, startDepth, code, count, true)
+                                    ? 0U
+                                    : 1U;
+            gequalMismatches += singlePass(Z::Gequal, startDepth, code, count) ==
+                                        twoPass(Z::Gequal, startDepth, code, count, true)
+                                    ? 0U
+                                    : 1U;
+            strictMismatches += singlePass(Z::Less, startDepth, code, count) ==
+                                        twoPass(Z::Less, startDepth, code, count, true)
+                                    ? 0U
+                                    : 1U;
+            noAlphaTestMismatches += singlePass(Z::Lequal, startDepth, code, count) ==
+                                             twoPass(Z::Lequal, startDepth, code, count, false)
+                                         ? 0U
+                                         : 1U;
+          }
+        }
+      }
+      Require(sequences == 3U * (6U + 36U + 216U + 1296U) && lequalMismatches == 0U && gequalMismatches == 0U,
+              "Wave B2: two-pass LessOrEqual / GreaterOrEqual is pixel-exact over all 4662 fragment sequences");
+      Require(strictMismatches != 0U && noAlphaTestMismatches != 0U,
+              "Wave B2: strict depth compares and an untested pass 2 are inexact, so the planner rejects them");
+    }
+
+    // 6) Census, one reason at a time.
+    {
+      PicaCutoutTwoPassCensus census;
+      Require(census.Candidates() == 0U && census.Skipped() == 0U, "Wave B2: a fresh census is empty");
+      census.NoteDraw(R::None, 99U);
+      census.NoteDraw({});
+      Require(census.Candidates() == 0U && census.TwoPassVertices == 0U, "Wave B2: None is not counted");
+      census.NoteDraw(R::TwoPass, 30U);
+      census.NoteDraw(R::TwoPass, 12U);
+      census.NoteDraw(R::SkippedOff, 1000U);
+      for (int n = 0; n < 2; ++n) {
+        census.NoteDraw(R::SkippedUnlit);
+      }
+      for (int n = 0; n < 3; ++n) {
+        census.NoteDraw(R::SkippedProgram, 7U);
+      }
+      for (int n = 0; n < 4; ++n) {
+        census.NoteDraw(R::SkippedState);
+      }
+      for (int n = 0; n < 5; ++n) {
+        census.NoteDraw(R::SkippedDepthFunc);
+      }
+      for (int n = 0; n < 6; ++n) {
+        census.NoteDraw(R::SkippedAlphaFunc);
+      }
+      for (int n = 0; n < 7; ++n) {
+        census.NoteDraw(R::SkippedNoShader);
+      }
+      Require(census.TwoPass == 2U && census.TwoPassVertices == 42U && census.SkippedOff == 1U &&
+                  census.SkippedUnlit == 2U && census.SkippedProgram == 3U && census.SkippedState == 4U &&
+                  census.SkippedDepthFunc == 5U && census.SkippedAlphaFunc == 6U && census.SkippedNoShader == 7U &&
+                  census.Skipped() == 28U && census.Candidates() == 30U,
+              "Wave B2: census counts each candidate under exactly its reason and vertices only for splits");
+      constexpr PicaCutoutTwoPassCensus kConstexprCutoutCensus = [] {
+        PicaCutoutTwoPassCensus c;
+        c.NoteDraw(R::TwoPass, 6U);
+        c.NoteDraw(R::SkippedOff, 6U);
+        c.NoteDraw(R::None, 6U);
+        return c;
+      }();
+      static_assert(kConstexprCutoutCensus.TwoPass == 1U && kConstexprCutoutCensus.TwoPassVertices == 6U &&
+                    kConstexprCutoutCensus.Skipped() == 1U && kConstexprCutoutCensus.Candidates() == 2U);
+    }
+
+    // 7) Pass-1 stage derivation and the zero-rebuild contract: the AlphaOnlyDiscard stage is the canonical
+    //    text cut after its hoisted alpha kill; the canonical text, its flags and its layout are untouched.
+    {
+      const std::string canonical =
+          "#version 450\n"
+          "layout(location=0) in vec4 pica_primary_color;\n"
+          "layout(location=0) out vec4 pica_color;\n"
+          "layout(std140, binding=4) uniform PicaFragmentUniforms { vec4 tev_constant[6]; int alpha_reference; };\n"
+          "layout(binding=1) uniform sampler2D pica_texture0;\n"
+          "uniform sampler2D pica_lighting_lut;\n"
+          "void main() {\n"
+          "    vec4 combiner_output = texture(pica_texture0, vec2(0.5));\n"
+          "    float pica_early_alpha = combiner_output.a;\n"
+          "    int alpha_byte = int(pica_early_alpha * 255.0);\n"
+          "    if (alpha_byte < alpha_reference) discard;\n"
+          "    vec3 lit = combiner_output.rgb * texture(pica_lighting_lut, vec2(0.5)).r;\n"
+          "    combiner_output.a = pica_early_alpha;\n"
+          "    pica_color = vec4(lit, combiner_output.a);\n"
+          "}\n";
+      const std::string before = canonical;
+      const std::string_view killLine = "    if (alpha_byte < alpha_reference) discard;\n";
+      const size_t cut = canonical.find(killLine) + killLine.size();
+      std::string derived = "stale";
+      const bool built = BuildPicaAlphaOnlyDiscardFragmentSource(canonical, derived);
+      Require(built && derived == canonical.substr(0U, cut) + std::string(Fast::Deko3d::kPicaAlphaOnlyDiscardEpilogue),
+              "Wave B2: AlphaOnlyDiscard stage is the canonical text through the hoisted kill plus a constant write");
+      Require(canonical == before && derived != canonical && derived.find("vec3 lit") == std::string::npos &&
+                  derived.find("discard") != std::string::npos,
+              "Wave B2: derivation leaves the canonical text untouched and drops the lighting, not the kill");
+      const uint8_t canonicalFlags =
+          ComputeCanonicalShaderStageFlags(Fast::Deko3d::ShaderStage::Fragment, canonical);
+      const uint8_t derivedFlags = ComputeCanonicalShaderStageFlags(Fast::Deko3d::ShaderStage::Fragment, derived);
+      Require(derivedFlags == canonicalFlags &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagNoDiscard) == 0U &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagNoFragDepth) != 0U &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagNoImageStore) != 0U &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagFloatLut) != 0U &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U,
+              "Wave B2: AlphaOnlyDiscard stage keeps the stage flags and uniform layout of the stage it was cut from");
+      std::string again;
+      std::string twice;
+      Require(BuildPicaAlphaOnlyDiscardFragmentSource(canonical, again) && again == derived &&
+                  BuildPicaAlphaOnlyDiscardFragmentSource(derived, twice) && twice == derived,
+              "Wave B2: derivation is deterministic and idempotent (stable text key for the DKSH cache)");
+      const auto replaced = [&](std::string_view from, std::string_view to) {
+        std::string text = canonical;
+        const size_t at = text.find(from);
+        Require(at != std::string::npos, "Wave B2: test fixture anchor present");
+        text.replace(at, from.size(), to);
+        return text;
+      };
+      const auto rejects = [&](const std::string& text) {
+        std::string out = "stale";
+        return !BuildPicaAlphaOnlyDiscardFragmentSource(text, out) && out.empty();
+      };
+      Require(rejects("") && rejects(replaced("float pica_early_alpha", "float pica_alpha_x")),
+              "Wave B2: text without the hoisted alpha kill is not derivable");
+      Require(rejects(replaced("    combiner_output.a = pica_early_alpha;\n",
+                               "    if (lit.r < 0.0) discard;\n")) &&
+                  rejects(replaced(") discard;\n", ") { discard; }\n")),
+              "Wave B2: a second discard or a kill that is not the hoisted one-liner is not derivable");
+      Require(rejects(replaced("    combiner_output.a = pica_early_alpha;\n", "    gl_FragDepth = 0.5;\n")) &&
+                  rejects(replaced("#version 450\n", "#version 450\nlayout(early_fragment_tests) in;\n")) &&
+                  rejects(replaced("    combiner_output.a = pica_early_alpha;\n",
+                                   "    imageStore(pica_shadow_buffer, ivec2(0), uvec4(0U));\n")),
+              "Wave B2: gl_FragDepth, early_fragment_tests and image stores are not derivable");
+      Require(rejects(replaced("layout(location=0) out vec4 pica_color;\n",
+                               "layout(location=0) out vec4 pica_out;\n")) &&
+                  rejects(replaced("    float pica_early_alpha = combiner_output.a;\n",
+                                   "    if (combiner_output.r >= 0.0) {\n"
+                                   "    float pica_early_alpha = combiner_output.a;\n")),
+              "Wave B2: a missing color output or a kill below main's top brace level is not derivable");
+
+      // Pass 2 must output the alpha the test looks at.
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(""));
+      static_assert(PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n}\n"));
+      static_assert(PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    pica_color = vec4(byteround3(combiner_output.rgb), combiner_output.a);\n}\n"));
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    pica_color = vec4(combiner_output.rgb, 1.0);\n}\n"));
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    pica_color = vec4(byteround3(combiner_output.rgb), byteround1(combiner_output.a));\n}\n"));
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    if (a) discard;\n    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n}\n"));
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    gl_FragDepth = 0.5;\n    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n}\n"));
+      Require(!PicaNoDiscardFragmentKeepsTestAlpha(canonical) && !PicaNoDiscardFragmentKeepsTestAlpha(derived),
+              "Wave B2: discard stages never qualify as the pass-2 color stage");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave B2 cutout two-pass: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }
