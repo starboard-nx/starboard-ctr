@@ -1587,7 +1587,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 "zcull_barriers=%llu(clear=%llu target=%llu pending=%llu frag_depth=%llu stencil=%llu "
                 "flip=%llu elided=%llu) clear_quads_promoted=%llu "
                 "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu) "
-                "normquat_gs=%llu",
+                "normquat_gs=%llu(bump=%llu uncanon=%llu forced=%llu skipped_canon=%llu)",
                 when,
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDrop),
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDropVertices),
@@ -1622,7 +1622,11 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastNoGiPasses),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostNoAoPasses),
                 static_cast<unsigned long long>(smaaOtherPasses),
-                static_cast<unsigned long long>(mCounters.PicaNormquatGsDraws));
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.Bound()),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.Bump),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.Uncanon),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.Forced),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.SkippedCanon));
     const Deko3d::DepthPrepassCensusSnapshot pre = Deko3d::ReadDepthPrepassCensus();
     if (pre.Pictures != 0U || pre.EligibleDraws != 0U || pre.AfterStencilDraws != 0U) {
         Deko3d::Log("pica prepass_census (%s): pics=%llu segs=%llu post_stencil_segs=%llu post_stencil_draws=%llu "

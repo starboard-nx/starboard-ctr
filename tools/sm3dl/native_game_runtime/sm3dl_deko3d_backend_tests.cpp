@@ -10914,6 +10914,204 @@ int main() {
                         99U, false, false, false, true, false, 2U, PicaTopology::TriangleList, 0.0F),
                     "Wave 28A: unknown mode safely disables normquat GS");
 
+            // 7b) Track 1 Wave B1: reason-split classification and census of the normquat GS decision.
+            {
+              using Fast::Deko3d::ClassifyPicaNormquatAlignGeometryShader;
+              using Fast::Deko3d::PicaNormquatGsCensus;
+              using Fast::Deko3d::PicaNormquatGsReason;
+              using Fast::Deko3d::PicaNormquatGsReasonBindsShader;
+              using R = PicaNormquatGsReason;
+              constexpr PicaTopology kBadTopology = static_cast<PicaTopology>(99U);
+              // A lit, color-shaded, non-UI, non-outline draw: only mode, canonicalization, bump and topology vary.
+              const auto lit = [](uint8_t mode, bool canon, uint8_t bump,
+                                  PicaTopology topo = PicaTopology::TriangleList) noexcept {
+                  return ClassifyPicaNormquatAlignGeometryShader(mode, false, false, false, true, canon, bump, topo,
+                                                                 0.0F);
+              };
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAuto, false, false, false, true, false, 0U,
+                                PicaTopology::TriangleList) == R::Uncanon);
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList) == R::SkippedCanon);
+
+              // Which reasons bind the shader.
+              static_assert(PicaNormquatGsReasonBindsShader(R::Forced) && PicaNormquatGsReasonBindsShader(R::Bump) &&
+                            PicaNormquatGsReasonBindsShader(R::Uncanon));
+              static_assert(!PicaNormquatGsReasonBindsShader(R::None) &&
+                            !PicaNormquatGsReasonBindsShader(R::SkippedCanon) &&
+                            !PicaNormquatGsReasonBindsShader(R::SkippedOff) &&
+                            !PicaNormquatGsReasonBindsShader(R::SkippedNonTriangle));
+
+              // Bump: every enabled mode keeps the alignment, canonicalized or not, on each bump slot.
+              for (const uint8_t mode : {kDeko3dNormquatGsModeAuto, kDeko3dNormquatGsModeBumpOnly,
+                                         kDeko3dNormquatGsModeAllLit}) {
+                for (const uint8_t bump : {uint8_t{1U}, uint8_t{2U}, uint8_t{4U}, uint8_t{7U}}) {
+                  Require(lit(mode, false, bump) == R::Bump && lit(mode, true, bump) == R::Bump,
+                          "Wave B1: bump-mapped lit draws classify as Bump in Auto, BumpOnly and AllLit");
+                }
+              }
+              // Uncanon: non-bump lit draw without vertex canonicalization (Auto and AllLit bind it).
+              Require(lit(kDeko3dNormquatGsModeAuto, false, 0U) == R::Uncanon &&
+                          lit(kDeko3dNormquatGsModeAllLit, false, 0U) == R::Uncanon &&
+                          lit(kDeko3dNormquatGsModeAuto, false, 0xF8U) == R::Uncanon,
+                      "Wave B1: uncanonicalized non-bump lit draws classify as Uncanon (mask bits 3..7 ignored)");
+              // SkippedCanon: the vertex shader canonicalized, so Auto and BumpOnly go without the GS.
+              Require(lit(kDeko3dNormquatGsModeAuto, true, 0U) == R::SkippedCanon &&
+                          lit(kDeko3dNormquatGsModeBumpOnly, true, 0U) == R::SkippedCanon &&
+                          lit(kDeko3dNormquatGsModeAuto, true, 0xF8U) == R::SkippedCanon,
+                      "Wave B1: canonicalized non-bump lit draws classify as SkippedCanon");
+              // Forced: AllLit binds the GS where Auto would have skipped.
+              Require(lit(kDeko3dNormquatGsModeAllLit, true, 0U) == R::Forced,
+                      "Wave B1: AllLit on a canonicalized non-bump lit draw classifies as Forced");
+              // SkippedOff: Off, an unknown mode, or BumpOnly dropping what Auto would have bound.
+              for (const bool canon : {false, true}) {
+                for (const uint8_t bump : {uint8_t{0U}, uint8_t{1U}}) {
+                  Require(lit(kDeko3dNormquatGsModeOff, canon, bump) == R::SkippedOff &&
+                              lit(kDeko3dNormquatGsModeOff, canon, bump, kBadTopology) == R::SkippedOff &&
+                              lit(uint8_t{99U}, canon, bump) == R::SkippedOff,
+                          "Wave B1: Off and unknown modes classify every lit draw as SkippedOff");
+                }
+              }
+              Require(lit(kDeko3dNormquatGsModeBumpOnly, false, 0U) == R::SkippedOff,
+                      "Wave B1: BumpOnly on an uncanonicalized non-bump lit draw classifies as SkippedOff");
+              // SkippedNonTriangle: enabled mode, topology the GS cannot consume.
+              for (const uint8_t mode : {kDeko3dNormquatGsModeAuto, kDeko3dNormquatGsModeBumpOnly,
+                                         kDeko3dNormquatGsModeAllLit, uint8_t{99U}}) {
+                Require(lit(mode, false, 0U, kBadTopology) == R::SkippedNonTriangle &&
+                            lit(mode, true, 2U, kBadTopology) == R::SkippedNonTriangle,
+                        "Wave B1: an invalid topology classifies as SkippedNonTriangle");
+              }
+              // None: not a lit color draw at all, whatever the mode.
+              for (const uint8_t mode : {kDeko3dNormquatGsModeOff, kDeko3dNormquatGsModeAuto,
+                                         kDeko3dNormquatGsModeBumpOnly, kDeko3dNormquatGsModeAllLit, uint8_t{99U}}) {
+                Require(ClassifyPicaNormquatAlignGeometryShader(
+                            mode, true, false, false, true, false, 2U, PicaTopology::TriangleList, 0.0F) == R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, true, false, true, false, 2U, PicaTopology::TriangleList, 0.0F) ==
+                                R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, false, true, true, false, 2U, PicaTopology::TriangleList, 0.0F) ==
+                                R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, false, false, false, false, 2U, PicaTopology::TriangleList, 0.0F) ==
+                                R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, false, false, true, false, 2U, PicaTopology::TriangleList, 1.5F) ==
+                                R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, false, false, true, false, 2U, kBadTopology,
+                                std::numeric_limits<float>::quiet_NaN()) == R::None,
+                        "Wave B1: no color shader, depth-only, 2D UI, unlit and glyph-outline draws classify as None");
+              }
+
+              // Exhaustive: the classifier binds exactly where the pre-split boolean planner did, the public
+              // predicate agrees, bump alignment is never weakened, and the census adds up.
+              const auto refBind = [](uint8_t mode, bool noColor, bool depthOnly, bool ui, bool lighting, bool canon,
+                                      uint8_t bump, PicaTopology topo, float outline) noexcept {
+                  if (mode == kDeko3dNormquatGsModeOff || noColor || depthOnly || ui || !lighting ||
+                      !IsPicaTriangleTopologyForNormquatGs(topo) || !(outline == 0.0F)) {
+                      return false;
+                  }
+                  const bool hasBump = (bump & 0x07U) != 0U;
+                  if (mode == kDeko3dNormquatGsModeAuto) {
+                      return !canon || hasBump;
+                  }
+                  if (mode == kDeko3dNormquatGsModeBumpOnly) {
+                      return hasBump;
+                  }
+                  return mode == kDeko3dNormquatGsModeAllLit;
+              };
+              PicaNormquatGsCensus walk;
+              uint64_t refBound = 0U;
+              uint64_t refLit = 0U;
+              uint64_t cases = 0U;
+              bool sameAsRef = true;
+              bool noneIffNotLit = true;
+              bool bumpNeverWeakened = true;
+              for (const uint8_t mode : {kDeko3dNormquatGsModeOff, kDeko3dNormquatGsModeAuto,
+                                         kDeko3dNormquatGsModeBumpOnly, kDeko3dNormquatGsModeAllLit, uint8_t{99U}}) {
+                for (uint32_t bits = 0U; bits < 32U; ++bits) {
+                  const bool noColor = (bits & 1U) != 0U;
+                  const bool depthOnly = (bits & 2U) != 0U;
+                  const bool ui = (bits & 4U) != 0U;
+                  const bool lighting = (bits & 8U) != 0U;
+                  const bool canon = (bits & 16U) != 0U;
+                  for (const uint8_t bump : {uint8_t{0U}, uint8_t{1U}, uint8_t{2U}, uint8_t{4U}, uint8_t{7U},
+                                             uint8_t{8U}}) {
+                    for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
+                                                    PicaTopology::TriangleFan, PicaTopology::GeometryShader,
+                                                    kBadTopology}) {
+                      for (const float outline : {0.0F, 1.5F, std::numeric_limits<float>::quiet_NaN()}) {
+                        const R reason = ClassifyPicaNormquatAlignGeometryShader(
+                            mode, noColor, depthOnly, ui, lighting, canon, bump, topo, outline);
+                        const bool ref = refBind(mode, noColor, depthOnly, ui, lighting, canon, bump, topo, outline);
+                        const bool isLit = !noColor && !depthOnly && !ui && lighting && outline == 0.0F;
+                        sameAsRef = sameAsRef && PicaNormquatGsReasonBindsShader(reason) == ref &&
+                                    ShouldUsePicaNormquatAlignGeometryShader(
+                                        mode, noColor, depthOnly, ui, lighting, canon, bump, topo, outline) == ref;
+                        noneIffNotLit = noneIffNotLit && (reason == R::None) == !isLit;
+                        const bool enabledMode = mode == kDeko3dNormquatGsModeAuto ||
+                                                 mode == kDeko3dNormquatGsModeBumpOnly ||
+                                                 mode == kDeko3dNormquatGsModeAllLit;
+                        if (isLit && enabledMode && (bump & 0x07U) != 0U &&
+                            IsPicaTriangleTopologyForNormquatGs(topo)) {
+                          bumpNeverWeakened = bumpNeverWeakened && reason == R::Bump;
+                        }
+                        walk.NoteDraw(reason);
+                        refBound += ref ? 1U : 0U;
+                        refLit += isLit ? 1U : 0U;
+                        ++cases;
+                      }
+                    }
+                  }
+                }
+              }
+              Require(cases == 5U * 32U * 6U * 5U * 3U && sameAsRef,
+                      "Wave B1: classifier and ShouldUsePicaNormquatAlignGeometryShader match the pre-split planner");
+              Require(noneIffNotLit, "Wave B1: reason is None exactly when the draw is not a lit color draw");
+              Require(bumpNeverWeakened,
+                      "Wave B1: every lit bump-mapped triangle draw keeps the GS in Auto, BumpOnly and AllLit");
+              Require(walk.Bound() == refBound && walk.Bound() + walk.Skipped() == refLit && walk.Bound() != 0U &&
+                          walk.Forced != 0U && walk.Bump != 0U && walk.Uncanon != 0U && walk.SkippedCanon != 0U &&
+                          walk.SkippedOff != 0U && walk.SkippedNonTriangle != 0U,
+                      "Wave B1: census Bound()/Skipped() add up over the exhaustive walk and reach every reason");
+
+              // Census reasons, one by one.
+              PicaNormquatGsCensus census;
+              Require(census.Bound() == 0U && census.Skipped() == 0U, "Wave B1: a fresh census is empty");
+              census.NoteDraw(R::None);
+              Require(census.Bound() == 0U && census.Skipped() == 0U, "Wave B1: None is not counted");
+              census.NoteDraw(R::Forced);
+              census.NoteDraw(R::Bump);
+              census.NoteDraw(R::Bump);
+              census.NoteDraw(R::Uncanon);
+              census.NoteDraw(R::Uncanon);
+              census.NoteDraw(R::Uncanon);
+              census.NoteDraw(R::SkippedCanon);
+              census.NoteDraw(R::SkippedCanon);
+              census.NoteDraw(R::SkippedCanon);
+              census.NoteDraw(R::SkippedCanon);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedNonTriangle);
+              census.NoteDraw({});
+              Require(census.Forced == 1U && census.Bump == 2U && census.Uncanon == 3U &&
+                          census.SkippedCanon == 4U && census.SkippedOff == 5U && census.SkippedNonTriangle == 1U &&
+                          census.Bound() == 6U && census.Skipped() == 10U,
+                      "Wave B1: census counts each lit draw under exactly its reason");
+              constexpr PicaNormquatGsCensus kConstexprCensus = [] {
+                  PicaNormquatGsCensus c;
+                  c.NoteDraw(R::Bump);
+                  c.NoteDraw(R::SkippedCanon);
+                  return c;
+              }();
+              static_assert(kConstexprCensus.Bound() == 1U && kConstexprCensus.Skipped() == 1U);
+            }
+
             // 8) Embedded kPicaNormquatAlignGeometryDksh binary verification:
             //    valid DKSH layout, geometry stage (type == 2), 0 per-warp scratch, compact GPRs (<= 32).
             const std::span<const uint8_t> gsDksh(kPicaNormquatAlignGeometryDksh);

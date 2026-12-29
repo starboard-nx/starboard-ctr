@@ -70,7 +70,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaShadowProducersSkipped = 0; // FragmentOperationMode 3 (no image store yet)
     uint64_t PicaNoEffectSkipped = 0;
     uint64_t PicaDepthOnlyDraws = 0; // config/depth_prepass
-    uint64_t PicaNormquatGsDraws = 0; // embedded pica_normquat alignment GS draws
+    Deko3d::PicaNormquatGsCensus PicaNormquatGs; // embedded pica_normquat alignment GS decision on lit draws, by reason
     uint64_t PicaTransfers = 0;
     uint64_t PicaTransfersRepeated = 0; // identical copy of an unchanged source (GL lean)
     uint64_t PicaTransfersDirect = 0;   // no copy: the scanout samples the target itself

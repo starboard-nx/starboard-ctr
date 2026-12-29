@@ -2679,21 +2679,22 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             : Deko3d::ComputePicaBumpTextureSlotMask(draw.FragmentFeatures);
     const bool vsIsPositionOnly =
         (draw.VertexShaderDialectFlags & Deko3d::kShaderDialectPositionOnly) != 0U;
+    // Without the embedded geometry shader every lit draw classifies as SkippedOff.
+    const uint8_t normquatGsMode =
+        mPicaNormquatAlignGeometry != nullptr ? mNormquatGsMode : Deko3d::kDeko3dNormquatGsModeOff;
+    const Deko3d::PicaNormquatGsReason normquatGsReason = Deko3d::ClassifyPicaNormquatAlignGeometryShader(
+        normquatGsMode, noColorShader || vsIsPositionOnly, draw.DepthOnly, is2dUi,
+        fragmentLightingEnabled, draw.NormquatCanonicalized, bumpTextureSlotMask,
+        draw.Topology, draw.GlyphOutline);
+    mCounters.PicaNormquatGs.NoteDraw(normquatGsReason);
     const DkShader* wantGeom =
-        (mPicaNormquatAlignGeometry != nullptr &&
-         Deko3d::ShouldUsePicaNormquatAlignGeometryShader(
-             mNormquatGsMode, noColorShader || vsIsPositionOnly, draw.DepthOnly, is2dUi,
-             fragmentLightingEnabled, draw.NormquatCanonicalized, bumpTextureSlotMask,
-             draw.Topology, draw.GlyphOutline))
-            ? mPicaNormquatAlignGeometry
-            : nullptr;
+        Deko3d::PicaNormquatGsReasonBindsShader(normquatGsReason) ? mPicaNormquatAlignGeometry : nullptr;
     if (wantGeom != nullptr) {
         if (!shadersWereValid || mDrawState.GeometryShader != wantGeom || !mGeometryShaderBound) {
             dkCmdBufBindShaders(cmd, DkStageFlag_Geometry, &wantGeom, 1);
             mGeometryShaderBound = true;
             mDrawState.GeometryShader = wantGeom;
         }
-        ++mCounters.PicaNormquatGsDraws;
     } else {
         UnbindPicaGeometryShaderIfActive(cmd);
     }

@@ -6762,26 +6762,145 @@ inline constexpr uint8_t kDeko3dNormquatGsModeAllLit = 3U;
 //   - 2 (BumpOnly): bind only on lit bump-mapped triangle draws
 //   - 3 (AllLit): bind on all lit triangle draws
 // Requires a real color-shaded non-UI non-outline lit triangle draw.
+//
+// Why a lit PICA draw bound (or skipped) that geometry shader. One reason per
+// lit draw; None for draws that never rasterize a lit pica_normquat (no color
+// shader / position-only vertex stage, depth-only, 2D UI, unlit, glyph
+// outline).
+enum class PicaNormquatGsReason : uint8_t {
+    None = 0,
+    // Geometry shader bound:
+    Forced,  // AllLit mode put it on a canonicalized non-bump draw that Auto would have skipped
+    Bump,    // bump/tangent-mapped lit draw (bumpTextureSlotMask != 0); kept by Auto, BumpOnly and AllLit
+    Uncanon, // non-bump lit draw whose vertex shader did not canonicalize pica_normquat
+    // Geometry shader skipped:
+    SkippedCanon,       // non-bump lit draw whose vertex shader canonicalized pica_normquat
+    SkippedOff,         // the configured mode suppressed it: Off (or no GS loaded), an unknown mode, or
+                        // BumpOnly on an uncanonicalized non-bump draw that Auto would have bound
+    SkippedNonTriangle, // topology the geometry shader cannot consume
+};
+
+[[nodiscard]] constexpr bool PicaNormquatGsReasonBindsShader(PicaNormquatGsReason reason) noexcept {
+    return reason == PicaNormquatGsReason::Forced || reason == PicaNormquatGsReason::Bump ||
+           reason == PicaNormquatGsReason::Uncanon;
+}
+
+// Classifies one draw. The single source of truth behind
+// ShouldUsePicaNormquatAlignGeometryShader() and PicaNormquatGsCensus.
+//
+// Audit of the Auto-mode Uncanon class, i.e. non-bump lit draws that still pay
+// for the geometry shader although the title enables
+// CanonicalizeVertexNormalQuaternion (the default):
+//   1. normquatCanonicalized is GfxNativePicaDrawView::NormquatCanonicalized:
+//      the per-draw canonicalize_normquat vertex uniform the bridge packs from
+//      ShouldCanonicalizePicaVertexNormalQuaternion(). There is no separate
+//      per-shader "vertex shader canonicalizes" flag that could fall out of
+//      sync with it. Under the title flag the frontend keys and builds every
+//      full vertex stage with kShaderDialectCanonicalizeNormquat (runtime
+//      generation, warm DKSH lookup, blueprint, PICA-GS passthrough stage; the
+//      Switch precompiler follows the title flag and host packs emit both
+//      dialects), and the uniform alone gates the canonicalization per draw.
+//      No draw lands in Uncanon because of a runtime/precompiled shader-variant
+//      mismatch.
+//   2. With the title flag on, a non-bump lit draw is Uncanon only when:
+//      (a) its lighting consumes the interpolated tangent (environment config
+//          8 with an enabled CosinePhi LUT sampler, see
+//          PicaLightingProgramNeedsTangent()). The canonical quaternion keeps
+//          the normal only, so canonicalizing would corrupt the tangent;
+//      (b) the lighting program selects a bump mode but no bump texture slot
+//          0..2 is reported (procedural unit 3, or no lighting detail): really
+//          a bump draw, counted here because bumpTextureSlotMask == 0;
+//      (c) neither a lighting program revision nor lighting feature detail is
+//          available, so tangent use cannot be disproved.
+//      Each needs the hemisphere alignment that fixed the real-hardware
+//      bump-map crease seams, and (a)/(c) could only shed the geometry shader
+//      through a new tangent-preserving vertex variant, which would force a
+//      shader-cache rebuild. So there is no safe zero-rebuild reduction of
+//      Uncanon; the census exists to show on device how much it costs.
+//   3. Opposite-direction gap, left unchanged here: while a canonicalizing
+//      vertex stage is missing from the pack, ResolvePicaStage() binds the
+//      pre-canonicalization FallbackVertexShaderSource / FallbackVertexDkshKey
+//      stage (until the primary finishes compiling; for good when the compile
+//      fails or compiling is disabled). That stage ignores
+//      canonicalize_normquat while NormquatCanonicalized stays true, so those
+//      draws count as SkippedCanon and rasterize unaligned hemispheres without
+//      the geometry shader. Closing it means carrying a "fallback vertex stage
+//      bound" bit from PicaStageEntry through the program to this classifier
+//      and treating such draws as Uncanon: more geometry shader draws, never
+//      fewer.
+[[nodiscard]] constexpr PicaNormquatGsReason ClassifyPicaNormquatAlignGeometryShader(
+    uint8_t mode, bool noColorShader, bool depthOnly, bool is2dUi,
+    bool fragmentLightingEnabled, bool normquatCanonicalized,
+    uint8_t bumpTextureSlotMask, Renderer3ds::PicaTopology topology,
+    float glyphOutline = 0.0F) noexcept {
+    if (noColorShader || depthOnly || is2dUi || !fragmentLightingEnabled || !(glyphOutline == 0.0F)) {
+        return PicaNormquatGsReason::None;
+    }
+    if (mode == kDeko3dNormquatGsModeOff) {
+        return PicaNormquatGsReason::SkippedOff;
+    }
+    if (!IsPicaTriangleTopologyForNormquatGs(topology)) {
+        return PicaNormquatGsReason::SkippedNonTriangle;
+    }
+    // Bump-mapped draws keep the alignment in every enabled mode.
+    if ((bumpTextureSlotMask & 0x07U) != 0U) {
+        return (mode == kDeko3dNormquatGsModeAuto || mode == kDeko3dNormquatGsModeBumpOnly ||
+                mode == kDeko3dNormquatGsModeAllLit)
+                   ? PicaNormquatGsReason::Bump
+                   : PicaNormquatGsReason::SkippedOff;
+    }
+    switch (mode) {
+        case kDeko3dNormquatGsModeAuto:
+            return normquatCanonicalized ? PicaNormquatGsReason::SkippedCanon : PicaNormquatGsReason::Uncanon;
+        case kDeko3dNormquatGsModeBumpOnly:
+            return normquatCanonicalized ? PicaNormquatGsReason::SkippedCanon : PicaNormquatGsReason::SkippedOff;
+        case kDeko3dNormquatGsModeAllLit:
+            return normquatCanonicalized ? PicaNormquatGsReason::Forced : PicaNormquatGsReason::Uncanon;
+        default:
+            return PicaNormquatGsReason::SkippedOff;
+    }
+}
+
 [[nodiscard]] constexpr bool ShouldUsePicaNormquatAlignGeometryShader(
     uint8_t mode, bool noColorShader, bool depthOnly, bool is2dUi,
     bool fragmentLightingEnabled, bool normquatCanonicalized,
     uint8_t bumpTextureSlotMask, Renderer3ds::PicaTopology topology,
     float glyphOutline = 0.0F) noexcept {
-    if (mode == kDeko3dNormquatGsModeOff || noColorShader || depthOnly || is2dUi ||
-        !fragmentLightingEnabled || !IsPicaTriangleTopologyForNormquatGs(topology) ||
-        !(glyphOutline == 0.0F)) {
-        return false;
-    }
-    switch (mode) {
-        case kDeko3dNormquatGsModeAuto:
-            return !normquatCanonicalized || (bumpTextureSlotMask & 0x07U) != 0U;
-        case kDeko3dNormquatGsModeBumpOnly:
-            return (bumpTextureSlotMask & 0x07U) != 0U;
-        case kDeko3dNormquatGsModeAllLit:
-            return true;
-        default:
-            return false;
-    }
+    return PicaNormquatGsReasonBindsShader(ClassifyPicaNormquatAlignGeometryShader(
+        mode, noColorShader, depthOnly, is2dUi, fragmentLightingEnabled, normquatCanonicalized,
+        bumpTextureSlotMask, topology, glyphOutline));
 }
+
+// Per-reason census of the normquat-alignment geometry shader decision on lit
+// draws (deko3d.txt "pica census").
+struct PicaNormquatGsCensus {
+    uint64_t Forced = 0U;
+    uint64_t Bump = 0U;
+    uint64_t Uncanon = 0U;
+    uint64_t SkippedCanon = 0U;
+    uint64_t SkippedOff = 0U;
+    uint64_t SkippedNonTriangle = 0U;
+
+    // Draws that bound the geometry shader.
+    [[nodiscard]] constexpr uint64_t Bound() const noexcept { return Forced + Bump + Uncanon; }
+
+    // Lit draws that went without it.
+    [[nodiscard]] constexpr uint64_t Skipped() const noexcept {
+        return SkippedCanon + SkippedOff + SkippedNonTriangle;
+    }
+
+    // Accounts for one ClassifyPicaNormquatAlignGeometryShader() result.
+    constexpr void NoteDraw(PicaNormquatGsReason reason) noexcept {
+        switch (reason) {
+        case PicaNormquatGsReason::Forced: ++Forced; break;
+        case PicaNormquatGsReason::Bump: ++Bump; break;
+        case PicaNormquatGsReason::Uncanon: ++Uncanon; break;
+        case PicaNormquatGsReason::SkippedCanon: ++SkippedCanon; break;
+        case PicaNormquatGsReason::SkippedOff: ++SkippedOff; break;
+        case PicaNormquatGsReason::SkippedNonTriangle: ++SkippedNonTriangle; break;
+        case PicaNormquatGsReason::None: break;
+        }
+    }
+};
 
 } // namespace Fast::Deko3d
