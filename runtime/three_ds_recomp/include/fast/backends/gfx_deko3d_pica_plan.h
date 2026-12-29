@@ -1971,6 +1971,99 @@ struct PicaPostFxBarrierPlan {
     return {true, kDekoBarrierFull, flags};
 }
 
+// ---- Wave C2: barriers between passes of one GPU-only post-FX chain --------
+//
+// Covers the barriers INSIDE RenderPicaBloom, RenderPicaSmaa and
+// RenderPicaSmaaAndBloomInterleaved (wave N renders an image, wave N+1 samples
+// it). The barrier that OPENS each chain stays PlanPicaPostFxBarrier.
+//
+// Default (LeanBarriers == false) is exactly PlanPicaPostFxBarrier:
+// DkBarrier_Full + Image. The between-pass barrier of RenderPicaBloom was
+// DkBarrier_Fragments + Image until the GM20B tile-blowout fix raised every
+// ROP -> TEX barrier to DkBarrier_Full, so the lighter mode is NOT proven
+// over-strict on hardware and must not become the default without a console
+// A/B run.
+//
+// config/deko3d_lean_barriers opts in to DkBarrier_Fragments + Image (the
+// libdeko3d fragment-ordering barrier, already used by the uncompressed pure
+// Subch-0 scale-force upscale path) only when every one of these holds; any
+// single hazard keeps the strict plan:
+//   - no CBC (HwCompression) surface is written by the previous wave or bound
+//     by the next one (compressed tags rely on the full drain);
+//   - the previous wave did not write or clear a depth/stencil attachment
+//     (Z24S8 / S8) and the next wave samples no depth/stencil image;
+//   - no Subch-3 2D-engine work is adjacent and the next reader is known (a
+//     trailing barrier may feed scanout or a 2D blit);
+//   - no descriptor / shader-code / image upload is pending (those need the
+//     pre-WFI + L2Cache plan; L2Cache, Descriptors and Shader invalidation are
+//     never paired with a mode below DkBarrier_Full).
+// DkBarrier_Fragments is not a WFI: callers must leave RenderTargetDirty and
+// CompressedTargetDirty set (PicaPostBarrierDrainsRop) so the pre-submit and
+// pre-L2-invalidate WFI guards still fire.
+struct PicaPostBetweenPassesInputs {
+    bool LeanBarriers = false;          // config/deko3d_lean_barriers (hardware A/B opt-in)
+    bool AnyTargetHwCompressed = false; // CBC surface written by the previous wave or bound by the next
+    bool DepthStencilWritten = false;   // previous wave wrote or cleared a depth/stencil attachment
+    bool SamplesDepthStencil = false;   // next wave samples a depth/stencil image through TEX
+    bool Used2dEngine = false;          // Subch-3 2D/copy engine work adjacent to this barrier
+    bool ConsumerUnknown = false;       // trailing barrier: next reader may be scanout or a 2D blit
+    bool DescriptorWritten = false;
+    bool CodeWritten = false;
+    bool ImageUploaded = false;
+};
+
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostBetweenPassesBarrier(
+    const PicaPostBetweenPassesInputs& in) noexcept {
+    const PicaPostFxBarrierPlan strict =
+        PlanPicaPostFxBarrier(in.DescriptorWritten, in.CodeWritten, in.ImageUploaded);
+    if (!in.LeanBarriers || strict.EmitPreWfi || in.AnyTargetHwCompressed || in.DepthStencilWritten ||
+        in.SamplesDepthStencil || in.Used2dEngine || in.ConsumerUnknown) {
+        return strict;
+    }
+    return {false, kDekoBarrierFragments, kDekoInvalidateImage};
+}
+
+// Only DkBarrier_Full drains ROP, so only it may clear the dirty-target
+// trackers that arm the pre-submit and pre-L2-invalidate WFI guards.
+[[nodiscard]] constexpr bool PicaPostBarrierDrainsRop(const PicaPostFxBarrierPlan& plan) noexcept {
+    return plan.Mode == kDekoBarrierFull;
+}
+
+// Color-only wave -> next wave (bloom blur chain, SMAA weights -> blend).
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostColorChainBarrier(
+    bool leanBarriers, bool anyTargetHwCompressed) noexcept {
+    PicaPostBetweenPassesInputs in{};
+    in.LeanBarriers = leanBarriers;
+    in.AnyTargetHwCompressed = anyTargetHwCompressed;
+    return PlanPicaPostBetweenPassesBarrier(in);
+}
+
+// Wave that cleared/wrote a stencil plane the next wave tests against (SMAA
+// edge detection -> blend weights): always the strict plan.
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostStencilWaveBarrier(
+    bool leanBarriers, bool anyTargetHwCompressed) noexcept {
+    PicaPostBetweenPassesInputs in{};
+    in.LeanBarriers = leanBarriers;
+    in.AnyTargetHwCompressed = anyTargetHwCompressed;
+    in.DepthStencilWritten = true;
+    return PlanPicaPostBetweenPassesBarrier(in);
+}
+
+// Trailing barrier of a chain with no post-FX pass after it: the next reader
+// (scanout, 2D blit, later draw) is unknown, so always the strict plan.
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostTrailingBarrier() noexcept {
+    PicaPostBetweenPassesInputs in{};
+    in.ConsumerUnknown = true;
+    return PlanPicaPostBetweenPassesBarrier(in);
+}
+
+// MSAA depth resolve / deferred 1x depth clear -> TEX: a Z24S8 write (CBC
+// eligible) that also folds the Zcull invalidate. Always DkBarrier_Full +
+// Image (+ Zcull when ZCULL is on), never L2Cache.
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaDepthResolveBarrier(bool zcullEnabled) noexcept {
+    return {false, kDekoBarrierFull, kDekoInvalidateImage | (zcullEnabled ? kDekoInvalidateZcull : 0U)};
+}
+
 // Whenever an L2Cache invalidation (Subch-6 MemOpB) is issued while 3D ROP
 // writes are still dirty, emit a standalone DkBarrier_Full(0U) WFI first so
 // dirty GPU-only L2 cache lines drain before sysmem invalidation runs.

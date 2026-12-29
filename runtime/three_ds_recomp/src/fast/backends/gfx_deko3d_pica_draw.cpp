@@ -4226,6 +4226,21 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     return true;
 }
 
+// Emits a planned post-FX barrier. Only DkBarrier_Full drains ROP, so the
+// dirty-target trackers that arm the pre-submit / pre-L2 WFI guards are
+// cleared only then (a lean DkBarrier_Fragments barrier leaves them set).
+template <typename Device>
+static void EmitPicaPostBarrier(Device& device, DkCmdBuf cmd, const Deko3d::PicaPostFxBarrierPlan& plan) {
+    if (plan.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(plan.Mode), plan.Flags);
+    if (Deko3d::PicaPostBarrierDrainsRop(plan)) {
+        device.ClearRenderTargetDirty();
+        device.ClearCompressedTargetDirty();
+    }
+}
+
 bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScanoutUvParams& sourceUv,
                                             PicaBloomPlan* planOut, bool sourceHwCompressed, bool applyGrade,
                                             bool sourceIsMsaa) {
@@ -4302,11 +4317,13 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     // down: source -> [0]; blur U: [0] -> [1]; blur V: [1] -> [2].
     const auto& outputs = Deko3d::kPicaBloomPassOutputIndices;
     const uint32_t inputs[3] = {sourceSlot, images.Slot[0], images.Slot[1]};
-    const Deko3d::PicaPostFxBarrierPlan betweenPasses = Deko3d::PlanPicaPostFxBarrier(false, false);
+    // Bloom images are never CBC-compressed and bind no depth/stencil, so the
+    // between-pass plan depends only on config/deko3d_lean_barriers.
+    const Deko3d::PicaPostFxBarrierPlan betweenPasses =
+        Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, /*anyTargetHwCompressed=*/false);
     for (int pass = 0; pass < 3; ++pass) {
         if (pass > 0) {
-            dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-            mDevice.ClearRenderTargetDirty();
+            EmitPicaPostBarrier(mDevice, cmd, betweenPasses);
         }
         const DkImageView* colors[] = {&images.View[outputs[pass]]};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
@@ -4327,8 +4344,8 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
         // Pass 3: [2] -> Wide[0] (wide H-blur + 2x downsample)
         // Pass 4: Wide[0] -> Wide[1] (wide V-blur)
         // Pass 5: Wide[1] -> [2] (ConstAlpha RGB composite preserving [2].a local luma)
-        // All GPU-only ROP->TEX barriers use PlanPicaPostFxBarrier(false, false)
-        // = DkBarrier_Full + DkInvalidateFlags_Image (never L2Cache).
+        // All GPU-only ROP->TEX barriers use PlanPicaPostColorChainBarrier:
+        // DkBarrier_Full + DkInvalidateFlags_Image by default (never L2Cache).
         const DkShader* blurShaders[] = {mScanoutVertex, mScanoutBloomBlurFragment};
         const DkScissor wideScissor = {0, 0, plan.WideWidth, plan.WideHeight};
         dkCmdBufSetScissors(cmd, 0, &wideScissor, 1);
@@ -4336,8 +4353,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
         const uint32_t wideInputs[2] = {images.Slot[2], images.WideSlot[0]};
         for (int wp = 0; wp < 2; ++wp) {
             const int pass = 3 + wp;
-            dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-            mDevice.ClearRenderTargetDirty();
+            EmitPicaPostBarrier(mDevice, cmd, betweenPasses);
             const DkImageView* wideColors[] = {&images.WideView[wp]};
             dkCmdBufBindRenderTargets(cmd, wideColors, 1, nullptr);
             UnbindPicaGeometryShaderIfActive(cmd);
@@ -4351,8 +4367,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
             mDevice.NoteRenderTargetWrite();
         }
         // Pass 5: hardware ROP blend Wide[1].rgb into Bloom[2].rgb by ConstAlpha = bloomWide.
-        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-        mDevice.ClearRenderTargetDirty();
+        EmitPicaPostBarrier(mDevice, cmd, betweenPasses);
         dkCmdBufSetScissors(cmd, 0, &whole, 1);
         ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(plan.Width), static_cast<float>(plan.Height));
         DkColorState wideColorState;
@@ -5010,12 +5025,9 @@ bool GfxRenderingAPIDeko3d::ResolvePicaDepthMsaaForSampling(PicaDepthTarget& dep
         dkCmdBufClearDepthStencil(cmd, true, depth.PendingMsaaClearDepth, depth.PendingMsaaClearStencilMask,
                                   depth.PendingMsaaClearStencil);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-        dkCmdBufBarrier(cmd, DkBarrier_Full,
-                        DkInvalidateFlags_Image |
-                            (mDevice.ZcullEnabled() ? static_cast<uint32_t>(DkInvalidateFlags_Zcull) : 0U));
+        // Z24S8 depth clear (CBC-eligible) + Zcull invalidate: always DkBarrier_Full.
+        EmitPicaPostBarrier(mDevice, cmd, Deko3d::PlanPicaDepthResolveBarrier(mDevice.ZcullEnabled()));
         mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
-        mDevice.ClearRenderTargetDirty();
-        mDevice.ClearCompressedTargetDirty();
         depth.Pending1xClear = false;
         depth.DepthClearValid = false;
         const bool swizzleSet = mDrawState.ViewportSwizzleSet;
@@ -5082,12 +5094,9 @@ bool GfxRenderingAPIDeko3d::ResolvePicaDepthMsaaForSampling(PicaDepthTarget& dep
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
 
     // GPU-only ROP -> TEX barrier so subsequent Depth AO / casfar passes see resolved 1x depth.
-    dkCmdBufBarrier(cmd, DkBarrier_Full,
-                    DkInvalidateFlags_Image |
-                        (mDevice.ZcullEnabled() ? static_cast<uint32_t>(DkInvalidateFlags_Zcull) : 0U));
+    // Z24S8 depth write (CBC-eligible) + Zcull invalidate: always DkBarrier_Full.
+    EmitPicaPostBarrier(mDevice, cmd, Deko3d::PlanPicaDepthResolveBarrier(mDevice.ZcullEnabled()));
     mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
     depth.Pending1xClear = false;
     depth.DepthClearValid = false;
 
@@ -5203,9 +5212,9 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
         mDevice.NoteCompressedTargetWrite();
     }
 
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
+    // Pass 1 cleared and wrote the S8 stencil plane that Pass 2 early-rejects
+    // against, so this barrier always stays the strict DkBarrier_Full + Image.
+    EmitPicaPostBarrier(mDevice, cmd, Deko3d::PlanPicaPostStencilWaveBarrier(mLeanBarriers, smaa.HwCompressed));
 
     // Pass 2: analytical subpixel trapezoid blend weights with 2-texel linear
     // edge search + early-stencil rejection (smaa.Edges [linear] -> smaa.Weights).
@@ -5229,9 +5238,11 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
     mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
 
     if (!fuseWithPost) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-        mDevice.ClearRenderTargetDirty();
-        mDevice.ClearCompressedTargetDirty();
+        // Pass 2 only tested stencil (Keep ops) and wrote smaa.Weights; Pass 3
+        // samples it and renders target.FxaaAlt.
+        EmitPicaPostBarrier(
+            mDevice, cmd,
+            Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, smaa.HwCompressed || target.HwCompressed));
 
         // Pass 3 (standalone fallback when post pass is off): directional
         // neighborhood blending (target.Color + smaa.Weights -> target.FxaaAlt).
@@ -5249,9 +5260,8 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
         }
 
         if (Deko3d::ShouldEmitSmaaTrailingBarrier(false, postPassFollows)) {
-            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-            mDevice.ClearRenderTargetDirty();
-            mDevice.ClearCompressedTargetDirty();
+            // No post-FX pass follows: the next reader is unknown, keep DkBarrier_Full.
+            EmitPicaPostBarrier(mDevice, cmd, Deko3d::PlanPicaPostTrailingBarrier());
         }
 
         std::swap(target.Memory, target.FxaaAltMemory);
@@ -5389,7 +5399,14 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
         static_cast<uint32_t>(smaaClearRect.Width), static_cast<uint32_t>(smaaClearRect.Height)};
     const DkScissor bloomScissor = {0, 0, plan.Width, plan.Height};
     const auto& outputs = Deko3d::kPicaBloomPassOutputIndices;
-    const Deko3d::PicaPostFxBarrierPlan betweenPasses = Deko3d::PlanPicaPostFxBarrier(false, false);
+    // Wave 1 writes the S8 stencil (always strict); wave 2 writes smaa.Weights
+    // (strict when CBC-compressed); later waves touch uncompressed bloom images only.
+    const Deko3d::PicaPostFxBarrierPlan afterStencilWave =
+        Deko3d::PlanPicaPostStencilWaveBarrier(mLeanBarriers, smaa.HwCompressed);
+    const Deko3d::PicaPostFxBarrierPlan afterWeightsWave =
+        Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, smaa.HwCompressed);
+    const Deko3d::PicaPostFxBarrierPlan betweenBloomPasses =
+        Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, /*anyTargetHwCompressed=*/false);
 
     // Barrier 1 wave: SMAA Pass 1 (target.Color -> smaa.Edges + stencil=1) + Bloom Pass 0
     // (target.Color -> bloom[0]). Both read target.Color with zero dependency.
@@ -5428,9 +5445,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
 
     // Barrier 2 wave: SMAA Pass 2 (smaa.Edges -> smaa.Weights) + Bloom Pass 1
     // (bloom[0] -> bloom[1]). Independent inputs and outputs.
-    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
+    EmitPicaPostBarrier(mDevice, cmd, afterStencilWave);
 
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
     const DkImageView* weightsRt[] = {&smaa.WeightsView};
@@ -5466,9 +5481,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
     mDevice.NoteRenderTargetWrite();
 
     // Barrier 3 wave: Bloom Pass 2 (bloom[1] -> bloom[2]).
-    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
+    EmitPicaPostBarrier(mDevice, cmd, afterWeightsWave);
 
     const DkImageView* bloom2Rt[] = {&images.View[outputs[2]]};
     dkCmdBufBindRenderTargets(cmd, bloom2Rt, 1, nullptr);
@@ -5484,8 +5497,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
         const uint32_t wideInputs[2] = {images.Slot[2], images.WideSlot[0]};
         for (int wp = 0; wp < 2; ++wp) {
             const uint32_t pass = static_cast<uint32_t>(3 + wp);
-            dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-            mDevice.ClearRenderTargetDirty();
+            EmitPicaPostBarrier(mDevice, cmd, betweenBloomPasses);
             const DkImageView* wideColors[] = {&images.WideView[wp]};
             dkCmdBufBindRenderTargets(cmd, wideColors, 1, nullptr);
             UnbindPicaGeometryShaderIfActive(cmd);
@@ -5496,8 +5508,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
             dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
             mDevice.NoteRenderTargetWrite();
         }
-        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-        mDevice.ClearRenderTargetDirty();
+        EmitPicaPostBarrier(mDevice, cmd, betweenBloomPasses);
         dkCmdBufSetScissors(cmd, 0, &bloomScissor, 1);
         ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(plan.Width), static_cast<float>(plan.Height));
         DkColorState wideColorState;

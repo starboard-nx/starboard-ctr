@@ -4604,6 +4604,119 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
                 !Fast::Deko3d::ShouldEmitPreL2InvalidateWfi(kDekoInvalidateImage, true),
             "pre-L2-invalidate WFI must fire iff L2Cache is invalidated while ROP writes are dirty");
 
+    // 10b. Wave C2: barriers between passes of one GPU-only post-FX chain
+    //      (RenderPicaBloom, RenderPicaSmaa, RenderPicaSmaaAndBloomInterleaved)
+    //      and the MSAA depth-resolve barriers. Default stays DkBarrier_Full +
+    //      Image; config/deko3d_lean_barriers may only relax a hazard-free
+    //      color-only chain to DkBarrier_Fragments + Image.
+    {
+      namespace D = Fast::Deko3d;
+      struct C2 {
+        static constexpr D::PicaPostBetweenPassesInputs Inputs(uint32_t bits) noexcept {
+          D::PicaPostBetweenPassesInputs in{};
+          in.LeanBarriers = (bits & 1U) != 0U;
+          in.AnyTargetHwCompressed = (bits & 2U) != 0U;
+          in.DepthStencilWritten = (bits & 4U) != 0U;
+          in.SamplesDepthStencil = (bits & 8U) != 0U;
+          in.Used2dEngine = (bits & 16U) != 0U;
+          in.ConsumerUnknown = (bits & 32U) != 0U;
+          in.DescriptorWritten = (bits & 64U) != 0U;
+          in.CodeWritten = (bits & 128U) != 0U;
+          in.ImageUploaded = (bits & 256U) != 0U;
+          return in;
+        }
+        static constexpr bool Same(const D::PicaPostFxBarrierPlan& a, const D::PicaPostFxBarrierPlan& b) noexcept {
+          return a.EmitPreWfi == b.EmitPreWfi && a.Mode == b.Mode && a.Flags == b.Flags;
+        }
+        // Exhaustive over all 2^9 input combinations.
+        static constexpr uint32_t Violations() noexcept {
+          uint32_t violations = 0U;
+          for (uint32_t bits = 0U; bits < 512U; ++bits) {
+            const D::PicaPostBetweenPassesInputs in = Inputs(bits);
+            const D::PicaPostFxBarrierPlan plan = D::PlanPicaPostBetweenPassesBarrier(in);
+            const D::PicaPostFxBarrierPlan strict =
+                D::PlanPicaPostFxBarrier(in.DescriptorWritten, in.CodeWritten, in.ImageUploaded);
+            const bool hazard = (bits & ~1U) != 0U;
+            if (in.LeanBarriers && !hazard) {
+              // The single relaxed case: fragment ordering + Image only.
+              if (plan.EmitPreWfi || plan.Mode != D::kDekoBarrierFragments || plan.Flags != D::kDekoInvalidateImage) {
+                ++violations;
+              }
+            } else if (!Same(plan, strict) || plan.Mode != D::kDekoBarrierFull) {
+              // Lean off, or any hazard: byte-identical to the strict post-FX plan.
+              ++violations;
+            }
+            // A mode below Full never carries L2Cache/Descriptors/Shader/Zcull.
+            if (plan.Mode < D::kDekoBarrierFull && plan.Flags != D::kDekoInvalidateImage) {
+              ++violations;
+            }
+            // L2Cache invalidation always rides DkBarrier_Full behind a pre-WFI.
+            if ((plan.Flags & D::kDekoInvalidateL2Cache) != 0U &&
+                (!plan.EmitPreWfi || plan.Mode != D::kDekoBarrierFull)) {
+              ++violations;
+            }
+            if ((plan.Flags & D::kDekoInvalidateImage) == 0U) {
+              ++violations;
+            }
+            // Dirty-target trackers are cleared by a Full barrier only.
+            if (D::PicaPostBarrierDrainsRop(plan) != (plan.Mode == D::kDekoBarrierFull)) {
+              ++violations;
+            }
+          }
+          return violations;
+        }
+        static constexpr uint32_t RelaxedCases() noexcept {
+          uint32_t relaxed = 0U;
+          for (uint32_t bits = 0U; bits < 512U; ++bits) {
+            if (D::PlanPicaPostBetweenPassesBarrier(Inputs(bits)).Mode != D::kDekoBarrierFull) {
+              ++relaxed;
+            }
+          }
+          return relaxed;
+        }
+      };
+      static_assert(C2::Violations() == 0U);
+      static_assert(C2::RelaxedCases() == 1U);
+      Require(C2::Violations() == 0U && C2::RelaxedCases() == 1U,
+              "Wave C2: of 512 between-pass input cases exactly one (lean, hazard-free) relaxes to Fragments + Image");
+
+      const D::PicaPostFxBarrierPlan strictPost = D::PlanPicaPostFxBarrier(false, false, false);
+      static_assert(C2::Same(D::PlanPicaPostBetweenPassesBarrier(D::PicaPostBetweenPassesInputs{}),
+                             D::PlanPicaPostFxBarrier(false, false, false)));
+      // Default config: every site keeps the pre-C2 DkBarrier_Full + Image barrier.
+      Require(C2::Same(D::PlanPicaPostColorChainBarrier(false, false), strictPost) &&
+                  C2::Same(D::PlanPicaPostColorChainBarrier(false, true), strictPost) &&
+                  C2::Same(D::PlanPicaPostStencilWaveBarrier(false, false), strictPost) &&
+                  C2::Same(D::PlanPicaPostStencilWaveBarrier(false, true), strictPost) &&
+                  C2::Same(D::PlanPicaPostTrailingBarrier(), strictPost),
+              "Wave C2: default between-pass barriers are unchanged DkBarrier_Full + Image at every site");
+      // Lean opt-in: only the uncompressed color-only chain relaxes.
+      const D::PicaPostFxBarrierPlan leanColor = D::PlanPicaPostColorChainBarrier(true, false);
+      Require(!leanColor.EmitPreWfi && leanColor.Mode == D::kDekoBarrierFragments &&
+                  leanColor.Flags == D::kDekoInvalidateImage && !D::PicaPostBarrierDrainsRop(leanColor),
+              "Wave C2: lean uncompressed color chain uses Fragments + Image and leaves dirty-target trackers set");
+      Require(C2::Same(D::PlanPicaPostColorChainBarrier(true, true), strictPost) &&
+                  D::PicaPostBarrierDrainsRop(D::PlanPicaPostColorChainBarrier(true, true)),
+              "Wave C2: a CBC-compressed surface keeps DkBarrier_Full even with lean barriers");
+      Require(C2::Same(D::PlanPicaPostStencilWaveBarrier(true, false), strictPost) &&
+                  C2::Same(D::PlanPicaPostStencilWaveBarrier(true, true), strictPost),
+              "Wave C2: a wave that wrote stencil keeps DkBarrier_Full even with lean barriers");
+      Require(C2::Same(D::PlanPicaPostTrailingBarrier(), strictPost) &&
+                  D::PicaPostBarrierDrainsRop(D::PlanPicaPostTrailingBarrier()),
+              "Wave C2: a trailing barrier with an unknown consumer keeps DkBarrier_Full");
+
+      // MSAA depth resolve / deferred depth clear: Z24S8 -> TEX is always Full.
+      const D::PicaPostFxBarrierPlan resolveNoZcull = D::PlanPicaDepthResolveBarrier(false);
+      const D::PicaPostFxBarrierPlan resolveZcull = D::PlanPicaDepthResolveBarrier(true);
+      Require(!resolveNoZcull.EmitPreWfi && resolveNoZcull.Mode == D::kDekoBarrierFull &&
+                  resolveNoZcull.Flags == D::kDekoInvalidateImage && !resolveZcull.EmitPreWfi &&
+                  resolveZcull.Mode == D::kDekoBarrierFull &&
+                  resolveZcull.Flags == (D::kDekoInvalidateImage | D::kDekoInvalidateZcull) &&
+                  D::PicaPostBarrierDrainsRop(resolveNoZcull) && D::PicaPostBarrierDrainsRop(resolveZcull),
+              "Wave C2: depth-resolve barriers stay DkBarrier_Full + Image (+ Zcull), never L2Cache");
+      std::puts("sm3dl_deko3d_backend_tests: Wave C2 post-FX between-pass barriers: ok");
+    }
+
     // Non-aliasing 3-image bloom pipeline: Pass 0, Pass 1, Pass 2 write distinct slots.
     Require(Fast::Deko3d::kPicaBloomImageCount == 3U &&
                 Fast::Deko3d::kPicaBloomResultIndex == 2U &&
