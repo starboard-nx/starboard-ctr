@@ -79,6 +79,15 @@ target_include_directories(sm3dl_deko3d_memory_policy_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/three_ds_recomp/include)
 sm3dl_target_defaults(sm3dl_deko3d_memory_policy_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
+# deko3d burst frame recorder, pure parts (capture spec, staging ring, SBURST01).
+add_executable(gfx_deko3d_burst_recorder_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/gfx_deko3d_burst_recorder_tests.cpp
+)
+target_compile_features(gfx_deko3d_burst_recorder_tests PRIVATE cxx_std_20)
+target_include_directories(gfx_deko3d_burst_recorder_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/three_ds_recomp/include)
+sm3dl_target_defaults(gfx_deko3d_burst_recorder_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
 # Clean-room BC1/BC3 encoder & SBT1 persistent texture cache (verified against texture2ddecoder).
 add_executable(sm3dl_sbt_texture_cache_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_sbt_texture_cache_tests.cpp
