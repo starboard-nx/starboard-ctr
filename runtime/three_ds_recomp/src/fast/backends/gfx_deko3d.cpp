@@ -868,7 +868,7 @@ void GfxRenderingAPIDeko3d::DrainCompletedPendingStages() {
     if (mPendingVertexStages.size() + mPendingFragmentStages.size() != pendingBefore) {
         InvalidateProgramCaches();
         mDrawState.ShadersValid = false;
-        mDrawState.FragmentUboValid = false;
+        mDrawState.FragmentUbo.Invalidate();
         mDrawState.TexturesValid = false;
     }
 }

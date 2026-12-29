@@ -550,12 +550,14 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         const DkShader* FragmentShader = nullptr;
         const DkShader* GeometryShader = nullptr;
         bool LastDrawUsedUber = false;
-        bool VertexUboValid = false;
-        DkGpuAddr VertexUboGpu = DK_GPU_ADDR_INVALID;
-        uint32_t VertexUboBytes = 0;
-        bool FragmentUboValid = false;
-        DkGpuAddr FragmentUboGpu = DK_GPU_ADDR_INVALID;
-        uint32_t FragmentUboBytes = 0;
+        // What dkCmdBufBindUniformBuffer last wrote for PICA draws (Wave C5):
+        // DkStage_Vertex slot 0 and DkStage_Fragment slot 4.
+        Deko3d::PicaUniformBindSlot VertexUbo{};
+        Deko3d::PicaUniformBindSlot FragmentUbo{};
+        // Stream addresses of the glyph-outline helper's constant parameter
+        // block and constant triangle (Wave C5), keyed by device frame.
+        Deko3d::PicaConstantStreamCache OutlineSolidParams{};
+        Deko3d::PicaConstantStreamCache OutlineSolidVerts{};
         bool TexturesValid = false;
         std::array<DkResHandle, 3> Textures{};
         DkResHandle LightingLut = 0;

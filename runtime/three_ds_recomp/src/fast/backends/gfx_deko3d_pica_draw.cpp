@@ -2039,7 +2039,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     if (uberPlan.ForceRebindBindings) {
         mDrawState.ShadersValid = false;
-        mDrawState.FragmentUboValid = false;
+        mDrawState.FragmentUbo.Invalidate();
         mDrawState.TexturesValid = false;
     }
     mDrawState.LastDrawUsedUber = uberPlan.NextLastDrawUsedUber;
@@ -2795,22 +2795,16 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     }
     mDevice.Checkpoint("draw.shaders");
 
+    // Uniform buffers: an equal (address, bytes) pair is not bound again
+    // (Deko3d::PicaUniformBindSlot; mDrawState.Reset() forgets both slots).
     if (res.VertexUniforms != DK_GPU_ADDR_INVALID &&
-        (!mDrawState.VertexUboValid || mDrawState.VertexUboGpu != res.VertexUniforms ||
-         mDrawState.VertexUboBytes != res.VertexUniformBytes)) {
+        mDrawState.VertexUbo.ShouldBind(res.VertexUniforms, res.VertexUniformBytes)) {
         dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, res.VertexUniforms, res.VertexUniformBytes);
-        mDrawState.VertexUboValid = true;
-        mDrawState.VertexUboGpu = res.VertexUniforms;
-        mDrawState.VertexUboBytes = res.VertexUniformBytes;
     }
     if (!noColorShader) {
         if (res.FragmentUniforms != DK_GPU_ADDR_INVALID &&
-            (!mDrawState.FragmentUboValid || mDrawState.FragmentUboGpu != res.FragmentUniforms ||
-             mDrawState.FragmentUboBytes != res.FragmentUniformBytes)) {
+            mDrawState.FragmentUbo.ShouldBind(res.FragmentUniforms, res.FragmentUniformBytes)) {
             dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 4, res.FragmentUniforms, res.FragmentUniformBytes);
-            mDrawState.FragmentUboValid = true;
-            mDrawState.FragmentUboGpu = res.FragmentUniforms;
-            mDrawState.FragmentUboBytes = res.FragmentUniformBytes;
         }
         // Only the span of texture units that changed (units 1 .. 3).
         const Deko3d::PicaSlotRun textureRun =
@@ -3318,7 +3312,23 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         StreamSpan solidVerts{};
         bool useTwoTierScale = mUiSolidVertex != nullptr && mUiSolidFragment != nullptr &&
                                target.Extent.Width != 0U && target.Extent.Height != 0U;
+        // Wave C5: the parameter block and the triangle are constants, so the
+        // copies an earlier outlined draw of this device frame streamed are
+        // read again instead of being streamed once per outlined draw.
+        const uint64_t solidStreamFrame = mDevice.Frame();
+        bool solidStreamsReused = false;
         if (useTwoTierScale) {
+            uint64_t solidParamsGpu = 0U;
+            uint64_t solidVertsGpu = 0U;
+            if (mDrawState.OutlineSolidParams.Find(solidStreamFrame, kSolidParamsBytes, solidParamsGpu) &&
+                mDrawState.OutlineSolidVerts.Find(solidStreamFrame, static_cast<uint32_t>(sizeof(kSolidTri)),
+                                                  solidVertsGpu)) {
+                solidParams.Gpu = solidParamsGpu;
+                solidVerts.Gpu = solidVertsGpu;
+                solidStreamsReused = true;
+            }
+        }
+        if (useTwoTierScale && !solidStreamsReused) {
             solidParams = mDevice.Stream(kSolidParamsBytes, DK_UNIFORM_BUF_ALIGNMENT);
             solidVerts = mDevice.Stream(sizeof(kSolidTri), 16U);
             if (solidParams.Cpu == nullptr || solidVerts.Cpu == nullptr) {
@@ -3333,6 +3343,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 };
                 std::memcpy(solidParams.Cpu, kIdentityParams, sizeof(kIdentityParams));
                 std::memcpy(solidVerts.Cpu, kSolidTri, sizeof(kSolidTri));
+                mDrawState.OutlineSolidParams.Remember(solidStreamFrame, solidParams.Gpu, kSolidParamsBytes);
+                mDrawState.OutlineSolidVerts.Remember(solidStreamFrame, solidVerts.Gpu,
+                                                      static_cast<uint32_t>(sizeof(kSolidTri)));
             }
         }
 
@@ -3375,6 +3388,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, picaShaders, 2);
                 if (res.VertexUniforms != DK_GPU_ADDR_INVALID) {
                     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, res.VertexUniforms, res.VertexUniformBytes);
+                    (void)mDrawState.VertexUbo.ShouldBind(res.VertexUniforms, res.VertexUniformBytes);
+                } else {
+                    // The helper's parameter block stays in vertex slot 0.
+                    mDrawState.VertexUbo.Invalidate();
                 }
                 if (res.CachedGeometry != nullptr) {
                     const PicaCachedGeometry& cached = *res.CachedGeometry;

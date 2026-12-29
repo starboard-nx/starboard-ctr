@@ -31,6 +31,7 @@
 #include <string>
 #include <deque>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <cstring>
 #include <string_view>
@@ -8284,7 +8285,388 @@ void TestWaveC4DrawStateElision() {
               static_cast<unsigned long long>(cases));
 }
 
+void TestWaveC5UniformReuse() {
+  // Wave C5: uniform buffer bind slots, stream reuse of uniform blocks that
+  // have no frame-stable source pointer, constant stream reuse.
+  using Fast::Deko3d::PicaConstantStreamCache;
+  using Fast::Deko3d::PicaUniformBindSlot;
+  using Fast::Deko3d::PicaUniformStreamReuseCache;
+  uint64_t cases = 0U;
+  const auto block = [](uint8_t seed) noexcept {
+    std::array<uint8_t, 96> bytes{};
+    for (size_t i = 0U; i < bytes.size(); ++i) {
+      bytes[i] = static_cast<uint8_t>(static_cast<size_t>(seed) * 31U + i * 7U + 1U);
+    }
+    return bytes;
+  };
+
+  // 1) PicaUniformBindSlot: an equal (address, bytes) pair is bound once.
+  {
+    static_assert([] {
+      PicaUniformBindSlot slot{};
+      return slot.ShouldBind(1U, 2U) && !slot.ShouldBind(1U, 2U) && slot.ShouldBind(1U, 3U) &&
+             slot.ShouldBind(2U, 3U) && !slot.ShouldBind(2U, 3U);
+    }());
+    PicaUniformBindSlot slot{};
+    Require(!slot.Valid && slot.ShouldBind(0x1000U, 256U) && slot.Valid,
+            "Wave C5: an unknown uniform buffer slot is bound");
+    Require(!slot.ShouldBind(0x1000U, 256U) && !slot.ShouldBind(0x1000U, 256U),
+            "Wave C5: the uniform buffer in place is not bound again");
+    Require(slot.ShouldBind(0x1100U, 256U) && !slot.ShouldBind(0x1100U, 256U),
+            "Wave C5: the address is part of the bind key");
+    Require(slot.ShouldBind(0x1100U, 512U) && !slot.ShouldBind(0x1100U, 512U),
+            "Wave C5: the size is part of the bind key");
+    Require(slot.ShouldBind(0x1100U, 256U), "Wave C5: a smaller range at the same address is bound");
+    slot.Invalidate();
+    Require(!slot.Valid && slot.ShouldBind(0x1100U, 256U) && !slot.ShouldBind(0x1100U, 256U),
+            "Wave C5: Invalidate() (a foreign bind) forgets the slot");
+    slot = PicaUniformBindSlot{};
+    Require(slot.ShouldBind(0x1100U, 256U), "Wave C5: Reset() (a fresh slot) forgets the slot");
+    PicaUniformBindSlot zero{};
+    Require(zero.ShouldBind(0U, 0U) && !zero.ShouldBind(0U, 0U),
+            "Wave C5: address 0 with size 0 is an ordinary key, not the empty slot");
+    Require(zero.ShouldBind(1ULL << 32U, 0U) && zero.ShouldBind(0U, 0U) &&
+                zero.ShouldBind(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint32_t>::max()) &&
+                !zero.ShouldBind(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint32_t>::max()),
+            "Wave C5: all 64 address bits and all 32 size bits are compared");
+    PicaUniformBindSlot vertexSlot{};
+    PicaUniformBindSlot fragmentSlot{};
+    Require(vertexSlot.ShouldBind(0x2000U, 256U) && fragmentSlot.ShouldBind(0x2000U, 256U) &&
+                !vertexSlot.ShouldBind(0x2000U, 256U) && !fragmentSlot.ShouldBind(0x2000U, 256U),
+            "Wave C5: the vertex and fragment slots are tracked apart");
+    fragmentSlot.Invalidate();
+    Require(!vertexSlot.ShouldBind(0x2000U, 256U) && fragmentSlot.ShouldBind(0x2000U, 256U),
+            "Wave C5: invalidating one slot leaves the other");
+    cases += 12U;
+
+    // Every sequence of five operations over three addresses, two sizes and
+    // Invalidate(), against "bind unless the slot holds exactly this pair".
+    constexpr std::array<uint64_t, 3> kAddresses{0x1000U, 0x1100U, 0x100001000ULL};
+    constexpr std::array<uint32_t, 2> kSizes{256U, 512U};
+    constexpr uint32_t kSymbols = 7U;
+    constexpr uint32_t kLength = 5U;
+    uint32_t sequences = 1U;
+    for (uint32_t i = 0U; i < kLength; ++i) {
+      sequences *= kSymbols;
+    }
+    bool modelOk = true;
+    for (uint32_t sequence = 0U; sequence < sequences; ++sequence) {
+      PicaUniformBindSlot checked{};
+      bool refValid = false;
+      uint64_t refGpu = 0U;
+      uint32_t refBytes = 0U;
+      uint32_t digits = sequence;
+      for (uint32_t step = 0U; step < kLength; ++step) {
+        const uint32_t symbol = digits % kSymbols;
+        digits /= kSymbols;
+        if (symbol == 6U) {
+          checked.Invalidate();
+          refValid = false;
+          continue;
+        }
+        const uint64_t gpu = kAddresses[symbol % 3U];
+        const uint32_t bytes = kSizes[symbol / 3U];
+        const bool expected = !refValid || refGpu != gpu || refBytes != bytes;
+        modelOk = modelOk && checked.ShouldBind(gpu, bytes) == expected;
+        refValid = true;
+        refGpu = gpu;
+        refBytes = bytes;
+        ++cases;
+      }
+    }
+    Require(modelOk, "Wave C5: the bind slot matches the reference model over every 5-step sequence");
+  }
+
+  // 2) PicaUniformStreamReuseCache: exact byte compare over what was sent.
+  {
+    using Small = PicaUniformStreamReuseCache<64U, 2U>;
+    const std::array<uint8_t, 96> a = block(1U);
+    const std::array<uint8_t, 96> b = block(2U);
+    const std::array<uint8_t, 96> c = block(3U);
+    const std::array<uint8_t, 96> d = block(4U);
+    Small cache{};
+    Require(!cache.Find(7U, 96U, a, 48U, 256U).Found, "Wave C5: an empty stream reuse cache finds nothing");
+    cache.Remember(7U, 0x4000U, 256U, 96U, a, 48U);
+    {
+      const auto hit = cache.Find(7U, 96U, a, 48U, 256U);
+      Require(hit.Found && hit.Address == 0x4000U && hit.BoundSize == 256U,
+              "Wave C5: an identical block of the same frame reuses the streamed address");
+    }
+    ++cases;
+
+    // Every single-bit difference inside the sent prefix is a miss.
+    bool bitOk = true;
+    for (size_t byte = 0U; byte < 48U; ++byte) {
+      for (uint32_t bit = 0U; bit < 8U; ++bit) {
+        std::array<uint8_t, 96> changed = a;
+        changed[byte] = static_cast<uint8_t>(changed[byte] ^ (1U << bit));
+        bitOk = bitOk && !cache.Find(7U, 96U, changed, 48U, 256U).Found;
+        ++cases;
+      }
+    }
+    Require(bitOk, "Wave C5: any one-bit difference in the sent bytes is a miss (384 cases)");
+    // Bytes past the sent prefix are not streamed and not compared.
+    bool tailOk = true;
+    for (size_t byte = 48U; byte < 96U; ++byte) {
+      std::array<uint8_t, 96> changed = a;
+      changed[byte] = static_cast<uint8_t>(changed[byte] ^ 0xFFU);
+      const auto hit = cache.Find(7U, 96U, changed, 48U, 256U);
+      tailOk = tailOk && hit.Found && hit.Address == 0x4000U;
+      ++cases;
+    }
+    Require(tailOk, "Wave C5: bytes past the sent prefix do not take part in the compare");
+
+    Require(!cache.Find(7U, 96U, a, 47U, 256U).Found && !cache.Find(7U, 96U, a, 49U, 256U).Found,
+            "Wave C5: a different number of sent bytes is a miss");
+    Require(!cache.Find(7U, 95U, a, 48U, 256U).Found && !cache.Find(7U, 97U, a, 48U, 256U).Found,
+            "Wave C5: a different logical block size is a miss");
+    Require(!cache.Find(7U, 96U, a, 48U, 257U).Found && !cache.Find(7U, 96U, a, 48U, 512U).Found &&
+                cache.Find(7U, 96U, a, 48U, 255U).Found && cache.Find(7U, 96U, a, 48U, 1U).Found,
+            "Wave C5: the streamed range must cover the range asked for");
+    Require(!cache.Find(6U, 96U, a, 48U, 256U).Found && !cache.Find(8U, 96U, a, 48U, 256U).Found &&
+                !cache.Find(7U + (1ULL << 32U), 96U, a, 48U, 256U).Found,
+            "Wave C5: another frame never reuses the address (stream memory rolls over)");
+    Require(!cache.Find(7U, 96U, a, 0U, 256U).Found, "Wave C5: nothing sent is never a hit");
+    Require(!cache.Find(7U, 96U, std::span<const uint8_t>(a.data(), 40U), 48U, 256U).Found,
+            "Wave C5: more sent bytes than the block has is a miss, not an overread");
+    Require(!cache.Find(7U, 96U, a, 65U, 256U).Found, "Wave C5: a block past the way capacity is a miss");
+    cases += 14U;
+
+    // Refused Remember() calls keep nothing and evict nothing.
+    cache.Remember(7U, 0x5000U, 256U, 96U, b, 65U);
+    cache.Remember(7U, 0x5100U, 256U, 96U, b, 0U);
+    cache.Remember(7U, 0x5200U, 32U, 96U, b, 48U);
+    cache.Remember(7U, 0x5300U, 256U, 96U, std::span<const uint8_t>(b.data(), 40U), 48U);
+    Require(!cache.Find(7U, 96U, b, 65U, 256U).Found && !cache.Find(7U, 96U, b, 48U, 32U).Found &&
+                !cache.Find(7U, 96U, b, 48U, 256U).Found && !cache.Find(7U, 96U, b, 40U, 256U).Found &&
+                cache.Find(7U, 96U, a, 48U, 256U).Found,
+            "Wave C5: oversized, empty, short-range and overreading blocks are not kept");
+    cases += 5U;
+
+    // The cache owns its copy: the source can change or go away.
+    {
+      Small owned{};
+      {
+        std::vector<uint8_t> source(a.begin(), a.end());
+        owned.Remember(7U, 0x6000U, 256U, 96U, source, 64U);
+        source[5] = static_cast<uint8_t>(source[5] ^ 0x10U);
+        Require(!owned.Find(7U, 96U, source, 64U, 256U).Found,
+                "Wave C5: a source changed after it was streamed is a miss");
+      }
+      const auto hit = owned.Find(7U, 96U, a, 64U, 256U);
+      Require(hit.Found && hit.Address == 0x6000U,
+              "Wave C5: the owned copy outlives the source buffer");
+      cases += 2U;
+    }
+
+    // Two ways: the way after the most recently used one is replaced.
+    {
+      Small lru{};
+      lru.Remember(7U, 0x1000U, 256U, 96U, a, 48U);
+      lru.Remember(7U, 0x1100U, 256U, 96U, b, 48U);
+      Require(lru.Find(7U, 96U, a, 48U, 256U).Address == 0x1000U &&
+                  lru.Find(7U, 96U, b, 48U, 256U).Address == 0x1100U,
+              "Wave C5: two alternating blocks are both kept");
+      lru.Remember(7U, 0x1200U, 256U, 96U, c, 48U);
+      Require(!lru.Find(7U, 96U, a, 48U, 256U).Found && lru.Find(7U, 96U, b, 48U, 256U).Found &&
+                  lru.Find(7U, 96U, c, 48U, 256U).Address == 0x1200U,
+              "Wave C5: a third block replaces the least recently used way");
+      Require(lru.Find(7U, 96U, b, 48U, 256U).Found, "Wave C5: a hit marks its way most recently used");
+      lru.Remember(7U, 0x1300U, 256U, 96U, d, 48U);
+      Require(lru.Find(7U, 96U, b, 48U, 256U).Found && lru.Find(7U, 96U, d, 48U, 256U).Found &&
+                  !lru.Find(7U, 96U, c, 48U, 256U).Found,
+              "Wave C5: the way that was just hit survives the next replacement");
+      // Stream memory rolled over: the same addresses hold other bytes now.
+      Require(!lru.Find(8U, 96U, b, 48U, 256U).Found && !lru.Find(8U, 96U, d, 48U, 256U).Found,
+              "Wave C5: frame start, nothing of the last frame is reused");
+      lru.Remember(8U, 0x1000U, 256U, 96U, c, 48U);
+      lru.Remember(8U, 0x1100U, 256U, 96U, a, 48U);
+      Require(lru.Find(8U, 96U, c, 48U, 256U).Address == 0x1000U &&
+                  lru.Find(8U, 96U, a, 48U, 256U).Address == 0x1100U &&
+                  !lru.Find(8U, 96U, b, 48U, 256U).Found && !lru.Find(8U, 96U, d, 48U, 256U).Found &&
+                  !lru.Find(7U, 96U, b, 48U, 256U).Found && !lru.Find(7U, 96U, d, 48U, 256U).Found,
+              "Wave C5: ways of an older frame are replaced first and never answer for the new frame");
+      lru.Invalidate();
+      Require(!lru.Find(8U, 96U, c, 48U, 256U).Found && !lru.Find(8U, 96U, a, 48U, 256U).Found,
+              "Wave C5: Invalidate() forgets every way");
+      cases += 7U;
+    }
+
+    // Other shapes: one way, eight ways, the default 1664-byte ways.
+    {
+      PicaUniformStreamReuseCache<16U, 1U> one{};
+      one.Remember(1U, 0x100U, 256U, 16U, std::span<const uint8_t>(a.data(), 16U), 16U);
+      one.Remember(1U, 0x200U, 256U, 16U, std::span<const uint8_t>(b.data(), 16U), 16U);
+      Require(!one.Find(1U, 16U, std::span<const uint8_t>(a.data(), 16U), 16U, 256U).Found &&
+                  one.Find(1U, 16U, std::span<const uint8_t>(b.data(), 16U), 16U, 256U).Address == 0x200U,
+              "Wave C5: a one-way cache keeps the last block only");
+      PicaUniformStreamReuseCache<64U, 8U> eight{};
+      bool eightOk = true;
+      for (uint8_t seed = 0U; seed < 8U; ++seed) {
+        eight.Remember(1U, 0x1000U + seed * 0x100U, 256U, 96U, block(seed), 64U);
+      }
+      for (uint8_t seed = 0U; seed < 8U; ++seed) {
+        eightOk = eightOk && eight.Find(1U, 96U, block(seed), 64U, 256U).Address == 0x1000U + seed * 0x100U;
+      }
+      Require(eightOk, "Wave C5: eight ways keep eight different blocks");
+      auto big = std::make_unique<PicaUniformStreamReuseCache<>>();
+      std::vector<uint8_t> large(1700U);
+      for (size_t i = 0U; i < large.size(); ++i) {
+        large[i] = static_cast<uint8_t>(i * 13U + 5U);
+      }
+      big->Remember(1U, 0x8000U, 1792U, 1664U, large, 1664U);
+      Require(big->Find(1U, 1664U, large, 1664U, 1792U).Address == 0x8000U,
+              "Wave C5: a full 1664-byte block fits a default way");
+      large[1663] = static_cast<uint8_t>(large[1663] ^ 1U);
+      Require(!big->Find(1U, 1664U, large, 1664U, 1792U).Found,
+              "Wave C5: the last byte of a full way takes part in the compare");
+      big->Remember(1U, 0x9000U, 1792U, 1700U, large, 1665U);
+      Require(!big->Find(1U, 1700U, large, 1665U, 1792U).Found,
+              "Wave C5: 1665 bytes do not fit a default way and are streamed every time");
+      cases += 5U;
+    }
+
+    // Randomized run against a mock of the stream memory: a hit must name an
+    // address that holds exactly the bytes of this draw, written this frame.
+    {
+      uint64_t rng = 0x243F6A8885A308D3ULL;
+      const auto next = [&rng]() noexcept {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(rng >> 33U);
+      };
+      Small fuzz{};
+      std::map<std::pair<uint64_t, uint64_t>, std::vector<uint8_t>> written;
+      uint64_t frame = 100U;
+      uint64_t cursor = 0x10000U;
+      uint64_t hits = 0U;
+      uint64_t misses = 0U;
+      bool exact = true;
+      bool repeats = true;
+      for (uint32_t step = 0U; step < 20000U; ++step) {
+        const uint32_t op = next() % 64U;
+        if (op == 0U) {
+          // Next frame: the ring starts over at the same addresses.
+          ++frame;
+          cursor = 0x10000U;
+          continue;
+        }
+        if (op == 1U) {
+          fuzz.Invalidate();
+          continue;
+        }
+        std::array<uint8_t, 96> bytes = block(static_cast<uint8_t>(next() % 5U));
+        if ((next() & 3U) == 0U) {
+          const size_t at = next() % 64U;
+          bytes[at] = static_cast<uint8_t>(bytes[at] ^ (1U << (next() % 8U)));
+        }
+        const size_t send = (next() & 1U) != 0U ? 64U : 40U;
+        const size_t blockBytes = (next() & 7U) == 0U ? 80U : 96U;
+        const uint32_t size = 256U;
+        const auto match = fuzz.Find(frame, blockBytes, bytes, send, size);
+        if (match.Found) {
+          ++hits;
+          const auto it = written.find({frame, match.Address});
+          exact = exact && it != written.end() && it->second.size() == send && match.BoundSize >= size &&
+                  std::memcmp(it->second.data(), bytes.data(), send) == 0;
+        } else {
+          ++misses;
+          written[{frame, cursor}] =
+              std::vector<uint8_t>(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(send));
+          fuzz.Remember(frame, cursor, size, blockBytes, bytes, send);
+          cursor += 256U;
+        }
+        repeats = repeats && fuzz.Find(frame, blockBytes, bytes, send, size).Found;
+        ++cases;
+      }
+      Require(exact, "Wave C5: every reuse names an address holding exactly the sent bytes of this frame");
+      Require(repeats, "Wave C5: an immediate repeat of a block always reuses it");
+      Require(hits > 1000U && misses > 1000U, "Wave C5: the randomized run exercises hits and misses");
+    }
+  }
+
+  // 3) Bind slot and stream reuse together, as RecordPicaDraw uses them.
+  {
+    PicaUniformStreamReuseCache<64U, 2U> cache{};
+    PicaUniformBindSlot slot{};
+    const std::array<uint8_t, 96> a = block(9U);
+    const std::array<uint8_t, 96> b = block(10U);
+    uint64_t cursor = 0x20000U;
+    uint32_t streams = 0U;
+    uint32_t binds = 0U;
+    const auto draw = [&](uint64_t frame, const std::array<uint8_t, 96>& bytes) {
+      uint64_t address = 0U;
+      if (const auto hit = cache.Find(frame, 96U, bytes, 64U, 256U); hit.Found) {
+        address = hit.Address;
+      } else {
+        address = cursor;
+        cursor += 256U;
+        ++streams;
+        cache.Remember(frame, address, 256U, 96U, bytes, 64U);
+      }
+      if (slot.ShouldBind(address, 256U)) {
+        ++binds;
+      }
+      return address;
+    };
+    const uint64_t first = draw(1U, a);
+    Require(draw(1U, a) == first && draw(1U, a) == first && streams == 1U && binds == 1U,
+            "Wave C5: three equal draws stream once and bind once");
+    const uint64_t second = draw(1U, b);
+    Require(second != first && draw(1U, b) == second && streams == 2U && binds == 2U,
+            "Wave C5: a different block streams and binds once");
+    Require(draw(1U, a) == first && streams == 2U && binds == 3U,
+            "Wave C5: going back to an earlier block rebinds its address without streaming");
+    slot.Invalidate(); // a UI / post / helper pass bound the slot
+    Require(draw(1U, a) == first && streams == 2U && binds == 4U && draw(1U, a) == first && binds == 4U,
+            "Wave C5: after a foreign bind the address is bound again, and nothing is streamed again");
+    // Frame start: Deko3dDrawStateCache::Reset() and PicaResources::BeginFrame.
+    slot = PicaUniformBindSlot{};
+    cache.Invalidate();
+    cursor = 0x20000U;
+    Require(draw(2U, b) == first && streams == 3U && binds == 5U,
+            "Wave C5: a new frame streams and binds again, even at a recycled address");
+    Require(draw(2U, b) == first && streams == 3U && binds == 5U,
+            "Wave C5: and reuses from there on");
+    cases += 6U;
+  }
+
+  // 4) PicaConstantStreamCache: constant data streamed once per frame.
+  {
+    static_assert([] {
+      PicaConstantStreamCache cache{};
+      uint64_t gpu = 0U;
+      if (cache.Find(1U, 256U, gpu)) {
+        return false;
+      }
+      cache.Remember(1U, 0x9000U, 256U);
+      return cache.Find(1U, 256U, gpu) && gpu == 0x9000U;
+    }());
+    PicaConstantStreamCache cache{};
+    uint64_t gpu = 0xDEADU;
+    Require(!cache.Find(3U, 256U, gpu) && gpu == 0xDEADU, "Wave C5: an empty constant stream entry is a miss");
+    cache.Remember(3U, 0x9000U, 256U);
+    Require(cache.Find(3U, 256U, gpu) && gpu == 0x9000U, "Wave C5: constant data is streamed once per frame");
+    gpu = 0xDEADU;
+    Require(!cache.Find(4U, 256U, gpu) && !cache.Find(2U, 256U, gpu) && gpu == 0xDEADU,
+            "Wave C5: another frame never reuses a constant stream address");
+    Require(!cache.Find(3U, 96U, gpu) && !cache.Find(3U, 257U, gpu) && gpu == 0xDEADU,
+            "Wave C5: the size is part of the constant stream key");
+    cache.Remember(4U, 0x9100U, 256U);
+    Require(cache.Find(4U, 256U, gpu) && gpu == 0x9100U && !cache.Find(3U, 256U, gpu),
+            "Wave C5: remembering replaces the entry");
+    cache.Invalidate();
+    gpu = 0xDEADU;
+    Require(!cache.Find(4U, 256U, gpu) && gpu == 0xDEADU, "Wave C5: Invalidate() forgets the constant stream");
+    cache = PicaConstantStreamCache{};
+    Require(!cache.Find(0U, 0U, gpu), "Wave C5: a fresh entry does not answer for frame 0, size 0");
+    cases += 7U;
+  }
+  std::printf("sm3dl_deko3d_backend_tests: Wave C5 uniform reuse: ok (%llu cases)\n",
+              static_cast<unsigned long long>(cases));
+}
+
 int main() {
+  TestWaveC5UniformReuse();
   TestWaveC4DrawStateElision();
   TestWaveC3DrawStateElision();
   TestMsaaPerfOptimizationsAndSafetyGuards();

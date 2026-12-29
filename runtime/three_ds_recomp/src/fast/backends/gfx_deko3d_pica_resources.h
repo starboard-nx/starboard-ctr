@@ -1044,6 +1044,9 @@ class PicaResources {
     bool mFallbacksUploaded = false;
     bool mTextureCreateTimerActive = false;
     PicaVertexUniform2WayCache<32U> mLastVertexUniforms;
+    // Vertex blocks streamed without a frame-stable pointer (Wave C5): owned
+    // copies, compared byte for byte, forgotten at every frame start.
+    PicaUniformStreamReuseCache<1664U, 2U> mLastStreamedVertexUniforms;
     PicaUniformDedupCache<64U, 2560U, 6144U> mLastFragmentUniforms;
     struct FragmentGenFastEntry {
         uint64_t Frame = ~0ULL;

@@ -7721,4 +7721,165 @@ struct PicaDepthStencilStatePlan {
     return plan;
 }
 
+// ---- Wave C5: uniform buffer binds and uniform stream reuse -----------------
+//
+// A PICA draw binds two uniform buffers: the vertex block (DkStage_Vertex,
+// slot 0) and the fragment block (DkStage_Fragment, slot 4). Both are keyed
+// by the stream address the block was written to, so equal blocks have to
+// reach the same address before a bind can be left out. Three pieces:
+//
+//   PicaUniformBindSlot          what dkCmdBufBindUniformBuffer last wrote to
+//                                one (stage, slot); an equal (address, bytes)
+//                                pair is not written again.
+//   PicaUniformStreamReuseCache  owned copies of the blocks streamed without a
+//                                frame-stable source pointer (blocks built in
+//                                scratch storage), which no other cache keeps.
+//   PicaConstantStreamCache      the stream address of data that is the same
+//                                bytes on every use.
+//
+// None of them hashes anything. A reuse is decided by comparing every byte
+// that was sent (or, for the bind slot, the full address and size), so two
+// different blocks can never be taken for each other.
+
+// The buffer bound to one uniform buffer slot of one shader stage. Everything
+// else that binds the slot (UI, post, a solid helper pipeline) must call
+// Invalidate() or rebind what the slot says.
+struct PicaUniformBindSlot {
+    bool Valid = false;
+    uint64_t Gpu = 0U;
+    uint32_t Bytes = 0U;
+
+    // True when (gpu, bytes) has to be written; the slot then holds the pair.
+    [[nodiscard]] constexpr bool ShouldBind(uint64_t gpu, uint32_t bytes) noexcept {
+        if (Valid && Gpu == gpu && Bytes == bytes) {
+            return false;
+        }
+        Valid = true;
+        Gpu = gpu;
+        Bytes = bytes;
+        return true;
+    }
+
+    constexpr void Invalidate() noexcept { Valid = false; }
+};
+
+// Where constant data (the same bytes on every use, guaranteed by the caller)
+// was streamed. A stream address is only good for the device frame it was
+// handed out in, so the frame is part of the key; `gpuOut` is written on a
+// hit only.
+struct PicaConstantStreamCache {
+    bool Valid = false;
+    uint64_t Frame = 0U;
+    uint64_t Gpu = 0U;
+    uint32_t Bytes = 0U;
+
+    [[nodiscard]] constexpr bool Find(uint64_t frame, uint32_t bytes, uint64_t& gpuOut) const noexcept {
+        if (!Valid || Frame != frame || Bytes != bytes) {
+            return false;
+        }
+        gpuOut = Gpu;
+        return true;
+    }
+
+    constexpr void Remember(uint64_t frame, uint64_t gpu, uint32_t bytes) noexcept {
+        Valid = true;
+        Frame = frame;
+        Gpu = gpu;
+        Bytes = bytes;
+    }
+
+    constexpr void Invalidate() noexcept { Valid = false; }
+};
+
+// The last `Ways` uniform blocks that were streamed from a source that does
+// not outlive the draw. Each way owns a copy of the bytes that were sent, so
+// nothing here points at caller memory.
+//
+// Find() reports a block as already streamed only when all of these hold:
+//   - same frame (a stream address is not reused within one frame),
+//   - same logical block size and same number of sent bytes,
+//   - the streamed range is at least as large as the range asked for,
+//   - every sent byte equals the owned copy (std::memcmp over `send` bytes).
+// The bytes past `send` are not read by the shader stage (uniform trim), and
+// they are not compared.
+template <size_t MaxBytes = 1664U, size_t Ways = 2U>
+class PicaUniformStreamReuseCache {
+  public:
+    static_assert(MaxBytes >= 1U && MaxBytes <= 0xFFFFFFFFULL && Ways >= 1U && Ways <= 8U);
+
+    struct Match {
+        uint64_t Address = 0U;
+        uint32_t BoundSize = 0U;
+        bool Found = false;
+    };
+
+    void Invalidate() noexcept {
+        for (Way& way : mWays) {
+            way.Valid = false;
+        }
+        mMru = 0U;
+    }
+
+    [[nodiscard]] Match Find(uint64_t frame, size_t blockBytes, std::span<const uint8_t> bytes, size_t send,
+                             uint32_t size) noexcept {
+        if (send == 0U || send > bytes.size() || send > MaxBytes) {
+            return {};
+        }
+        for (size_t index = 0U; index < Ways; ++index) {
+            const Way& way = mWays[index];
+            if (!way.Valid || way.Frame != frame || way.BlockBytes != blockBytes || way.SentBytes != send ||
+                way.BoundSize < size) {
+                continue;
+            }
+            if (std::memcmp(way.Payload.data(), bytes.data(), send) != 0) {
+                continue;
+            }
+            mMru = index;
+            return {way.Address, way.BoundSize, true};
+        }
+        return {};
+    }
+
+    // `copy` bytes of `bytes` were written to `address` (a range of
+    // `boundSize` bytes). Blocks that do not fit a way are not kept.
+    void Remember(uint64_t frame, uint64_t address, uint32_t boundSize, size_t blockBytes,
+                  std::span<const uint8_t> bytes, size_t copy) noexcept {
+        if (copy == 0U || copy > bytes.size() || copy > MaxBytes || copy > boundSize) {
+            return;
+        }
+        // A way that holds nothing usable for this frame goes first, then the
+        // way after the most recently used one.
+        size_t victim = (mMru + 1U) % Ways;
+        for (size_t index = 0U; index < Ways; ++index) {
+            if (!mWays[index].Valid || mWays[index].Frame != frame) {
+                victim = index;
+                break;
+            }
+        }
+        Way& way = mWays[victim];
+        way.Valid = true;
+        way.Frame = frame;
+        way.Address = address;
+        way.BlockBytes = blockBytes;
+        way.BoundSize = boundSize;
+        way.SentBytes = static_cast<uint32_t>(copy);
+        std::memcpy(way.Payload.data(), bytes.data(), copy);
+        mMru = victim;
+    }
+
+  private:
+    struct Way {
+        bool Valid = false;
+        uint64_t Frame = 0U;
+        uint64_t Address = 0U;
+        size_t BlockBytes = 0U;
+        uint32_t BoundSize = 0U;
+        uint32_t SentBytes = 0U;
+        std::array<uint8_t, MaxBytes> Payload{};
+    };
+
+    std::array<Way, Ways> mWays{};
+    size_t mMru = 0U;
+};
+
 } // namespace Fast::Deko3d

@@ -835,6 +835,7 @@ void PicaResources::Shutdown() noexcept {
     }
     InvalidateL1Caches();
     mLastVertexUniforms.Reset();
+    mLastStreamedVertexUniforms.Invalidate();
     mLastFragmentUniforms.Reset();
     mFragmentGenFast.fill({});
     for (auto& [key, texture] : mTextures) {
@@ -1908,6 +1909,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mFrame = frame;
     mToppedUpWarmSlabThisFrame = TopUpOneWarmSlab();
     mLastVertexUniforms.ClearExternalPointers();
+    mLastStreamedVertexUniforms.Invalidate();
     mLastFragmentUniforms.ClearExternalPointers();
     mLastFloatLutFogHashValid = false;
     mLastFloatLutFogPtr = nullptr;
@@ -7565,6 +7567,18 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                 return true;
             }
         }
+        // Wave C5: a block without a frame-stable pointer (built in scratch
+        // storage) is compared, byte for byte, with the owned copies of the
+        // last such blocks streamed this frame.
+        if (!borrowExternalPtr) {
+            if (const auto hit = mLastStreamedVertexUniforms.Find(mFrame, bytes.size(), bytes, send, size);
+                hit.Found) {
+                out.VertexUniforms = hit.Address;
+                out.VertexUniformBytes = hit.BoundSize;
+                ++mStats.UniformReuses;
+                return true;
+            }
+        }
         const StreamSpan stream = mDevice->Stream(size, kDekoUniformAlignment);
         if (stream.Cpu == nullptr) {
             ++mStats.StreamFailures;
@@ -7583,6 +7597,8 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                 *vertexFastEntry = {mFrame, mVertexPtrEpoch, bytes.data(), stream.Gpu,
                                     bytes.size(), static_cast<uint32_t>(copy), size};
             }
+        } else if (copy == send) {
+            mLastStreamedVertexUniforms.Remember(mFrame, stream.Gpu, size, bytes.size(), bytes, copy);
         }
         ++mStats.UniformUploads;
         mStats.UniformBytes += copy;
