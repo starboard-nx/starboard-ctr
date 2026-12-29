@@ -7330,4 +7330,175 @@ struct PicaCutoutTwoPassCensus {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Wave C3: redundant per-draw state elision of RecordPicaDraw.
+//
+// Every dkCmdBufBind* / dkCmdBufSet* of the draw path costs CPU on the render
+// thread and words in the command chunk. What follows are the pure parts of
+// the draw state cache: canonical state keys (two draws share a key exactly
+// when they bind the same hardware state) and slot planners that rebind only
+// the vertex-buffer / texture slots whose contents changed.
+// ---------------------------------------------------------------------------
+
+// A run of consecutive binding slots [First, First + Count).
+struct PicaSlotRun {
+    uint32_t First = 0U;
+    uint32_t Count = 0U;
+    [[nodiscard]] constexpr bool operator==(const PicaSlotRun&) const noexcept = default;
+};
+
+// Takes the lowest run of consecutive set bits out of a dirty-slot mask.
+// Count == 0 when the mask is empty.
+[[nodiscard]] constexpr PicaSlotRun TakePicaLowestSlotRun(uint32_t& mask) noexcept {
+    if (mask == 0U) {
+        return {};
+    }
+    const auto first = static_cast<uint32_t>(std::countr_zero(mask));
+    const auto count = static_cast<uint32_t>(std::countr_one(mask >> first));
+    const uint32_t runBits = count >= 32U ? ~uint32_t{0} : ((uint32_t{1} << count) - 1U);
+    mask &= ~(runBits << first);
+    return {first, count};
+}
+
+// The smallest span of slots that covers every slot whose wanted value differs
+// from the bound one (one bind call: the per-call overhead outweighs a gap).
+// Everything when the bound values are unknown, nothing when all slots match.
+template <typename T, size_t N>
+[[nodiscard]] constexpr PicaSlotRun PlanPicaSlotSpanRebind(bool boundValid, const std::array<T, N>& bound,
+                                                           const std::array<T, N>& wanted) noexcept {
+    if (!boundValid) {
+        return {0U, static_cast<uint32_t>(N)};
+    }
+    size_t first = 0U;
+    while (first < N && bound[first] == wanted[first]) {
+        ++first;
+    }
+    if (first == N) {
+        return {};
+    }
+    size_t last = N - 1U;
+    while (last > first && bound[last] == wanted[last]) {
+        --last;
+    }
+    return {static_cast<uint32_t>(first), static_cast<uint32_t>(last - first + 1U)};
+}
+
+struct PicaBufferExtentKey {
+    uint64_t Addr = 0U;
+    uint32_t Size = 0U;
+    [[nodiscard]] constexpr bool operator==(const PicaBufferExtentKey&) const noexcept = default;
+};
+
+// What dkCmdBufBindVtxBuffers left in each vertex-buffer slot. A slot keeps its
+// address and size until it is bound again, so only the slots that differ go
+// into the command buffer (the constant-attribute slot and a re-used stream do
+// not). A default-constructed cache knows nothing: every slot rebinds.
+struct PicaVertexExtentCache {
+    uint32_t ValidMask = 0U;
+    std::array<PicaBufferExtentKey, kPicaVertexAttributeCount> Slots{};
+
+    // Something else bound vertex buffers; nothing is known any more.
+    constexpr void Invalidate() noexcept { ValidMask = 0U; }
+
+    // Bit i set: slot i of wanted[0 .. wantedCount) has to be bound.
+    // TExtent is DkBufExtents on the console ({addr, size}).
+    template <typename TExtent>
+    [[nodiscard]] constexpr uint32_t PlanRebindMask(const TExtent* wanted, uint32_t wantedCount) const noexcept {
+        const uint32_t count = std::min<uint32_t>(wantedCount, kPicaVertexAttributeCount);
+        uint32_t dirty = 0U;
+        for (uint32_t slot = 0U; slot < count; ++slot) {
+            const bool same = ((ValidMask >> slot) & 1U) != 0U && Slots[slot].Addr == wanted[slot].addr &&
+                              Slots[slot].Size == wanted[slot].size;
+            if (!same) {
+                dirty |= uint32_t{1} << slot;
+            }
+        }
+        return dirty;
+    }
+
+    // The slots of boundMask now hold wanted[slot].
+    template <typename TExtent>
+    constexpr void NoteBound(const TExtent* wanted, uint32_t boundMask) noexcept {
+        boundMask &= (uint32_t{1} << kPicaVertexAttributeCount) - 1U;
+        for (uint32_t rest = boundMask; rest != 0U; rest &= rest - 1U) {
+            const auto slot = static_cast<uint32_t>(std::countr_zero(rest));
+            Slots[slot].Addr = wanted[slot].addr;
+            Slots[slot].Size = wanted[slot].size;
+        }
+        ValidMask |= boundMask;
+    }
+
+    // Slots [0 .. count) were all bound to wanted (an unconditional bind).
+    template <typename TExtent>
+    constexpr void NoteAllBound(const TExtent* wanted, uint32_t count) noexcept {
+        const uint32_t clamped = std::min<uint32_t>(count, kPicaVertexAttributeCount);
+        NoteBound(wanted, (uint32_t{1} << clamped) - 1U);
+    }
+};
+
+// Key of dkCmdBufBindBlendState: the two equations and four factors, one byte
+// each (the PICA enumerators; their Dk translation is a function of them).
+[[nodiscard]] constexpr uint64_t PackPicaBlendStateKey(uint8_t equationRgb, uint8_t equationAlpha,
+                                                       uint8_t sourceRgb, uint8_t destRgb, uint8_t sourceAlpha,
+                                                       uint8_t destAlpha) noexcept {
+    return static_cast<uint64_t>(equationRgb) | (static_cast<uint64_t>(equationAlpha) << 8U) |
+           (static_cast<uint64_t>(sourceRgb) << 16U) | (static_cast<uint64_t>(destRgb) << 24U) |
+           (static_cast<uint64_t>(sourceAlpha) << 32U) | (static_cast<uint64_t>(destAlpha) << 40U);
+}
+
+// Key of dkCmdBufBindColorState. A blending draw leaves DkColorState::logicOp
+// at its default, so the logic op of the draw is not part of its state: two
+// blending draws that differ only there bind the same DkColorState.
+[[nodiscard]] constexpr uint32_t PackPicaColorStateKey(bool blendEnable, uint8_t dkLogicOp,
+                                                       uint8_t dkAlphaCompareOp) noexcept {
+    return (blendEnable ? 1U : 0U) | (blendEnable ? 0U : (static_cast<uint32_t>(dkLogicOp) << 8U)) |
+           (static_cast<uint32_t>(dkAlphaCompareOp) << 16U);
+}
+
+inline constexpr uint8_t kPicaDkCompareOpAlways = 8U; // DkCompareOp_Always
+
+struct PicaDepthStencilStateInfo {
+    bool DepthTestEnable = false;  // DkDepthStencilState::depthTestEnable of the draw
+    bool DepthWriteEnable = false;
+    uint8_t DkDepthCompareOp = kPicaDkCompareOpAlways;
+    bool StencilEnable = false;
+    // PICA enumerators (the Dk ops are a function of them); read only when StencilEnable.
+    uint8_t StencilFail = 0U;
+    uint8_t StencilDepthFail = 0U;
+    uint8_t StencilPass = 0U;
+    uint8_t StencilCompare = 0U;
+};
+
+// The DkDepthStencilState to bind and its cache key.
+struct PicaDepthStencilStatePlan {
+    bool DepthTestEnable = false;
+    bool DepthWriteEnable = false;
+    uint8_t DkDepthCompareOp = kPicaDkCompareOpAlways;
+    bool StencilEnable = false;
+    uint64_t Key = 0U;
+};
+
+// Canonical depth/stencil state. Without the depth test there is no depth
+// write and no depth comparison (RecordPicaDraw only gets there with no depth
+// target, or with both already off), so those two collapse to write off and
+// ALWAYS: draws that differ only in them share one key and do not rebind.
+// The stencil ops are part of the key only while the stencil test is on.
+[[nodiscard]] constexpr PicaDepthStencilStatePlan PlanPicaDepthStencilState(
+    const PicaDepthStencilStateInfo& info) noexcept {
+    PicaDepthStencilStatePlan plan{};
+    plan.DepthTestEnable = info.DepthTestEnable;
+    plan.DepthWriteEnable = info.DepthTestEnable && info.DepthWriteEnable;
+    plan.DkDepthCompareOp = info.DepthTestEnable ? info.DkDepthCompareOp : kPicaDkCompareOpAlways;
+    plan.StencilEnable = info.StencilEnable;
+    plan.Key = (plan.DepthTestEnable ? 1ULL : 0ULL) | (plan.DepthWriteEnable ? 2ULL : 0ULL) |
+               (static_cast<uint64_t>(plan.DkDepthCompareOp) << 2U) | (plan.StencilEnable ? (1ULL << 10U) : 0ULL);
+    if (plan.StencilEnable) {
+        plan.Key |= (static_cast<uint64_t>(info.StencilFail) << 16U) |
+                    (static_cast<uint64_t>(info.StencilDepthFail) << 24U) |
+                    (static_cast<uint64_t>(info.StencilPass) << 32U) |
+                    (static_cast<uint64_t>(info.StencilCompare) << 40U);
+    }
+    return plan;
+}
+
 } // namespace Fast::Deko3d

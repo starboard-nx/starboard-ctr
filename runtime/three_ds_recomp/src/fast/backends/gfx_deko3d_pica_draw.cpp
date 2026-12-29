@@ -2797,8 +2797,12 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             mDrawState.FragmentUboGpu = res.FragmentUniforms;
             mDrawState.FragmentUboBytes = res.FragmentUniformBytes;
         }
-        if (!mDrawState.TexturesValid || mDrawState.Textures != res.Textures) {
-            dkCmdBufBindTextures(cmd, DkStage_Fragment, 1, res.Textures.data(), static_cast<uint32_t>(res.Textures.size()));
+        // Only the span of texture units that changed (units 1 .. 3).
+        const Deko3d::PicaSlotRun textureRun =
+            Deko3d::PlanPicaSlotSpanRebind(mDrawState.TexturesValid, mDrawState.Textures, res.Textures);
+        if (textureRun.Count != 0U) {
+            dkCmdBufBindTextures(cmd, DkStage_Fragment, 1U + textureRun.First,
+                                 res.Textures.data() + textureRun.First, textureRun.Count);
             mDrawState.Textures = res.Textures;
         }
         if (!mDrawState.TexturesValid || mDrawState.LightingLut != res.LightingLut) {
@@ -2833,7 +2837,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 mDrawState.ActiveBufferCount = static_cast<uint8_t>(bufferCount);
             }
             mDrawState.VertexInputLayoutId = cached.DkLayoutId;
-            dkCmdBufBindVtxBuffers(cmd, 0, cached.DkExtents.data(), bufferCount);
+            BindPicaVtxBuffersElided(cmd, cached.DkExtents.data(), bufferCount);
             mDrawState.VertexInputCacheRevision = cached.CacheRevision;
         }
     } else {
@@ -2853,20 +2857,17 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             mDrawState.ActiveBufferCount = static_cast<uint8_t>(bufferCount);
             mDrawState.VertexInputLayoutId = 0U;
         }
-        dkCmdBufBindVtxBuffers(cmd, 0, extents.data(), bufferCount);
+        BindPicaVtxBuffersElided(cmd, extents.data(), bufferCount);
         mDrawState.VertexInputCacheRevision = 0U;
     }
     mDevice.Checkpoint("draw.vertex");
 
     // Output merger: blend, else the logic op (COPY = off).
     if (merger.BlendEnable) {
-        const uint64_t blendKey =
-            static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.EquationRgb)) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.EquationAlpha)) << 8U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.SourceRgb)) << 16U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.DestRgb)) << 24U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.SourceAlpha)) << 32U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.DestAlpha)) << 40U);
+        const uint64_t blendKey = Deko3d::PackPicaBlendStateKey(
+            static_cast<uint8_t>(draw.Blend.EquationRgb), static_cast<uint8_t>(draw.Blend.EquationAlpha),
+            static_cast<uint8_t>(draw.Blend.SourceRgb), static_cast<uint8_t>(draw.Blend.DestRgb),
+            static_cast<uint8_t>(draw.Blend.SourceAlpha), static_cast<uint8_t>(draw.Blend.DestAlpha));
         if (!mDrawState.BlendStateValid || mDrawState.BlendKey != blendKey) {
             DkBlendState blend{};
             dkBlendStateDefaults(&blend);
@@ -2984,8 +2985,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         mDrawState.LastAlphaRef = ropAlpha.AlphaRef;
         mDrawState.AlphaRefValid = true;
     }
-    if (!mDrawState.OutputMergerValid || mDrawState.BlendEnable != merger.BlendEnable ||
-        mDrawState.LogicOp != merger.LogicOp || mDrawState.AlphaCompareOp != ropAlpha.DkAlphaCompareOp) {
+    const uint32_t colorStateKey =
+        Deko3d::PackPicaColorStateKey(merger.BlendEnable, merger.LogicOp, ropAlpha.DkAlphaCompareOp);
+    if (!mDrawState.OutputMergerValid || mDrawState.ColorStateKey != colorStateKey) {
         DkColorState colorState;
         dkColorStateDefaults(&colorState);
         if (merger.BlendEnable) {
@@ -2995,9 +2997,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         }
         colorState.alphaCompareOp = static_cast<DkCompareOp>(ropAlpha.DkAlphaCompareOp);
         dkCmdBufBindColorState(cmd, &colorState);
-        mDrawState.BlendEnable = merger.BlendEnable;
-        mDrawState.LogicOp = merger.LogicOp;
-        mDrawState.AlphaCompareOp = ropAlpha.DkAlphaCompareOp;
+        mDrawState.ColorStateKey = colorStateKey;
     }
     if (!mDrawState.OutputMergerValid || mDrawState.ColorMask != merger.ColorMask) {
         DkColorWriteState writeState;
@@ -3011,14 +3011,16 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
 
     const bool depthTestEnable = (depth != nullptr) && (draw.DepthTestEnabled || draw.DepthWriteEnabled);
     const uint8_t depthCompare = draw.DepthTestEnabled ? DekoCompareOp(draw.DepthCompare) : 8U;
-    uint64_t depthStencilKey =
-        (depthTestEnable ? 1ULL : 0ULL) | (draw.DepthWriteEnabled ? 2ULL : 0ULL) |
-        (static_cast<uint64_t>(depthCompare) << 2U) | (draw.Stencil.Enabled ? (1ULL << 10U) : 0ULL);
+    Deko3d::PicaDepthStencilStateInfo depthStencilInfo{};
+    depthStencilInfo.DepthTestEnable = depthTestEnable;
+    depthStencilInfo.DepthWriteEnable = draw.DepthWriteEnabled;
+    depthStencilInfo.DkDepthCompareOp = depthCompare;
+    depthStencilInfo.StencilEnable = draw.Stencil.Enabled;
     if (draw.Stencil.Enabled) {
-        depthStencilKey |= (static_cast<uint64_t>(static_cast<uint8_t>(draw.Stencil.Fail)) << 16U) |
-                           (static_cast<uint64_t>(static_cast<uint8_t>(draw.Stencil.DepthFail)) << 24U) |
-                           (static_cast<uint64_t>(static_cast<uint8_t>(draw.Stencil.Pass)) << 32U) |
-                           (static_cast<uint64_t>(static_cast<uint8_t>(draw.Stencil.Compare)) << 40U);
+        depthStencilInfo.StencilFail = static_cast<uint8_t>(draw.Stencil.Fail);
+        depthStencilInfo.StencilDepthFail = static_cast<uint8_t>(draw.Stencil.DepthFail);
+        depthStencilInfo.StencilPass = static_cast<uint8_t>(draw.Stencil.Pass);
+        depthStencilInfo.StencilCompare = static_cast<uint8_t>(draw.Stencil.Compare);
         const auto wm = static_cast<uint8_t>(draw.Stencil.WriteMask);
         const auto ref = static_cast<uint8_t>(draw.Stencil.Reference);
         const auto cm = static_cast<uint8_t>(draw.Stencil.CompareMask);
@@ -3031,12 +3033,15 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             mDrawState.StencilCompareMask = cm;
         }
     }
-    if (!mDrawState.DepthStencilValid || mDrawState.DepthStencilKey != depthStencilKey) {
+    // Canonical state and key: without the depth test (no depth target here)
+    // the depth write and compare op do not exist, so they do not rebind.
+    const Deko3d::PicaDepthStencilStatePlan depthStencilPlan = Deko3d::PlanPicaDepthStencilState(depthStencilInfo);
+    if (!mDrawState.DepthStencilValid || mDrawState.DepthStencilKey != depthStencilPlan.Key) {
         DkDepthStencilState depthStencil;
         dkDepthStencilStateDefaults(&depthStencil);
-        depthStencil.depthTestEnable = depthTestEnable;
-        depthStencil.depthWriteEnable = draw.DepthWriteEnabled;
-        depthStencil.depthCompareOp = static_cast<DkCompareOp>(depthCompare);
+        depthStencil.depthTestEnable = depthStencilPlan.DepthTestEnable;
+        depthStencil.depthWriteEnable = depthStencilPlan.DepthWriteEnable;
+        depthStencil.depthCompareOp = static_cast<DkCompareOp>(depthStencilPlan.DkDepthCompareOp);
         depthStencil.stencilTestEnable = draw.Stencil.Enabled;
         if (draw.Stencil.Enabled) {
             const auto fail = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.Fail));
@@ -3054,7 +3059,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         }
         dkCmdBufBindDepthStencilState(cmd, &depthStencil);
         mDrawState.DepthStencilValid = true;
-        mDrawState.DepthStencilKey = depthStencilKey;
+        mDrawState.DepthStencilKey = depthStencilPlan.Key;
     }
 
     // Clip at near/far like the PICA (GL disables GL_DEPTH_CLAMP here).
@@ -3190,7 +3195,13 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         cutoutColor.logicOp = static_cast<DkLogicOp>(merger.LogicOp);
         cutoutColor.alphaCompareOp = static_cast<DkCompareOp>(cutoutPlan.Pass2DkAlphaCompareOp);
         dkCmdBufBindColorState(cmd, &cutoutColor);
-        dkCmdBufSetAlphaRef(cmd, cutoutPlan.Pass2AlphaRef);
+        // Consecutive cutouts share their reference: set it only when it changes.
+        if (!mDrawState.AlphaRefValid ||
+            std::memcmp(&mDrawState.LastAlphaRef, &cutoutPlan.Pass2AlphaRef, sizeof(float)) != 0) {
+            dkCmdBufSetAlphaRef(cmd, cutoutPlan.Pass2AlphaRef);
+            mDrawState.LastAlphaRef = cutoutPlan.Pass2AlphaRef;
+            mDrawState.AlphaRefValid = true;
+        }
         // Pass 2 is a draw of its own for the ZCULL hazard tracker.
         Deko3d::PicaZcullDrawInfo cutoutZcull = zcullInfo;
         cutoutZcull.DepthTestEnabled = true;
@@ -3205,11 +3216,12 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         // What is bound now, for the next draw's redundant-state checks.
         mDrawState.FragmentShader = cutoutStages.Color;
         mDrawState.ColorMask = merger.ColorMask;
-        mDrawState.DepthStencilKey =
-            1ULL | (static_cast<uint64_t>(cutoutPlan.Pass2DkDepthCompareOp) << 2U);
-        mDrawState.AlphaCompareOp = cutoutPlan.Pass2DkAlphaCompareOp;
-        mDrawState.LastAlphaRef = cutoutPlan.Pass2AlphaRef;
-        mDrawState.AlphaRefValid = true;
+        Deko3d::PicaDepthStencilStateInfo cutoutDepthInfo{};
+        cutoutDepthInfo.DepthTestEnable = true;
+        cutoutDepthInfo.DkDepthCompareOp = cutoutPlan.Pass2DkDepthCompareOp;
+        mDrawState.DepthStencilKey = Deko3d::PlanPicaDepthStencilState(cutoutDepthInfo).Key;
+        mDrawState.ColorStateKey =
+            Deko3d::PackPicaColorStateKey(false, merger.LogicOp, cutoutPlan.Pass2DkAlphaCompareOp);
     };
     const PicaGlyphOutlinePlan outlinePlan =
         PlanPicaGlyphOutline(draw.GlyphOutline, scale, merger, draw.Blend, draw.DepthOnly,
@@ -3323,6 +3335,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 dkCmdBufBindVtxAttribState(cmd, attributes, 2);
                 dkCmdBufBindVtxBufferState(cmd, &buffer, 1);
                 dkCmdBufBindVtxBuffers(cmd, 0, &extent, 1);
+                mDrawState.VtxExtents.Invalidate();
                 UnbindPicaGeometryShaderIfActive(cmd);
                 const DkShader* uiShaders[] = {mUiSolidVertex, mUiSolidFragment};
                 dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, uiShaders, 2);
@@ -3340,6 +3353,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                                static_cast<uint32_t>(cached.DkAttribs.size()));
                     dkCmdBufBindVtxBufferState(cmd, cached.DkBuffers.data(), cached.DkBufferCount);
                     dkCmdBufBindVtxBuffers(cmd, 0, cached.DkExtents.data(), cached.DkBufferCount);
+                    mDrawState.VtxExtents.NoteAllBound(cached.DkExtents.data(), cached.DkBufferCount);
                 } else {
                     std::array<DkVtxAttribState, kPicaVertexAttributeCount> attributes;
                     std::array<DkVtxBufferState, kPicaVertexAttributeCount> buffers;
@@ -3349,12 +3363,13 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                     dkCmdBufBindVtxAttribState(cmd, attributes.data(), static_cast<uint32_t>(attributes.size()));
                     dkCmdBufBindVtxBufferState(cmd, buffers.data(), bufferCount);
                     dkCmdBufBindVtxBuffers(cmd, 0, extents.data(), bufferCount);
+                    mDrawState.VtxExtents.NoteAllBound(extents.data(), bufferCount);
                 }
                 DkDepthStencilState picaDepth;
                 dkDepthStencilStateDefaults(&picaDepth);
-                picaDepth.depthTestEnable = depthTestEnable;
-                picaDepth.depthWriteEnable = draw.DepthWriteEnabled;
-                picaDepth.depthCompareOp = static_cast<DkCompareOp>(depthCompare);
+                picaDepth.depthTestEnable = depthStencilPlan.DepthTestEnable;
+                picaDepth.depthWriteEnable = depthStencilPlan.DepthWriteEnable;
+                picaDepth.depthCompareOp = static_cast<DkCompareOp>(depthStencilPlan.DkDepthCompareOp);
                 picaDepth.stencilTestEnable = draw.Stencil.Enabled;
                 if (draw.Stencil.Enabled) {
                     const auto fail = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.Fail));
@@ -3501,7 +3516,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             mDrawState.AlphaRefValid = true;
         }
         dkCmdBufBindColorState(cmd, &colorState);
-        mDrawState.AlphaCompareOp = ropAlpha.DkAlphaCompareOp;
+        mDrawState.ColorStateKey = Deko3d::PackPicaColorStateKey(true, merger.LogicOp, ropAlpha.DkAlphaCompareOp);
     }
     issueDraw();
     mDevice.NoteRenderTargetWrite();

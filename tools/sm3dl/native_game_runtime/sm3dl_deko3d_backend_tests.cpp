@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -7400,7 +7401,369 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
   }
 }
 
+void TestWaveC3DrawStateElision() {
+  // Wave C3: the pure parts of RecordPicaDraw's redundant-state elision.
+  using Fast::Deko3d::kPicaDkCompareOpAlways;
+  using Fast::Deko3d::kPicaVertexAttributeCount;
+  using Fast::Deko3d::PackPicaBlendStateKey;
+  using Fast::Deko3d::PackPicaColorStateKey;
+  using Fast::Deko3d::PicaBufferExtentKey;
+  using Fast::Deko3d::PicaDepthStencilStateInfo;
+  using Fast::Deko3d::PicaDepthStencilStatePlan;
+  using Fast::Deko3d::PicaSlotRun;
+  using Fast::Deko3d::PicaVertexExtentCache;
+  using Fast::Deko3d::PlanPicaDepthStencilState;
+  using Fast::Deko3d::PlanPicaSlotSpanRebind;
+  using Fast::Deko3d::TakePicaLowestSlotRun;
+  static_assert(kPicaVertexAttributeCount == 16U);
+  uint64_t cases = 0U;
+
+  // 1) Dirty-slot mask -> runs of consecutive slots: every 16-bit mask, low and high half.
+  {
+    for (uint32_t mask = 0U; mask <= 0xFFFFU; ++mask) {
+      for (const uint32_t shift : {0U, 16U}) {
+        const uint32_t original = mask << shift;
+        uint32_t rest = original;
+        uint32_t rebuilt = 0U;
+        uint32_t previousEnd = 0U;
+        uint32_t runs = 0U;
+        while (rest != 0U) {
+          const PicaSlotRun run = TakePicaLowestSlotRun(rest);
+          Require(run.Count != 0U && run.First + run.Count <= 32U, "Wave C3: a slot run stays inside the mask");
+          Require(runs == 0U || run.First > previousEnd, "Wave C3: slot runs ascend and never touch");
+          const uint32_t bits = run.Count >= 32U ? ~uint32_t{0} : ((uint32_t{1} << run.Count) - 1U);
+          Require((rebuilt & (bits << run.First)) == 0U, "Wave C3: slot runs never overlap");
+          rebuilt |= bits << run.First;
+          previousEnd = run.First + run.Count;
+          ++runs;
+        }
+        Require(rebuilt == original, "Wave C3: the slot runs cover exactly the dirty slots");
+        Require(runs == static_cast<uint32_t>(std::popcount(original & ~(original << 1U))),
+                "Wave C3: one bind call per maximal run of dirty slots");
+        ++cases;
+      }
+    }
+    uint32_t none = 0U;
+    Require(TakePicaLowestSlotRun(none) == PicaSlotRun{} && none == 0U, "Wave C3: no dirty slot, no run");
+    uint32_t all = ~uint32_t{0};
+    Require(TakePicaLowestSlotRun(all) == (PicaSlotRun{0U, 32U}) && all == 0U, "Wave C3: 32 dirty slots are one run");
+    uint32_t top = 0x80000000U;
+    Require(TakePicaLowestSlotRun(top) == (PicaSlotRun{31U, 1U}) && top == 0U, "Wave C3: the top slot alone");
+    uint32_t split = 0x0000A005U;
+    Require(TakePicaLowestSlotRun(split) == (PicaSlotRun{0U, 1U}) &&
+                TakePicaLowestSlotRun(split) == (PicaSlotRun{2U, 1U}) &&
+                TakePicaLowestSlotRun(split) == (PicaSlotRun{13U, 1U}) &&
+                TakePicaLowestSlotRun(split) == (PicaSlotRun{15U, 1U}) && split == 0U,
+            "Wave C3: isolated dirty slots come out lowest first");
+  }
+
+  // 2) Texture units 1 .. 3: the smallest span covering every changed unit, on
+  //    every (bound, wanted) pair of a 4-value alphabet, cache valid or not.
+  {
+    for (uint32_t boundCode = 0U; boundCode < 64U; ++boundCode) {
+      for (uint32_t wantedCode = 0U; wantedCode < 64U; ++wantedCode) {
+        for (const bool valid : {false, true}) {
+          const std::array<uint32_t, 3> bound{boundCode & 3U, (boundCode >> 2U) & 3U, (boundCode >> 4U) & 3U};
+          const std::array<uint32_t, 3> wanted{wantedCode & 3U, (wantedCode >> 2U) & 3U, (wantedCode >> 4U) & 3U};
+          const PicaSlotRun run = PlanPicaSlotSpanRebind(valid, bound, wanted);
+          Require(run.First + run.Count <= 3U, "Wave C3: the texture span stays inside the three units");
+          // The hardware holds the bound handles, or anything at all when the cache is invalid.
+          std::array<uint32_t, 3> hardware = valid ? bound : std::array<uint32_t, 3>{0xDEADU, 0xBEEFU, 0xF00DU};
+          for (uint32_t unit = run.First; unit < run.First + run.Count; ++unit) {
+            hardware[unit] = wanted[unit];
+          }
+          Require(hardware == wanted, "Wave C3: after the span bind every texture unit holds the wanted handle");
+          if (!valid) {
+            Require(run == (PicaSlotRun{0U, 3U}), "Wave C3: an invalid texture cache rebinds all three units");
+          } else if (bound == wanted) {
+            Require(run.Count == 0U, "Wave C3: unchanged textures bind nothing");
+          } else {
+            Require(run.Count != 0U && bound[run.First] != wanted[run.First] &&
+                        bound[run.First + run.Count - 1U] != wanted[run.First + run.Count - 1U],
+                    "Wave C3: the texture span starts and ends on a changed unit");
+          }
+          ++cases;
+        }
+      }
+    }
+    static_assert(PlanPicaSlotSpanRebind(true, std::array<uint32_t, 3>{1U, 2U, 3U},
+                                         std::array<uint32_t, 3>{1U, 9U, 3U}) == PicaSlotRun{1U, 1U});
+    static_assert(PlanPicaSlotSpanRebind(true, std::array<uint32_t, 3>{1U, 2U, 3U},
+                                         std::array<uint32_t, 3>{9U, 2U, 9U}) == PicaSlotRun{0U, 3U});
+    static_assert(PlanPicaSlotSpanRebind(true, std::array<uint32_t, 3>{1U, 2U, 3U},
+                                         std::array<uint32_t, 3>{1U, 2U, 9U}) == PicaSlotRun{2U, 1U});
+  }
+
+  // 3) Vertex-buffer extents per slot against a simulated register file.
+  {
+    struct Extent { // the layout of DkBufExtents
+      uint64_t addr;
+      uint32_t size;
+    };
+    std::array<Extent, 16> wanted{};
+    for (uint32_t slot = 0U; slot < 16U; ++slot) {
+      wanted[slot] = {0x100000ULL + slot * 0x1000ULL, 64U + slot};
+    }
+    // A cache that knows nothing rebinds every slot of the draw (and never more than 16).
+    for (uint32_t count = 0U; count <= 40U; ++count) {
+      const PicaVertexExtentCache fresh{};
+      const uint32_t clamped = count < 16U ? count : 16U;
+      Require(fresh.PlanRebindMask(wanted.data(), count) == (uint32_t{1} << clamped) - 1U,
+              "Wave C3: a default extent cache rebinds every slot of the draw");
+    }
+    {
+      PicaVertexExtentCache cache{};
+      cache.NoteAllBound(wanted.data(), 5U);
+      Require(cache.ValidMask == 0x1FU && cache.PlanRebindMask(wanted.data(), 5U) == 0U,
+              "Wave C3: slots bound by an unconditional bind are known");
+      Require(cache.PlanRebindMask(wanted.data(), 7U) == 0x60U, "Wave C3: slots above the last bind are unknown");
+      std::array<Extent, 16> moved = wanted;
+      moved[2].addr += 4U;
+      Require(cache.PlanRebindMask(moved.data(), 5U) == 0x04U, "Wave C3: an address change rebinds that slot only");
+      moved = wanted;
+      moved[4].size -= 1U;
+      Require(cache.PlanRebindMask(moved.data(), 5U) == 0x10U, "Wave C3: a size change rebinds that slot only");
+      cache.NoteAllBound(wanted.data(), 99U);
+      Require(cache.ValidMask == 0xFFFFU && cache.PlanRebindMask(wanted.data(), 16U) == 0U,
+              "Wave C3: the bound slot count clamps to the 16 slots");
+      cache.Invalidate();
+      Require(cache.ValidMask == 0U && cache.PlanRebindMask(wanted.data(), 16U) == 0xFFFFU,
+              "Wave C3: an invalidated extent cache rebinds everything even with matching contents");
+      cache.NoteBound(wanted.data(), 0xFFFF0001U);
+      Require(cache.ValidMask == 0x1U, "Wave C3: slots past 16 are never noted");
+    }
+    // Reset() of the draw state cache is a whole-struct assignment: the nested
+    // extent cache and every key fall back to "unknown".
+    {
+      struct DrawStateMirror {
+        bool OutputMergerValid = false;
+        uint32_t ColorStateKey = 0U;
+        bool DepthStencilValid = false;
+        uint64_t DepthStencilKey = 0U;
+        bool TexturesValid = false;
+        std::array<uint32_t, 3> Textures{};
+        PicaVertexExtentCache VtxExtents{};
+        void Reset() noexcept { *this = DrawStateMirror{}; }
+      };
+      DrawStateMirror state{};
+      state.OutputMergerValid = true;
+      state.ColorStateKey = PackPicaColorStateKey(true, 3U, 5U);
+      state.DepthStencilValid = true;
+      state.DepthStencilKey = 0x1234U;
+      state.TexturesValid = true;
+      state.Textures = {7U, 8U, 9U};
+      state.VtxExtents.NoteAllBound(wanted.data(), 16U);
+      Require(state.VtxExtents.PlanRebindMask(wanted.data(), 16U) == 0U, "Wave C3: bound extents are elided");
+      state.Reset();
+      Require(!state.OutputMergerValid && !state.DepthStencilValid && !state.TexturesValid &&
+                  state.ColorStateKey == 0U && state.DepthStencilKey == 0U && state.VtxExtents.ValidMask == 0U,
+              "Wave C3: Reset() forgets every cached key");
+      Require(state.VtxExtents.PlanRebindMask(wanted.data(), 16U) == 0xFFFFU,
+              "Wave C3: after Reset() every vertex-buffer slot rebinds");
+      Require(PlanPicaSlotSpanRebind(state.TexturesValid, state.Textures, std::array<uint32_t, 3>{}) ==
+                  (PicaSlotRun{0U, 3U}),
+              "Wave C3: after Reset() all three texture units rebind even when the handles look equal");
+    }
+    // 200000 draws with foreign binds in between: the register file always
+    // holds what the draw wants, and a slot is bound exactly when it has to be.
+    {
+      PicaVertexExtentCache cache{};
+      std::array<Extent, 16> hardware{};
+      uint32_t rng = 0x2F6E2B1U;
+      const auto next = [&rng]() noexcept {
+        rng = rng * 1664525U + 1013904223U;
+        return rng >> 8U;
+      };
+      const auto scribble = [&]() {
+        for (Extent& slot : hardware) {
+          slot = {0xF0000000ULL + next(), 0x80000000U + next()};
+        }
+      };
+      scribble();
+      uint64_t boundSlots = 0U;
+      uint64_t elidedSlots = 0U;
+      uint64_t bindCalls = 0U;
+      uint64_t resets = 0U;
+      for (uint32_t step = 0U; step < 200000U; ++step) {
+        const uint32_t event = next() % 48U;
+        if (event == 0U) { // UI, post-FX, clear ...: Reset() after their own vertex buffer binds
+          scribble();
+          cache = PicaVertexExtentCache{};
+          ++resets;
+        } else if (event == 1U) { // glyph outline solid quad
+          hardware[0] = {0xE0000000ULL + next(), 12U};
+          cache.Invalidate();
+          ++resets;
+        }
+        const uint32_t count = 1U + next() % 16U;
+        std::array<Extent, 16> draw{};
+        for (uint32_t slot = 0U; slot < count; ++slot) {
+          draw[slot] = {0x1000ULL * (next() % 3U), 16U + 16U * (next() % 2U)};
+        }
+        const PicaVertexExtentCache before = cache;
+        uint32_t dirty = cache.PlanRebindMask(draw.data(), count);
+        Require((count == 32U ? 0U : (dirty >> count)) == 0U, "Wave C3: only slots of the draw are bound");
+        for (uint32_t slot = 0U; slot < count; ++slot) {
+          const bool mustBind = ((before.ValidMask >> slot) & 1U) == 0U ||
+                                before.Slots[slot].Addr != draw[slot].addr ||
+                                before.Slots[slot].Size != draw[slot].size;
+          Require((((dirty >> slot) & 1U) != 0U) == mustBind,
+                  "Wave C3: a vertex-buffer slot rebinds exactly when it is unknown or changed");
+        }
+        cache.NoteBound(draw.data(), dirty);
+        elidedSlots += count - static_cast<uint32_t>(std::popcount(dirty));
+        while (dirty != 0U) {
+          const PicaSlotRun run = TakePicaLowestSlotRun(dirty);
+          for (uint32_t slot = run.First; slot < run.First + run.Count; ++slot) {
+            hardware[slot] = draw[slot];
+            ++boundSlots;
+          }
+          ++bindCalls;
+        }
+        for (uint32_t slot = 0U; slot < count; ++slot) {
+          Require(hardware[slot].addr == draw[slot].addr && hardware[slot].size == draw[slot].size,
+                  "Wave C3: every vertex-buffer slot of the draw holds the wanted extents");
+        }
+        Require((cache.ValidMask >> 16U) == 0U, "Wave C3: the valid mask stays inside the 16 slots");
+        for (uint32_t slot = 0U; slot < 16U; ++slot) {
+          if (((cache.ValidMask >> slot) & 1U) != 0U) {
+            Require(cache.Slots[slot] == (PicaBufferExtentKey{hardware[slot].addr, hardware[slot].size}),
+                    "Wave C3: a valid cache slot mirrors the register file");
+          }
+        }
+        ++cases;
+      }
+      Require(resets > 1000U && boundSlots > 100000U && elidedSlots > 100000U && bindCalls <= boundSlots,
+              "Wave C3: the extent sweep exercised binds, elisions and resets");
+    }
+  }
+
+  // 4) DkColorState key: equal exactly when the bound state is equal.
+  {
+    for (uint32_t a = 0U; a < 2U * 16U * 9U; ++a) {
+      const bool blendA = (a & 1U) != 0U;
+      const auto logicA = static_cast<uint8_t>((a >> 1U) % 16U);
+      const auto alphaA = static_cast<uint8_t>((a >> 1U) / 16U);
+      for (uint32_t b = 0U; b < 2U * 16U * 9U; ++b) {
+        const bool blendB = (b & 1U) != 0U;
+        const auto logicB = static_cast<uint8_t>((b >> 1U) % 16U);
+        const auto alphaB = static_cast<uint8_t>((b >> 1U) / 16U);
+        // A blending DkColorState keeps the default logic op: it is not state.
+        const bool sameState = blendA == blendB && alphaA == alphaB && (blendA || logicA == logicB);
+        Require((PackPicaColorStateKey(blendA, logicA, alphaA) == PackPicaColorStateKey(blendB, logicB, alphaB)) ==
+                    sameState,
+                "Wave C3: color state keys collide exactly on identical DkColorState");
+        ++cases;
+      }
+    }
+    static_assert(PackPicaColorStateKey(true, 3U, 8U) == PackPicaColorStateKey(true, 12U, 8U));
+    static_assert(PackPicaColorStateKey(false, 3U, 8U) != PackPicaColorStateKey(false, 12U, 8U));
+    static_assert(PackPicaColorStateKey(false, 3U, 8U) != PackPicaColorStateKey(true, 3U, 8U));
+    static_assert(PackPicaColorStateKey(true, 3U, 8U) != PackPicaColorStateKey(true, 3U, 5U));
+  }
+
+  // 5) DkBlendState key: each of the six bytes is recoverable (so it is injective).
+  {
+    uint32_t rng = 0x00C0FFEEU;
+    const auto nextByte = [&rng]() noexcept {
+      rng = rng * 1664525U + 1013904223U;
+      return static_cast<uint8_t>(rng >> 24U);
+    };
+    for (uint32_t sample = 0U; sample < 100000U; ++sample) {
+      const std::array<uint8_t, 6> f{nextByte(), nextByte(), nextByte(), nextByte(), nextByte(), nextByte()};
+      const uint64_t key = PackPicaBlendStateKey(f[0], f[1], f[2], f[3], f[4], f[5]);
+      Require((key >> 48U) == 0U, "Wave C3: the blend key uses 48 bits");
+      for (uint32_t field = 0U; field < 6U; ++field) {
+        Require(static_cast<uint8_t>(key >> (8U * field)) == f[field],
+                "Wave C3: every blend equation / factor is recoverable from the key");
+        std::array<uint8_t, 6> g = f;
+        g[field] = static_cast<uint8_t>(g[field] + 1U + (sample % 255U));
+        Require(PackPicaBlendStateKey(g[0], g[1], g[2], g[3], g[4], g[5]) != key,
+                "Wave C3: changing one blend field changes the key");
+      }
+      ++cases;
+    }
+    static_assert(PackPicaBlendStateKey(1U, 2U, 3U, 4U, 5U, 6U) == 0x060504030201ULL);
+  }
+
+  // 6) DkDepthStencilState: canonical state and key over every input.
+  {
+    std::unordered_map<uint64_t, uint64_t> stateOfKey;
+    std::unordered_map<uint64_t, uint64_t> keyOfState;
+    for (uint32_t code = 0U; code < 2U * 2U * 8U * 2U * 4096U; ++code) {
+      PicaDepthStencilStateInfo info{};
+      info.DepthTestEnable = (code & 1U) != 0U;
+      info.DepthWriteEnable = (code & 2U) != 0U;
+      info.DkDepthCompareOp = static_cast<uint8_t>(1U + ((code >> 2U) & 7U)); // DkCompareOp_Never .. _Always
+      info.StencilEnable = (code & 32U) != 0U;
+      info.StencilFail = static_cast<uint8_t>((code >> 6U) & 7U);
+      info.StencilDepthFail = static_cast<uint8_t>((code >> 9U) & 7U);
+      info.StencilPass = static_cast<uint8_t>((code >> 12U) & 7U);
+      info.StencilCompare = static_cast<uint8_t>((code >> 15U) & 7U);
+      const PicaDepthStencilStatePlan plan = PlanPicaDepthStencilState(info);
+      Require(plan.DepthTestEnable == info.DepthTestEnable && plan.StencilEnable == info.StencilEnable,
+              "Wave C3: the depth and stencil test enables pass through");
+      if (info.DepthTestEnable) {
+        Require(plan.DepthWriteEnable == info.DepthWriteEnable && plan.DkDepthCompareOp == info.DkDepthCompareOp,
+                "Wave C3: a depth-tested draw keeps its depth write and compare op");
+        // The pre-C3 key, bit for bit, wherever the depth test is on.
+        uint64_t legacy = 1ULL | (info.DepthWriteEnable ? 2ULL : 0ULL) |
+                          (static_cast<uint64_t>(info.DkDepthCompareOp) << 2U) |
+                          (info.StencilEnable ? (1ULL << 10U) : 0ULL);
+        if (info.StencilEnable) {
+          legacy |= (static_cast<uint64_t>(info.StencilFail) << 16U) |
+                    (static_cast<uint64_t>(info.StencilDepthFail) << 24U) |
+                    (static_cast<uint64_t>(info.StencilPass) << 32U) |
+                    (static_cast<uint64_t>(info.StencilCompare) << 40U);
+        }
+        Require(plan.Key == legacy, "Wave C3: depth-tested keys are unchanged");
+      } else {
+        Require(!plan.DepthWriteEnable && plan.DkDepthCompareOp == kPicaDkCompareOpAlways,
+                "Wave C3: without the depth test there is no depth write and the compare op is ALWAYS");
+      }
+      // The state the hardware gets, encoded independently of the key layout.
+      uint64_t state = (plan.DepthTestEnable ? 1U : 0U) + 2U * (plan.DepthWriteEnable ? 1U : 0U) +
+                       4U * static_cast<uint64_t>(plan.DkDepthCompareOp) + 64U * (plan.StencilEnable ? 1U : 0U);
+      if (plan.StencilEnable) {
+        state += 128U * (1U + info.StencilFail + 8U * info.StencilDepthFail + 64U * info.StencilPass +
+                         512U * static_cast<uint64_t>(info.StencilCompare));
+      }
+      const auto [stateIt, newKey] = stateOfKey.emplace(plan.Key, state);
+      Require(newKey || stateIt->second == state, "Wave C3: one depth/stencil key never names two states");
+      const auto [keyIt, newState] = keyOfState.emplace(state, plan.Key);
+      Require(newState || keyIt->second == plan.Key, "Wave C3: one depth/stencil state never has two keys");
+      ++cases;
+    }
+    // 16 depth-tested (write x compare) + 1 untested, times stencil off + 8^4 stencil op sets.
+    Require(stateOfKey.size() == 17U * 4097U && keyOfState.size() == 17U * 4097U,
+            "Wave C3: 69649 distinct depth/stencil states, one key each");
+    // Cutout pass 2 restores its own key: depth test on, no write, the pass-2 compare op.
+    for (uint8_t compare = 1U; compare <= 8U; ++compare) {
+      PicaDepthStencilStateInfo pass2{};
+      pass2.DepthTestEnable = true;
+      pass2.DkDepthCompareOp = compare;
+      Require(PlanPicaDepthStencilState(pass2).Key == (1ULL | (static_cast<uint64_t>(compare) << 2U)),
+              "Wave C3: the cutout pass-2 depth key matches the pre-C3 encoding");
+    }
+    // No depth target: depth write / compare differences no longer rebind.
+    PicaDepthStencilStateInfo a{};
+    a.DepthWriteEnable = true;
+    a.DkDepthCompareOp = 2U;
+    PicaDepthStencilStateInfo b{};
+    b.DkDepthCompareOp = 7U;
+    Require(PlanPicaDepthStencilState(a).Key == PlanPicaDepthStencilState(b).Key &&
+                PlanPicaDepthStencilState(a).Key == PlanPicaDepthStencilState(PicaDepthStencilStateInfo{}).Key,
+            "Wave C3: untested depth states share one key");
+    b.StencilEnable = true;
+    Require(PlanPicaDepthStencilState(a).Key != PlanPicaDepthStencilState(b).Key,
+            "Wave C3: the stencil enable still separates untested depth states");
+  }
+  std::printf("sm3dl_deko3d_backend_tests: Wave C3 draw state elision: ok (%llu cases)\n",
+              static_cast<unsigned long long>(cases));
+}
+
 int main() {
+  TestWaveC3DrawStateElision();
   TestMsaaPerfOptimizationsAndSafetyGuards();
   TestPass2HardwareHitchKillersAndZeroLossPost();
   TestDeko3dConfigDirIndex();

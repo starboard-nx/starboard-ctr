@@ -561,12 +561,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         std::array<DkVtxAttribState, Deko3d::kPicaVertexAttributeCount> Attribs{};
         std::array<DkVtxBufferState, Deko3d::kPicaVertexAttributeCount> Buffers{};
         uint8_t ActiveBufferCount = 0;
+        // dkCmdBufBindVtxBuffers per slot (Wave C3): unchanged slots are not rebound.
+        Deko3d::PicaVertexExtentCache VtxExtents{};
         bool OutputMergerValid = false;
-        bool BlendEnable = false;
-        uint8_t AlphaCompareOp = 8U; // DkCompareOp_Always
+        uint32_t ColorStateKey = 0; // Deko3d::PackPicaColorStateKey of the bound DkColorState
         bool AlphaRefValid = false;
         float LastAlphaRef = 0.0F;
-        uint8_t LogicOp = 0;
         uint8_t ColorMask = 0;
         bool BlendStateValid = false;
         uint64_t BlendKey = 0;
@@ -733,6 +733,17 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                                                DkSwizzle_PositiveZ, DkSwizzle_PositiveW};
             dkCmdBufSetViewportSwizzles(cmd, 0, &swizzle, 1);
             mDrawState.ViewportSwizzleSet = true;
+        }
+    }
+    // Vertex buffers of a PICA draw: binds only the slots whose address or size
+    // differs from what the slot already holds (Deko3d::PicaVertexExtentCache;
+    // mDrawState.Reset() forgets every slot).
+    void BindPicaVtxBuffersElided(DkCmdBuf cmd, const DkBufExtents* extents, uint32_t bufferCount) noexcept {
+        uint32_t dirty = mDrawState.VtxExtents.PlanRebindMask(extents, bufferCount);
+        mDrawState.VtxExtents.NoteBound(extents, dirty);
+        while (dirty != 0U) {
+            const Deko3d::PicaSlotRun run = Deko3d::TakePicaLowestSlotRun(dirty);
+            dkCmdBufBindVtxBuffers(cmd, run.First, extents + run.First, run.Count);
         }
     }
     bool mPicaLean = true;       // config/gl_lean (identical display copies skipped)
