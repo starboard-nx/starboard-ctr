@@ -252,8 +252,11 @@ void GfxRenderingAPIDeko3d::InitPica() {
                                : (legacyPresent ? ReadConfigFirstLine("deko3d_early_submit") : std::nullopt);
         mEarlySubmitDraws =
             Deko3d::ResolveDeko3dEarlySubmitDraws(present, early.has_value() ? *early : std::string());
-        Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece)",
-                    mEarlySubmitDraws);
+        mEarlySubmitMaxParts = Deko3d::ParseEarlySubmitMaxParts(
+            present, early.has_value() ? *early : std::string(), Deko3d::kEarlySubmitMaxPartsPerFrame);
+        Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece), "
+                    "up to %u early parts per frame",
+                    mEarlySubmitDraws, mEarlySubmitMaxParts);
     }
     {
         const bool tracePresent = ConfigFilePresent("trace_lighting_frames") &&
@@ -1088,8 +1091,10 @@ void GfxRenderingAPIDeko3d::MarkDrawRun() {
     mDrawRunStencil = false;
 }
 
-// After a recorded draw: every N draws of a frame's scene the commands so far
-// go to the GPU (Device::SubmitScenePart). Everything a recorded draw reads
+// After a recorded draw: at the draws Deko3d::ShouldSubmitEarlyScenePart picks
+// (part 1 at ~64 draws, and on heavy frames part 2 around the middle of the
+// draws that are left) the commands so far go to the GPU
+// (Device::SubmitScenePart). Everything a recorded draw reads
 // was written before its commands (stream memory, descriptors and geometry
 // in memory no earlier command of a frame in flight uses), which is what
 // already lets the GPU run one frame behind the render thread.
@@ -1113,7 +1118,7 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
         return; // off, and below both command-chunk and emergency draw safety thresholds
     }
     if (!Deko3d::ShouldSubmitEarlyScenePart(perPart, mDrawsThisFrame, mDrawsSincePart, mPartsSubmittedThisFrame,
-                                            mDrawsPreviousFrame, commandPressureHigh)) {
+                                            mDrawsPreviousFrame, commandPressureHigh, mEarlySubmitMaxParts)) {
         return;
     }
     // The run of draws goes on after the part: its kind is kept.

@@ -2267,6 +2267,44 @@ void TestUiPlan() {
   }
 }
 
+// A frame of `draws` recorded draws run through the early-submit planner with
+// the counters MaybeSubmitScenePart keeps: the draws at which a part goes to
+// the GPU (the EndFrame flush is not listed). `pressureAt` is a draw at which
+// command pressure is high (0: never); `refuseFrom` makes the device refuse
+// every part from that draw on (0: never), as it does after the window acquire
+// or when the GPU marks are used up.
+struct EarlySubmitFrame {
+  std::vector<uint32_t> Parts;
+  uint32_t Tail = 0; // draws left for the EndFrame flush
+};
+EarlySubmitFrame SimulateEarlySubmitFrame(uint32_t perPart, uint32_t draws, uint32_t previousFrameDraws,
+                                          uint32_t maxParts = Fast::Deko3d::kEarlySubmitMaxPartsPerFrame,
+                                          uint32_t pressureAt = 0U, uint32_t refuseFrom = 0U) {
+  using namespace Fast::Deko3d;
+  EarlySubmitFrame frame;
+  uint32_t sincePart = 0U;
+  uint32_t parts = 0U;
+  for (uint32_t draw = 1U; draw <= draws; ++draw) {
+    ++sincePart;
+    const bool pressure = draw == pressureAt || IsEarlySubmitCommandPressureHigh(0U, perPart, sincePart);
+    if (perPart == 0U && !pressure) {
+      continue;
+    }
+    if (!ShouldSubmitEarlyScenePart(perPart, draw, sincePart, parts, previousFrameDraws, pressure, maxParts)) {
+      continue;
+    }
+    if (refuseFrom != 0U && draw >= refuseFrom) {
+      continue; // Device::SubmitScenePart returned false: counters stay
+    }
+    Require(sincePart > 0U, "a submitted part is never empty");
+    frame.Parts.push_back(draw);
+    sincePart = 0U;
+    ++parts;
+  }
+  frame.Tail = sincePart;
+  return frame;
+}
+
 // config/deko3d_early_submit: the setting, the turn by the comparison cycle,
 // and the split of a scene's GPU time at its marks with the waits between
 // submitted parts left out.
@@ -2293,17 +2331,26 @@ void TestEarlySubmit() {
   Require(EffectiveEarlySubmitDraws(0U, true) == kEarlySubmitDefaultDraws, "turned from off: default part size");
   Require(EffectiveEarlySubmitDraws(40U, true) == 0U, "turned from on: off");
 
-  // Early-submit cadence: keep 1 initial kickoff at perPart (64) + 1 final
-  // EndFrame flush (capped by kEarlySubmitMaxPartsPerFrame == 1U so Maxwell
-  // wakes promptly at frame start without paying redundant mid-scene
-  // DkBarrier_Full WFI drains), plus a command-memory pressure safety valve up
-  // to kEarlySubmitSafetyMaxPartsPerFrame (12U) when open command memory
-  // reaches kEarlySubmitPressureChunkThreshold (3 chunks / 192 KiB), fills
-  // > 75% of the 1 MiB slice, or when early submit is disabled (perPart == 0)
-  // and drawsSincePart reaches kEarlySubmitDisabledEmergencyDraws (256).
-  Require(kEarlySubmitMaxPartsPerFrame == 1U, "early submit caps steady-state mid-frame kickoffs to 1");
+  // Early-submit cadence: 1 initial kickoff at perPart (64) so Maxwell wakes
+  // promptly at frame start, on heavy frames (>= 160 draws) 1 more part around
+  // the middle of the draws that are left, and the final EndFrame flush
+  // (capped by kEarlySubmitMaxPartsPerFrame == 2U: every part pays one
+  // DkBarrier_Full WFI drain and one dkQueueFlush), plus a command-memory
+  // pressure safety valve up to kEarlySubmitSafetyMaxPartsPerFrame (12U) when
+  // open command memory reaches kEarlySubmitPressureChunkThreshold (3 chunks /
+  // 192 KiB), fills > 75% of the 1 MiB slice, or when early submit is disabled
+  // (perPart == 0) and drawsSincePart reaches
+  // kEarlySubmitDisabledEmergencyDraws (256).
+  Require(kEarlySubmitMaxPartsPerFrame == 2U, "early submit caps steady-state mid-frame kickoffs to 2");
   Require(kEarlySubmitMaxPartsPerFrame * 2U + 16U <= 64U,
           "steady-state early submit parts fit comfortably inside kMaxGpuMarks (64)");
+  Require(kEarlySubmitMaxPartsPerFrame < kEarlySubmitSafetyMaxPartsPerFrame,
+          "the steady-state cap stays below the safety valve's");
+  Require(kEarlySubmitSecondPartHeavyPreviousDraws == 180U && kEarlySubmitSecondPartMinFrameDraws == 160U &&
+              kEarlySubmitSecondPartMinStrideDraws == 80U && kEarlySubmitSecondPartMinTailDraws == 32U,
+          "part 2: heavy from 180 previous draws, not before draw 160, 80 draws apart, 32 draws of tail");
+  Require(kEarlySubmitDefaultDraws + kEarlySubmitSecondPartMinStrideDraws <= kEarlySubmitSecondPartMinFrameDraws,
+          "with the default kickoff the 160-draw floor already keeps the parts 80 draws apart");
   Require(kEarlySubmitSafetyMaxPartsPerFrame == 12U, "cold-burst safety valve allows up to 12 parts per frame");
   Require(kEarlySubmitPressureChunkThreshold == 3U, "command pressure threshold is 3 chunks (192 KiB)");
   Require(kEarlySubmitDisabledEmergencyDraws == 256U, "disabled early submit emergency draw threshold is 256");
@@ -2331,29 +2378,206 @@ void TestEarlySubmit() {
   Require(!ShouldSubmitEarlyScenePart(64U, 63U, 63U, 0U, 204U), "below first threshold does not kick");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
   Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U),
-          "second mid-scene WFI split is suppressed once initial kickoff ran");
-  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 64U, 1U, 204U),
-          "subsequent mid-scene splits stay suppressed without command pressure");
-  // Heavy 380-draw scene wakes GPU once at draw 64 and suppresses redundant
-  // mid-scene WFI splits (128, 192, 256) unless command pressure rises.
+          "no second part 64 draws after the kickoff: below draw 160 and below the 80-draw stride");
+  Require(!ShouldSubmitEarlyScenePart(64U, 159U, 95U, 1U, 204U), "no second part at draw 159");
+  Require(ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 204U),
+          "204-draw frame: part 2 at draw 160 (halfway 134 is raised to the floor)");
+  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 32U, 2U, 204U) &&
+              !ShouldSubmitEarlyScenePart(64U, 204U, 44U, 2U, 204U),
+          "no third steady-state part");
+  // Heavy 380-draw scene: GPU wakes at draw 64, part 2 halfway through the
+  // 316 draws that are left (64 + 158 = 222), nothing in between or after.
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U) &&
               !ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 192U, 64U, 1U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 256U, 64U, 1U, 380U),
-          "heavy 380-draw frame kicks once at 64 and suppresses redundant mid-scene splits");
+              !ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 221U, 157U, 1U, 380U) &&
+              ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 302U, 80U, 2U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 380U, 158U, 2U, 380U),
+          "heavy 380-draw frame kicks at 64 and 222 only");
+  Require(!ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/1U) &&
+              ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/1U) &&
+              !ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/0U) &&
+              ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/9U) &&
+              !ShouldSubmitEarlyScenePart(64U, 380U, 158U, 2U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/9U),
+          "maxParts lowers the steady-state cap and cannot raise it past kEarlySubmitMaxPartsPerFrame");
+
+  // PlanEarlySubmitSecondPartDraw: max(160, last + max(80, (prev - last) / 2 if prev >= 180)).
+  Require(PlanEarlySubmitSecondPartDraw(64U, 0U) == 160U && PlanEarlySubmitSecondPartDraw(64U, 34U) == 160U &&
+              PlanEarlySubmitSecondPartDraw(64U, 179U) == 160U && PlanEarlySubmitSecondPartDraw(64U, 180U) == 160U &&
+              PlanEarlySubmitSecondPartDraw(64U, 256U) == 160U && PlanEarlySubmitSecondPartDraw(64U, 258U) == 161U,
+          "part 2 sits on the 160-draw floor up to 256 previous draws");
+  Require(PlanEarlySubmitSecondPartDraw(64U, 300U) == 182U && PlanEarlySubmitSecondPartDraw(64U, 350U) == 207U &&
+              PlanEarlySubmitSecondPartDraw(64U, 380U) == 222U && PlanEarlySubmitSecondPartDraw(64U, 400U) == 232U,
+          "part 2 halves the draws a heavy previous frame predicts are left");
+  Require(PlanEarlySubmitSecondPartDraw(4U, 0U) == 160U && PlanEarlySubmitSecondPartDraw(4U, 400U) == 202U &&
+              PlanEarlySubmitSecondPartDraw(120U, 0U) == 200U && PlanEarlySubmitSecondPartDraw(120U, 250U) == 200U &&
+              PlanEarlySubmitSecondPartDraw(512U, 600U) == 592U && PlanEarlySubmitSecondPartDraw(512U, 400U) == 592U,
+          "other kickoff draws: the 80-draw stride and the 160-draw floor hold");
+  Require(PlanEarlySubmitSecondPartDraw(~uint32_t{0}, ~uint32_t{0}) == ~uint32_t{0} &&
+              PlanEarlySubmitSecondPartDraw(~uint32_t{0} - 10U, 0U) == ~uint32_t{0},
+          "the plan saturates instead of wrapping");
+  for (uint32_t last = 0U; last <= 600U; ++last) {
+    for (uint32_t prev = 0U; prev <= 900U; ++prev) {
+      const uint32_t at = PlanEarlySubmitSecondPartDraw(last, prev);
+      Require(at >= kEarlySubmitSecondPartMinFrameDraws && at >= last + kEarlySubmitSecondPartMinStrideDraws,
+              "part 2 is never before draw 160 nor within 80 draws of the last flush");
+      Require(PlanEarlySubmitSecondPartDraw(last + 1U, prev) >= at && PlanEarlySubmitSecondPartDraw(last, prev + 1U) >= at,
+              "the plan is monotonic in the last flush and in the previous frame's draws");
+    }
+  }
+  Require(!IsEarlySubmitSecondPartTailShort(160U, 0U) && !IsEarlySubmitSecondPartTailShort(160U, 192U) &&
+              IsEarlySubmitSecondPartTailShort(160U, 191U) && IsEarlySubmitSecondPartTailShort(160U, 160U) &&
+              IsEarlySubmitSecondPartTailShort(191U, 160U) && !IsEarlySubmitSecondPartTailShort(192U, 160U) &&
+              !IsEarlySubmitSecondPartTailShort(160U, 34U),
+          "short tail: within 32 draws on either side of the previous frame's end, never without a prediction");
+  Require(!ShouldSubmitSecondScenePart(300U, 0U, 400U) && !ShouldSubmitSecondScenePart(100U, 101U, 400U) &&
+              !ShouldSubmitSecondScenePart(300U, 79U, 0U) && ShouldSubmitSecondScenePart(300U, 80U, 0U),
+          "part 2 needs draws since the last flush: none never, 80 at least");
+
+  // Whole frames, steady scene (previous frame == this frame), default kickoff.
+  const auto parts = [](uint32_t perPart, uint32_t draws, uint32_t previous,
+                        uint32_t maxParts = kEarlySubmitMaxPartsPerFrame) {
+    return SimulateEarlySubmitFrame(perPart, draws, previous, maxParts).Parts;
+  };
+  using Draws = std::vector<uint32_t>;
+  // Small frames: no early part at all.
+  for (uint32_t draws = 0U; draws < 64U; ++draws) {
+    Require(parts(64U, draws, draws).empty() && parts(64U, draws, 0U).empty() && parts(64U, draws, 400U).empty(),
+            "small frame (< 64 draws): 0 early parts");
+  }
+  Require(parts(64U, 80U, 80U).empty() && parts(64U, 95U, 95U).empty() && parts(64U, 96U, 96U).empty(),
+          "steady frame ending within 32 draws of the kickoff: 0 early parts");
+  // Medium frames: exactly the kickoff, whatever the previous frame was.
+  for (uint32_t draws = 100U; draws <= 159U; ++draws) {
+    for (const uint32_t previous : {0U, 34U, draws - 1U, draws, draws + 1U, 250U, 400U}) {
+      Require(parts(64U, draws, previous) == Draws{64U}, "medium frame (100..159 draws): 1 early part at 64");
+    }
+  }
+  for (uint32_t draws = 160U; draws <= 191U; ++draws) {
+    Require(parts(64U, draws, draws) == Draws{64U}, "steady 160..191-draw frame: part 2's tail is short, 1 early part");
+  }
+  Require(parts(64U, 192U, 192U) == Draws({64U, 160U}), "steady 192-draw frame: parts at 64 and 160");
+  // Heavy frames: two parts, well spaced, with a tail worth a flush.
+  Require(parts(64U, 250U, 250U) == Draws({64U, 160U}) && parts(64U, 300U, 300U) == Draws({64U, 182U}) &&
+              parts(64U, 350U, 350U) == Draws({64U, 207U}) && parts(64U, 380U, 380U) == Draws({64U, 222U}) &&
+              parts(64U, 400U, 400U) == Draws({64U, 232U}),
+          "heavy steady frames: 250 -> 64,160; 300 -> 64,182; 350 -> 64,207; 380 -> 64,222; 400 -> 64,232");
+  for (uint32_t draws = 192U; draws <= 512U; ++draws) {
+    for (const uint32_t previous : {draws, draws - 7U, draws + 7U}) {
+      const EarlySubmitFrame frame = SimulateEarlySubmitFrame(64U, draws, previous);
+      Require(frame.Parts.size() <= kEarlySubmitMaxPartsPerFrame && !frame.Parts.empty() && frame.Parts[0] == 64U,
+              "heavy frame: kickoff at 64 and at most 2 early parts");
+      if (frame.Parts.size() == 2U) {
+        Require(frame.Parts[1] >= 160U && frame.Parts[1] - frame.Parts[0] >= kEarlySubmitSecondPartMinStrideDraws,
+                "heavy frame: part 2 at draw 160 or later, 80 draws or more after the kickoff");
+        Require(frame.Tail >= kEarlySubmitSecondPartMinTailDraws - 7U, "heavy frame: part 2 leaves a real tail");
+      }
+    }
+    if (draws >= 250U) {
+      const EarlySubmitFrame frame = SimulateEarlySubmitFrame(64U, draws, draws);
+      Require(frame.Parts.size() == 2U && frame.Tail >= 90U && frame.Tail == draws - frame.Parts[1],
+              "heavy steady frame (>= 250 draws): 2 early parts and 90 draws or more left for EndFrame");
+      // Part 2 sits within one draw of the middle of what the kickoff left.
+      Require(frame.Parts[1] == std::max(160U, 64U + (draws - 64U) / 2U), "part 2 is halfway through the rest");
+    }
+  }
+  // Draw count jumps: a stale short previous frame, no previous frame, growth.
+  Require(parts(64U, 350U, 34U) == Draws({64U, 160U}) && parts(64U, 350U, 0U) == Draws({64U, 160U}),
+          "2D -> 3D jump or first frame: parts at 64 and at the 160-draw floor");
+  Require(parts(64U, 300U, 170U) == Draws({64U, 202U}),
+          "growth past a 170-draw frame: part 2 waits until the frame is 32 draws past the old end");
+  Require(parts(64U, 171U, 170U) == Draws{64U} && parts(64U, 201U, 170U) == Draws{64U},
+          "a steady scene's jitter past the previous count does not flush a zero-draw tail");
+  Require(parts(64U, 150U, 400U) == Draws{64U} && parts(64U, 232U, 400U) == Draws({64U, 232U}),
+          "a frame that shrank: no part 2 before the planned draw");
+  Require(parts(64U, 100U, 80U) == Draws{81U} && parts(64U, 300U, 80U) == Draws({81U, 161U}),
+          "late kickoff (previous frame ended at 80): part 2 keeps 80 draws of distance");
+  // config/deko3d_early_submit overrides.
+  for (const uint32_t draws : {40U, 150U, 255U}) {
+    Require(parts(0U, draws, draws).empty(), "off: no early part below the 256-draw emergency flush");
+  }
+  Require(parts(0U, 400U, 400U) == Draws{256U} && parts(0U, 600U, 600U) == Draws({256U, 512U}),
+          "off: only the emergency flush every 256 draws");
+  Require(parts(64U, 380U, 380U, 1U) == Draws{64U} && parts(64U, 150U, 150U, 1U) == Draws{64U} &&
+              parts(64U, 40U, 40U, 1U).empty(),
+          "max parts 1: the single kickoff schedule, no part 2");
+  Require(parts(48U, 380U, 380U) == Draws({48U, 214U}) && parts(48U, 150U, 150U) == Draws{48U} &&
+              parts(128U, 380U, 380U) == Draws({128U, 254U}) && parts(128U, 250U, 250U) == Draws({128U, 208U}) &&
+              parts(512U, 400U, 400U).empty() && parts(4U, 120U, 120U) == Draws{4U} &&
+              parts(4U, 300U, 300U) == Draws({4U, 160U}),
+          "configured kickoff draws move part 1; part 2 follows the same plan");
+  // Safety guards. The device refusing parts (after the window acquire, GPU
+  // marks used up) leaves the counters alone: no part is recorded, none is lost.
+  Require(SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, 0U, /*refuseFrom=*/1U).Parts.empty() &&
+              SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, 0U, /*refuseFrom=*/1U).Tail == 380U,
+          "a refusing device: everything goes with EndFrame");
+  Require(SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, 0U, /*refuseFrom=*/100U).Parts == Draws{64U},
+          "a device refusing from draw 100: only the kickoff");
+  // Command pressure counts as a part: after one before the kickoff a frame
+  // gets one more steady-state part at most, 80 draws or more later.
+  Require(SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, /*pressureAt=*/20U).Parts == Draws({20U, 200U}) &&
+              SimulateEarlySubmitFrame(64U, 150U, 150U, 2U, /*pressureAt=*/20U).Parts == Draws{20U} &&
+              SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, /*pressureAt=*/100U).Parts == Draws({64U, 100U}) &&
+              SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, /*pressureAt=*/300U).Parts == Draws({64U, 222U, 300U}),
+          "command pressure parts count toward the steady-state cap and still fire past it");
+  Require(!ShouldSubmitEarlyScenePart(64U, 222U, 0U, 1U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 400U, 0U, 1U, 0U) &&
+              !ShouldSubmitEarlyScenePart(64U, 222U, 300U, 1U, 380U),
+          "no part 2 with no draw since the last flush or with counters that do not add up");
+  // Exhaustive: no schedule ever submits an empty part, more than 2 steady
+  // parts, a part 2 below draw 160 or within 80 draws of the part before it.
+  for (const uint32_t perPart : {4U, 32U, 48U, 64U, 96U, 128U, 512U}) {
+    for (uint32_t draws = 0U; draws <= 640U; draws += 3U) {
+      for (uint32_t previous = 0U; previous <= 640U; previous += 5U) {
+        const EarlySubmitFrame frame = SimulateEarlySubmitFrame(perPart, draws, previous);
+        Require(frame.Parts.size() <= kEarlySubmitMaxPartsPerFrame, "at most 2 steady-state early parts");
+        Require(draws >= kEarlySubmitSecondPartMinFrameDraws || frame.Parts.size() <= 1U,
+                "a frame below 160 draws flushes early once at most");
+        Require(frame.Parts.empty() || frame.Parts[0] >= perPart, "the kickoff is not before perPart draws");
+        if (frame.Parts.size() == 2U) {
+          Require(frame.Parts[1] >= kEarlySubmitSecondPartMinFrameDraws &&
+                      frame.Parts[1] - frame.Parts[0] >= kEarlySubmitSecondPartMinStrideDraws,
+                  "part 2 respects the floor and the stride");
+        }
+        Require(SimulateEarlySubmitFrame(perPart, draws, previous, 1U).Parts.size() <= 1U &&
+                    (frame.Parts.empty() ||
+                     SimulateEarlySubmitFrame(perPart, draws, previous, 1U).Parts == Draws{frame.Parts[0]}),
+                "max parts 1 is the same schedule without part 2");
+      }
+    }
+  }
+  // The second token of config/deko3d_early_submit_draws.
+  Require(ParseEarlySubmitMaxParts(false, "", 2U) == 2U && ParseEarlySubmitMaxParts(false, "64 1", 2U) == 2U,
+          "no file: the default cap");
+  Require(ParseEarlySubmitMaxParts(true, "", 2U) == 2U && ParseEarlySubmitMaxParts(true, "64", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, " 64 \r", 2U) == 2U && ParseEarlySubmitMaxParts(true, "on", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "0", 2U) == 2U,
+          "no second token: the default cap");
+  Require(ParseEarlySubmitMaxParts(true, "64 1", 2U) == 1U && ParseEarlySubmitMaxParts(true, " 64\t1\r", 2U) == 1U &&
+              ParseEarlySubmitMaxParts(true, "on 1", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 2", 2U) == 2U,
+          "second token: the cap");
+  Require(ParseEarlySubmitMaxParts(true, "64 0", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 9", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "64 99999999999999999999", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "64 x", 2U) == 2U && ParseEarlySubmitMaxParts(true, "64 1x", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "64 1 7", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 1", 0U) == 0U,
+          "second token: clamped to 1..cap, other text leaves the default");
+  Require(ParseEarlySubmitDraws(true, "64 1") == 64U && ParseEarlySubmitDraws(true, "48 2") == 48U &&
+              ParseEarlySubmitDraws(true, "0 2") == 0U,
+          "the second token leaves the draws per part alone");
   Require(!ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 80U),
           "first kick skipped when previous frame ended shortly after perPart");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 34U),
           "2D->3D transition exceeding short previousFrameDraws still fires first kickoff");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 0U),
           "first frame with unknown previous count still kicks at perPart");
-  Require(!ShouldSubmitEarlyScenePart(64U, 1000U, 128U, kEarlySubmitMaxPartsPerFrame, 2000U),
+  Require(!ShouldSubmitEarlyScenePart(64U, 1100U, 500U, kEarlySubmitMaxPartsPerFrame, 2000U),
           "respects max parts per frame cap");
   // Cold-burst GPFIFO safety valve (commandPressureHigh == true).
   Require(ShouldSubmitEarlyScenePart(64U, 20U, 20U, 0U, 34U, /*commandPressureHigh=*/true),
           "command pressure flushes even before perPart draws");
   Require(ShouldSubmitEarlyScenePart(64U, 320U, 1U, kEarlySubmitMaxPartsPerFrame, 400U, /*commandPressureHigh=*/true),
-          "command pressure bypasses steady-state 1-kickoff cap");
+          "command pressure bypasses the steady-state cap");
   Require(ShouldSubmitEarlyScenePart(0U, 10U, 10U, 0U, 100U, /*commandPressureHigh=*/true),
           "command pressure flushes even when early submit is disabled (perPart == 0)");
   Require(!ShouldSubmitEarlyScenePart(64U, 128U, 0U, 1U, 204U, /*commandPressureHigh=*/true),
@@ -2413,7 +2637,7 @@ void TestEarlySubmit() {
           "a part needs room for two marks");
   // Steady-state early kickoff cap: EarlySubmitPartDraws preserves the configured
   // kickoff draw count (e.g. 64) regardless of total frame draw count, and
-  // EarlySubmitPartAllowed allows up to kEarlySubmitMaxPartsPerFrame (4)
+  // EarlySubmitPartAllowed allows up to kEarlySubmitMaxPartsPerFrame (2)
   // mid-frame submissions before the final EndFrame flush.
   Require(EarlySubmitPartDraws(0U, 5000U) == 0U, "off stays off");
   Require(EarlySubmitPartDraws(64U, 0U) == 64U && EarlySubmitPartDraws(64U, 100U) == 64U &&
@@ -2421,9 +2645,11 @@ void TestEarlySubmit() {
               EarlySubmitPartDraws(96U, 0U) == 96U && EarlySubmitPartDraws(96U, 900U) == 96U &&
               EarlySubmitPartDraws(32U, 0U) == 32U && EarlySubmitPartDraws(32U, 300U) == 32U,
           "configured kickoff threshold is preserved across small and large frames");
-  Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) &&
+  Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) && EarlySubmitPartAllowed(1U, 2U, 64U, true) &&
               !EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true),
-          "at most kEarlySubmitMaxPartsPerFrame (1) steady-state early part per frame");
+          "at most kEarlySubmitMaxPartsPerFrame (2) steady-state early parts per frame");
+  Require(!EarlySubmitPartAllowed(1U, 63U, 64U, true) && EarlySubmitPartAllowed(1U, 62U, 64U, true),
+          "part 2 is refused as well when its two marks would not fit");
   Require(EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true, /*commandPressureHigh=*/true) &&
               EarlySubmitPartAllowed(kEarlySubmitSafetyMaxPartsPerFrame - 1U, 0U, 64U, true,
                                      /*commandPressureHigh=*/true) &&

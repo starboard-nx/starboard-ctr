@@ -2751,6 +2751,35 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return ParseEarlySubmitDraws(present, firstLine);
 }
 
+// The optional second token of the same line caps the steady-state early parts
+// of a frame: "64 1" keeps the single kickoff at 64 draws (no part 2), "64 2"
+// or no second token allows the heavy-frame part 2. Anything that is not a
+// number leaves the default; numbers are clamped to 1..`maxParts` (off is the
+// first token's "0"). `maxParts` is kEarlySubmitMaxPartsPerFrame.
+[[nodiscard]] constexpr uint32_t ParseEarlySubmitMaxParts(bool present, std::string_view firstLine,
+                                                          uint32_t maxParts) noexcept {
+    if (!present || maxParts == 0U) {
+        return maxParts;
+    }
+    const auto isSpace = [](char c) constexpr noexcept { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t at = 0U;
+    while (at < firstLine.size() && isSpace(firstLine[at])) ++at;  // leading space
+    while (at < firstLine.size() && !isSpace(firstLine[at])) ++at; // first token
+    while (at < firstLine.size() && isSpace(firstLine[at])) ++at;  // separator
+    if (at >= firstLine.size()) {
+        return maxParts;
+    }
+    uint64_t value = 0U;
+    for (; at < firstLine.size() && !isSpace(firstLine[at]); ++at) {
+        const char c = firstLine[at];
+        if (c < '0' || c > '9') {
+            return maxParts;
+        }
+        value = std::min<uint64_t>(value * 10U + static_cast<uint64_t>(c - '0'), 1U << 20U);
+    }
+    return static_cast<uint32_t>(std::clamp<uint64_t>(value, 1U, maxParts));
+}
+
 // The comparison cycle and the settings menu turn the switch around: on
 // becomes off, and off becomes on with the default part size.
 [[nodiscard]] constexpr uint32_t EffectiveEarlySubmitDraws(uint32_t configured, bool toggled) noexcept {
@@ -2760,11 +2789,36 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return configured != 0U ? 0U : kEarlySubmitDefaultDraws;
 }
 
-// Parts per frame are limited: keep 1 initial early kickoff (at ~64 draws) so
-// the GPU wakes promptly at frame start, and suppress redundant subsequent
-// mid-scene SubmitScenePart WFI drains (each Device::Submit emits an
-// unconditional DkBarrier_Full(0U) WFI before dkQueueFlush) unless command
-// memory is genuinely getting tight.
+// Parts per frame are limited. Each Device::SubmitScenePart costs one
+// unconditional DkBarrier_Full(0U) WFI drain plus one dkQueueFlush (~0.04 ms
+// of nvhost IPC), so the steady-state schedule is an exact piecewise function
+// of the recorded draw count `d` of the frame, the previous frame's draw count
+// `prev`, the configured kickoff `perPart` (default 64) and the draw `p1` of
+// the frame's last flush:
+//
+//   part 1 (GPU wakeup):  first draw with  d >= perPart, unless a similarly
+//                         sized frame is about to end (d <= prev and
+//                         d + perPart / 2 >= prev). Unchanged.
+//   part 2 (heavy frame): first draw with  d >= PlanEarlySubmitSecondPartDraw
+//                         = max(160, p1 + max(80, (prev - p1) / 2 if prev >= 180))
+//                         and at least 80 draws since the last flush, unless
+//                         the predicted tail is short
+//                         (prev - 32 < d < prev + 32, prev != 0).
+//   final part:           EndFrame, always.
+//
+// With the default perPart == 64 and a steady scene (prev == frame draws):
+//   draws <  64          0 early parts          (1 flush per frame)
+//   draws  64..96        0 early parts          (part 1 skipped: tail <= 32)
+//   draws  97..191       1 early part  at 64    (part 2 skipped: tail < 32)
+//   draws 192..256       2 early parts at 64, 160
+//   draws 257..          2 early parts at 64, 64 + (draws - 64) / 2
+//                        (300 -> 182, 350 -> 207, 380 -> 222, 400 -> 232)
+// so a frame below 160 draws never pays a second flush, and a heavy frame no
+// longer parks draws 65..N behind the EndFrame flush while the GPU sits idle
+// after part 1. kEarlySubmitMaxPartsPerFrame is the hard steady-state cap that
+// Device::SubmitScenePart enforces as well; the second token of
+// config/deko3d_early_submit_draws lowers it (ParseEarlySubmitMaxParts).
+//
 // During cold-burst transition frames (e.g. 2D dialog -> 1st 3D frame uploading
 // 70+ textures and growing a single open command list past >= 192 KiB or filling
 // > 75% of the frame's 1 MiB command slice), a command-memory pressure safety
@@ -2772,8 +2826,13 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 // so GPFIFO / nvGpuChannelKickoff never overflows. Even when
 // deko3d_early_submit=0 disables steady-state early submit, an emergency flush
 // still fires every kEarlySubmitDisabledEmergencyDraws (256) draws on huge cold
-// room loads.
-constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 1U;
+// room loads. Emergency flushes count as parts, so a frame that took one before
+// part 1 gets at most one more steady-state part.
+constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 2U;
+constexpr uint32_t kEarlySubmitSecondPartHeavyPreviousDraws = 180U; // prev that predicts a heavy frame
+constexpr uint32_t kEarlySubmitSecondPartMinFrameDraws = 160U;      // no part 2 below this draw
+constexpr uint32_t kEarlySubmitSecondPartMinStrideDraws = 80U;      // draws since the last flush
+constexpr uint32_t kEarlySubmitSecondPartMinTailDraws = 32U;        // predicted draws left after part 2
 constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
 constexpr uint32_t kEarlySubmitPressureChunkThreshold = 3U; // >= 192 KiB open cmd list
 constexpr uint32_t kEarlySubmitDisabledEmergencyDraws = 256U;
@@ -2808,19 +2867,69 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
     return configured;
 }
 
-// Decides whether to submit the current partial scene to the GPU. Steady-state
-// fires at most once per frame (kEarlySubmitMaxPartsPerFrame == 1) at `perPart`
-// (~64) draws to wake the GPU promptly without paying redundant mid-scene
-// DkBarrier_Full WFI drains, skipping that kickoff when a similarly sized
-// previous frame ended within `perPart / 2` draws so short frames go in one
-// final flush. When `commandPressureHigh` is true (>= 3 open command chunks,
-// > 75% command slice used, or perPart == 0 with >= 256 draws), allows
-// emergency safety flushes up to kEarlySubmitSafetyMaxPartsPerFrame.
+// The draw of the frame (1-based count of recorded draws) from which part 2
+// may go out, given the draw `lastPartDraw` of the frame's last flush: halfway
+// through the draws the previous frame predicts are left when that frame was
+// heavy (prev >= 180), never closer than 80 draws to the last flush and never
+// before draw 160. Monotonic in both arguments; saturates instead of wrapping.
+[[nodiscard]] constexpr uint32_t PlanEarlySubmitSecondPartDraw(uint32_t lastPartDraw,
+                                                               uint32_t previousFrameDraws) noexcept {
+    uint64_t stride = kEarlySubmitSecondPartMinStrideDraws;
+    if (previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws && previousFrameDraws > lastPartDraw) {
+        stride = std::max<uint64_t>(stride, (previousFrameDraws - lastPartDraw) / 2U);
+    }
+    const uint64_t at =
+        std::max<uint64_t>(kEarlySubmitSecondPartMinFrameDraws, static_cast<uint64_t>(lastPartDraw) + stride);
+    return static_cast<uint32_t>(std::min<uint64_t>(at, ~uint32_t{0}));
+}
+
+// Part 2 would be followed by fewer than 32 draws of a similarly sized frame
+// (the EndFrame flush is about to take them anyway), or the frame has only
+// just outgrown the previous one (jitter of a steady scene, not a jump).
+[[nodiscard]] constexpr bool IsEarlySubmitSecondPartTailShort(uint32_t drawsThisFrame,
+                                                              uint32_t previousFrameDraws) noexcept {
+    if (previousFrameDraws == 0U) {
+        return false; // no prediction
+    }
+    const uint64_t draws = drawsThisFrame;
+    const uint64_t previous = previousFrameDraws;
+    return draws + kEarlySubmitSecondPartMinTailDraws > previous &&
+           draws < previous + kEarlySubmitSecondPartMinTailDraws;
+}
+
+// Part 2 and later steady-state parts (only part 2 exists while
+// kEarlySubmitMaxPartsPerFrame == 2): heavy frames only.
+[[nodiscard]] constexpr bool ShouldSubmitSecondScenePart(uint32_t drawsThisFrame, uint32_t drawsSincePart,
+                                                         uint32_t previousFrameDraws) noexcept {
+    if (drawsSincePart == 0U || drawsSincePart > drawsThisFrame) {
+        return false; // nothing recorded since the last flush / inconsistent counters
+    }
+    if (drawsThisFrame < kEarlySubmitSecondPartMinFrameDraws ||
+        drawsSincePart < kEarlySubmitSecondPartMinStrideDraws) {
+        return false;
+    }
+    if (drawsThisFrame < PlanEarlySubmitSecondPartDraw(drawsThisFrame - drawsSincePart, previousFrameDraws)) {
+        return false;
+    }
+    return !IsEarlySubmitSecondPartTailShort(drawsThisFrame, previousFrameDraws);
+}
+
+// Decides whether to submit the current partial scene to the GPU (the schedule
+// above). Steady state: part 1 at `perPart` (~64) draws to wake the GPU
+// promptly, skipped when a similarly sized previous frame ended within
+// `perPart / 2` draws so short frames go in one final flush; then, on heavy
+// frames only, part 2 (ShouldSubmitSecondScenePart), up to
+// min(maxParts, kEarlySubmitMaxPartsPerFrame) parts. When `commandPressureHigh`
+// is true (>= 3 open command chunks, > 75% command slice used, or perPart == 0
+// with >= 256 draws), allows emergency safety flushes up to
+// kEarlySubmitSafetyMaxPartsPerFrame. Never true with no draw since the last
+// flush, so no part is ever empty.
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
                                                         uint32_t drawsSincePart,
                                                         uint32_t partsSubmittedThisFrame,
                                                         uint32_t previousFrameDraws,
-                                                        bool commandPressureHigh = false) noexcept {
+                                                        bool commandPressureHigh = false,
+                                                        uint32_t maxParts = kEarlySubmitMaxPartsPerFrame) noexcept {
     if (commandPressureHigh) {
         return partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame && drawsSincePart > 0U;
     }
@@ -2828,8 +2937,11 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
         return drawsSincePart >= kEarlySubmitDisabledEmergencyDraws &&
                partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame;
     }
-    if (partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
+    if (partsSubmittedThisFrame >= std::min(maxParts, kEarlySubmitMaxPartsPerFrame)) {
         return false;
+    }
+    if (partsSubmittedThisFrame != 0U) {
+        return ShouldSubmitSecondScenePart(drawsThisFrame, drawsSincePart, previousFrameDraws);
     }
     if (drawsSincePart < perPart) {
         return false;
