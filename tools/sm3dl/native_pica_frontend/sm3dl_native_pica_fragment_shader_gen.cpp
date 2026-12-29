@@ -649,6 +649,8 @@ bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     if (!z24DepthFormat || state.Viewport.DepthRange != -1.0F || nearZ == 0.0F) {
         return false;
     }
+    // Symmetric in the sign of NearPlane; the backend scales the offset into
+    // depth-bias units and never alters this decision.
     const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
     if (fogMode == 0U) {
         return std::fabs(nearZ) <= kSm3dlPicaMaxFoldedDepthBiasNearPlane;

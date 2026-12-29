@@ -2404,10 +2404,8 @@ struct PicaZcullTracker {
 // ---- safe in-range affine depth_scale / depth_offset viewport folding ------
 
 // Maximum |NearPlane| for folding PICA polygon-offset draws (DepthRange == -1,
-// small non-zero NearPlane) into hardware dkCmdBufSetDepthBias on Z24S8.
-// On Maxwell GM20B, libdeko3d's dkCmdBufSetDepthBias scales constantFactor by
-// 2.0 before writing NV9097_SET_DEPTH_BIAS, so 1.0 constantFactor unit equals
-// 1 / 2^24 (exact Z24S8 LSB, hardware-clamped to [0, 1] before Early-Z/ZCULL).
+// small non-zero NearPlane) into hardware dkCmdBufSetDepthBias on Z24S8
+// (hardware-clamped to [0, 1] before Early-Z/ZCULL).
 inline constexpr float kPicaMaxFoldedDepthBiasNearPlane = 0.015625F;
 // Tighter |NearPlane| bound (1/2048 = +/- 8,192 Z24S8 units) when PICA
 // distance fog (fogMode == 5) is active: HW depth bias applies
@@ -2415,7 +2413,35 @@ inline constexpr float kPicaMaxFoldedDepthBiasNearPlane = 0.015625F;
 // by at most 128 / 2048 = 0.0625 of a single 1/128 fog LUT bin (sub-LSB),
 // while preserving exact Z24S8 polygon offset before Early-Z and ZCULL.
 inline constexpr float kPicaMaxFoldedFogDepthBiasNearPlane = 1.0F / 2048.0F;
-inline constexpr float kPicaZ24DepthBiasUnitsPerUnit = 16777216.0F;
+// Z24S8 depth-bias calibration (Wave C1a).
+//   dkCmdBufSetDepthBias(cmd, constantFactor, clamp, slopeFactor) in libdeko3d
+//   writes 2.0f * constantFactor (one "fadd s8, s8, s8") into
+//   NV9097_SET_DEPTH_BIAS (method 0x56f). On GM20B that register steps a
+//   Z24S8 target in 1 / 2^24 depth units (one Z24 ULP) per 1.0, so
+//       depth shift = 2.0f * constantFactor / 2^24.
+//   The PICA reference is clamp(gl_FragCoord.z + nearPlane, 0.0, 1.0), so the
+//   exact 1:1 constantFactor is nearPlane * 2^23:
+//       2.0f * (nearPlane * 2^23) == nearPlane * 2^24 Z24 ULPs == nearPlane.
+//   Example: nearPlane = +2/65536 -> constantFactor +256.0 -> register +512.0
+//   -> +512 Z24 ULPs == +2/65536.
+//   Scaling by a power of two is exact in float32 for every folded
+//   |nearPlane| <= 1/64, for both signs, so the only residual against the
+//   shader path is the sub-ULP rounding of a nearPlane that is not a whole
+//   number of Z24 ULPs.
+// The pre-C1a value (2^24) made the register carry 2 * nearPlane * 2^24, a 2x
+// over-bias; it stays selectable through config/deko3d_depth_bias_fold for
+// hardware A/B only (see ResolveDeko3dDepthBiasFold).
+inline constexpr float kPicaZ24DepthBiasUnitsPerUnit = 16777216.0F * 0.5F;
+inline constexpr float kPicaZ24DepthBiasLegacyUnitsPerUnit = 16777216.0F;
+static_assert(kPicaZ24DepthBiasUnitsPerUnit == 8388608.0F);
+static_assert(2.0F * kPicaZ24DepthBiasUnitsPerUnit == 16777216.0F);
+// The calibration is the ONLY thing the config gate selects. Whether a draw
+// folds (Folded / UseDepthBias) is fixed by the bound fragment stage (no
+// gl_FragDepth write), so the frontend predicate and this planner can never
+// diverge whichever way the gate is set.
+[[nodiscard]] constexpr float PicaZ24DepthBiasUnitsPerUnit(bool calibrated) noexcept {
+    return calibrated ? kPicaZ24DepthBiasUnitsPerUnit : kPicaZ24DepthBiasLegacyUnitsPerUnit;
+}
 inline constexpr uint8_t kPicaFogModeDisabled = 0U;
 inline constexpr uint8_t kPicaFogModeDistance = 5U;
 inline constexpr uint8_t kPicaFogModeGas = 7U;
@@ -2442,12 +2468,23 @@ struct PicaViewportDepthPlan {
 //      (b) z24DepthFormat, depthRange == -1.0, nearPlane != 0.0, and either:
 //          - fogMode == 0 (disabled) and |nearPlane| <= kPicaMaxFoldedDepthBiasNearPlane (1/64), OR
 //          - fogMode == 5 (distance fog) and |nearPlane| <= kPicaMaxFoldedFogDepthBiasNearPlane (1/2048)
-//          -> DkViewport [0, 1] + hardware depth bias (nearPlane * 2^24 units).
+//          -> DkViewport [0, 1] + hardware depth bias of
+//             nearPlane * depthBiasUnitsPerUnit constantFactor units
+//             (default 2^23; libdeko3d doubles it to nearPlane * 2^24 ULPs).
 //      Other fog modes (e.g. gas fog mode 7) never fold to hardware depth bias.
+// depthBiasUnitsPerUnit only scales DepthBiasUnits: Folded, Near, Far and
+// UseDepthBias are identical for every value. Positive and negative NearPlane
+// take the same bias path with mirrored units, with one benign exception: a
+// positive NearPlane <= 2^-24 has float32 NearPlane + 1.0 == 1.0, so rule (a)
+// folds it to DkViewport [NearPlane, 1.0] instead. That is still Folded (the
+// frontend predicate agrees) and deviates from z + NearPlane by at most
+// NearPlane * z <= 1 Z24 ULP. Both paths end clamped to [0, 1]: the viewport
+// by construction, the bias by the fixed-point depth clamp in hardware.
 [[nodiscard]] inline PicaViewportDepthPlan PlanPicaViewportDepth(
     float depthRange, float nearPlane, bool zBuffering, uint8_t fragmentOperationMode,
     bool fogEnabled, bool usesBeforeDepthHook, bool allowNonDefaultFold,
-    bool z24DepthFormat = true, uint8_t fogMode = kPicaFogModeFromEnabledFlag) noexcept {
+    bool z24DepthFormat = true, uint8_t fogMode = kPicaFogModeFromEnabledFlag,
+    float depthBiasUnitsPerUnit = kPicaZ24DepthBiasUnitsPerUnit) noexcept {
     if (fragmentOperationMode == 3U || !zBuffering) {
         return {false, 0.0F, 1.0F, false, 0.0F};
     }
@@ -2474,11 +2511,11 @@ struct PicaViewportDepthPlan {
             : (fogEnabled ? kPicaFogModeDistance : kPicaFogModeDisabled);
     if (effectiveFogMode == kPicaFogModeDisabled) {
         if (std::fabs(nearPlane) <= kPicaMaxFoldedDepthBiasNearPlane) {
-            return {true, 0.0F, 1.0F, true, nearPlane * kPicaZ24DepthBiasUnitsPerUnit};
+            return {true, 0.0F, 1.0F, true, nearPlane * depthBiasUnitsPerUnit};
         }
     } else if (effectiveFogMode == kPicaFogModeDistance) {
         if (std::fabs(nearPlane) <= kPicaMaxFoldedFogDepthBiasNearPlane) {
-            return {true, 0.0F, 1.0F, true, nearPlane * kPicaZ24DepthBiasUnitsPerUnit};
+            return {true, 0.0F, 1.0F, true, nearPlane * depthBiasUnitsPerUnit};
         }
     }
     return {false, 0.0F, 1.0F, false, 0.0F};
@@ -6973,6 +7010,43 @@ struct PicaNormquatGsCensus {
         return true;
     };
     return is("1") || is("on") || is("true") || is("yes") || is("enable") || is("enabled");
+}
+
+// ---- Z24 depth-bias fold calibration (config/deko3d_depth_bias_fold) --------
+//
+// Selects the constantFactor scale of folded polygon-offset draws
+// (PlanPicaViewportDepth, kPicaZ24DepthBiasUnitsPerUnit). It is a calibration
+// gate only: which draws fold is decided by the bound fragment stage, which
+// has no gl_FragDepth write to fall back on, so turning the bias itself off
+// here would drop the polygon offset. Both settings keep it applied.
+//   true  (missing file, empty, "1", "on", anything unrecognized):
+//         nearPlane * 2^23 units, the exact GM20B value.
+//   false ("0", "off", "false", "no", "disable", "disabled", "legacy"; first
+//         line, case-insensitive): the pre-C1a nearPlane * 2^24 units, kept
+//         for hardware A/B.
+[[nodiscard]] constexpr bool ResolveDeko3dDepthBiasFold(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return true;
+    }
+    std::string_view line = TrimAsciiWhitespace(text);
+    const size_t newline = line.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        line = TrimAsciiWhitespace(line.substr(0U, newline));
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (line.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = line[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return !(is("0") || is("off") || is("false") || is("no") || is("disable") || is("disabled") || is("legacy"));
 }
 
 // Whether a canonical no-discard fragment stage writes the alpha the PICA

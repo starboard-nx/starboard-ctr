@@ -457,6 +457,17 @@ void GfxRenderingAPIDeko3d::InitPica() {
             cutoutPresent, cutoutLine.has_value() ? std::string_view(*cutoutLine) : std::string_view{});
     }
     Deko3d::Log("pica: cutout_prepass=%s", mCutoutPrepass ? "on" : "off");
+    {
+        // Calibration only: the fold itself follows the bound fragment stage.
+        const bool biasFoldPresent = ConfigFilePresent("deko3d_depth_bias_fold") &&
+                                     std::ifstream(SwitchPath("config/deko3d_depth_bias_fold")).good();
+        const auto biasFoldLine = biasFoldPresent ? ReadConfigFirstLine("deko3d_depth_bias_fold") : std::nullopt;
+        const bool biasFoldCalibrated = Deko3d::ResolveDeko3dDepthBiasFold(
+            biasFoldPresent, biasFoldLine.has_value() ? std::string_view(*biasFoldLine) : std::string_view{});
+        mDepthBiasUnitsPerUnit = Deko3d::PicaZ24DepthBiasUnitsPerUnit(biasFoldCalibrated);
+        Deko3d::Log("pica: depth_bias_fold=%s units_per_unit=%.1f",
+                    biasFoldCalibrated ? "calibrated" : "legacy", static_cast<double>(mDepthBiasUnitsPerUnit));
+    }
     gLeanSmaaPostPasses.store(0U, std::memory_order_relaxed);
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
@@ -2251,7 +2262,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         draw.DepthRange, draw.NearPlane, !draw.WBuffering, draw.FragmentOperationMode,
         drawFogEnabled, /*usesBeforeDepthHook=*/false,
         /*allowNonDefaultFold=*/!shaderWritesFragDepth,
-        /*z24DepthFormat=*/true, drawFogMode);
+        /*z24DepthFormat=*/true, drawFogMode, mDepthBiasUnitsPerUnit);
     const float scale = target.Extent.Scale;
     PicaViewportF viewport;
     PicaRect scissor;
@@ -3053,7 +3064,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     // A depth-only copy (PicaDrawView::DepthOnly, config/depth_prepass)
     // writes its depth pushed back by a few depth units; folded small PICA
     // polygon-offset draws (DepthRange == -1, small NearPlane) apply their
-    // exact Z24S8 LSB offset in hardware before Early-Z and ZCULL.
+    // exact Z24S8 LSB offset in hardware before Early-Z and ZCULL. libdeko3d
+    // doubles the constant factor on its way into NV9097_SET_DEPTH_BIAS, so
+    // DepthBiasUnits is nearPlane * 2^23 (config/deko3d_depth_bias_fold).
     const bool enableDepthBias = draw.DepthOnly || depthViewport.UseDepthBias;
     const float depthBiasUnits = (depthViewport.UseDepthBias ? depthViewport.DepthBiasUnits : 0.0F) +
                                  (draw.DepthOnly ? Renderer3ds::kPicaDepthOnlyBiasUnits : 0.0F);

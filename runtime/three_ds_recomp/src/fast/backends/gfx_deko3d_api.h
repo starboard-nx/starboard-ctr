@@ -483,6 +483,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mPicaNormquatAlignGeometry = nullptr; // embedded normquat alignment GS
     uint8_t mNormquatGsMode = Deko3d::kDeko3dNormquatGsModeAuto; // config/deko3d_normquat_gs
     bool mCutoutPrepass = false; // config/deko3d_cutout_prepass (two-pass early-Z alpha cutouts; off by default)
+    // config/deko3d_depth_bias_fold: Z24 depth-bias calibration of folded
+    // polygon-offset draws (2^23 units per unit; "0" selects the pre-C1a 2^24
+    // for hardware A/B). Never changes which draws fold.
+    float mDepthBiasUnitsPerUnit = Deko3d::kPicaZ24DepthBiasUnitsPerUnit;
     // Tracks whether the GPU queue currently has a geometry shader bound.
     // Deko3D queue shader state persists across command list submissions, so
     // this MUST only be cleared when UnbindPicaGeometryShaderIfActive() emits

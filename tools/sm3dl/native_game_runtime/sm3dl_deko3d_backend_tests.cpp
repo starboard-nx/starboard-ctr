@@ -8888,37 +8888,38 @@ int main() {
                 "reversed-Z in-range depth (+1.0, 1.0) folds to near=1.0, far=0.0");
         const auto vpNegBias1 = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true);
         Require(vpNegBias1.Folded && vpNegBias1.Near == 0.0F && vpNegBias1.Far == 1.0F &&
-                    vpNegBias1.UseDepthBias && std::fabs(vpNegBias1.DepthBiasUnits - (-256.0F)) < 1e-4F,
-                "negative polygon offset -1.5258789e-5 folds to HW depth bias -256.0 Z24 units");
+                    vpNegBias1.UseDepthBias && vpNegBias1.DepthBiasUnits == -128.0F,
+                "negative polygon offset -1/65536 folds to HW depth bias -128.0 units (x2 == -256 Z24 ULPs)");
         const auto vpNegBias2 = PlanPicaViewportDepth(-1.0F, -4.58e-5F, true, 0U, false, false, true);
         Require(vpNegBias2.Folded && vpNegBias2.Near == 0.0F && vpNegBias2.Far == 1.0F &&
                     vpNegBias2.UseDepthBias &&
-                    std::fabs(vpNegBias2.DepthBiasUnits - (-4.58e-5F * 16777216.0F)) < 1e-3F,
-                "negative polygon offset -4.58e-5 folds to HW depth bias ~-768.4 Z24 units");
+                    vpNegBias2.DepthBiasUnits == -4.58e-5F * 8388608.0F,
+                "negative polygon offset -4.58e-5 folds to HW depth bias ~-384.2 units (x2 == ~-768.4 Z24 ULPs)");
         const auto vpPosBias = PlanPicaViewportDepth(-1.0F, 3.0517578125e-5F, true, 0U, false, false, true);
         Require(vpPosBias.Folded && vpPosBias.Near == 0.0F && vpPosBias.Far == 1.0F &&
-                    vpPosBias.UseDepthBias && std::fabs(vpPosBias.DepthBiasUnits - 512.0F) < 1e-4F,
-                "positive polygon offset +3.0517578125e-5 folds to HW depth bias +512.0 Z24 units");
+                    vpPosBias.UseDepthBias && vpPosBias.DepthBiasUnits == 256.0F &&
+                    2.0F * vpPosBias.DepthBiasUnits == 512.0F,
+                "positive polygon offset +2/65536 folds to HW depth bias +256.0 units (x2 == +512 Z24 ULPs)");
         static_assert(kPicaMaxFoldedFogDepthBiasNearPlane == 1.0F / 2048.0F);
         static_assert(128.0F * kPicaMaxFoldedFogDepthBiasNearPlane <= 0.0625F);
         const auto vpFogBiasNeg = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, false, true);
         Require(vpFogBiasNeg.Folded && vpFogBiasNeg.Near == 0.0F && vpFogBiasNeg.Far == 1.0F &&
-                    vpFogBiasNeg.UseDepthBias && std::fabs(vpFogBiasNeg.DepthBiasUnits - (-256.0F)) < 1e-4F,
+                    vpFogBiasNeg.UseDepthBias && vpFogBiasNeg.DepthBiasUnits == -128.0F,
                 "distance-fog tiny negative polygon offset -1.5258789e-5 folds cleanly to HW Z24 depth bias");
         const auto vpFogBiasPos =
             PlanPicaViewportDepth(-1.0F, 3.0517578125e-5F, true, 0U, true, false, true, true, kPicaFogModeDistance);
         Require(vpFogBiasPos.Folded && vpFogBiasPos.Near == 0.0F && vpFogBiasPos.Far == 1.0F &&
-                    vpFogBiasPos.UseDepthBias && std::fabs(vpFogBiasPos.DepthBiasUnits - 512.0F) < 1e-4F,
+                    vpFogBiasPos.UseDepthBias && vpFogBiasPos.DepthBiasUnits == 256.0F,
                 "distance-fog tiny positive polygon offset +3.0517578e-5 folds cleanly to HW Z24 depth bias");
         const auto vpFogBiasMaxNeg = PlanPicaViewportDepth(
             -1.0F, -kPicaMaxFoldedFogDepthBiasNearPlane, true, 0U, true, false, true, true, kPicaFogModeDistance);
         const auto vpFogBiasMaxPos = PlanPicaViewportDepth(
             -1.0F, kPicaMaxFoldedFogDepthBiasNearPlane, true, 0U, true, false, true, true, kPicaFogModeDistance);
         Require(vpFogBiasMaxNeg.Folded && vpFogBiasMaxNeg.Near == 0.0F && vpFogBiasMaxNeg.Far == 1.0F &&
-                    vpFogBiasMaxNeg.UseDepthBias && std::fabs(vpFogBiasMaxNeg.DepthBiasUnits - (-8192.0F)) < 1e-3F &&
+                    vpFogBiasMaxNeg.UseDepthBias && vpFogBiasMaxNeg.DepthBiasUnits == -4096.0F &&
                     vpFogBiasMaxPos.Folded && vpFogBiasMaxPos.Near == 0.0F && vpFogBiasMaxPos.Far == 1.0F &&
-                    vpFogBiasMaxPos.UseDepthBias && std::fabs(vpFogBiasMaxPos.DepthBiasUnits - 8192.0F) < 1e-3F,
-                "distance-fog boundary +/-1/2048 folds with viewport clamped to [0, 1] and +/-8192 Z24 units");
+                    vpFogBiasMaxPos.UseDepthBias && vpFogBiasMaxPos.DepthBiasUnits == 4096.0F,
+                "distance-fog boundary +/-1/2048 folds with viewport [0, 1] and +/-4096 units (x2 == +/-8192 Z24 ULPs)");
         // Verify PICA fog LUT lookup error stays <= 0.0625 of one 1/128 bin across z in [0, 1] and both fogFlip modes.
         {
           float maxFogIndexDelta = 0.0F;
@@ -8987,9 +8988,102 @@ int main() {
         Require(!vpNonZ24Bias.Folded && !vpNonZ24Bias.UseDepthBias,
                 "non-Z24 depth format must reject Z24 depth-bias folding");
         const auto vpMaxBias = PlanPicaViewportDepth(-1.0F, -0.015625F, true, 0U, false, false, true);
-        Require(vpMaxBias.Folded && vpMaxBias.UseDepthBias &&
-                    std::fabs(vpMaxBias.DepthBiasUnits - (-262144.0F)) < 1e-2F,
-                "boundary polygon offset -0.015625 folds cleanly to HW depth bias");
+        Require(vpMaxBias.Folded && vpMaxBias.UseDepthBias && vpMaxBias.DepthBiasUnits == -131072.0F,
+                "boundary polygon offset -1/64 folds to HW depth bias -131072 units (x2 == -262144 Z24 ULPs)");
+        // Wave C1a: Z24 depth-bias calibration. libdeko3d writes 2.0f * constantFactor
+        // into NV9097_SET_DEPTH_BIAS (one Z24 ULP per 1.0), so the planned units are
+        // exactly nearPlane * 2^23 and the register carries exactly nearPlane * 2^24.
+        static_assert(kPicaZ24DepthBiasUnitsPerUnit == 8388608.0F);
+        static_assert(kPicaZ24DepthBiasLegacyUnitsPerUnit == 16777216.0F);
+        static_assert(PicaZ24DepthBiasUnitsPerUnit(true) == 8388608.0F &&
+                      PicaZ24DepthBiasUnitsPerUnit(false) == 16777216.0F);
+        {
+          uint32_t biasCases = 0U;
+          bool biasExact = true;
+          bool gateNeverChangesFold = true;
+          bool oddInNearPlane = true;
+          uint32_t tinyPositiveViewportFolds = 0U;
+          const float kFogMax = kPicaMaxFoldedFogDepthBiasNearPlane;
+          const float kUnfogMax = kPicaMaxFoldedDepthBiasNearPlane;
+          const std::array<float, 16> kMagnitudes{
+              0.0F, 1.0F / 16777216.0F, 1.0F / 65536.0F, 2.0F / 65536.0F, 4.58e-5F, 1.79e-4F,
+              std::nextafterf(kFogMax, 0.0F), kFogMax, std::nextafterf(kFogMax, 1.0F),
+              1.0F / 1024.0F, std::nextafterf(kUnfogMax, 0.0F), kUnfogMax, std::nextafterf(kUnfogMax, 1.0F),
+              0.25F, 1.0F, std::numeric_limits<float>::denorm_min()};
+          for (const float magnitude : kMagnitudes) {
+            for (const float range : {-1.0F, -0.5F, 1.0F}) {
+              for (uint8_t fm = 0U; fm <= 7U; ++fm) {
+                for (const bool z24 : {false, true}) {
+                  for (const bool allow : {false, true}) {
+                    for (const bool hook : {false, true}) {
+                      for (const bool zBuf : {false, true}) {
+                        for (const uint8_t opMode : {uint8_t{0U}, uint8_t{3U}}) {
+                          PicaViewportDepthPlan signedPlans[2];
+                          for (uint32_t s = 0U; s < 2U; ++s) {
+                            const float nearPlane = (s == 0U) ? magnitude : -magnitude;
+                            const auto fixed = PlanPicaViewportDepth(
+                                range, nearPlane, zBuf, opMode, fm == 5U, hook, allow, z24, fm);
+                            const auto viaGateOn = PlanPicaViewportDepth(
+                                range, nearPlane, zBuf, opMode, fm == 5U, hook, allow, z24, fm,
+                                PicaZ24DepthBiasUnitsPerUnit(true));
+                            const auto legacy = PlanPicaViewportDepth(
+                                range, nearPlane, zBuf, opMode, fm == 5U, hook, allow, z24, fm,
+                                PicaZ24DepthBiasUnitsPerUnit(false));
+                            ++biasCases;
+                            gateNeverChangesFold =
+                                gateNeverChangesFold && fixed == viaGateOn && fixed.Folded == legacy.Folded &&
+                                fixed.UseDepthBias == legacy.UseDepthBias && fixed.Near == legacy.Near &&
+                                fixed.Far == legacy.Far;
+                            if (fixed.UseDepthBias) {
+                              // Exact, not approximate: a power-of-two scale never rounds.
+                              biasExact = biasExact && fixed.Folded && fixed.Near == 0.0F && fixed.Far == 1.0F &&
+                                          fixed.DepthBiasUnits == nearPlane * 8388608.0F &&
+                                          2.0F * fixed.DepthBiasUnits == nearPlane * 16777216.0F &&
+                                          legacy.DepthBiasUnits == 2.0F * fixed.DepthBiasUnits &&
+                                          (fixed.DepthBiasUnits > 0.0F) == (nearPlane > 0.0F) &&
+                                          fixed.DepthBiasUnits != 0.0F;
+                            } else {
+                              biasExact = biasExact && fixed.DepthBiasUnits == 0.0F && legacy.DepthBiasUnits == 0.0F;
+                            }
+                            signedPlans[s] = fixed;
+                          }
+                          // Wherever either sign takes the bias path, so does the other, mirrored.
+                          // The one exception: a positive NearPlane so small that float32
+                          // NearPlane + 1.0F rounds to 1.0F (<= 1 Z24 ULP) is an in-range
+                          // viewport fold [NearPlane, 1.0] instead, still Folded, <= 1 ULP off.
+                          if (signedPlans[0].UseDepthBias || signedPlans[1].UseDepthBias) {
+                            const float positiveFar = magnitude - (-1.0F);
+                            if (positiveFar == 1.0F) {
+                              ++tinyPositiveViewportFolds;
+                              oddInNearPlane = oddInNearPlane && magnitude <= 1.0F / 16777216.0F &&
+                                               signedPlans[0].Folded && !signedPlans[0].UseDepthBias &&
+                                               signedPlans[0].Near == magnitude && signedPlans[0].Far == 1.0F &&
+                                               signedPlans[1].Folded && signedPlans[1].UseDepthBias &&
+                                               signedPlans[1].DepthBiasUnits == -magnitude * 8388608.0F;
+                            } else {
+                              oddInNearPlane = oddInNearPlane && signedPlans[0].UseDepthBias &&
+                                               signedPlans[1].UseDepthBias &&
+                                               signedPlans[0].DepthBiasUnits == -signedPlans[1].DepthBiasUnits;
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          Require(biasCases == 16U * 3U * 8U * 2U * 2U * 2U * 2U * 2U * 2U,
+                  "Wave C1a depth-bias calibration sweep must cover every case");
+          Require(biasExact,
+                  "folded DepthBiasUnits must equal nearPlane * 8388608.0F exactly (register == nearPlane * 2^24)");
+          Require(gateNeverChangesFold,
+                  "config/deko3d_depth_bias_fold calibration must never change Folded, UseDepthBias, Near or Far");
+          Require(oddInNearPlane && tinyPositiveViewportFolds > 0U,
+                  "positive and negative NearPlane must mirror on the depth-bias path, except +NearPlane <= 1 Z24 ULP "
+                  "which folds to viewport [NearPlane, 1.0]");
+        }
         Require(!PlanPicaViewportDepth(-0.5F, 0.25F, false, 0U, false, false, true).Folded &&
                     !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, false, 0U, false, false, true).Folded &&
                     !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, false, 0U, false, false, true).UseDepthBias &&
@@ -11981,6 +12075,17 @@ int main() {
                   ResolveDeko3dCutoutPrepass(true, "  ON \r\n") && ResolveDeko3dCutoutPrepass(true, "true") &&
                   ResolveDeko3dCutoutPrepass(true, "Yes") && ResolveDeko3dCutoutPrepass(true, "enable") &&
                   ResolveDeko3dCutoutPrepass(true, "ENABLED") && ResolveDeko3dCutoutPrepass(true, "1\n0"));
+    // config/deko3d_depth_bias_fold: the C1a calibration unless the file says off.
+    static_assert(Fast::Deko3d::ResolveDeko3dDepthBiasFold(false, "") && Fast::Deko3d::ResolveDeko3dDepthBiasFold(false, "0") &&
+                  Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "") && Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, " \r\n") &&
+                  Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "1") && Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "1\n0") &&
+                  Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "  ON \r\n") && Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "true") &&
+                  Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "garbage") && Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "00") &&
+                  Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "off now"));
+    static_assert(!Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "0") && !Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "0\n1") &&
+                  !Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, " OFF \r\n") && !Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "false") &&
+                  !Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "No") && !Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "disable") &&
+                  !Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "DISABLED") && !Fast::Deko3d::ResolveDeko3dDepthBiasFold(true, "legacy"));
     static_assert(!ResolveDeko3dCutoutPrepass(true, "0") && !ResolveDeko3dCutoutPrepass(true, "off") &&
                   !ResolveDeko3dCutoutPrepass(true, "false") && !ResolveDeko3dCutoutPrepass(true, "no") &&
                   !ResolveDeko3dCutoutPrepass(true, "2") && !ResolveDeko3dCutoutPrepass(true, "11") &&

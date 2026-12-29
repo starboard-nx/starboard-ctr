@@ -144,6 +144,11 @@ inline constexpr float kSm3dlPicaMaxFoldedFogDepthBiasNearPlane = 1.0F / 2048.0F
 // DepthRange=-1 with |NearPlane| <= kSm3dlPicaMaxFoldedDepthBiasNearPlane when
 // unfogged or <= kSm3dlPicaMaxFoldedFogDepthBiasNearPlane under distance fog
 // mode 5 on a Z24 depth target, without a BeforeDepth hook).
+// This predicate decides only WHETHER a program omits its gl_FragDepth write.
+// The backend applies the folded offset as nearPlane * 2^23 depth-bias units
+// (doubled by libdeko3d to nearPlane * 2^24 Z24 ULPs); that calibration, and
+// its config/deko3d_depth_bias_fold A/B override, never feed back into this
+// predicate, so the two sides agree on every draw for every setting.
 bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     const Sm3dlPicaDrawPacket& packet,
     const Sm3dlPicaDecodedDrawState& state,
