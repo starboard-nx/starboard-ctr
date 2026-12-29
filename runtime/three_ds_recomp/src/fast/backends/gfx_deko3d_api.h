@@ -222,6 +222,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool ReadFramebufferRgb8ToCPU(uint32_t width, uint32_t height, uint8_t* rgb) override;
     bool BeginAsyncThumbnailCapture() override;
     bool TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight) override;
+    bool ArmBurstCapture(std::string_view specString) override;
+    bool IsBurstCaptureFrameActive() const noexcept override;
+    void FlushAndStopBurstCapture() noexcept override;
     void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) override;
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;

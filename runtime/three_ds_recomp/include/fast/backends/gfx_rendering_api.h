@@ -324,6 +324,23 @@ class GfxRenderingAPI : public ::Fast::Renderer3ds::PicaRenderBackend {
         outHeight = 0U;
         return false;
     }
+    // Burst frame recorder: a short run of presented frames (640x360 or
+    // 1280x720 RGBA8) copied out without stalling the render thread and
+    // written as one SBURST01 file. ArmBurstCapture takes
+    // "start:count[:half|full]:outpath"; IsBurstCaptureFrameActive is true
+    // while the frame being recorded lies in the armed window (timing
+    // benchmarks leave those frames out); FlushAndStopBurstCapture drains the
+    // copies in flight and writes the file. Backends without a recorder keep
+    // these defaults.
+    virtual bool ArmBurstCapture(std::string_view specString) {
+        (void)specString;
+        return false;
+    }
+    virtual bool IsBurstCaptureFrameActive() const noexcept {
+        return false;
+    }
+    virtual void FlushAndStopBurstCapture() noexcept {
+    }
     virtual void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) = 0;
     virtual std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) = 0;

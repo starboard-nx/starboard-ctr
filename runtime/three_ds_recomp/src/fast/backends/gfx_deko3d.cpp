@@ -757,6 +757,20 @@ bool GfxRenderingAPIDeko3d::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRg
     return mDevice.TryConsumeAsyncThumbnail(outRgba, outWidth, outHeight);
 }
 
+bool GfxRenderingAPIDeko3d::ArmBurstCapture(std::string_view specString) {
+    return mDeviceReady && mDevice.ArmBurstCapture(specString);
+}
+
+bool GfxRenderingAPIDeko3d::IsBurstCaptureFrameActive() const noexcept {
+    return mDeviceReady && mDevice.IsBurstCaptureFrameActive();
+}
+
+// Not gated on mDeviceReady: a capture armed before the device went away
+// still has its RAM ring to write out and free (a no-op when nothing is armed).
+void GfxRenderingAPIDeko3d::FlushAndStopBurstCapture() noexcept {
+    mDevice.FlushAndStopBurstCapture();
+}
+
 void GfxRenderingAPIDeko3d::ResolveMSAAColorBuffer(int, int) {
 }
 

@@ -104,6 +104,8 @@ std::atomic<uint64_t> gPerfSceneNs{0};
 std::atomic<uint64_t> gPerfWaitNs{0};
 std::atomic<uint64_t> gPerfTailNs{0};
 std::atomic<uint64_t> gPerfBusyMaxNs{0};
+// GPU busy time of the last frame measured (burst recorder frame metadata).
+std::atomic<float> gLastGpuBusyMs{0.0F};
 std::atomic<uint64_t> gPerfSplitFrames{0};
 std::atomic<uint64_t> gPerfMarkNs[Device::kGpuMarkKinds] = {};
 // Render-thread (CPU) waits of the frame: the fence of the frame in flight,
@@ -1316,6 +1318,370 @@ bool Device::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Burst frame recorder. The ring state machine and the SBURST01 format are in
+// gfx_deko3d_burst_recorder.h; here are the GPU side, the copy worker and the
+// teardown.
+//
+//   render thread: RecordBurstCaptureFrame records blit + copy + fence into
+//                  the open command list (ring slot Acquired); Submit() hands
+//                  it to the queue and only then marks the slot Submitted, so
+//                  the worker never waits on a fence the queue has not seen.
+//   copy worker:   waits for the fence of the oldest Submitted slot, copies
+//                  the frame into the RAM ring, completes the slot.
+
+bool Device::ArmBurstCapture(std::string_view specString) {
+    if (mDevice == nullptr || mQueue == nullptr) {
+        return false;
+    }
+    if (mBurstArmed.load(std::memory_order_acquire) || mBurstWorker.joinable() || mBurstFrames != nullptr) {
+        Log("burst capture: already armed");
+        return false;
+    }
+    std::optional<BurstCaptureSpec> spec = ParseBurstCaptureSpec(specString);
+    if (!spec) {
+        Log("burst capture: bad spec (want start:count[:half|full]:outpath)");
+        return false;
+    }
+    if (CheckQueueError("burst.arm")) {
+        return false;
+    }
+    const uint32_t width = BurstFrameWidth(spec->HalfScale);
+    const uint32_t height = BurstFrameHeight(spec->HalfScale);
+    const uint64_t ringBytes = BurstFrameBytes(spec->HalfScale) * spec->FrameCount;
+    // The whole capture, up front: nothing is allocated while frames arrive.
+    // Not zeroed, so pages are first touched by the worker.
+    uint8_t* frames = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(ringBytes)));
+    if (frames == nullptr) {
+        Log("burst capture: no memory for %u frames of %ux%u (%llu KiB)", spec->FrameCount, width, height,
+            static_cast<unsigned long long>(ringBytes >> 10));
+        return false;
+    }
+    DkImageLayoutMaker maker;
+    dkImageLayoutMakerDefaults(&maker, mDevice);
+    maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+    maker.format = DkImageFormat_RGBA8_Unorm;
+    maker.dimensions[0] = width;
+    maker.dimensions[1] = height;
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &maker);
+    const uint32_t imageSize =
+        AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)), dkImageLayoutGetAlignment(&layout));
+    const uint32_t stagingSize = static_cast<uint32_t>(BurstStagingRingState::SlotAllocationBytes(spec->HalfScale));
+    bool allocated = true;
+    for (BurstGpuSlot& slot : mBurstSlots) {
+        slot.ImageMemory = MakeBlock(imageSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "burst image");
+        slot.Staging =
+            MakeBlock(stagingSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "burst staging");
+        if (slot.ImageMemory == nullptr || slot.Staging == nullptr) {
+            allocated = false;
+            break;
+        }
+        dkImageInitialize(&slot.Image, &layout, slot.ImageMemory, 0U);
+        dkImageViewDefaults(&slot.View, &slot.Image);
+        slot.Fence = {};
+    }
+    if (!allocated) {
+        Log("burst capture: no GPU memory for %u staging slots of %ux%u", kBurstStagingSlots, width, height);
+        DestroyBurstGpuSlots();
+        std::free(frames);
+        return false;
+    }
+    {
+        const std::lock_guard<std::mutex> lock(mBurstMutex);
+        mBurstRing = BurstStagingRingState(*spec);
+        mBurstFencePendingMask = 0U;
+        mBurstStop = false;
+        mBurstAbort = false;
+    }
+    mBurstSpec = std::move(*spec);
+    mBurstFrames = frames;
+    mBurstMetas.clear();
+    mBurstMetas.reserve(mBurstSpec.FrameCount);
+    mBurstPendingSubmitMask = 0U;
+    mBurstNextFrame = 0U;
+    mBurstWorker = std::thread([this] { BurstCopyWorkerLoop(); });
+    mBurstArmed.store(true, std::memory_order_release);
+    Log("burst capture: armed, frames %llu..%llu at %ux%u, RAM ring %llu KiB, to %s",
+        static_cast<unsigned long long>(mBurstSpec.StartFrame),
+        static_cast<unsigned long long>(mBurstSpec.StartFrame + mBurstSpec.FrameCount - 1U), width, height,
+        static_cast<unsigned long long>(ringBytes >> 10), mBurstSpec.OutPath.c_str());
+    return true;
+}
+
+bool Device::IsBurstCaptureFrameActive() const noexcept {
+    return mBurstArmed.load(std::memory_order_acquire) && IsBurstFrame(mBurstSpec, mFrame);
+}
+
+void Device::RecordBurstCaptureFrame(uint64_t frameIndex, float lastBusyMs) {
+    // Render-thread copies of the window: a frame outside it, or one already
+    // offered (SubmitTail, then EndFrame), costs a few compares and no lock.
+    if (!IsBurstFrame(mBurstSpec, frameIndex) || frameIndex < mBurstNextFrame) {
+        return;
+    }
+    if (mDevice == nullptr || !mFrameOpen || mWindowSlot < 0 || mWidth == 0U || mHeight == 0U) {
+        return;
+    }
+    if (CheckQueueError("burst")) {
+        return;
+    }
+    mBurstNextFrame = frameIndex + 1U;
+    std::optional<uint32_t> acquired;
+    {
+        const std::lock_guard<std::mutex> lock(mBurstMutex);
+        // Zero-timeout polls only, and only of fences nobody saw signal yet.
+        // The worker clears the bit of every slot it completes, so in steady
+        // state there is nothing to poll; a slot the worker still owns is
+        // refused by its phase, and its fence is the worker's to wait on.
+        uint32_t slotBusyMask = 0U;
+        for (uint32_t i = 0; i < kBurstStagingSlots; ++i) {
+            const uint32_t bit = 1U << i;
+            if ((mBurstFencePendingMask & bit) == 0U || mBurstRing.Slots[i].Phase != BurstSlotPhase::Free) {
+                continue;
+            }
+            if (dkFenceWait(&mBurstSlots[i].Fence, 0) == DkResult_Success) {
+                mBurstFencePendingMask &= ~bit;
+            } else {
+                slotBusyMask |= bit;
+            }
+        }
+        acquired = mBurstRing.TryAcquireSlot(frameIndex, slotBusyMask);
+    }
+    if (!acquired) {
+        return; // every slot in flight: dropped and counted, never waited for
+    }
+    BurstGpuSlot& gpu = mBurstSlots[*acquired];
+    const DkImageView& srcView = mMailbox ? mMailboxViews[static_cast<size_t>(mWindowSlot)]
+                                          : mSwapchainViews[static_cast<size_t>(mWindowSlot)];
+    // The thumbnail's sequence (RecordPendingAsyncThumbnailIfRequested): order
+    // the window rendering before the 2D blit, the blit before the copy into
+    // the staging block, then the slot's fence in this frame's command list.
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    mRenderTargetDirty = false;
+    mCompressedTargetDirty = false;
+    const DkImageRect srcRect{0U, 0U, 0U, mWidth, mHeight, 1U};
+    const DkImageRect dstRect{0U, 0U, 0U, BurstFrameWidth(mBurstSpec.HalfScale),
+                              BurstFrameHeight(mBurstSpec.HalfScale), 1U};
+    dkCmdBufBlitImage(mCmd, &srcView, &srcRect, &gpu.View, &dstRect, DkBlitFlag_FilterLinear, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    const DkCopyBuf dstBuf{dkMemBlockGetGpuAddr(gpu.Staging), 0U, 0U};
+    dkCmdBufCopyImageToBuffer(mCmd, &gpu.View, &dstRect, &dstBuf, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    gpu.Fence = {};
+    dkCmdBufSignalFence(mCmd, &gpu.Fence, false);
+    gpu.PendingFrame = frameIndex;
+    gpu.PendingBusyMs = lastBusyMs;
+    mBurstPendingSubmitMask |= 1U << *acquired;
+}
+
+// From Submit(): the slots recorded since the last submit. submitted=false
+// when the command list never reached the queue; those frames are dropped.
+void Device::PublishPendingBurstSlots(bool submitted) noexcept {
+    const uint32_t pending = std::exchange(mBurstPendingSubmitMask, 0U);
+    if (pending == 0U) {
+        return;
+    }
+    const uint32_t flags = mBurstSpec.HalfScale ? kBurstFrameFlagHalfScale : 0U;
+    {
+        const std::lock_guard<std::mutex> lock(mBurstMutex);
+        for (uint32_t i = 0; i < kBurstStagingSlots; ++i) {
+            const uint32_t bit = 1U << i;
+            if ((pending & bit) == 0U) {
+                continue;
+            }
+            const BurstGpuSlot& gpu = mBurstSlots[i];
+            if (submitted && mBurstRing.MarkSlotSubmitted(i, gpu.PendingFrame, gpu.PendingBusyMs, flags)) {
+                mBurstFencePendingMask |= bit;
+            } else {
+                (void)mBurstRing.ReleaseSlot(i);
+            }
+        }
+    }
+    if (submitted) {
+        mBurstWake.notify_one();
+    }
+}
+
+void Device::BurstCopyWorkerLoop() {
+    // Service priority, below Render (0x2D) and PicaPlan (0x2E): the copies
+    // run in what the frame leaves over.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+    // A fence that takes longer than this: look at the stop words again.
+    constexpr int64_t kFenceWaitNs = 50'000'000;
+    // At teardown: how long one queued copy may take before it is given up.
+    constexpr int64_t kDrainWaitNs = 2'000'000'000;
+    const size_t frameBytes = static_cast<size_t>(BurstFrameBytes(mBurstSpec.HalfScale));
+    std::unique_lock<std::mutex> lock(mBurstMutex);
+    for (;;) {
+        mBurstWake.wait(lock, [this] { return mBurstStop || mBurstRing.OldestSubmittedSlot().has_value(); });
+        if (mBurstAbort) {
+            break;
+        }
+        const std::optional<uint32_t> oldest = mBurstRing.OldestSubmittedSlot();
+        if (!oldest) {
+            break; // stopping and drained
+        }
+        const bool draining = mBurstStop;
+        // A Submitted slot is this thread's until CompleteSlot: the render
+        // thread touches neither its fence nor its staging block.
+        BurstGpuSlot& gpu = mBurstSlots[*oldest];
+        lock.unlock();
+        const bool signalled = dkFenceWait(&gpu.Fence, draining ? kDrainWaitNs : kFenceWaitNs) == DkResult_Success;
+        lock.lock();
+        const std::optional<uint32_t> ready = mBurstRing.ReadySlot(signalled ? 0U : (1U << *oldest));
+        if (!ready) {
+            if (draining || mBurstAbort) {
+                break; // the GPU never finished it; teardown counts it as dropped
+            }
+            continue;
+        }
+        const size_t stored = mBurstMetas.size();
+        if (stored >= mBurstSpec.FrameCount) {
+            (void)mBurstRing.CompleteSlot(*ready); // cannot happen: one slot per frame of the window
+            mBurstFencePendingMask &= ~(1U << *ready);
+            continue;
+        }
+        lock.unlock();
+        uint8_t* dst = mBurstFrames + frameBytes * stored;
+        std::memcpy(dst, dkMemBlockGetCpuAddr(mBurstSlots[*ready].Staging), frameBytes);
+        // As for the thumbnail: window images can carry zero alpha; store the
+        // frame opaque (in the cached copy, not the uncached staging block).
+        for (size_t i = 3U; i < frameBytes; i += 4U) {
+            dst[i] = 0xFFU;
+        }
+        lock.lock();
+        if (const std::optional<BurstFrameMeta> meta = mBurstRing.CompleteSlot(*ready)) {
+            mBurstMetas.push_back(*meta);
+        }
+        mBurstFencePendingMask &= ~(1U << *ready);
+    }
+}
+
+void Device::FlushAndStopBurstCapture() noexcept {
+    StopBurstCapture(true);
+}
+
+// submitPending=false from Destroy(): the open command list is dropped there,
+// not submitted, so a copy recorded into it counts as a dropped frame.
+void Device::StopBurstCapture(bool submitPending) noexcept {
+    if (!mBurstArmed.load(std::memory_order_acquire) && !mBurstWorker.joinable() && mBurstFrames == nullptr) {
+        return;
+    }
+    mBurstArmed.store(false, std::memory_order_release);
+    const bool queueOk = mQueue != nullptr && !dkQueueIsInErrorState(mQueue);
+    // A copy recorded into the open command list must reach the queue (and
+    // its fence) before the staging block it writes to goes away.
+    if (mBurstPendingSubmitMask != 0U) {
+        if (submitPending && queueOk && mFrameOpen && mCmd != nullptr) {
+            Submit(); // publishes the slots
+        }
+        PublishPendingBurstSlots(false); // whatever Submit() did not take
+    }
+    {
+        const std::lock_guard<std::mutex> lock(mBurstMutex);
+        mBurstRing.Close();
+        mBurstStop = true;
+        mBurstAbort = !queueOk;
+    }
+    mBurstWake.notify_all();
+    if (mBurstWorker.joinable()) {
+        mBurstWorker.join(); // drains every slot already submitted
+    }
+    uint32_t discarded = 0U;
+    uint32_t dropped = 0U;
+    {
+        const std::lock_guard<std::mutex> lock(mBurstMutex);
+        discarded = mBurstRing.DiscardSubmitted();
+        dropped = mBurstRing.DroppedFrames;
+        mBurstFencePendingMask = 0U;
+    }
+    // Nothing may still write to a staging block or blit target.
+    if (queueOk && !dkQueueIsInErrorState(mQueue)) {
+        dkQueueWaitIdle(mQueue);
+    }
+    DestroyBurstGpuSlots();
+    const bool written = WriteBurstCaptureFile();
+    Log("burst capture: %zu of %u frames stored, %u dropped (%u at teardown), %s %s", mBurstMetas.size(),
+        mBurstSpec.FrameCount, dropped, discarded, written ? "wrote" : "could NOT write", mBurstSpec.OutPath.c_str());
+    std::free(mBurstFrames);
+    mBurstFrames = nullptr;
+    mBurstMetas.clear();
+    mBurstMetas.shrink_to_fit();
+    mBurstSpec = BurstCaptureSpec{};
+    mBurstNextFrame = 0U;
+}
+
+void Device::DestroyBurstGpuSlots() noexcept {
+    for (BurstGpuSlot& slot : mBurstSlots) {
+        if (slot.Staging != nullptr) {
+            dkMemBlockDestroy(slot.Staging);
+        }
+        if (slot.ImageMemory != nullptr) {
+            dkMemBlockDestroy(slot.ImageMemory);
+        }
+        slot = BurstGpuSlot{};
+    }
+}
+
+// The capture as one SBURST01 file: written to "<outpath>.tmp" and renamed, so
+// a reader never sees half a file; straight to the path where that fails.
+bool Device::WriteBurstCaptureFile() noexcept {
+    if (mBurstFrames == nullptr || mBurstSpec.OutPath.empty()) {
+        return false;
+    }
+    BurstFileHeader header;
+    header.Width = BurstFrameWidth(mBurstSpec.HalfScale);
+    header.Height = BurstFrameHeight(mBurstSpec.HalfScale);
+    header.FrameCount = static_cast<uint32_t>(mBurstMetas.size());
+    header.MetaCapacity = header.FrameCount;
+    {
+        const std::lock_guard<std::mutex> lock(mBurstMutex);
+        header.DroppedCount = mBurstRing.DroppedFrames;
+    }
+    if (!IsValidBurstFileHeader(header)) {
+        return false;
+    }
+    const auto writeTo = [&](const std::string& path) {
+        std::FILE* file = std::fopen(path.c_str(), "wb");
+        if (file == nullptr) {
+            return false;
+        }
+        const auto headerBytes = EncodeBurstFileHeader(header);
+        bool ok = std::fwrite(headerBytes.data(), 1U, headerBytes.size(), file) == headerBytes.size();
+        for (size_t i = 0; ok && i < mBurstMetas.size(); ++i) {
+            const auto metaBytes = EncodeBurstFrameMeta(mBurstMetas[i]);
+            ok = std::fwrite(metaBytes.data(), 1U, metaBytes.size(), file) == metaBytes.size();
+        }
+        const size_t frameBytes = static_cast<size_t>(BurstFileFrameBytes(header));
+        for (size_t i = 0; ok && i < mBurstMetas.size(); ++i) {
+            ok = std::fwrite(mBurstFrames + frameBytes * i, 1U, frameBytes, file) == frameBytes;
+        }
+        if (std::fclose(file) != 0) {
+            ok = false;
+        }
+        if (!ok) {
+            (void)std::remove(path.c_str());
+        }
+        return ok;
+    };
+    const std::string& outPath = mBurstSpec.OutPath;
+    const std::string tmpPath = outPath + ".tmp";
+    if (writeTo(tmpPath)) {
+        if (std::rename(tmpPath.c_str(), outPath.c_str()) == 0) {
+            return true;
+        }
+        // Not every file system renames over an existing file.
+        (void)std::remove(outPath.c_str());
+        if (std::rename(tmpPath.c_str(), outPath.c_str()) == 0) {
+            return true;
+        }
+        (void)std::remove(tmpPath.c_str());
+    }
+    return writeTo(outPath);
+}
+
 void Device::Destroy() noexcept {
     if (mAdoptedEarlyBootSwapchain) {
         if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
@@ -1330,6 +1696,9 @@ void Device::Destroy() noexcept {
     mDiagnosticSnapshotCallback = nullptr;
     mDiagnosticSnapshotUser = nullptr;
     StopPresentThread();
+    // Burst recorder: join the copy worker, free the staging slots and write
+    // the file (FlushAndStopBurstCapture without submitting the open list).
+    StopBurstCapture(false);
     FlushLog();
     if (mQueue != nullptr && !dkQueueIsInErrorState(mQueue)) {
         dkQueueWaitIdle(mQueue);
@@ -1604,6 +1973,7 @@ void Device::Submit() {
         mRenderTargetDirty = false;
         mCompressedTargetDirty = false;
         mThumbPendingSubmit = false;
+        PublishPendingBurstSlots(false);
         return;
     }
     if (ShouldEmitPreSubmitRenderBarrier(mRenderTargetDirty || mCompressedTargetDirty) && mCmd != nullptr) {
@@ -1618,6 +1988,7 @@ void Device::Submit() {
     mCommandChunksSinceSubmit = 0U;
     if (CheckQueueError("submit.cmd")) {
         mThumbPendingSubmit = false;
+        PublishPendingBurstSlots(false);
         return;
     }
     dkQueueSubmitCommands(mQueue, list);
@@ -1632,6 +2003,11 @@ void Device::Submit() {
             const std::lock_guard<std::mutex> lock(mThumbMutex);
             mThumbInFlight.store(true, std::memory_order_release);
         }
+    }
+    // Burst slots recorded into this list: fenced on the queue now, so the
+    // copy worker may wait for them.
+    if (mBurstPendingSubmitMask != 0U) {
+        PublishPendingBurstSlots(!queueErrored);
     }
 }
 
@@ -1668,6 +2044,7 @@ bool Device::SubmitTail() {
         return false;
     }
     RecordPendingAsyncThumbnailIfRequested();
+    RecordPendingBurstCaptureIfRequested(mFrame, gLastGpuBusyMs.load(std::memory_order_relaxed));
     // The frame's last timestamp here: what EndFrame adds after the pacer's
     // wait is the fence, and a stamp there would count the wait as GPU time.
     if (mTimestamps != nullptr) {
@@ -1847,6 +2224,7 @@ void Device::EndFrame(AcquireHook hook) {
     }
     AcquireWindow(hook);
     RecordPendingAsyncThumbnailIfRequested();
+    RecordPendingBurstCaptureIfRequested(mFrame, gLastGpuBusyMs.load(std::memory_order_relaxed));
     FrameSlot& slot = mSlots[mSlot];
     if (mTimestamps != nullptr) {
         if (!slot.TailStamped) {
@@ -2377,6 +2755,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     // and idle gaps between submitted parts) so healthy ~10-11 ms pipelined
     // 60 FPS frames never trip TailLate and trap DRS at MinScale.
     const uint64_t actualBusyNs = GpuTicksToNs(parts.Busy()) + tail;
+    gLastGpuBusyMs.store(static_cast<float>(static_cast<double>(actualBusyNs) / 1.0e6), std::memory_order_relaxed);
     const bool tailLate = slot.TailFenceArmed
                               ? Deko3dIsEarlyTailLate(slot.TailFinishedBeforeSwap,
                                                       gpuAcquireWaitNs, tail,

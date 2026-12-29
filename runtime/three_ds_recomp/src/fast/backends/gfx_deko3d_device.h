@@ -15,6 +15,7 @@
 #include <deko3d.h>
 #include <switch.h>
 
+#include "fast/backends/gfx_deko3d_burst_recorder.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 
 #include <array>
@@ -23,6 +24,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -152,6 +154,29 @@ class Device {
     bool BeginAsyncThumbnailCapture() noexcept;
     bool TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight);
     void RecordPendingAsyncThumbnailIfRequested();
+    // Burst frame recorder (gfx_deko3d_burst_recorder.h): a short run of
+    // presented frames, 640x360 or 1280x720 RGBA8, each blitted into one of
+    // four fenced staging slots, copied out by a low-priority worker into a
+    // RAM ring allocated up front and written as one SBURST01 file at the
+    // end. The render thread never waits for the worker: a frame that finds
+    // every slot in flight is dropped and counted. Render-thread calls.
+    //
+    // ArmBurstCapture parses "start:count[:half|full]:outpath" (start counts
+    // presented frames; the first frame is 0) and allocates everything it
+    // will need; false leaves nothing behind.
+    bool ArmBurstCapture(std::string_view specString);
+    // True while the frame being recorded lies in the armed capture window.
+    [[nodiscard]] bool IsBurstCaptureFrameActive() const noexcept;
+    // Drains the copies already queued, waits for the GPU, frees the staging
+    // slots, writes the file and frees the RAM ring. No-op when not armed.
+    void FlushAndStopBurstCapture() noexcept;
+    // Called where the frame's window image is complete (beside the thumbnail
+    // hook). Disarmed, this is one relaxed load.
+    void RecordPendingBurstCaptureIfRequested(uint64_t frameIndex, float lastBusyMs) {
+        if (mBurstArmed.load(std::memory_order_relaxed)) {
+            RecordBurstCaptureFrame(frameIndex, lastBusyMs);
+        }
+    }
     [[nodiscard]] bool Mailbox() const noexcept { return mMailbox; }
     // FinishRender acquired it (no draw reached the window before the pacer).
     void CountSwapAcquire();
@@ -375,6 +400,43 @@ class Device {
     std::atomic<bool> mThumbCaptureRequested{false};
     std::atomic<bool> mThumbInFlight{false};
     bool mThumbPendingSubmit = false;
+    // Burst frame recorder. One staging slot: blit target, CPU-readable copy
+    // of it and the fence that guards the copy.
+    struct BurstGpuSlot {
+        DkMemBlock ImageMemory = nullptr;
+        DkImage Image{};
+        DkImageView View{};
+        DkMemBlock Staging = nullptr;
+        DkFence Fence{};
+        // The frame recorded into the open command list, until Submit().
+        uint64_t PendingFrame = 0;
+        float PendingBusyMs = 0.0F;
+    };
+    void RecordBurstCaptureFrame(uint64_t frameIndex, float lastBusyMs);
+    void PublishPendingBurstSlots(bool submitted) noexcept;
+    void BurstCopyWorkerLoop();
+    void StopBurstCapture(bool submitPending) noexcept;
+    void DestroyBurstGpuSlots() noexcept;
+    bool WriteBurstCaptureFile() noexcept;
+    std::atomic<bool> mBurstArmed{false};
+    BurstCaptureSpec mBurstSpec; // written only while the worker is not running
+    std::array<BurstGpuSlot, kBurstStagingSlots> mBurstSlots{};
+    // Render thread only: slots whose copy is recorded but not yet submitted
+    // (the ring has them as Acquired), and the first frame not yet offered.
+    uint32_t mBurstPendingSubmitMask = 0;
+    uint64_t mBurstNextFrame = 0;
+    // mBurstMutex: the ring state, the fence mask and the stop words.
+    std::mutex mBurstMutex;
+    std::condition_variable mBurstWake;
+    BurstStagingRingState mBurstRing;
+    uint32_t mBurstFencePendingMask = 0; // fence submitted, not yet seen signalled
+    bool mBurstStop = false;             // drain what was submitted, then leave
+    bool mBurstAbort = false;            // leave now (the queue failed)
+    std::thread mBurstWorker;
+    // The RAM ring: FrameCount frames back to back, filled in frame order by
+    // the worker (mBurstMetas.size() frames so far), read after the join.
+    uint8_t* mBurstFrames = nullptr;
+    std::vector<BurstFrameMeta> mBurstMetas;
     bool mQueueErrorLogged = false;
     Deko3dCheckpointRing<16U> mCheckpointRing{};
     DkSwapchain mSwapchain = nullptr;
