@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "fast/Fast3dWindow.h"
+#include "fast/backends/gfx_deko3d_burst_recorder.h"
 #include "ship/Context.h"
 
 #include "sm3dl_native_frame_rate.h"
@@ -100,6 +101,7 @@ void PrintSm3dlNativeGameUsage() {
                  "[--renderer <nri|opengl>] "
                  "[--config <config.json>] "
                  "[--frames <count>] [--benchmark-warmup-frames <count>] "
+                 "[--burst-capture <start:count[:half|full]:outpath>] "
                  "[--throughput-benchmark] "
                  "[--max-seconds <seconds>] "
                  "[--fixed-delta-seconds <seconds>] "
@@ -319,6 +321,14 @@ bool ParseSm3dlNativeGameArgs(int argc, char** argv, Sm3dlNativeGameLaunch& laun
                 std::max<uint32_t>(1, ParseU32(argv[++index], "screenshot interval"));
         } else if (arg == "--frames" && index + 1 < argc) {
             launch.Host.FrameLimit = ParseU32(argv[++index], "frame count");
+        } else if (arg == "--burst-capture" && index + 1 < argc) {
+            const std::string specText(argv[++index]);
+            if (!Fast::Deko3d::ParseBurstCaptureSpec(specText).has_value()) {
+                throw std::runtime_error(
+                    "invalid --burst-capture spec (expected start:count[:half|full]:outpath): " +
+                    specText);
+            }
+            launch.BurstCaptureSpec = specText;
         } else if (arg == "--benchmark-warmup-frames" && index + 1 < argc) {
             launch.Host.BenchmarkWarmupFrames =
                 ParseU32(argv[++index], "benchmark warm-up frame count");

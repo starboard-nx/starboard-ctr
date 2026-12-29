@@ -1852,6 +1852,12 @@ void NativeA32WindowSession::Setup() {
   Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("opengl_renderer_initialized");
 #endif
   window.SetTextureFilter(Fast::FILTER_LINEAR);
+  if (!launch.BurstCaptureSpec.empty()) {
+    if (!api.ArmBurstCapture(launch.BurstCaptureSpec)) {
+      std::fprintf(stderr, "SM3DL_BURST_CAPTURE arm failed spec=%s\n",
+                   launch.BurstCaptureSpec.c_str());
+    }
+  }
   inputTimeline = Sm3dlNativeGame::NativeA32InputTimeline::LoadFile(
       launch.Host.InputTimelinePath);
   {

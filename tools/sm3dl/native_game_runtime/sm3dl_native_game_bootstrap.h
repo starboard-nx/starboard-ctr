@@ -60,6 +60,9 @@ struct Sm3dlNativeGameLaunch {
     std::filesystem::path LoadStatePath;
     std::filesystem::path QuickStatePath;
     std::filesystem::path SaveStatePath;
+    // --burst-capture start:count[:half|full]:outpath: non-blocking burst frame
+    // capture armed on the rendering backend after initialization.
+    std::string BurstCaptureSpec;
     // --convert-state: re-save the --load-state moment in the current format
     // before any guest frame runs, keeping its stored settings, then exit.
     std::filesystem::path ConvertStatePath;

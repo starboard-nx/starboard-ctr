@@ -52,6 +52,7 @@ NEIGHBOURS=(
   sm3dl_native_pica_frontend_tests
   sm3dl_native_a32_input_tests
   sm3dl_deko3d_backend_tests
+  gfx_deko3d_burst_recorder_tests
   sm3dl_native_pica_transfer_tests
   sm3dl_native_pica_program_descriptor_tests
   sm3dl_native_a32_process_tests

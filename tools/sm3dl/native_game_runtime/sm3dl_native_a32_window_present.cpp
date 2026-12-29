@@ -547,6 +547,9 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   if (screenshotState.WrittenCount != screenshotsBefore) {
     screenshotDrsGraceFrames = 4U;
   }
+  if (api.IsBurstCaptureFrameActive()) {
+    burstCaptureDrsGraceFrames = 4U;
+  }
   capturedTemporalSample.reset();
   const uint8_t presentedKind = renderFrameKind;
   FinishRenderFrameCost();

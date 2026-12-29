@@ -41,6 +41,7 @@
 #include STARBOARD_CUSTOM_TITLE_HOOKS_HEADER
 #endif
 #include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gfx_deko3d_burst_recorder.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
 #include "sm3dl/renderer/texture_color_transform.h"
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
@@ -917,6 +918,44 @@ int main(int argc, char** argv) {
             PrintSm3dlNativeGameUsage();
             return 2;
         }
+#if defined(__SWITCH__)
+        if (switchBenchMode) {
+            const std::string benchBurstCfgPath = titleId.SwitchConfigPath("bench_burst");
+            std::string burstLine;
+            bool hasBurstFile = false;
+            if (std::ifstream burstIn(benchBurstCfgPath); burstIn.good()) {
+                hasBurstFile = true;
+                std::getline(burstIn, burstLine);
+            }
+            if (hasBurstFile) {
+                // One-shot bench config: remove immediately after reading so manual
+                // launches are never trapped running a burst capture.
+                (void)std::remove(benchBurstCfgPath.c_str());
+                size_t first = 0U;
+                while (first < burstLine.size() &&
+                       (burstLine[first] == ' ' || burstLine[first] == '\t' ||
+                        burstLine[first] == '\r' || burstLine[first] == '\n')) {
+                    ++first;
+                }
+                size_t last = burstLine.size();
+                while (last > first &&
+                       (burstLine[last - 1U] == ' ' || burstLine[last - 1U] == '\t' ||
+                        burstLine[last - 1U] == '\r' || burstLine[last - 1U] == '\n')) {
+                    --last;
+                }
+                const std::string trimmed = burstLine.substr(first, last - first);
+                if (launch.BurstCaptureSpec.empty() && !trimmed.empty()) {
+                    if (Fast::Deko3d::ParseBurstCaptureSpec(trimmed).has_value()) {
+                        launch.BurstCaptureSpec = trimmed;
+                    } else {
+                        std::fprintf(stderr,
+                                     "SM3DL_BURST_CAPTURE ignoring invalid config/bench_burst: %s\n",
+                                     trimmed.c_str());
+                    }
+                }
+            }
+        }
+#endif
 #if !defined(__SWITCH__)
         if (!launch.CodePatchAvailable && !launch.A32ProcessManifestPath.empty()) {
             std::optional<std::string> envText;

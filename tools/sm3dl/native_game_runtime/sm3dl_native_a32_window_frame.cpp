@@ -4279,6 +4279,9 @@ bool NativeA32WindowSession::RunFrame() {
     if (screenshotState.WrittenCount != screenshotsBefore) {
       screenshotDrsGraceFrames = 4U;
     }
+    if (api.IsBurstCaptureFrameActive()) {
+      burstCaptureDrsGraceFrames = 4U;
+    }
     capturedTemporalSample.reset();
     const uint8_t presentedKind = renderFrameKind;
     FinishRenderFrameCost();
@@ -4825,11 +4828,15 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
   const bool drsDroppedNow =
       dynamicResolutionActive && dynamicResolution.Level() > 0U;
   const bool blackoutNow = Fast::Deko3dOpaqueBlackoutActive();
+  const bool burstCaptureActive =
+      (apiPointer != nullptr && apiPointer->IsBurstCaptureFrameActive()) ||
+      burstCaptureDrsGraceFrames > 0U;
   const double clockGpuMs =
-      (handheldClockSampleValid && !handheldClockSampleDroppedOnly)
+      (!burstCaptureActive && handheldClockSampleValid && !handheldClockSampleDroppedOnly)
           ? handheldClockSampleGpuMs
           : 0.0;
   const bool isInterpGpuSample =
+      !burstCaptureActive &&
       visualInterpolationEnabled && handheldClockSampleValid &&
       !handheldClockSampleDroppedOnly &&
       (handheldClockSampleKind ==
@@ -4837,11 +4844,13 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
        handheldClockSampleKind ==
            static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced));
   const bool tailLateNow =
+      !burstCaptureActive &&
       Fast::Deko3dRendererSelected() &&
       gLatestFilteredGpuTailLate.load(std::memory_order_acquire);
   const bool interpDroppedNow =
-      handheldClockSampleDropped ||
-      (visualInterpolationEnabled && cadenceGovernor.DropsInBetween());
+      !burstCaptureActive &&
+      (handheldClockSampleDropped ||
+       (visualInterpolationEnabled && cadenceGovernor.DropsInBetween()));
   const uint32_t desiredCfg = handheldClockController.Update(
       switchDockedNow, clockGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),

@@ -663,6 +663,9 @@ NativeA32WindowSession::~NativeA32WindowSession() {
   Sm3dlNativeGame::ShutdownSwitchBootStatusWriter();
 #endif
   StopRendering();
+  if (apiPointer != nullptr) {
+    apiPointer->FlushAndStopBurstCapture();
+  }
 }
 
 void NativeA32WindowSession::StopRendering() noexcept {
@@ -740,6 +743,7 @@ void NativeA32WindowSession::Finish() {
     });
   }
   StopRendering();
+  api.FlushAndStopBurstCapture();
   CpuProbe::Thread.Active = false;
   // The audio worker stops before anything below can tear the device down.
   Sm3dlNativeGame::SetHostAudioSuspended(true);

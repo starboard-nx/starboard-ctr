@@ -396,6 +396,13 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   if (screenshotDrsGraceFrames > 0U) {
     --screenshotDrsGraceFrames;
   }
+  if (apiPointer != nullptr && apiPointer->IsBurstCaptureFrameActive()) {
+    burstCaptureDrsGraceFrames = 4U;
+  }
+  const bool burstCaptureDrsGrace = burstCaptureDrsGraceFrames > 0U;
+  if (burstCaptureDrsGraceFrames > 0U) {
+    --burstCaptureDrsGraceFrames;
+  }
   const uint64_t savestateLoadGenNow =
       savestateLoadGeneration.load(std::memory_order_acquire);
   if (savestateLoadGenNow != lastSavestateLoadGeneration) {
@@ -531,7 +538,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
       fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr,
       drsStageName, drsActiveNonStageScene,
-      autoSaveDrsGrace || pauseOrResumeGrace || screenshotDrsGrace,
+      autoSaveDrsGrace || pauseOrResumeGrace || screenshotDrsGrace || burstCaptureDrsGrace,
       non3dOrTransitionNow, warmupOrUploadActive);
   Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
   const bool gpuAvailable = timer.Available() || deko3dTiming;

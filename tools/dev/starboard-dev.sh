@@ -254,7 +254,7 @@ run_tests() {
           sm3dl_native_pica_visual_frame_equivalence_tests \
           sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
           starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
-          sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests sm3dl_deko3d_memory_policy_tests \
+          sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests sm3dl_deko3d_memory_policy_tests gfx_deko3d_burst_recorder_tests \
           sm3dl_sbt_texture_cache_tests \
           sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
           sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
@@ -269,7 +269,7 @@ run_tests() {
                  sm3dl_native_pica_visual_frame_equivalence_tests \
                  sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
                  starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
-                 sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests sm3dl_deko3d_memory_policy_tests \
+                 sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests sm3dl_deko3d_memory_policy_tests gfx_deko3d_burst_recorder_tests \
                  sm3dl_sbt_texture_cache_tests \
                  sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
                  sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
@@ -291,6 +291,7 @@ run_tests() {
       python3 "$ROOT/starboard-ctr/tools/dev/test_dev_layout_tools.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_analyze_hw_logs.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_check_frame_glitches.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_analyze_burst_capture.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_bench_uam_shaders.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_sync_all_ports.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_deploy_switch.py"
