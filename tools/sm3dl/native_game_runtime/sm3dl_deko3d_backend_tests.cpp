@@ -11112,6 +11112,216 @@ int main() {
               static_assert(kConstexprCensus.Bound() == 1U && kConstexprCensus.Skipped() == 1U);
             }
 
+            // 7c) Track 1 Wave B3: pre-canonicalization vertex fallback propagation for older shader packs.
+            {
+              using Fast::Deko3d::ClassifyPicaNormquatAlignGeometryShader;
+              using Fast::Deko3d::DrainPendingPicaStages;
+              using Fast::Deko3d::IsPreCanonVertexFallback;
+              using Fast::Deko3d::PicaNormquatGsReason;
+              using Fast::Deko3d::PicaPendingStage;
+              using Fast::Deko3d::PicaShaderIdentityHash;
+              using Fast::Deko3d::PicaStageCache;
+              using Fast::Deko3d::PicaStageEntry;
+              using Fast::Deko3d::ResolvePicaStageWithFallback;
+              using Fast::Deko3d::ShouldUsePicaNormquatAlignGeometryShader;
+              using Fast::Renderer3ds::PicaShaderSourceIdentity;
+              using R = PicaNormquatGsReason;
+
+              constexpr std::string_view kCanonVs =
+                  "uniform vs_data { uint b; int flip_viewport; int canonicalize_normquat; };\n"
+                  "void main() { if (uniforms.canonicalize_normquat != 0) {} }\n";
+              constexpr std::string_view kPreCanonVs =
+                  "uniform vs_data { uint b; int flip_viewport; };\n"
+                  "void main() {}\n";
+              constexpr std::string_view kNoNormquatVs =
+                  "uniform vs_data { uint b; int flip_viewport; };\n"
+                  "void main() { gl_Position = vec4(0.0); }\n";
+
+              // Detector: only flags a fallback vertex stage lacking canonicalize_normquat
+              // when the primary vertex stage requested and emitted canonicalization.
+              static_assert(IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kCanonVs, kPreCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kCanonVs, kCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kCanonVs, ""));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kNoNormquatVs, kPreCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, 0U, kCanonVs, kPreCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Fragment, kShaderDialectCanonicalizeNormquat, kCanonVs, kPreCanonVs));
+              static_assert(IsPreCanonVertexFallback(
+                  ShaderStage::Vertex,
+                  static_cast<uint16_t>(kShaderDialectCanonicalizeNormquat | kShaderDialectParametric),
+                  kCanonVs, kPreCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex,
+                  static_cast<uint16_t>(kShaderDialectCanonicalizeNormquat | kShaderDialectBoolSpecialized),
+                  kCanonVs, kCanonVs));
+
+              // Classifier: vertexStageUsedPreCanonFallback=true treats normquatCanonicalized as false
+              // across every mode, bump mask, topology, and draw class.
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/false) ==
+                            R::SkippedCanon);
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/true) ==
+                            R::Uncanon);
+              static_assert(ShouldUsePicaNormquatAlignGeometryShader(
+                  kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                  PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/true));
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAllLit, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/true) ==
+                            R::Uncanon);
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeBumpOnly, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/true) ==
+                            R::SkippedOff);
+
+              bool fallbackMatchesUncanon = true;
+              constexpr PicaTopology kBadTopo = static_cast<PicaTopology>(99U);
+              for (const uint8_t mode : {kDeko3dNormquatGsModeOff, kDeko3dNormquatGsModeAuto,
+                                         kDeko3dNormquatGsModeBumpOnly, kDeko3dNormquatGsModeAllLit, uint8_t{99U}}) {
+                for (uint32_t bits = 0U; bits < 32U; ++bits) {
+                  const bool noColor = (bits & 1U) != 0U;
+                  const bool depthOnly = (bits & 2U) != 0U;
+                  const bool ui = (bits & 4U) != 0U;
+                  const bool lighting = (bits & 8U) != 0U;
+                  const bool canon = (bits & 16U) != 0U;
+                  for (const uint8_t bump : {uint8_t{0U}, uint8_t{1U}, uint8_t{4U}}) {
+                    for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
+                                                    PicaTopology::TriangleFan, kBadTopo}) {
+                      const R withFallback = ClassifyPicaNormquatAlignGeometryShader(
+                          mode, noColor, depthOnly, ui, lighting, canon, bump, topo, 0.0F, true);
+                      const R uncanonRef = ClassifyPicaNormquatAlignGeometryShader(
+                          mode, noColor, depthOnly, ui, lighting, false, bump, topo, 0.0F, false);
+                      const bool bindWithFallback = ShouldUsePicaNormquatAlignGeometryShader(
+                          mode, noColor, depthOnly, ui, lighting, canon, bump, topo, 0.0F, true);
+                      const bool bindUncanonRef = ShouldUsePicaNormquatAlignGeometryShader(
+                          mode, noColor, depthOnly, ui, lighting, false, bump, topo, 0.0F, false);
+                      fallbackMatchesUncanon = fallbackMatchesUncanon &&
+                                               withFallback == uncanonRef &&
+                                               bindWithFallback == bindUncanonRef;
+                    }
+                  }
+                }
+              }
+              Require(fallbackMatchesUncanon,
+                      "Wave B3: vertexStageUsedPreCanonFallback=true must match normquatCanonicalized=false across all draw combinations");
+
+              // End-to-end stage cache + pending fallback propagation:
+              //   1) Pending pre-canon fallback binds GS (Uncanon) while canonicalizing VS compiles.
+              //   2) Completing primary hot-swaps to UsedPreCanonFallback=false (SkippedCanon).
+              //   3) Failed primary (via poll or DrainPendingPicaStages) permanently pins
+              //      UsedPreCanonFallback=true (Uncanon) so upgraders never see seams.
+              //   4) Canonicalizing generic fallback (e.g. bool-spec) keeps UsedPreCanonFallback=false.
+              int preCanonVs = 11;
+              int canonVs = 22;
+              int genericCanonVs = 33;
+              PicaStageCache<int> stageCache;
+              std::unordered_map<PicaShaderSourceIdentity, PicaPendingStage<int>, PicaShaderIdentityHash> pendingMap;
+
+              const PicaShaderSourceIdentity upgradeId{0xB301ULL, 0x1111ULL, 512U};
+              bool compileReady = false;
+              bool compileFailed = false;
+              auto pollFn = [&](uint64_t, bool, uint64_t, bool* failed) -> const int* {
+                if (failed != nullptr) *failed = compileFailed;
+                return compileReady ? &canonVs : nullptr;
+              };
+              const bool preCanonFlag = IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kCanonVs, kPreCanonVs);
+              auto resolveUpgradeFresh = [&](PicaPendingStage<int>& pendingInfo) -> PicaStageEntry<int> {
+                pendingInfo = {0xB3010001ULL, 336U, &preCanonVs, 320U, 0U, 0U, preCanonFlag};
+                return {&preCanonVs, 320U, true, 0U, preCanonFlag};
+              };
+
+              const auto e1 = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, upgradeId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              Require(e1.Shader == &preCanonVs && e1.Pending && e1.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, e1.UsedPreCanonFallback) == R::Uncanon,
+                      "Wave B3: initial pre-canon fallback bind must classify as Uncanon and bind GS");
+
+              const auto e2 = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, upgradeId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              Require(e2.Shader == &preCanonVs && e2.Pending && e2.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, e2.UsedPreCanonFallback) == R::Uncanon,
+                      "Wave B3: subsequent pending polls must preserve UsedPreCanonFallback=true");
+
+              compileReady = true;
+              const auto e3 = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, upgradeId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              Require(e3.Shader == &canonVs && !e3.Pending && !e3.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, e3.UsedPreCanonFallback) == R::SkippedCanon,
+                      "Wave B3: primary completion must clear UsedPreCanonFallback and drop GS to SkippedCanon");
+
+              const auto e4 = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, upgradeId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              Require(e4.Shader == &canonVs && !e4.Pending && !e4.UsedPreCanonFallback,
+                      "Wave B3: cached primary stage retains UsedPreCanonFallback=false");
+
+              // Failed compile via ResolvePicaStageWithFallback poll permanently pins UsedPreCanonFallback=true.
+              const PicaShaderSourceIdentity pollFailId{0xB302ULL, 0x2222ULL, 512U};
+              compileReady = false;
+              compileFailed = false;
+              (void)ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, pollFailId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              compileFailed = true;
+              const auto failPoll = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, pollFailId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              const auto failCached = stageCache.GetEntry(pollFailId, []() -> PicaStageEntry<int> { return {}; });
+              Require(failPoll.Shader == &preCanonVs && !failPoll.Pending && failPoll.UsedPreCanonFallback &&
+                          failCached.Shader == &preCanonVs && failCached.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, failCached.UsedPreCanonFallback) == R::Uncanon,
+                      "Wave B3: poll failure must permanently pin UsedPreCanonFallback=true in stage cache");
+
+              // Failed compile via DrainPendingPicaStages also permanently pins UsedPreCanonFallback=true.
+              const PicaShaderSourceIdentity drainFailId{0xB303ULL, 0x3333ULL, 512U};
+              pendingMap.emplace(
+                  drainFailId, PicaPendingStage<int>{0xB3030001ULL, 336U, &preCanonVs, 320U, 0U, 0U, true});
+              DrainPendingPicaStages(stageCache, pendingMap, [](uint64_t, bool* failed) -> const int* {
+                if (failed != nullptr) *failed = true;
+                return nullptr;
+              });
+              const auto drainPinned = stageCache.GetEntry(drainFailId, []() -> PicaStageEntry<int> { return {}; });
+              Require(drainPinned.Shader == &preCanonVs && !drainPinned.Pending && drainPinned.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, drainPinned.UsedPreCanonFallback) == R::Uncanon,
+                      "Wave B3: DrainPendingPicaStages compile failure must preserve UsedPreCanonFallback=true");
+
+              // Canonicalizing fallback (bool-spec falling back to generic canonicalizing VS) keeps SkippedCanon.
+              const PicaShaderSourceIdentity boolSpecId{0xB304ULL, 0x4444ULL, 512U};
+              const bool boolSpecFallbackPreCanon = IsPreCanonVertexFallback(
+                  ShaderStage::Vertex,
+                  static_cast<uint16_t>(kShaderDialectCanonicalizeNormquat | kShaderDialectBoolSpecialized),
+                  kCanonVs, kCanonVs);
+              compileReady = false;
+              compileFailed = false;
+              const auto bsEntry = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, boolSpecId, true, kUnlimitedWaitNs, pollFn,
+                  [&](PicaPendingStage<int>& pendingInfo) -> PicaStageEntry<int> {
+                    pendingInfo = {0xB3040001ULL, 336U, &genericCanonVs, 336U, 0U, 0U, boolSpecFallbackPreCanon};
+                    return {&genericCanonVs, 336U, true, 0U, boolSpecFallbackPreCanon};
+                  });
+              Require(bsEntry.Shader == &genericCanonVs && bsEntry.Pending && !bsEntry.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, bsEntry.UsedPreCanonFallback) == R::SkippedCanon,
+                      "Wave B3: canonicalizing generic fallback must keep UsedPreCanonFallback=false (SkippedCanon)");
+            }
+
             // 8) Embedded kPicaNormquatAlignGeometryDksh binary verification:
             //    valid DKSH layout, geometry stage (type == 2), 0 per-warp scratch, compact GPRs (<= 32).
             const std::span<const uint8_t> gsDksh(kPicaNormquatAlignGeometryDksh);

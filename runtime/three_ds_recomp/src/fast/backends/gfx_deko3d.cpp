@@ -932,7 +932,9 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                             const size_t fallbackBytes = prewarmedFallbackUsed != 0U
                                                              ? static_cast<size_t>(prewarmedFallbackUsed)
                                                              : static_cast<size_t>(-1);
-                            return {fallbackShader, fallbackBytes, false, 0U};
+                            const bool fallbackPreCanon = Deko3d::IsPreCanonVertexFallback(
+                                stage, dialectFlags, canonical, fallbackCanonical);
+                            return {fallbackShader, fallbackBytes, false, 0U, fallbackPreCanon};
                         }
                     }
                     return {};
@@ -974,6 +976,7 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             const bool optionalReadyOnly = Deko3d::IsOptionalReadyOnlyVertexVariant(stage, dialectFlags);
             uint64_t fallbackKey = 0U;
             size_t fallbackUsedBytes = static_cast<size_t>(-1);
+            bool fallbackIsPreCanon = false;
             std::string translatedFallback;
             if (stage == Deko3d::ShaderStage::Vertex) {
                 const uint64_t primaryKey = Deko3d::ShaderTextKey(stage, translated);
@@ -984,6 +987,8 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                         fallbackUsedBytes = prewarmedFallbackUsed != 0U
                                                 ? static_cast<size_t>(prewarmedFallbackUsed)
                                                 : static_cast<size_t>(-1);
+                        fallbackIsPreCanon =
+                            Deko3d::IsPreCanonVertexFallback(stage, dialectFlags, canonical, fallbackCanonical);
                     } else if (!fallbackCanonical.empty()) {
                         std::string fallbackError;
                         if (Renderer3ds::TranslatePicaShaderToOpenGl43(fallbackCanonical, translatedFallback,
@@ -992,6 +997,8 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                             if (candidateKey != primaryKey && mShaders.HasReadyKey(stage, candidateKey)) {
                                 fallbackKey = candidateKey;
                                 fallbackUsedBytes = PicaGlUniformTrim::VertexUsedBytes(translatedFallback);
+                                fallbackIsPreCanon = Deko3d::IsPreCanonVertexFallback(
+                                    stage, dialectFlags, canonical, fallbackCanonical);
                             }
                         }
                     }
@@ -1014,6 +1021,8 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                     // only the generic fallback so we never compile the optional
                     // variant.
                     fallbackUsedBytes = PicaGlUniformTrim::VertexUsedBytes(translatedFallback);
+                    fallbackIsPreCanon =
+                        Deko3d::IsPreCanonVertexFallback(stage, dialectFlags, canonical, fallbackCanonical);
                     shader = mShaders.Find(stage, translatedFallback, block, &pending, &key, waitLimitNs);
                     usedFallback = true;
                 }
@@ -1065,19 +1074,20 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                         stage, stateKey, dialectFlags, key, usedBytes, canonicalStageFlags);
                 }
             }
+            const bool entryUsedPreCanonFallback = usedFallback && fallbackIsPreCanon;
             if (pending) {
                 if (resolvedFromOptionalFallback) {
-                    pendingInfo = {key, fallbackUsedBytes, nullptr, static_cast<size_t>(-1), 0U, 0U};
-                    return {nullptr, fallbackUsedBytes, true, 0U};
+                    pendingInfo = {key, fallbackUsedBytes, nullptr, static_cast<size_t>(-1), 0U, 0U, false};
+                    return {nullptr, fallbackUsedBytes, true, 0U, false};
                 }
                 pendingInfo = {key, usedBytes, usedFallback ? shader : nullptr,
                                usedFallback ? fallbackUsedBytes : static_cast<size_t>(-1),
-                               canonicalStageFlags, 0U};
+                               canonicalStageFlags, 0U, entryUsedPreCanonFallback};
                 return {usedFallback ? shader : nullptr, usedFallback ? fallbackUsedBytes : usedBytes, true,
-                        usedFallback ? uint8_t{0U} : canonicalStageFlags};
+                        usedFallback ? uint8_t{0U} : canonicalStageFlags, entryUsedPreCanonFallback};
             }
             return {shader, usedFallback ? fallbackUsedBytes : usedBytes, false,
-                    usedFallback ? uint8_t{0U} : canonicalStageFlags};
+                    usedFallback ? uint8_t{0U} : canonicalStageFlags, entryUsedPreCanonFallback};
         });
     if (pendingStages.size() != pendingBefore) {
         InvalidateProgramCaches();
@@ -1403,6 +1413,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         }
         program.Vertex = vertex.Shader;
         program.VertexUsedBytes = vertex.UsedUniformBytes;
+        program.VertexStageUsedPreCanonFallback = vertex.UsedPreCanonFallback;
         // Depth-only copy (config/depth_prepass) or colour-mask-zero
         // stencil/depth pass without discard/gl_FragDepth: bind the empty
         // embedded fragment shader so Maxwell rasterises depth/stencil without
@@ -1498,6 +1509,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     }
     program.Vertex = vertex.Shader;
     program.VertexUsedBytes = vertex.UsedUniformBytes;
+    program.VertexStageUsedPreCanonFallback = vertex.UsedPreCanonFallback;
     Deko3d::PicaStageEntry<DkShader> uber;
     if (program.Vertex != nullptr) {
         // Not blocking (except coupled stencil draws or transition sync above):

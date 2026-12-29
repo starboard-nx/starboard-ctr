@@ -255,6 +255,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         size_t VertexUsedBytes = static_cast<size_t>(-1);
         size_t FragmentUsedBytes = static_cast<size_t>(-1);
         uint8_t FragmentStageFlags = 0U;
+        bool VertexStageUsedPreCanonFallback = false;
     };
     // The shaders of a draw (package 3); no draw ever compiles.
     PicaProgram ResolvePicaProgram(const GfxNativePicaDrawView& draw, bool noColorShader = false,

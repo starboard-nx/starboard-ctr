@@ -2748,7 +2748,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     const Deko3d::PicaNormquatGsReason normquatGsReason = Deko3d::ClassifyPicaNormquatAlignGeometryShader(
         normquatGsMode, noColorShader || vsIsPositionOnly, draw.DepthOnly, is2dUi,
         fragmentLightingEnabled, draw.NormquatCanonicalized, bumpTextureSlotMask,
-        draw.Topology, draw.GlyphOutline);
+        draw.Topology, draw.GlyphOutline, program.VertexStageUsedPreCanonFallback);
     mCounters.PicaNormquatGs.NoteDraw(normquatGsReason);
     const DkShader* wantGeom =
         Deko3d::PicaNormquatGsReasonBindsShader(normquatGsReason) ? mPicaNormquatAlignGeometry : nullptr;

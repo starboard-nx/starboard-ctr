@@ -492,6 +492,27 @@ inline constexpr uint16_t kShaderDialectFastMathV10 = 1U << 7U;
            (dialectFlags & kShaderDialectBoolSpecialized) == 0U;
 }
 
+// Returns true when a fallback vertex stage replaces a canonicalizing primary
+// vertex stage without honoring canonicalize_normquat (e.g. older v2..v11
+// shader packs). When true, the bound fallback stage ignores the uniform so
+// the normquat-alignment geometry shader stays bound (Uncanon) until the
+// canonicalizing primary finishes compiling (or permanently if compilation is
+// disabled or fails).
+[[nodiscard]] constexpr bool IsPreCanonVertexFallback(
+    ShaderStage stage, uint16_t dialectFlags, std::string_view primaryCanonical,
+    std::string_view fallbackCanonical) noexcept {
+    if (stage != ShaderStage::Vertex ||
+        (dialectFlags & kShaderDialectCanonicalizeNormquat) == 0U ||
+        fallbackCanonical.empty()) {
+        return false;
+    }
+    if (!primaryCanonical.empty() &&
+        primaryCanonical.find("canonicalize_normquat") == std::string_view::npos) {
+        return false;
+    }
+    return fallbackCanonical.find("canonicalize_normquat") == std::string_view::npos;
+}
+
 inline constexpr uint8_t kShaderStageFlagNoDiscard = 1U << 0U;
 inline constexpr uint8_t kShaderStageFlagNoFragDepth = 1U << 1U;
 inline constexpr uint8_t kShaderStageFlagNoImageStore = 1U << 2U;

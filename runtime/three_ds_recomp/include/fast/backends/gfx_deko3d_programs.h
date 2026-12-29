@@ -129,6 +129,10 @@ template <typename T> struct PicaStageEntry {
     // kShaderStageFlagNoFragDepth, kShaderStageFlagNoImageStore); 0 for vertex
     // stages or unknown.
     uint8_t StageFlags = 0U;
+    // True when a pre-canonicalization fallback vertex stage (ignoring
+    // canonicalize_normquat) is bound in place of a canonicalizing primary
+    // vertex stage (e.g. older v2..v11 shader packs).
+    bool UsedPreCanonFallback = false;
 };
 
 // Stage resolutions by canonical source identity. T is the shader object
@@ -214,6 +218,7 @@ template <typename T> struct PicaPendingStage {
     size_t FallbackUsedUniformBytes = static_cast<size_t>(-1);
     uint8_t StageFlags = 0U;
     uint8_t FallbackStageFlags = 0U;
+    bool FallbackUsedPreCanon = false;
 };
 
 // Resolves a stage through `cache` and `pendingStages`, returning a ready
@@ -238,9 +243,9 @@ PicaStageEntry<T> ResolvePicaStageWithFallback(
             if (shader == nullptr && !failed) {
                 if (hasFallback) {
                     return {pending->second.FallbackShader, pending->second.FallbackUsedUniformBytes, true,
-                            pending->second.FallbackStageFlags};
+                            pending->second.FallbackStageFlags, pending->second.FallbackUsedPreCanon};
                 }
-                return {nullptr, pending->second.UsedUniformBytes, true, pending->second.StageFlags};
+                return {nullptr, pending->second.UsedUniformBytes, true, pending->second.StageFlags, false};
             }
             const T* resolved = shader != nullptr ? shader : pending->second.FallbackShader;
             const size_t usedBytes = shader != nullptr
@@ -249,7 +254,9 @@ PicaStageEntry<T> ResolvePicaStageWithFallback(
             const uint8_t flags = shader != nullptr
                                       ? pending->second.StageFlags
                                       : pending->second.FallbackStageFlags;
-            const PicaStageEntry<T> entry{resolved, usedBytes, false, flags};
+            const bool usedPreCanonFallback =
+                shader != nullptr ? false : pending->second.FallbackUsedPreCanon;
+            const PicaStageEntry<T> entry{resolved, usedBytes, false, flags, usedPreCanonFallback};
             cache.Insert(identity, entry);
             pendingStages.erase(pending);
             return entry;
@@ -279,7 +286,9 @@ void DrainPendingPicaStages(PicaStageCache<T>& cache, PendingMap& pendingStages,
             const uint8_t flags = shader != nullptr
                                       ? it->second.StageFlags
                                       : it->second.FallbackStageFlags;
-            cache.Insert(it->first, {resolved, usedBytes, false, flags});
+            const bool usedPreCanonFallback =
+                shader != nullptr ? false : it->second.FallbackUsedPreCanon;
+            cache.Insert(it->first, {resolved, usedBytes, false, flags, usedPreCanonFallback});
             it = pendingStages.erase(it);
         } else {
             ++it;

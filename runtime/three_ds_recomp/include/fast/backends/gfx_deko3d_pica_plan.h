@@ -6817,22 +6817,22 @@ enum class PicaNormquatGsReason : uint8_t {
 //      through a new tangent-preserving vertex variant, which would force a
 //      shader-cache rebuild. So there is no safe zero-rebuild reduction of
 //      Uncanon; the census exists to show on device how much it costs.
-//   3. Opposite-direction gap, left unchanged here: while a canonicalizing
-//      vertex stage is missing from the pack, ResolvePicaStage() binds the
-//      pre-canonicalization FallbackVertexShaderSource / FallbackVertexDkshKey
-//      stage (until the primary finishes compiling; for good when the compile
-//      fails or compiling is disabled). That stage ignores
-//      canonicalize_normquat while NormquatCanonicalized stays true, so those
-//      draws count as SkippedCanon and rasterize unaligned hemispheres without
-//      the geometry shader. Closing it means carrying a "fallback vertex stage
-//      bound" bit from PicaStageEntry through the program to this classifier
-//      and treating such draws as Uncanon: more geometry shader draws, never
-//      fewer.
+//   3. Upgrader pre-canonicalization fallback (older v2..v11 shader packs):
+//      when a canonicalizing vertex stage is missing from the pack,
+//      ResolvePicaStage() binds the pre-canonicalization fallback vertex stage
+//      (until the primary finishes compiling, or permanently if compiling is
+//      disabled/fails). That stage ignores canonicalize_normquat while
+//      NormquatCanonicalized stays true, so PicaStageEntry propagates
+//      UsedPreCanonFallback through PicaProgram into
+//      vertexStageUsedPreCanonFallback here, treating the draw as
+//      uncanonicalized (Uncanon) so the alignment GS stays bound with zero
+//      lighting seams and no shader-pack rebuild.
 [[nodiscard]] constexpr PicaNormquatGsReason ClassifyPicaNormquatAlignGeometryShader(
     uint8_t mode, bool noColorShader, bool depthOnly, bool is2dUi,
     bool fragmentLightingEnabled, bool normquatCanonicalized,
     uint8_t bumpTextureSlotMask, Renderer3ds::PicaTopology topology,
-    float glyphOutline = 0.0F) noexcept {
+    float glyphOutline = 0.0F,
+    bool vertexStageUsedPreCanonFallback = false) noexcept {
     if (noColorShader || depthOnly || is2dUi || !fragmentLightingEnabled || !(glyphOutline == 0.0F)) {
         return PicaNormquatGsReason::None;
     }
@@ -6849,13 +6849,16 @@ enum class PicaNormquatGsReason : uint8_t {
                    ? PicaNormquatGsReason::Bump
                    : PicaNormquatGsReason::SkippedOff;
     }
+    const bool effectiveNormquatCanonicalized =
+        normquatCanonicalized && !vertexStageUsedPreCanonFallback;
     switch (mode) {
         case kDeko3dNormquatGsModeAuto:
-            return normquatCanonicalized ? PicaNormquatGsReason::SkippedCanon : PicaNormquatGsReason::Uncanon;
+            return effectiveNormquatCanonicalized ? PicaNormquatGsReason::SkippedCanon : PicaNormquatGsReason::Uncanon;
         case kDeko3dNormquatGsModeBumpOnly:
-            return normquatCanonicalized ? PicaNormquatGsReason::SkippedCanon : PicaNormquatGsReason::SkippedOff;
+            return effectiveNormquatCanonicalized ? PicaNormquatGsReason::SkippedCanon
+                                                  : PicaNormquatGsReason::SkippedOff;
         case kDeko3dNormquatGsModeAllLit:
-            return normquatCanonicalized ? PicaNormquatGsReason::Forced : PicaNormquatGsReason::Uncanon;
+            return effectiveNormquatCanonicalized ? PicaNormquatGsReason::Forced : PicaNormquatGsReason::Uncanon;
         default:
             return PicaNormquatGsReason::SkippedOff;
     }
@@ -6865,10 +6868,11 @@ enum class PicaNormquatGsReason : uint8_t {
     uint8_t mode, bool noColorShader, bool depthOnly, bool is2dUi,
     bool fragmentLightingEnabled, bool normquatCanonicalized,
     uint8_t bumpTextureSlotMask, Renderer3ds::PicaTopology topology,
-    float glyphOutline = 0.0F) noexcept {
+    float glyphOutline = 0.0F,
+    bool vertexStageUsedPreCanonFallback = false) noexcept {
     return PicaNormquatGsReasonBindsShader(ClassifyPicaNormquatAlignGeometryShader(
         mode, noColorShader, depthOnly, is2dUi, fragmentLightingEnabled, normquatCanonicalized,
-        bumpTextureSlotMask, topology, glyphOutline));
+        bumpTextureSlotMask, topology, glyphOutline, vertexStageUsedPreCanonFallback));
 }
 
 // Per-reason census of the normquat-alignment geometry shader decision on lit
