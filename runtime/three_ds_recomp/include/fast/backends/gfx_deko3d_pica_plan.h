@@ -7548,6 +7548,114 @@ struct PicaVertexExtentCache {
     }
 };
 
+// ---- Wave C4: the binds C3 left paired, per-address or outside the cache ----
+
+// The viewport dkCmdBufSetViewports last wrote, as bit patterns. It lives in
+// the one function every viewport goes through (ApplyDkViewport), so it is what
+// the hardware holds no matter which path set it: a path that forgets to
+// invalidate cannot leave a stale viewport behind, and a viewport that is
+// already in place is not written again. Bit patterns, not float compares:
+// -0.0 after +0.0 is written again, a repeated NaN is not.
+struct PicaViewportEmitCache {
+    bool Valid = false;
+    std::array<uint32_t, 6> Bits{};
+
+    // The command stream may hold another viewport now (new frame, state reset).
+    constexpr void Invalidate() noexcept { Valid = false; }
+
+    // True: this viewport has to be written, and counts as written from now on.
+    // False: it is the viewport already in place.
+    [[nodiscard]] constexpr bool ShouldEmit(float x, float y, float width, float height, float nearZ,
+                                            float farZ) noexcept {
+        const std::array<uint32_t, 6> want = {std::bit_cast<uint32_t>(x),      std::bit_cast<uint32_t>(y),
+                                              std::bit_cast<uint32_t>(width),  std::bit_cast<uint32_t>(height),
+                                              std::bit_cast<uint32_t>(nearZ),  std::bit_cast<uint32_t>(farZ)};
+        if (Valid && want == Bits) {
+            return false;
+        }
+        Bits = want;
+        Valid = true;
+        return true;
+    }
+};
+
+// dkCmdBufBindVtxAttribState and dkCmdBufBindVtxBufferState write disjoint
+// state (attribute formats / buffer strides and divisors), so each is bound
+// only when its own half changed. Two layouts that differ in one half (same
+// strides with other attribute formats or constant-attribute mapping, or the
+// reverse) no longer rebind the half they share.
+struct PicaVertexInputRebindPlan {
+    bool BindAttribs = true;
+    bool BindBuffers = true;
+    [[nodiscard]] constexpr bool operator==(const PicaVertexInputRebindPlan&) const noexcept = default;
+};
+
+// boundValid: the cache knows both halves. attribsEqual: all attribute states
+// match. sameBufferCount / buffersEqual: the buffer-state call has the same
+// count and the same first `count` entries.
+[[nodiscard]] constexpr PicaVertexInputRebindPlan PlanPicaVertexInputRebind(bool boundValid, bool attribsEqual,
+                                                                            bool sameBufferCount,
+                                                                            bool buffersEqual) noexcept {
+    if (!boundValid) {
+        return {true, true};
+    }
+    return {!attribsEqual, !sameBufferCount || !buffersEqual};
+}
+
+// dkCmdBufBindIdxBuffer takes an address and no size, and dkCmdBufDrawIndexed
+// reads index firstIndex + i at address + (firstIndex + i) * indexSize. A draw
+// whose indices sit at or above the bound address, a whole number of indices
+// away, reads the same bytes through firstIndex without a new bind; streamed
+// indices move up with every draw, so most indexed draws qualify. First index
+// plus count stays within kPicaIndexBaseReuseMaxIndex.
+inline constexpr uint64_t kPicaIndexBaseReuseMaxIndex = 0x0FFFFFFFU;
+
+struct PicaIndexBindPlan {
+    bool Rebind = true;       // dkCmdBufBindIdxBuffer(format, wantAddr); the base becomes wantAddr
+    uint32_t FirstIndex = 0U; // firstIndex of dkCmdBufDrawIndexed
+    [[nodiscard]] constexpr bool operator==(const PicaIndexBindPlan&) const noexcept = default;
+};
+
+// reuseEnabled false is the pre-C4 rule: rebind unless address and format are
+// the bound ones, firstIndex 0. indexSize is the size of one index in bytes.
+[[nodiscard]] constexpr PicaIndexBindPlan PlanPicaIndexBind(bool reuseEnabled, bool boundValid, uint64_t boundBase,
+                                                            bool sameFormat, uint64_t wantAddr, uint32_t indexSize,
+                                                            uint32_t indexCount) noexcept {
+    if (!boundValid || !sameFormat) {
+        return {true, 0U};
+    }
+    if (wantAddr == boundBase) {
+        return {false, 0U};
+    }
+    if (!reuseEnabled || indexSize == 0U || wantAddr < boundBase) {
+        return {true, 0U};
+    }
+    const uint64_t deltaBytes = wantAddr - boundBase;
+    if (deltaBytes % indexSize != 0U) {
+        return {true, 0U};
+    }
+    const uint64_t firstIndex = deltaBytes / indexSize;
+    if (firstIndex > kPicaIndexBaseReuseMaxIndex || indexCount > kPicaIndexBaseReuseMaxIndex - firstIndex) {
+        return {true, 0U};
+    }
+    return {false, static_cast<uint32_t>(firstIndex)};
+}
+
+// config/deko3d_index_base_reuse: on unless the file starts with '0' (hardware
+// A/B of PlanPicaIndexBind against one bind per index address).
+[[nodiscard]] constexpr bool ResolveDeko3dIndexBaseReuse(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return true;
+    }
+    for (const char c : text) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        return c != '0';
+    }
+    return true;
+}
+
 // Key of dkCmdBufBindBlendState: the two equations and four factors, one byte
 // each (the PICA enumerators; their Dk translation is a function of them).
 [[nodiscard]] constexpr uint64_t PackPicaBlendStateKey(uint8_t equationRgb, uint8_t equationAlpha,

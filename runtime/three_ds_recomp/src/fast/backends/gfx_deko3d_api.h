@@ -487,6 +487,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // polygon-offset draws (2^23 units per unit; "0" selects the pre-C1a 2^24
     // for hardware A/B). Never changes which draws fold.
     float mDepthBiasUnitsPerUnit = Deko3d::kPicaZ24DepthBiasUnitsPerUnit;
+    // config/deko3d_index_base_reuse: indexed PICA draws above the bound index
+    // address use firstIndex instead of a new dkCmdBufBindIdxBuffer ("0": one
+    // bind per index address, for hardware A/B).
+    bool mIndexBaseReuse = true;
     // Tracks whether the GPU queue currently has a geometry shader bound.
     // Deko3D queue shader state persists across command list submissions, so
     // this MUST only be cleared when UnbindPicaGeometryShaderIfActive() emits
@@ -584,14 +588,17 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         float DepthBiasUnits = 0.0F;
         DkFace CullMode = DkFace_None;
         DkFrontFace FrontFace = DkFrontFace_CCW;
-        bool ViewportValid = false;
-        Deko3d::PicaViewportF Viewport{};
+        // What dkCmdBufSetViewports last wrote (Wave C4). ApplyDkViewport is the
+        // only writer and keeps it, for PICA draws and every other path alike.
+        Deko3d::PicaViewportEmitCache HwViewport{};
         bool ViewportSwizzleSet = false;
         bool ScissorValid = false;
         DkScissor Scissor{};
         bool IndexValid = false;
         DkIdxFormat IndexFormat = DkIdxFormat_Uint16;
-        DkGpuAddr IndexStream = DK_GPU_ADDR_INVALID;
+        // Address dkCmdBufBindIdxBuffer was given; draws above it reach their
+        // indices through firstIndex (Wave C4, Deko3d::PlanPicaIndexBind).
+        DkGpuAddr IndexBase = DK_GPU_ADDR_INVALID;
         bool MultisampleValid = false;
         uint8_t MultisampleSamples = 1U;
         bool MultisampleAlphaToCoverage = false;
@@ -727,8 +734,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // hardware viewport clip rect garbage: black screen).
     void ApplyDkViewport(DkCmdBuf cmd, float x, float y, float width, float height,
                          float nearZ = 0.0F, float farZ = 1.0F) noexcept {
-        const DkViewport viewport = {x, y, width, height, nearZ, farZ};
-        dkCmdBufSetViewports(cmd, 0, &viewport, 1);
+        // Wave C4: a viewport that is already in place is not written again
+        // (mDrawState.HwViewport; mDrawState.Reset() forgets it).
+        if (mDrawState.HwViewport.ShouldEmit(x, y, width, height, nearZ, farZ)) {
+            const DkViewport viewport = {x, y, width, height, nearZ, farZ};
+            dkCmdBufSetViewports(cmd, 0, &viewport, 1);
+        }
         if (!mDrawState.ViewportSwizzleSet) {
             const DkViewportSwizzle swizzle = {DkSwizzle_PositiveX, Deko3d::ClipYSwizzleNegates(mFlipY)
                                                                         ? DkSwizzle_NegativeY

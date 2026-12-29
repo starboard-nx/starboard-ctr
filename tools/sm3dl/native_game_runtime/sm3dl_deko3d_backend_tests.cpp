@@ -7988,7 +7988,304 @@ void TestWaveC3DrawStateElision() {
               static_cast<unsigned long long>(cases));
 }
 
+void TestWaveC4DrawStateElision() {
+  // Wave C4: viewport emit cache, split vertex-input rebind, index base reuse.
+  using Fast::Deko3d::kPicaIndexBaseReuseMaxIndex;
+  using Fast::Deko3d::PicaIndexBindPlan;
+  using Fast::Deko3d::PicaVertexInputRebindPlan;
+  using Fast::Deko3d::PicaViewportEmitCache;
+  using Fast::Deko3d::PlanPicaIndexBind;
+  using Fast::Deko3d::PlanPicaVertexInputRebind;
+  using Fast::Deko3d::ResolveDeko3dIndexBaseReuse;
+  uint64_t cases = 0U;
+  uint32_t rng = 0x51C4D00DU;
+  const auto next = [&rng]() noexcept {
+    rng = rng * 1664525U + 1013904223U;
+    return rng >> 8U;
+  };
+
+  // 1) Viewport: written exactly when the viewport in place is unknown or differs.
+  {
+    using Viewport = std::array<float, 6>;
+    using Bits = std::array<uint32_t, 6>;
+    const auto bitsOf = [](const Viewport& v) {
+      Bits bits{};
+      for (size_t i = 0U; i < bits.size(); ++i) {
+        bits[i] = std::bit_cast<uint32_t>(v[i]);
+      }
+      return bits;
+    };
+    static_assert([] {
+      PicaViewportEmitCache cache{};
+      return cache.ShouldEmit(0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 1.0F) &&
+             !cache.ShouldEmit(0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 1.0F) &&
+             cache.ShouldEmit(0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 0.5F);
+    }());
+    PicaViewportEmitCache cache{};
+    const auto emit = [&cache](const Viewport& v) { return cache.ShouldEmit(v[0], v[1], v[2], v[3], v[4], v[5]); };
+    const Viewport base = {0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 1.0F};
+    Require(!cache.Valid && emit(base) && cache.Valid, "Wave C4: an unknown viewport is written");
+    Require(!emit(base) && !emit(base), "Wave C4: the viewport in place is not written again");
+    for (size_t field = 0U; field < base.size(); ++field) {
+      Viewport changed = base;
+      changed[field] += 0.25F;
+      Require(emit(changed) && !emit(changed) && emit(base) && !emit(base),
+              "Wave C4: each of the six viewport fields is part of the key");
+      ++cases;
+    }
+    cache.Invalidate();
+    Require(emit(base) && !emit(base), "Wave C4: Invalidate() forgets the viewport");
+    cache = PicaViewportEmitCache{};
+    Require(emit(base), "Wave C4: Reset() (a fresh cache) forgets the viewport");
+    Viewport negativeZero = base;
+    negativeZero[0] = -0.0F;
+    Require(emit(negativeZero) && !emit(negativeZero), "Wave C4: -0.0 after +0.0 is written (bit patterns)");
+    Viewport notANumber = base;
+    notANumber[4] = std::numeric_limits<float>::quiet_NaN();
+    Require(emit(notANumber) && !emit(notANumber), "Wave C4: a repeated NaN viewport is written once");
+
+    // 200000 viewports from PICA draws and from the paths that never touched
+    // the PICA cache (glyph outline, clears, post-FX), with Reset() in between.
+    const std::array<Viewport, 6> palette = {{
+        {0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 1.0F},   {0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 0.5F},
+        {0.0F, 0.0F, 1280.0F, 720.0F, 0.0F, 1.0F},  {40.0F, 0.0F, 320.0F, 240.0F, 0.0F, 1.0F},
+        {0.5F, -0.5F, 400.0F, 240.0F, 0.0F, 1.0F},  {0.0F, 0.0F, 640.0F, 360.0F, 0.0F, 1.0F},
+    }};
+    cache = PicaViewportEmitCache{};
+    Bits hardware{};
+    bool known = false;
+    uint64_t written = 0U;
+    uint64_t elided = 0U;
+    uint64_t resets = 0U;
+    for (uint32_t step = 0U; step < 200000U; ++step) {
+      if (next() % 40U == 0U) { // new frame / UI / post-FX epilogue: Reset()
+        for (uint32_t& word : hardware) {
+          word = 0xDEAD0000U + next();
+        }
+        cache = PicaViewportEmitCache{};
+        known = false;
+        ++resets;
+      }
+      // PICA draws repeat their viewport; other paths pick any.
+      const Viewport& want = palette[(next() % 8U < 6U) ? (step / 64U) % 2U : next() % palette.size()];
+      const Bits wantBits = bitsOf(want);
+      const bool mustWrite = !known || hardware != wantBits;
+      const bool wrote = emit(want);
+      if (wrote) {
+        hardware = wantBits;
+        known = true;
+        ++written;
+      } else {
+        ++elided;
+      }
+      Require(wrote == mustWrite, "Wave C4: a viewport is written exactly when it is unknown or differs");
+      Require(hardware == wantBits, "Wave C4: the viewport in place is always the one asked for");
+      ++cases;
+    }
+    Require(written > resets && elided > written, "Wave C4: repeated viewports are elided, resets re-write");
+  }
+
+  // 2) Vertex input: attribute state and buffer state each only when its own half changed.
+  {
+    for (uint32_t mask = 0U; mask < 16U; ++mask) {
+      const bool valid = (mask & 1U) != 0U;
+      const bool attribsEqual = (mask & 2U) != 0U;
+      const bool sameCount = (mask & 4U) != 0U;
+      const bool buffersEqual = (mask & 8U) != 0U;
+      const PicaVertexInputRebindPlan plan = PlanPicaVertexInputRebind(valid, attribsEqual, sameCount, buffersEqual);
+      Require(plan.BindAttribs == (!valid || !attribsEqual) &&
+                  plan.BindBuffers == (!valid || !sameCount || !buffersEqual),
+              "Wave C4: vertex-input halves rebind exactly when unknown or changed");
+      ++cases;
+    }
+    static_assert(PlanPicaVertexInputRebind(true, true, true, true) == (PicaVertexInputRebindPlan{false, false}));
+    static_assert(PlanPicaVertexInputRebind(true, false, true, true) == (PicaVertexInputRebindPlan{true, false}));
+    static_assert(PlanPicaVertexInputRebind(true, true, false, true) == (PicaVertexInputRebindPlan{false, true}));
+    static_assert(PlanPicaVertexInputRebind(false, true, true, true) == (PicaVertexInputRebindPlan{true, true}));
+
+    // Register model: layouts that share one half keep it bound.
+    struct Layout {
+      uint32_t Attribs = 0U; // identity of the 16 attribute states
+      uint32_t Buffers = 0U; // identity of the first Count buffer states
+      uint32_t Count = 0U;
+    };
+    const std::array<Layout, 6> layouts = {{{1U, 1U, 1U}, {2U, 1U, 1U}, {3U, 2U, 2U},
+                                            {3U, 3U, 2U}, {4U, 2U, 3U}, {1U, 1U, 1U}}};
+    Layout hardware{};
+    Layout tracked{};
+    bool valid = false;
+    uint64_t attribBinds = 0U;
+    uint64_t bufferBinds = 0U;
+    uint64_t pairedBinds = 0U; // the pre-C4 rule: both halves whenever either changed
+    for (uint32_t step = 0U; step < 100000U; ++step) {
+      if (next() % 50U == 0U) { // Reset(): something else bound vertex input state
+        hardware = {0xFFFFU + next(), 0xFFFFU + next(), 7U};
+        tracked = Layout{};
+        valid = false;
+      }
+      const Layout& want = layouts[next() % layouts.size()];
+      const PicaVertexInputRebindPlan plan = PlanPicaVertexInputRebind(
+          valid, tracked.Attribs == want.Attribs, tracked.Count == want.Count, tracked.Buffers == want.Buffers);
+      if (plan.BindAttribs || plan.BindBuffers) {
+        pairedBinds += 2U;
+      }
+      if (plan.BindAttribs) {
+        hardware.Attribs = want.Attribs;
+        tracked.Attribs = want.Attribs;
+        ++attribBinds;
+      }
+      if (plan.BindBuffers) {
+        hardware.Buffers = want.Buffers;
+        hardware.Count = want.Count;
+        tracked.Buffers = want.Buffers;
+        tracked.Count = want.Count;
+        ++bufferBinds;
+      }
+      valid = true;
+      Require(hardware.Attribs == want.Attribs && hardware.Buffers == want.Buffers && hardware.Count == want.Count,
+              "Wave C4: after a draw both vertex-input halves hold the draw's layout");
+      ++cases;
+    }
+    Require(attribBinds + bufferBinds < pairedBinds && attribBinds != 0U && bufferBinds != 0U,
+            "Wave C4: layouts sharing a half bind fewer halves than the paired rule");
+  }
+
+  // 3) Index buffer: firstIndex from the bound address instead of a new bind.
+  {
+    static_assert(PlanPicaIndexBind(true, false, 0x1000U, true, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, false, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{false, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1010U, 2U, 6U) == (PicaIndexBindPlan{false, 8U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1010U, 1U, 6U) == (PicaIndexBindPlan{false, 16U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1011U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x0FFEU, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(false, true, 0x1000U, true, 0x1010U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(false, true, 0x1000U, true, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{false, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1010U, 0U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    // The cap: first index + count <= kPicaIndexBaseReuseMaxIndex, without overflow.
+    static_assert(kPicaIndexBaseReuseMaxIndex == 0x0FFFFFFFU);
+    constexpr uint64_t kFar = 0x1000U + (kPicaIndexBaseReuseMaxIndex - 6U) * 2U;
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, kFar, 2U, 6U) ==
+                  (PicaIndexBindPlan{false, static_cast<uint32_t>(kPicaIndexBaseReuseMaxIndex - 6U)}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, kFar, 2U, 7U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, kFar + 2U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0U, true, 0xFFFFFFFFFFULL, 1U, 3U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1002U, 2U, 0xFFFFFFFFU) ==
+                  (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0U, true, 0xFFFFFFFFFFFFFFFFULL, 1U, 0xFFFFFFFFU) ==
+                  (PicaIndexBindPlan{true, 0U}));
+
+    // Every small case against the definition: the draw reads its own bytes.
+    for (uint32_t flags = 0U; flags < 8U; ++flags) {
+      const bool reuse = (flags & 1U) != 0U;
+      const bool valid = (flags & 2U) != 0U;
+      const bool sameFormat = (flags & 4U) != 0U;
+      for (const uint32_t size : {1U, 2U}) {
+        for (const uint32_t count : {0U, 1U, 6U, 300U}) {
+          for (uint64_t want = 0x0FF0U; want <= 0x1040U; ++want) {
+            const uint64_t base = 0x1000U;
+            const PicaIndexBindPlan plan = PlanPicaIndexBind(reuse, valid, base, sameFormat, want, size, count);
+            const uint64_t boundAfter = plan.Rebind ? want : base;
+            Require(boundAfter + static_cast<uint64_t>(plan.FirstIndex) * size == want,
+                    "Wave C4: bound address + firstIndex * indexSize is the draw's index address");
+            Require(!plan.Rebind || plan.FirstIndex == 0U, "Wave C4: a fresh index bind starts at index 0");
+            const bool reachable = valid && sameFormat &&
+                                   (want == base || (reuse && want > base && (want - base) % size == 0U));
+            Require(plan.Rebind == !reachable, "Wave C4: an index bind happens exactly when the base cannot serve");
+            Require(reuse || plan.FirstIndex == 0U, "Wave C4: reuse off never uses firstIndex");
+            ++cases;
+          }
+        }
+      }
+    }
+
+    // 200000 indexed draws: streamed indices moving up, cached geometry at
+    // fixed addresses, both index formats, Reset() in between. Reuse on and
+    // off run side by side on their own register files.
+    struct IndexRegisters {
+      bool Valid = false;    // the cache (mDrawState.IndexValid)
+      uint64_t Base = 0U;    // the cache (mDrawState.IndexBase)
+      uint32_t Format = 0U;  // the cache (mDrawState.IndexFormat)
+      uint64_t HwBase = 0xBAD0BAD0ULL;
+      uint32_t HwFormat = 99U;
+      uint64_t Binds = 0U;
+    };
+    IndexRegisters on{};
+    IndexRegisters off{};
+    uint64_t streamHead = 0x40000000ULL;
+    const std::array<uint64_t, 4> cachedGeometry = {0x30000000ULL, 0x30004000ULL, 0x30004001ULL, 0x50000000ULL};
+    uint64_t draws = 0U;
+    for (uint32_t step = 0U; step < 200000U; ++step) {
+      const uint32_t event = next() % 64U;
+      if (event == 0U) { // UI / post-FX / new frame: Reset()
+        for (IndexRegisters* regs : {&on, &off}) {
+          regs->Valid = false;
+          regs->HwBase = 0xBAD00000ULL + next();
+          regs->HwFormat = 99U;
+        }
+        if (next() % 4U == 0U) {
+          streamHead = 0x40000000ULL; // the stream starts over with the frame
+        }
+      }
+      const uint32_t size = (next() % 4U == 0U) ? 1U : 2U;
+      const uint32_t count = 3U + 3U * (next() % 64U);
+      uint64_t want = 0U;
+      if (next() % 4U == 0U) {
+        want = cachedGeometry[next() % cachedGeometry.size()];
+        if (size == 2U && (want & 1U) != 0U && next() % 2U == 0U) {
+          want &= ~uint64_t{1};
+        }
+      } else {
+        want = streamHead;
+        streamHead += (static_cast<uint64_t>(count) * size + 3U) & ~uint64_t{3};
+      }
+      for (IndexRegisters* regs : {&on, &off}) {
+        const bool reuse = regs == &on;
+        const PicaIndexBindPlan plan =
+            PlanPicaIndexBind(reuse, regs->Valid, regs->Base, regs->Format == size, want, size, count);
+        if (plan.Rebind) {
+          regs->HwBase = want;
+          regs->HwFormat = size;
+          regs->Valid = true;
+          regs->Base = want;
+          regs->Format = size;
+          ++regs->Binds;
+        }
+        Require(regs->HwFormat == size &&
+                    regs->HwBase + static_cast<uint64_t>(plan.FirstIndex) * size == want,
+                "Wave C4: every indexed draw reads its own indices in its own format");
+        Require(static_cast<uint64_t>(plan.FirstIndex) + count <= kPicaIndexBaseReuseMaxIndex,
+                "Wave C4: firstIndex + count stays within the cap");
+        Require(reuse || plan.FirstIndex == 0U, "Wave C4: reuse off is the pre-C4 bind rule");
+        ++cases;
+      }
+      ++draws;
+    }
+    Require(on.Binds < off.Binds && off.Binds <= draws, "Wave C4: index base reuse binds less often");
+    std::printf("sm3dl_deko3d_backend_tests: Wave C4 index binds over %llu simulated draws: %llu -> %llu\n",
+                static_cast<unsigned long long>(draws), static_cast<unsigned long long>(off.Binds),
+                static_cast<unsigned long long>(on.Binds));
+  }
+
+  // 4) config/deko3d_index_base_reuse: on unless the file starts with '0'.
+  {
+    static_assert(ResolveDeko3dIndexBaseReuse(false, ""));
+    static_assert(ResolveDeko3dIndexBaseReuse(false, "0"));
+    static_assert(ResolveDeko3dIndexBaseReuse(true, ""));
+    static_assert(ResolveDeko3dIndexBaseReuse(true, " \r\n"));
+    static_assert(ResolveDeko3dIndexBaseReuse(true, "1"));
+    static_assert(ResolveDeko3dIndexBaseReuse(true, "on"));
+    static_assert(!ResolveDeko3dIndexBaseReuse(true, "0"));
+    static_assert(!ResolveDeko3dIndexBaseReuse(true, "0\n"));
+    static_assert(!ResolveDeko3dIndexBaseReuse(true, " \t0 # one bind per index address"));
+    cases += 9U;
+  }
+  std::printf("sm3dl_deko3d_backend_tests: Wave C4 draw state elision: ok (%llu cases)\n",
+              static_cast<unsigned long long>(cases));
+}
+
 int main() {
+  TestWaveC4DrawStateElision();
   TestWaveC3DrawStateElision();
   TestMsaaPerfOptimizationsAndSafetyGuards();
   TestPass2HardwareHitchKillersAndZeroLossPost();

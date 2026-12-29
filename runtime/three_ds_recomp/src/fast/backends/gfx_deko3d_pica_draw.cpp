@@ -471,6 +471,16 @@ void GfxRenderingAPIDeko3d::InitPica() {
         Deko3d::Log("pica: depth_bias_fold=%s units_per_unit=%.1f",
                     biasFoldCalibrated ? "calibrated" : "legacy", static_cast<double>(mDepthBiasUnitsPerUnit));
     }
+    {
+        const bool indexReusePresent = ConfigFilePresent("deko3d_index_base_reuse") &&
+                                       std::ifstream(SwitchPath("config/deko3d_index_base_reuse")).good();
+        const auto indexReuseLine =
+            indexReusePresent ? ReadConfigFirstLine("deko3d_index_base_reuse") : std::nullopt;
+        mIndexBaseReuse = Deko3d::ResolveDeko3dIndexBaseReuse(
+            indexReusePresent,
+            indexReuseLine.has_value() ? std::string_view(*indexReuseLine) : std::string_view{});
+        Deko3d::Log("pica: index_base_reuse=%s", mIndexBaseReuse ? "on" : "off");
+    }
     gLeanSmaaPostPasses.store(0U, std::memory_order_relaxed);
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
@@ -2827,19 +2837,25 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             const bool layoutMatched =
                 mDrawState.VertexInputValid && mDrawState.VertexInputLayoutId != 0U &&
                 mDrawState.VertexInputLayoutId == cached.DkLayoutId;
-            if (!layoutMatched &&
-                (!mDrawState.VertexInputValid || mDrawState.VertexInputLayoutId != 0U ||
-                 mDrawState.ActiveBufferCount != bufferCount ||
-                 !DkAttribsEqual(mDrawState.Attribs, cached.DkAttribs) ||
-                 !DkBuffersEqual(mDrawState.Buffers, cached.DkBuffers, bufferCount))) {
-                dkCmdBufBindVtxAttribState(cmd, cached.DkAttribs.data(),
-                                           static_cast<uint32_t>(cached.DkAttribs.size()));
-                dkCmdBufBindVtxBufferState(cmd, cached.DkBuffers.data(), bufferCount);
+            if (!layoutMatched) {
+                // Attribute state and buffer state each only when its own half
+                // changed (Wave C4, Deko3d::PlanPicaVertexInputRebind).
+                const Deko3d::PicaVertexInputRebindPlan inputRebind = Deko3d::PlanPicaVertexInputRebind(
+                    mDrawState.VertexInputValid, DkAttribsEqual(mDrawState.Attribs, cached.DkAttribs),
+                    mDrawState.ActiveBufferCount == bufferCount,
+                    DkBuffersEqual(mDrawState.Buffers, cached.DkBuffers, bufferCount));
+                if (inputRebind.BindAttribs) {
+                    dkCmdBufBindVtxAttribState(cmd, cached.DkAttribs.data(),
+                                               static_cast<uint32_t>(cached.DkAttribs.size()));
+                    mDrawState.Attribs = cached.DkAttribs;
+                }
+                if (inputRebind.BindBuffers) {
+                    dkCmdBufBindVtxBufferState(cmd, cached.DkBuffers.data(), bufferCount);
+                    std::memcpy(mDrawState.Buffers.data(), cached.DkBuffers.data(),
+                                bufferCount * sizeof(DkVtxBufferState));
+                    mDrawState.ActiveBufferCount = static_cast<uint8_t>(bufferCount);
+                }
                 mDrawState.VertexInputValid = true;
-                mDrawState.Attribs = cached.DkAttribs;
-                std::memcpy(mDrawState.Buffers.data(), cached.DkBuffers.data(),
-                            bufferCount * sizeof(DkVtxBufferState));
-                mDrawState.ActiveBufferCount = static_cast<uint8_t>(bufferCount);
             }
             mDrawState.VertexInputLayoutId = cached.DkLayoutId;
             BindPicaVtxBuffersElided(cmd, cached.DkExtents.data(), bufferCount);
@@ -2851,15 +2867,20 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         std::array<DkBufExtents, kPicaVertexAttributeCount> extents;
         const uint32_t bufferCount = FillDkVertexInputState(
             res.Vertices, res.VertexStream, mResources.ConstantAttribute(), attributes, buffers, extents);
-        if (!mDrawState.VertexInputValid || mDrawState.ActiveBufferCount != bufferCount ||
-            !DkAttribsEqual(mDrawState.Attribs, attributes) ||
-            !DkBuffersEqual(mDrawState.Buffers, buffers, bufferCount)) {
+        const Deko3d::PicaVertexInputRebindPlan inputRebind = Deko3d::PlanPicaVertexInputRebind(
+            mDrawState.VertexInputValid, DkAttribsEqual(mDrawState.Attribs, attributes),
+            mDrawState.ActiveBufferCount == bufferCount, DkBuffersEqual(mDrawState.Buffers, buffers, bufferCount));
+        if (inputRebind.BindAttribs) {
             dkCmdBufBindVtxAttribState(cmd, attributes.data(), static_cast<uint32_t>(attributes.size()));
-            dkCmdBufBindVtxBufferState(cmd, buffers.data(), bufferCount);
-            mDrawState.VertexInputValid = true;
             mDrawState.Attribs = attributes;
+        }
+        if (inputRebind.BindBuffers) {
+            dkCmdBufBindVtxBufferState(cmd, buffers.data(), bufferCount);
             std::memcpy(mDrawState.Buffers.data(), buffers.data(), bufferCount * sizeof(DkVtxBufferState));
             mDrawState.ActiveBufferCount = static_cast<uint8_t>(bufferCount);
+        }
+        if (inputRebind.BindAttribs || inputRebind.BindBuffers) {
+            mDrawState.VertexInputValid = true;
             mDrawState.VertexInputLayoutId = 0U;
         }
         BindPicaVtxBuffersElided(cmd, extents.data(), bufferCount);
@@ -3106,11 +3127,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     }
     mDevice.Checkpoint("draw.raster");
 
-    if (!mDrawState.ViewportValid || !(mDrawState.Viewport == viewport)) {
-        ApplyDkViewport(cmd, viewport.X, viewport.Y, viewport.Width, viewport.Height, viewport.Near, viewport.Far);
-        mDrawState.ViewportValid = true;
-        mDrawState.Viewport = viewport;
-    }
+    // Written only when it differs from the viewport in place (mDrawState.HwViewport).
+    ApplyDkViewport(cmd, viewport.X, viewport.Y, viewport.Width, viewport.Height, viewport.Near, viewport.Far);
     if (!mDrawState.ScissorValid || mDrawState.Scissor.x != dkScissor.x || mDrawState.Scissor.y != dkScissor.y ||
         mDrawState.Scissor.width != dkScissor.width || mDrawState.Scissor.height != dkScissor.height) {
         dkCmdBufSetScissors(cmd, 0, &dkScissor, 1);
@@ -3125,15 +3143,21 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         mDrawRunStencil = draw.Stencil.Enabled;
     }
     const auto primitive = static_cast<DkPrimitive>(DekoPrimitive(draw.Topology));
+    uint32_t firstIndex = 0U;
     if (draw.Indexed) {
         const DkIdxFormat idxFormat = res.IndexIs16Bit ? DkIdxFormat_Uint16 : DkIdxFormat_Uint8;
-        if (!mDrawState.IndexValid || mDrawState.IndexFormat != idxFormat ||
-            mDrawState.IndexStream != res.IndexStream) {
+        // Wave C4: indices a whole number of indices above the bound address
+        // are reached through firstIndex, without a new bind.
+        const Deko3d::PicaIndexBindPlan indexBind = Deko3d::PlanPicaIndexBind(
+            mIndexBaseReuse, mDrawState.IndexValid, mDrawState.IndexBase, mDrawState.IndexFormat == idxFormat,
+            res.IndexStream, indexSize, res.IndexBytes / indexSize);
+        if (indexBind.Rebind) {
             dkCmdBufBindIdxBuffer(cmd, idxFormat, res.IndexStream);
             mDrawState.IndexValid = true;
             mDrawState.IndexFormat = idxFormat;
-            mDrawState.IndexStream = res.IndexStream;
+            mDrawState.IndexBase = res.IndexStream;
         }
+        firstIndex = indexBind.FirstIndex;
     }
     Deko3d::PicaZcullDrawInfo zcullInfo{};
     zcullInfo.ZcullEnabled = mDevice.ZcullEnabled();
@@ -3160,7 +3184,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
 
     const auto issueSinglePass = [&]() {
         if (draw.Indexed) {
-            dkCmdBufDrawIndexed(cmd, primitive, res.IndexBytes / indexSize, 1, 0, draw.BaseVertex, 0);
+            dkCmdBufDrawIndexed(cmd, primitive, res.IndexBytes / indexSize, 1, firstIndex, draw.BaseVertex, 0);
         } else {
             dkCmdBufDraw(cmd, primitive, draw.VertexCount, 1, 0, 0);
         }

@@ -551,7 +551,6 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
         ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(mDevice.Width()), static_cast<float>(mDevice.Height()));
         const DkScissor scissor = {0, 0, mDevice.Width(), mDevice.Height()};
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
-        mDrawState.ViewportValid = false;
         mDrawState.ScissorValid = false;
         mBoundTarget = &mDevice;
         mBoundDepth = nullptr;
