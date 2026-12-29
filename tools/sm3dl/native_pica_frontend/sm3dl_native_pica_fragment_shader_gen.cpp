@@ -625,7 +625,8 @@ bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     const Sm3dlPicaDrawPacket& packet,
     const Sm3dlPicaDecodedDrawState& state,
     Sm3dlPicaTevMode mode,
-    bool usesBeforeDepthHook) {
+    bool usesBeforeDepthHook,
+    bool z24DepthFormat) {
     if (mode != Sm3dlPicaTevMode::Specialized ||
         state.OutputMerger.FragmentOperationMode == 3U ||
         !state.Viewport.ZBuffering) {
@@ -639,18 +640,23 @@ bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     }
     const float nearZ = state.Viewport.NearPlane;
     const float farZ = state.Viewport.NearPlane - state.Viewport.DepthRange;
-    if (!std::isfinite(nearZ) || !std::isfinite(farZ)) {
+    if (!std::isfinite(state.Viewport.DepthRange) || !std::isfinite(nearZ) || !std::isfinite(farZ)) {
         return false;
     }
     if (nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F) {
         return true;
     }
-    const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
-    if (fogMode != 0U) {
+    if (!z24DepthFormat || state.Viewport.DepthRange != -1.0F || nearZ == 0.0F) {
         return false;
     }
-    return state.Viewport.DepthRange == -1.0F &&
-           std::fabs(nearZ) <= kSm3dlPicaMaxFoldedDepthBiasNearPlane;
+    const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
+    if (fogMode == 0U) {
+        return std::fabs(nearZ) <= kSm3dlPicaMaxFoldedDepthBiasNearPlane;
+    }
+    if (fogMode == 5U) {
+        return std::fabs(nearZ) <= kSm3dlPicaMaxFoldedFogDepthBiasNearPlane;
+    }
+    return false;
 }
 
 bool Sm3dlPicaFragmentOutputAlphaDead(

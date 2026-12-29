@@ -130,19 +130,26 @@ bool Sm3dlPicaFragmentDepthIsRasterDepth(const Sm3dlPicaDecodedDrawState& state,
                                          Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized);
 
 // Maximum |NearPlane| (1/64 = +/- 262,144 Z24S8 units) folded to hardware
-// polygon-offset depth bias when DepthRange == -1.0F.
+// polygon-offset depth bias when DepthRange == -1.0F and fog is disabled.
 inline constexpr float kSm3dlPicaMaxFoldedDepthBiasNearPlane = 0.015625F;
 
+// Tighter |NearPlane| (1/2048 = +/- 8,192 Z24S8 units) folded to hardware
+// polygon-offset depth bias when PICA distance fog (fogMode == 5) is active.
+// Bounds fog LUT lookup error to <= 128/2048 = 0.0625 bin (sub-LSB).
+inline constexpr float kSm3dlPicaMaxFoldedFogDepthBiasNearPlane = 1.0F / 2048.0F;
+
 // True when a specialized program's affine PICA Z-buffer depth can be folded
-// into hardware viewport near/far or hardware depth bias (either default
+// into hardware viewport near/far or hardware Z24S8 depth bias (either default
 // scale=-1, offset=0, or non-default in-range [0, 1], or polygon-offset
-// DepthRange=-1 with |NearPlane| <= kSm3dlPicaMaxFoldedDepthBiasNearPlane,
-// including fogged draws, without a BeforeDepth hook).
+// DepthRange=-1 with |NearPlane| <= kSm3dlPicaMaxFoldedDepthBiasNearPlane when
+// unfogged or <= kSm3dlPicaMaxFoldedFogDepthBiasNearPlane under distance fog
+// mode 5 on a Z24 depth target, without a BeforeDepth hook).
 bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     const Sm3dlPicaDrawPacket& packet,
     const Sm3dlPicaDecodedDrawState& state,
     Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized,
-    bool usesBeforeDepthHook = false);
+    bool usesBeforeDepthHook = false,
+    bool z24DepthFormat = true);
 
 // True when a specialized opaque draw's final output alpha cannot be observed
 // by alpha test, blending, alphaZeroDrop, glyph outline, or the color target,

@@ -2242,10 +2242,16 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     // mutating bound GPU state.
     const bool shaderWritesFragDepth =
         (program.FragmentStageFlags & Deko3d::kShaderStageFlagNoFragDepth) == 0U;
+    const bool drawFogEnabled = draw.FogEnabled || draw.FragmentFeatures.FogEnabled;
+    const uint8_t drawFogMode =
+        draw.FragmentFeatures.FogMode != 0U
+            ? draw.FragmentFeatures.FogMode
+            : (drawFogEnabled ? Deko3d::kPicaFogModeDistance : Deko3d::kPicaFogModeDisabled);
     const Deko3d::PicaViewportDepthPlan depthViewport = Deko3d::PlanPicaViewportDepth(
         draw.DepthRange, draw.NearPlane, !draw.WBuffering, draw.FragmentOperationMode,
-        /*fogEnabled=*/false, /*usesBeforeDepthHook=*/false,
-        /*allowNonDefaultFold=*/!shaderWritesFragDepth);
+        drawFogEnabled, /*usesBeforeDepthHook=*/false,
+        /*allowNonDefaultFold=*/!shaderWritesFragDepth,
+        /*z24DepthFormat=*/true, drawFogMode);
     const float scale = target.Extent.Scale;
     PicaViewportF viewport;
     PicaRect scissor;

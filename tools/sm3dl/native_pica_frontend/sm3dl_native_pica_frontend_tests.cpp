@@ -1,4 +1,5 @@
 #include "nihstro/shader_bytecode.h"
+#include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "sm3dl_native_pica_draw_state.h"
 #include "sm3dl_native_pica_fragment_shader_gen.h"
 #include "sm3dl_native_pica_tev_expressions.h"
@@ -3239,16 +3240,108 @@ int main(int argc, char** argv) {
                         fsFogInRange.Source.find("float pica_depth = gl_FragCoord.z;") != std::string::npos,
                     "fogged in-range affine depth must fold to viewport");
 
-            // Fogged polygon-offset depth keeps explicit gl_FragDepth so fog LUT indexing
-            // sees the exact nearPlane offset (HW polygon offset applies post-fragment-shader).
+            // Distance-fog (fogMode == 5) tiny polygon-offset depth (|NearPlane| <= 1/2048)
+            // folds to fixed-function HW Z24S8 depth bias and shares the precompiled
+            // raster-depth StateKey (fog LUT index delta <= 128/2048 = 0.0625 bin, sub-LSB).
+            static_assert(Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane ==
+                          Fast::Deko3d::kPicaMaxFoldedDepthBiasNearPlane);
+            static_assert(Sm3dlNativeGame::kSm3dlPicaMaxFoldedFogDepthBiasNearPlane ==
+                          Fast::Deko3d::kPicaMaxFoldedFogDepthBiasNearPlane);
+            static_assert(Sm3dlNativeGame::kSm3dlPicaMaxFoldedFogDepthBiasNearPlane == 1.0F / 2048.0F);
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogDefault;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, st, fsFogDefault, &err), err);
+
             auto fogBiasSt = st;
             fogBiasSt.Viewport.DepthRange = -1.0F;
             fogBiasSt.Viewport.NearPlane = -3.0517578125e-05F;
             Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogBias;
             Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, fogBiasSt, fsFogBias, &err), err);
-            Require(fsFogBias.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
-                        fsFogBias.Source.find("gl_FragDepth =") != std::string::npos,
-                    "fogged polygon-offset depth must keep explicit gl_FragDepth for exact fog LUT indexing");
+            Require(fsFogBias.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                        fsFogBias.Source.find("gl_FragDepth") == std::string::npos &&
+                        fsFogBias.StateKey == fsFogDefault.StateKey,
+                    "distance-fog tiny polygon-offset depth must fold to HW depth bias and share raster-depth StateKey");
+
+            auto fogBiasPosSt = st;
+            fogBiasPosSt.Viewport.DepthRange = -1.0F;
+            fogBiasPosSt.Viewport.NearPlane = 3.0517578125e-05F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogBiasPos;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, fogBiasPosSt, fsFogBiasPos, &err), err);
+            Require(fsFogBiasPos.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                        fsFogBiasPos.Source.find("gl_FragDepth") == std::string::npos &&
+                        fsFogBiasPos.StateKey == fsFogDefault.StateKey,
+                    "distance-fog tiny positive polygon-offset depth must fold and share raster-depth StateKey");
+
+            // Fogged polygon-offset above 1/2048 MUST keep explicit gl_FragDepth so
+            // larger offsets preserve exact fog LUT indexing.
+            auto fogBiasOverSt = st;
+            fogBiasOverSt.Viewport.DepthRange = -1.0F;
+            fogBiasOverSt.Viewport.NearPlane = -0.001F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogBiasOver;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, fogBiasOverSt, fsFogBiasOver, &err), err);
+            Require(fsFogBiasOver.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsFogBiasOver.Source.find("gl_FragDepth =") != std::string::npos,
+                    "distance-fog polygon-offset depth > 1/2048 must keep explicit gl_FragDepth");
+
+            // Gas fog (fogMode == 7) and non-5 fog modes MUST reject polygon-offset folding.
+            for (const uint32_t badFogMode : {1U, 2U, 3U, 4U, 6U, 7U}) {
+                auto badFogPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+                badFogPkt->Registers[0x0E0U] = badFogMode;
+                Require(!Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*badFogPkt, fogBiasSt),
+                        "non-distance fog modes (including gas fog mode 7) must reject depth-bias folding");
+            }
+
+            // Non-Z24 (D16) depth format MUST reject polygon-offset folding (both unfogged and fogged).
+            Require(!Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(
+                        *fogPkt, fogBiasSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized, false,
+                        /*z24DepthFormat=*/false) &&
+                        !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(
+                            *pkt, fogBiasSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized, false,
+                            /*z24DepthFormat=*/false),
+                    "non-Z24 (D16) depth format must reject polygon-offset folding");
+
+            // Exact frontend/backend predicate parity across all fog modes, bounds, formats, and flags.
+            {
+                const float kFogMax = Sm3dlNativeGame::kSm3dlPicaMaxFoldedFogDepthBiasNearPlane;
+                const float kOverFog = std::nextafterf(kFogMax, 1.0F);
+                const float kUnfogMax = Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane;
+                const float kOverUnfog = std::nextafterf(kUnfogMax, 1.0F);
+                const std::array<float, 11> kNearValues{
+                    0.0F, -1.52587890625e-5F, 3.0517578125e-5F, -kFogMax, kFogMax,
+                    -kOverFog, kOverFog, -kUnfogMax, kUnfogMax, -kOverUnfog, 1.0F};
+                const std::array<float, 3> kRangeValues{-1.0F, -0.5F, 1.0F};
+                bool exactParity = true;
+                for (uint8_t fm = 0U; fm <= 7U; ++fm) {
+                    auto parityPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+                    parityPkt->Registers[0x0E0U] = fm;
+                    for (const float range : kRangeValues) {
+                        for (const float nearVal : kNearValues) {
+                            for (const bool zBuf : {false, true}) {
+                                for (const uint8_t opMode : {uint8_t{0U}, uint8_t{3U}}) {
+                                    for (const bool beforeDepth : {false, true}) {
+                                        for (const bool z24 : {false, true}) {
+                                            auto ps = st;
+                                            ps.Viewport.DepthRange = range;
+                                            ps.Viewport.NearPlane = nearVal;
+                                            ps.Viewport.ZBuffering = zBuf;
+                                            ps.OutputMerger.FragmentOperationMode = opMode;
+                                            const bool fe = Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(
+                                                *parityPkt, ps, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                                                beforeDepth, z24);
+                                            const auto be = Fast::Deko3d::PlanPicaViewportDepth(
+                                                range, nearVal, zBuf, opMode, fm == 5U, beforeDepth,
+                                                /*allowNonDefaultFold=*/true, z24, fm);
+                                            exactParity = exactParity && (fe == be.Folded);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Require(exactParity,
+                        "Sm3dlPicaFragmentDepthCanFoldToViewport and PlanPicaViewportDepth must agree 100% on every case");
+            }
 
             // BeforeDepth hook still forces explicit depth for non-default viewport/bias,
             // while default (-1.0, 0.0) always folds.

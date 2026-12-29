@@ -2409,7 +2409,17 @@ struct PicaZcullTracker {
 // 2.0 before writing NV9097_SET_DEPTH_BIAS, so 1.0 constantFactor unit equals
 // 1 / 2^24 (exact Z24S8 LSB, hardware-clamped to [0, 1] before Early-Z/ZCULL).
 inline constexpr float kPicaMaxFoldedDepthBiasNearPlane = 0.015625F;
+// Tighter |NearPlane| bound (1/2048 = +/- 8,192 Z24S8 units) when PICA
+// distance fog (fogMode == 5) is active: HW depth bias applies
+// post-fragment-shader, so fog_index = gl_FragCoord.z * 128 omits nearPlane
+// by at most 128 / 2048 = 0.0625 of a single 1/128 fog LUT bin (sub-LSB),
+// while preserving exact Z24S8 polygon offset before Early-Z and ZCULL.
+inline constexpr float kPicaMaxFoldedFogDepthBiasNearPlane = 1.0F / 2048.0F;
 inline constexpr float kPicaZ24DepthBiasUnitsPerUnit = 16777216.0F;
+inline constexpr uint8_t kPicaFogModeDisabled = 0U;
+inline constexpr uint8_t kPicaFogModeDistance = 5U;
+inline constexpr uint8_t kPicaFogModeGas = 7U;
+inline constexpr uint8_t kPicaFogModeFromEnabledFlag = 0xFFU;
 
 struct PicaViewportDepthPlan {
     bool Folded = false;
@@ -2423,20 +2433,21 @@ struct PicaViewportDepthPlan {
 
 // Folds PICA affine Z-buffer transform (pica_depth = -u * depthRange + nearPlane,
 // u = -z/w in [0, 1]) into DkViewport::near = nearPlane, far = nearPlane - depthRange
-// (or hardware Z24S8 depth bias when depthRange == -1.0 and |nearPlane| <= 1/64)
-// strictly when:
+// (or hardware Z24S8 depth bias when depthRange == -1.0) strictly when:
 //   1. zBuffering is true (never W-buffering) and fragmentOperationMode != 3
 //   2. Default (-1.0, 0.0) always folds to [0, 1] (bit-identical to gl_FragCoord.z)
 //   3. Non-default folds ONLY when allowNonDefaultFold is true and
 //      !usesBeforeDepthHook:
 //      (a) both near and far are finite and in [0.0, 1.0] -> DkViewport [near, far], OR
-//      (b) !fogEnabled, z24DepthFormat, depthRange == -1.0 and
-//          0 < |nearPlane| <= kPicaMaxFoldedDepthBiasNearPlane
+//      (b) z24DepthFormat, depthRange == -1.0, nearPlane != 0.0, and either:
+//          - fogMode == 0 (disabled) and |nearPlane| <= kPicaMaxFoldedDepthBiasNearPlane (1/64), OR
+//          - fogMode == 5 (distance fog) and |nearPlane| <= kPicaMaxFoldedFogDepthBiasNearPlane (1/2048)
 //          -> DkViewport [0, 1] + hardware depth bias (nearPlane * 2^24 units).
+//      Other fog modes (e.g. gas fog mode 7) never fold to hardware depth bias.
 [[nodiscard]] inline PicaViewportDepthPlan PlanPicaViewportDepth(
     float depthRange, float nearPlane, bool zBuffering, uint8_t fragmentOperationMode,
     bool fogEnabled, bool usesBeforeDepthHook, bool allowNonDefaultFold,
-    bool z24DepthFormat = true) noexcept {
+    bool z24DepthFormat = true, uint8_t fogMode = kPicaFogModeFromEnabledFlag) noexcept {
     if (fragmentOperationMode == 3U || !zBuffering) {
         return {false, 0.0F, 1.0F, false, 0.0F};
     }
@@ -2454,9 +2465,21 @@ struct PicaViewportDepthPlan {
     if (std::isfinite(farZ) && nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F) {
         return {true, nearZ, farZ, false, 0.0F};
     }
-    if (!fogEnabled && z24DepthFormat && depthRange == -1.0F && nearPlane != 0.0F &&
-        std::fabs(nearPlane) <= kPicaMaxFoldedDepthBiasNearPlane) {
-        return {true, 0.0F, 1.0F, true, nearPlane * kPicaZ24DepthBiasUnitsPerUnit};
+    if (!z24DepthFormat || depthRange != -1.0F || nearPlane == 0.0F) {
+        return {false, 0.0F, 1.0F, false, 0.0F};
+    }
+    const uint8_t effectiveFogMode =
+        (fogMode != kPicaFogModeFromEnabledFlag)
+            ? ((fogMode == kPicaFogModeDisabled && fogEnabled) ? kPicaFogModeDistance : fogMode)
+            : (fogEnabled ? kPicaFogModeDistance : kPicaFogModeDisabled);
+    if (effectiveFogMode == kPicaFogModeDisabled) {
+        if (std::fabs(nearPlane) <= kPicaMaxFoldedDepthBiasNearPlane) {
+            return {true, 0.0F, 1.0F, true, nearPlane * kPicaZ24DepthBiasUnitsPerUnit};
+        }
+    } else if (effectiveFogMode == kPicaFogModeDistance) {
+        if (std::fabs(nearPlane) <= kPicaMaxFoldedFogDepthBiasNearPlane) {
+            return {true, 0.0F, 1.0F, true, nearPlane * kPicaZ24DepthBiasUnitsPerUnit};
+        }
     }
     return {false, 0.0F, 1.0F, false, 0.0F};
 }

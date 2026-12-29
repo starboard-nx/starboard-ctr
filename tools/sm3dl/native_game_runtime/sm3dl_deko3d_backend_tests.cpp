@@ -8899,9 +8899,90 @@ int main() {
         Require(vpPosBias.Folded && vpPosBias.Near == 0.0F && vpPosBias.Far == 1.0F &&
                     vpPosBias.UseDepthBias && std::fabs(vpPosBias.DepthBiasUnits - 512.0F) < 1e-4F,
                 "positive polygon offset +3.0517578125e-5 folds to HW depth bias +512.0 Z24 units");
-        const auto vpFogBias = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, false, true);
-        Require(!vpFogBias.Folded && !vpFogBias.UseDepthBias,
-                "fogged polygon-offset draw must stay explicit so fog sees exact nearPlane");
+        static_assert(kPicaMaxFoldedFogDepthBiasNearPlane == 1.0F / 2048.0F);
+        static_assert(128.0F * kPicaMaxFoldedFogDepthBiasNearPlane <= 0.0625F);
+        const auto vpFogBiasNeg = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, false, true);
+        Require(vpFogBiasNeg.Folded && vpFogBiasNeg.Near == 0.0F && vpFogBiasNeg.Far == 1.0F &&
+                    vpFogBiasNeg.UseDepthBias && std::fabs(vpFogBiasNeg.DepthBiasUnits - (-256.0F)) < 1e-4F,
+                "distance-fog tiny negative polygon offset -1.5258789e-5 folds cleanly to HW Z24 depth bias");
+        const auto vpFogBiasPos =
+            PlanPicaViewportDepth(-1.0F, 3.0517578125e-5F, true, 0U, true, false, true, true, kPicaFogModeDistance);
+        Require(vpFogBiasPos.Folded && vpFogBiasPos.Near == 0.0F && vpFogBiasPos.Far == 1.0F &&
+                    vpFogBiasPos.UseDepthBias && std::fabs(vpFogBiasPos.DepthBiasUnits - 512.0F) < 1e-4F,
+                "distance-fog tiny positive polygon offset +3.0517578e-5 folds cleanly to HW Z24 depth bias");
+        const auto vpFogBiasMaxNeg = PlanPicaViewportDepth(
+            -1.0F, -kPicaMaxFoldedFogDepthBiasNearPlane, true, 0U, true, false, true, true, kPicaFogModeDistance);
+        const auto vpFogBiasMaxPos = PlanPicaViewportDepth(
+            -1.0F, kPicaMaxFoldedFogDepthBiasNearPlane, true, 0U, true, false, true, true, kPicaFogModeDistance);
+        Require(vpFogBiasMaxNeg.Folded && vpFogBiasMaxNeg.Near == 0.0F && vpFogBiasMaxNeg.Far == 1.0F &&
+                    vpFogBiasMaxNeg.UseDepthBias && std::fabs(vpFogBiasMaxNeg.DepthBiasUnits - (-8192.0F)) < 1e-3F &&
+                    vpFogBiasMaxPos.Folded && vpFogBiasMaxPos.Near == 0.0F && vpFogBiasMaxPos.Far == 1.0F &&
+                    vpFogBiasMaxPos.UseDepthBias && std::fabs(vpFogBiasMaxPos.DepthBiasUnits - 8192.0F) < 1e-3F,
+                "distance-fog boundary +/-1/2048 folds with viewport clamped to [0, 1] and +/-8192 Z24 units");
+        // Verify PICA fog LUT lookup error stays <= 0.0625 of one 1/128 bin across z in [0, 1] and both fogFlip modes.
+        {
+          float maxFogIndexDelta = 0.0F;
+          for (const float bias : {-kPicaMaxFoldedFogDepthBiasNearPlane, -1.79e-4F, -1.52587890625e-5F,
+                                   1.52587890625e-5F, 3.0517578125e-5F, kPicaMaxFoldedFogDepthBiasNearPlane}) {
+            const auto plan = PlanPicaViewportDepth(-1.0F, bias, true, 0U, true, false, true, true,
+                                                    kPicaFogModeDistance);
+            Require(plan.Folded && plan.UseDepthBias && plan.Near == 0.0F && plan.Far == 1.0F,
+                    "fog depth bias within +/-1/2048 must fold to viewport [0, 1] + HW depth bias");
+            for (const bool fogFlip : {false, true}) {
+              for (uint32_t s = 0U; s <= 256U; ++s) {
+                const float z = static_cast<float>(s) / 256.0F;
+                const float exactDepth = z + bias;
+                const float foldedDepth = z;
+                const float exactIdx = (fogFlip ? (1.0F - exactDepth) : exactDepth) * 128.0F;
+                const float foldedIdx = (fogFlip ? (1.0F - foldedDepth) : foldedDepth) * 128.0F;
+                maxFogIndexDelta = std::max(maxFogIndexDelta, std::fabs(exactIdx - foldedIdx));
+              }
+            }
+          }
+          Require(maxFogIndexDelta <= 0.0625F + 1e-5F,
+                  "folded distance-fog depth bias must bound PICA fog LUT index delta to <= 0.0625 bin");
+        }
+        // Distance-fog rejections: > 1/2048, non-5 fog modes (e.g. gas fog 7), non-Z24 (D16), DepthRange != -1,
+        // BeforeDepth, W-buffer, shadow mode, allowNonDefaultFold=false, and non-finite inputs.
+        const float justOverFogBound = std::nextafterf(kPicaMaxFoldedFogDepthBiasNearPlane, 1.0F);
+        Require(!PlanPicaViewportDepth(-1.0F, -justOverFogBound, true, 0U, true, false, true, true,
+                                       kPicaFogModeDistance)
+                     .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, justOverFogBound, true, 0U, true, false, true, true,
+                                           kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -0.001F, true, 0U, true, false, true, true, kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -0.015625F, true, 0U, true, false, true, true, kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, 1.0F, true, 0U, true, false, true, true, kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, false, true, false,
+                                           kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-0.5F, -1.52587890625e-5F, true, 0U, true, false, true, true,
+                                           kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, true, true, true,
+                                           kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, false, 0U, true, false, true, true,
+                                           kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 3U, true, false, true, true,
+                                           kPicaFogModeDistance)
+                         .Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, false, false, true,
+                                           kPicaFogModeDistance)
+                         .Folded,
+                "PlanPicaViewportDepth must reject distance-fog depth bias > 1/2048, D16, DepthRange != -1, BeforeDepth, W-buffer, shadow, or disallowed fold");
+        for (const uint8_t badFogMode : {uint8_t{1U}, uint8_t{2U}, uint8_t{3U}, uint8_t{4U}, uint8_t{6U},
+                                         kPicaFogModeGas}) {
+          const auto vpBadFog =
+              PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true, true, badFogMode);
+          Require(!vpBadFog.Folded && !vpBadFog.UseDepthBias,
+                  "non-distance fog modes (gas fog 7 and custom modes 1..4,6) must reject depth-bias folding");
+        }
         const auto vpNonZ24Bias = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true, false);
         Require(!vpNonZ24Bias.Folded && !vpNonZ24Bias.UseDepthBias,
                 "non-Z24 depth format must reject Z24 depth-bias folding");
