@@ -3425,6 +3425,103 @@ void TestEarlySubmitAlignedAndAdaptive() {
       Require(rolled == Event::RollbackBarrier && controller.MaxParts() == 1U && !controller.UnalignedFallback(),
               "wave 28P: barrier regression rolls back unaligned fallback to 1 part");
     }
+    // Wave D2b: the drained boundary in front of a depth-only prepass segment takes the aligned part 2.
+    // The frame is replayed the way MaybeSubmitAlignedScenePart (start of a draw) and
+    // MaybeSubmitScenePart (after it) walk it: 320 shaded draws a frame, kickoff 64, cap 1 after a draw.
+    {
+      struct AlignedFrame {
+        bool Submitted = false;
+        bool Missed = false;
+        bool AtDepthOnly = false;
+        uint32_t AtShaded = 0U;
+        uint32_t Parts = 0U;
+        uint32_t KickoffShaded = 0U;
+        uint32_t KickoffTotal = 0U;
+      };
+      struct Run {
+        uint32_t Count;
+        bool DepthOnly;
+        bool FillBefore; // a fill / transfer ends the previous segment: DkBarrier_Full, target drained
+      };
+      const auto replay = [](std::initializer_list<Run> runs, bool (*checksDraw)(bool)) {
+        AlignedFrame out{};
+        uint32_t total = 0U;
+        uint32_t shaded = 0U;
+        uint32_t shadedSince = 0U;
+        bool dirty = false;
+        bool settled = false;
+        for (const Run &run : runs) {
+          if (run.FillBefore) {
+            dirty = false;
+          }
+          for (uint32_t i = 0U; i < run.Count; ++i) {
+            if (!settled && checksDraw(run.DepthOnly)) {
+              const EarlySubmitAlignedStep step =
+                  PlanAlignedSecondScenePart(64U, shaded, shadedSince, out.Parts, 320U, !dirty);
+              if (step == EarlySubmitAlignedStep::Expired) {
+                settled = true;
+                out.Missed = true;
+              } else if (step == EarlySubmitAlignedStep::Submit) {
+                settled = true;
+                out.Submitted = true;
+                out.AtDepthOnly = run.DepthOnly;
+                out.AtShaded = shaded;
+                shadedSince = 0U;
+                ++out.Parts;
+              }
+            }
+            dirty = true;
+            ++total;
+            if (!EarlySubmitCountsDrawInSteadyState(run.DepthOnly)) {
+              continue;
+            }
+            ++shaded;
+            ++shadedSince;
+            if (ShouldSubmitEarlyScenePart(64U, shaded, shadedSince, out.Parts, 320U, false, 1U)) {
+              if (out.Parts == 0U) {
+                out.KickoffShaded = shaded;
+                out.KickoffTotal = total;
+              }
+              shadedSince = 0U;
+              ++out.Parts;
+              dirty = false; // Device::Submit drains before the flush
+            }
+          }
+        }
+        return out;
+      };
+      const auto d2b = [](bool depthOnly) { return EarlySubmitAlignedBoundaryChecksDraw(depthOnly); };
+      const auto wave28P = [](bool depthOnly) { return EarlySubmitCountsDrawInSteadyState(depthOnly); };
+      Require(EarlySubmitAlignedBoundaryChecksDraw(true) && EarlySubmitAlignedBoundaryChecksDraw(false),
+              "wave D2b: the aligned boundary is looked at in front of depth-only and shaded draws");
+      // 200 shaded draws, a fill, a 40-copy prepass segment, 120 shaded draws: the window (192..216
+      // shaded draws) is open at the fill, and the first draw after it is a prepass copy.
+      const std::initializer_list<Run> segmented = {{200U, false, false}, {40U, true, true}, {120U, false, false}};
+      const AlignedFrame fixed = replay(segmented, d2b);
+      Require(fixed.Submitted && !fixed.Missed && fixed.AtDepthOnly && fixed.AtShaded == 200U && fixed.Parts == 2U,
+              "wave D2b: part 2 goes out at the drained boundary in front of the prepass segment");
+      const AlignedFrame before = replay(segmented, wave28P);
+      Require(!before.Submitted && before.Missed && before.Parts == 1U,
+              "wave D2b: skipping prepass copies let them dirty the target and the window expired");
+      Require(fixed.KickoffShaded == 64U && before.KickoffShaded == 64U && fixed.KickoffTotal == before.KickoffTotal,
+              "wave D2b: the kickoff is where it was");
+      // Without a prepass segment at the boundary nothing changes.
+      const std::initializer_list<Run> plain = {{200U, false, false}, {120U, false, true}};
+      const AlignedFrame plainFixed = replay(plain, d2b);
+      const AlignedFrame plainBefore = replay(plain, wave28P);
+      Require(plainFixed.Submitted && plainBefore.Submitted && plainFixed.AtShaded == 200U &&
+                  plainBefore.AtShaded == 200U && !plainFixed.AtDepthOnly && plainFixed.Parts == plainBefore.Parts,
+              "wave D2b: a shaded draw at the drained boundary takes part 2 as before");
+      // No drained boundary in the window: still a miss, never a barrier of its own.
+      const AlignedFrame noBoundary = replay({{180U, false, false}, {40U, true, false}, {140U, false, false}}, d2b);
+      Require(!noBoundary.Submitted && noBoundary.Missed && noBoundary.Parts == 1U,
+              "wave D2b: a prepass segment without a drained boundary does not take part 2");
+      // A frame that opens with its prepass: no part during the copies (wave 28P), kickoff at the
+      // 64th shaded draw, and the boundary check in front of the copies is not armed before it.
+      const AlignedFrame leading = replay({{97U, true, true}, {202U, false, false}}, d2b);
+      Require(leading.KickoffShaded == 64U && leading.KickoffTotal == 161U && !leading.AtDepthOnly,
+              "wave D2b: a leading prepass never takes a part");
+    }
   }
 
   // ---- closed loop: policy + controller + aligned schedule + a GPU model ----

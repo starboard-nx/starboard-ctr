@@ -3015,6 +3015,19 @@ struct EarlySubmitPartsPolicy {
     return !depthOnly;
 }
 
+// Wave D2b: the aligned part 2 is asked at the START of a draw and flushes only
+// the draws recorded before it, so the kind of the draw that follows does not
+// change what the part holds. A depth-only prepass segment is emitted right
+// after the fills, transfers and stencil runs that end the previous segment,
+// which makes its first copy the usual place of a drained boundary: skipping
+// depth-only draws there (as the post-draw kickoff must) lets the copies dirty
+// the target before the first shaded draw looks, the window expires, and the
+// frame is counted as an aligned miss (feeding the unaligned fallback and its
+// mid-pass barrier). The window itself still counts shaded draws only.
+[[nodiscard]] constexpr bool EarlySubmitAlignedBoundaryChecksDraw([[maybe_unused]] bool depthOnly) noexcept {
+    return true;
+}
+
 // What a frame does with the policy: the cap handed to
 // ShouldSubmitEarlyScenePart (parts after a draw) and whether part 2 is looked
 // for at drained boundaries (PlanAlignedSecondScenePart). `adaptiveMaxParts`

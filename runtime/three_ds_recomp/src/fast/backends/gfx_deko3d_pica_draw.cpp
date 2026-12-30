@@ -1177,9 +1177,11 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
 // dkQueueFlush and no WFI drain in the middle of a pass. The window is the
 // kEarlySubmitAlignedWindowDraws (24) draws from the draw the unaligned
 // schedule would have used; without a drained boundary in it the frame has no
-// part 2 (Deko3d::PlanAlignedSecondScenePart).
+// part 2 (Deko3d::PlanAlignedSecondScenePart). The window counts shaded draws,
+// but the boundary in front of a depth-only prepass copy is looked at as well
+// (Deko3d::EarlySubmitAlignedBoundaryChecksDraw).
 void GfxRenderingAPIDeko3d::MaybeSubmitAlignedScenePart(bool depthOnly) {
-    if (!mFrameEarlySubmitParts.AlignedSecondPart || !Deko3d::EarlySubmitCountsDrawInSteadyState(depthOnly)) [[likely]] {
+    if (!mFrameEarlySubmitParts.AlignedSecondPart || !Deko3d::EarlySubmitAlignedBoundaryChecksDraw(depthOnly)) [[likely]] {
         return;
     }
     BeginScenePartFrame();
