@@ -18,6 +18,18 @@
 //                  the fps60 step and in-between frames do) for scenes of 200
 //                  and 400 draws, reference vs. current.
 //
+//   --prepare-bench [R]  the live code alone with the shipped defaults (weak
+//                  pairs, final pairing, carry, rigid blend, exact step) on a
+//                  fixed scene of ~200 draws, read as the first title profile
+//                  and as the generic one (camera rows c86-c92): a digest of
+//                  every pair, statistic and sampled view (equal for two
+//                  transitions fed the same frames; "--expect <hex> <hex>"
+//                  compares it with a digest printed by another build), then
+//                  the cost per guest frame of matching, analysis and the
+//                  in-between sample, with the caches warm and after the plans
+//                  were pushed out of them (as on the console, where a frame's
+//                  plans are several MiB written by another core).
+//
 // Run it under ASan and TSan too (the prepared transition owns scratch that
 // is reused between frames).
 #include "sm3dl_native_pica_visual_frame.h"
@@ -131,13 +143,19 @@ struct Scene {
     float Camera = 0;
     uint64_t NextSubmission = 1;
     uint64_t NextLifetime = 2;
+    // The generic profile: the programs read the projection rows c86-c89 and
+    // the view rows c90-c92, which every draw of the 3D scene then carries.
+    bool CameraRows = false;
 
-    Scene(Rng& rng, size_t targetDraws) {
+    Scene(Rng& rng, size_t targetDraws, bool cameraRows = false) : CameraRows(cameraRows) {
         auto cmb = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
         cmb->AffineLayout = kSm3dlCmbAffineLayout;
         cmb->CmbTextureCoordinates = {true, true, true};
         CmbProgram = cmb;
-        PlainProgram = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        auto plain = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        cmb->UsesWorldProjectionRows = cameraRows;
+        plain->UsesWorldProjectionRows = cameraRows;
+        PlainProgram = plain;
         for (size_t i = 0; i < 48; ++i) {
             const size_t vertices = 64 + rng.Below(600);
             std::vector<uint8_t> bytes(vertices * 32U);
@@ -439,6 +457,17 @@ struct Scene {
             frame.Draws.push_back(std::move(plan));
         }
 
+        if (CameraRows) {
+            for (auto& plan : frame.Draws) {
+                if (!plan.VertexShader.TemporalProgram) plan.VertexShader.TemporalProgram = PlainProgram;
+                auto& floats = plan.VertexShader.Uniforms.Floats;
+                floats[0x56] = {1.2F, 0, 0, 0};
+                floats[0x57] = {0, 2.1F, 0, 0};
+                floats[0x58] = {0, 0, -1.0F, -2.0F};
+                floats[0x59] = {0, 0, -1.0F, 0};
+                for (size_t i = 0; i < 3; ++i) floats[0x5A + i] = view[i];
+            }
+        }
         if (chaos) Disturb(frame, rng);
         frame.TopTransfer.CompletionId = sequence;
         frame.TopTransfer.InputPhysicalAddress = kTopColor;
@@ -714,6 +743,253 @@ void Bench(size_t targetDraws, size_t frames) {
                 before / after, static_cast<double>(timing.MatchingNanoseconds) / 1e6 / transitions,
                 static_cast<double>(timing.AnalysisNanoseconds) / 1e6 / transitions,
                 static_cast<double>(timing.SamplingNanoseconds) / 1e6 / transitions);
+}
+
+// --prepare-bench: the live code alone, with the shipped defaults.
+struct Digest {
+    uint64_t Value = 1469598103934665603ULL;
+    void Bytes(const void* data, size_t size) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < size; ++i) Value = (Value ^ bytes[i]) * 1099511628211ULL;
+    }
+    template <typename T> void Add(const T& value) { Bytes(&value, sizeof(T)); }
+};
+
+void DigestStats(Digest& digest, const Sm3dlPicaVisualTransitionStats& s) {
+    for (const size_t v : {s.PreviousDraws, s.CurrentDraws, s.MatchedDraws, s.StrictUniqueMatchedDraws,
+                           s.StrictOrdinalMatchedDraws, s.StructuralOrdinalMatchedDraws,
+                           s.PipelineOrdinalMatchedDraws, s.ChangedContinuousDraws, s.ChangedPerInstanceVertexDraws,
+                           s.ChangedPerVertexDraws, s.AmbiguousPreviousDraws, s.AmbiguousCurrentDraws,
+                           s.UnmatchedPreviousDraws, s.UnmatchedCurrentDraws, s.TopTargetMatchedDraws,
+                           s.CameraMatchedDraws, s.CameraDiscontinuousDraws})
+        digest.Add(static_cast<uint64_t>(v));
+    for (const double v : {s.MatchedDrawCoverage, s.OpaqueMatchedDrawCoverage, s.MedianNormalizedContinuousDelta,
+                           s.P90NormalizedContinuousDelta})
+        digest.Add(v);
+}
+
+void DigestSample(Digest& digest, const Sm3dlPicaVisualFrameViewSample& sample, const Sm3dlPicaVisualFrame& previous,
+                  const Sm3dlPicaVisualFrame& current) {
+    for (const size_t v : {sample.Draws.size(), sample.MatchedDraws, sample.StrictUniqueMatchedDraws,
+                           sample.StrictOrdinalMatchedDraws, sample.StructuralOrdinalMatchedDraws,
+                           sample.PipelineOrdinalMatchedDraws, sample.InterpolatedDraws,
+                           sample.InterpolatedPerInstanceVertexDraws, sample.InterpolatedPerVertexDraws})
+        digest.Add(static_cast<uint64_t>(v));
+    for (const auto& view : sample.Draws) {
+        // The plan a view draws: which frame and which draw of it.
+        const auto within = [&](const Sm3dlPicaVisualFrame& frame) {
+            return !frame.Draws.empty() && view.BasePlan >= frame.Draws.data() &&
+                   view.BasePlan < frame.Draws.data() + frame.Draws.size();
+        };
+        const uint64_t base = within(current)    ? static_cast<uint64_t>(view.BasePlan - current.Draws.data())
+                              : within(previous) ? (1ULL << 32U) + static_cast<uint64_t>(view.BasePlan - previous.Draws.data())
+                                                 : ~0ULL;
+        digest.Add(base);
+        const uint8_t present = static_cast<uint8_t>(
+            (view.VertexUniforms ? 1U : 0U) | (view.FragmentUniforms ? 2U : 0U) | (view.Viewport ? 4U : 0U) |
+            (view.Scissor ? 8U : 0U) | (view.BlendConstantColor ? 16U : 0U) | (view.LightBinding ? 32U : 0U) |
+            (view.HasVertexBindingOverrides ? 64U : 0U));
+        digest.Add(present);
+        if (view.VertexUniforms) {
+            digest.Add(view.VertexUniforms->BooleanMask);
+            digest.Add(view.VertexUniforms->Integers);
+            digest.Add(view.VertexUniforms->Floats);
+        }
+        if (view.FragmentUniforms) {
+            const auto& f = *view.FragmentUniforms;
+            digest.Add(f.TevConstants);
+            digest.Add(f.CombinerBufferColor);
+            digest.Add(f.AlphaReference);
+            digest.Add(f.FogColor);
+            digest.Add(f.TextureLodBias);
+        }
+        if (view.Viewport) {
+            digest.Add(view.Viewport->HalfWidth);
+            digest.Add(view.Viewport->HalfHeight);
+            digest.Add(view.Viewport->DepthRange);
+            digest.Add(view.Viewport->NearPlane);
+            digest.Add(view.Viewport->CornerX);
+            digest.Add(view.Viewport->CornerY);
+        }
+        if (view.Scissor) {
+            digest.Add(view.Scissor->X1);
+            digest.Add(view.Scissor->Y1);
+            digest.Add(view.Scissor->X2);
+            digest.Add(view.Scissor->Y2);
+        }
+        if (view.BlendConstantColor) digest.Add(*view.BlendConstantColor);
+        if (view.HasVertexBindingOverrides) {
+            for (const auto& binding : view.VertexBindings) {
+                const auto bytes = binding.ResolvedBytes();
+                digest.Add(binding.Binding);
+                digest.Add(static_cast<uint64_t>(bytes.size()));
+                digest.Bytes(bytes.data(), bytes.size());
+            }
+        }
+    }
+}
+
+// Every pair, statistic and sampled view (step frame, in-between at 1/2 and
+// 1/3) of a sequence, from one transition as the window keeps it.
+uint64_t DigestSequence(const std::vector<Sm3dlPicaVisualFrame>& sequence) {
+    Sm3dlPicaPreparedVisualTransition transition;
+    Sm3dlPicaVisualTransitionOptions options;
+    options.ExactStep = true;
+    options.CarryUnmatched = true;
+    transition.SetOptions(options);
+    Sm3dlPicaVisualFrameViewSample whole, between;
+    Digest digest;
+    for (size_t f = 1; f < sequence.size(); ++f) {
+        const auto& previous = sequence[f - 1];
+        const auto& current = sequence[f];
+        digest.Add(static_cast<uint8_t>(transition.Prepare(previous, current) ? 1U : 0U));
+        for (size_t i = 0; i < current.Draws.size(); ++i) {
+            uint8_t kind = 0xFFU;
+            digest.Add(transition.PreviousIndexOf(i, &kind));
+            digest.Add(kind);
+        }
+        DigestStats(digest, transition.Stats());
+        const auto& unmatched = transition.UnmatchedStats();
+        for (const size_t v : {unmatched.UnmatchedPrevious, unmatched.UnmatchedCurrent, unmatched.CarriedCurrent,
+                               unmatched.InsertedPrevious, unmatched.WithoutCamera, unmatched.RowsProjectionRejected})
+            digest.Add(static_cast<uint64_t>(v));
+        for (const float alpha : {0.0F, 0.5F, 1.0F / 3.0F}) {
+            auto& view = transition.SampleViewsWholeFrame(alpha) ? whole : between;
+            const bool sampled = transition.Sample(previous, current, alpha, view);
+            digest.Add(static_cast<uint8_t>(sampled ? 1U : 0U));
+            if (sampled) DigestSample(digest, view, previous, current);
+        }
+    }
+    return digest.Value;
+}
+
+struct PrepareCost {
+    double Matching = 0, Analysis = 0, Sampling = 0;   // ms per guest frame
+    double Total() const { return Matching + Analysis + Sampling; }
+};
+
+// Prepare and the two samples of every pair, `rounds` times over the
+// sequence; the fastest round counts. `evict`: the plans are pushed out of
+// the caches before every Prepare and every sample.
+PrepareCost MeasurePrepare(const std::vector<Sm3dlPicaVisualFrame>& sequence, size_t rounds, bool evict) {
+    Sm3dlPicaPreparedVisualTransition transition;
+    Sm3dlPicaVisualTransitionOptions options;
+    options.ExactStep = true;
+    options.CarryUnmatched = true;
+    transition.SetOptions(options);
+    Sm3dlPicaVisualFrameViewSample whole, between;
+    static std::vector<uint8_t> wash(96U << 20U, 1U);
+    uint64_t sink = 0;
+    PrepareCost best{1e30, 1e30, 1e30};
+    for (size_t round = 0; round <= rounds; ++round) {   // round 0 warms the scratch
+        Sm3dlPicaVisualInterpolationTiming timing;
+        for (size_t f = 1; f < sequence.size(); ++f) {
+            const auto push = [&] {
+                if (!evict) return;
+                for (size_t i = 0; i < wash.size(); i += 64U) sink += wash[i]++;
+            };
+            push();
+            (void)transition.Prepare(sequence[f - 1], sequence[f], &timing);
+            // The two host frames of a guest frame (a frame's worth of other
+            // work lies between them); which of them is an in-between picture
+            // depends on the lead mode.
+            for (const float alpha : {0.0F, 0.5F}) {
+                push();
+                auto& view = transition.SampleViewsWholeFrame(alpha) ? whole : between;
+                (void)transition.Sample(sequence[f - 1], sequence[f], alpha, view, &timing);
+            }
+        }
+        const double pairs = static_cast<double>(sequence.size() - 1) * 1e6;
+        const PrepareCost cost{static_cast<double>(timing.MatchingNanoseconds) / pairs,
+                               static_cast<double>(timing.AnalysisNanoseconds) / pairs,
+                               static_cast<double>(timing.SamplingNanoseconds) / pairs};
+        if (round != 0 && cost.Total() < best.Total()) best = cost;
+    }
+    if (sink == 1U) std::puts("");
+    return best;
+}
+
+int PrepareBench(int argc, char** argv) {
+    size_t rounds = 20;
+    std::optional<uint64_t> expected[2];
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--expect" && i + 2 < argc) {
+            expected[0] = std::strtoull(argv[i + 1], nullptr, 16);
+            expected[1] = std::strtoull(argv[i + 2], nullptr, 16);
+            i += 2;
+        } else {
+            rounds = std::max<size_t>(1, std::strtoul(argv[i], nullptr, 10));
+        }
+    }
+    for (size_t profile = 0; profile < 2; ++profile) {
+        const bool cameraRows = profile == 1;
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(cameraRows);
+        // Steady play, then the same scene with structural noise.
+        std::vector<Sm3dlPicaVisualFrame> steady, noisy;
+        {
+            Rng rng(0x5EED0 + profile);
+            Scene scene(rng, 200, cameraRows);
+            for (size_t f = 0; f < 40; ++f) steady.push_back(scene.Next(f + 1, rng, false));
+            for (size_t f = 0; f < 40; ++f) noisy.push_back(scene.Next(f + 41, rng, true));
+            // As the plan builder does: every draw has its program's temporal
+            // description (the carry of unpaired draws reads it unchecked).
+            // And its exact zero masks (unused attribute loaders, uniform
+            // pages of +0.0) and lighting revision, which the matching and
+            // the analysis skip by.
+            for (auto* frames : {&steady, &noisy}) {
+                for (auto& frame : *frames) {
+                    for (auto& plan : frame.Draws) {
+                        if (!plan.VertexShader.TemporalProgram) plan.VertexShader.TemporalProgram = scene.PlainProgram;
+                        uint16_t loaders = 0;
+                        for (size_t i = 0; i < plan.State.VertexInput.Loaders.size(); ++i) {
+                            const auto& loader = plan.State.VertexInput.Loaders[i];
+                            bool used = loader.DataOffset != 0U || loader.PhysicalAddress != 0U ||
+                                        loader.ByteStride != 0U || loader.ComponentCount != 0U;
+                            for (const uint8_t component : loader.Components) used = used || component != 0U;
+                            if (used) loaders = static_cast<uint16_t>(loaders | (1U << i));
+                        }
+                        uint32_t pages = 0;
+                        const auto& floats = plan.VertexShader.Uniforms.Floats;
+                        static const std::array<std::array<float, 4>, 4> zeroPage{};
+                        for (size_t page = 0; page < floats.size() / 4U; ++page) {
+                            if (std::memcmp(&floats[page * 4U], zeroPage.data(), sizeof(zeroPage)) != 0)
+                                pages |= 1U << page;
+                        }
+                        // No draw of this scene uses fragment lighting.
+                        plan.FragmentShader.Uniforms.LightingRevision = kSm3dlPicaLightingDisabledRevision;
+                        plan.NonZeroLoaderMask = loaders;
+                        plan.VertexFloatUniformNonZeroPageMask = pages;
+                        plan.DeferredMetaValid.Value = true;
+                    }
+                }
+            }
+        }
+        Digest digest;
+        digest.Add(DigestSequence(steady));
+        digest.Add(DigestSequence(noisy));
+        Digest again;
+        again.Add(DigestSequence(steady));
+        again.Add(DigestSequence(noisy));
+        Require(digest.Value == again.Value, "two transitions fed the same frames differ");
+        size_t draws = 0;
+        for (const auto& frame : steady) draws += frame.Draws.size();
+        const char* name = cameraRows ? "generic profile (camera rows)" : "first title profile";
+        std::printf("%s: %.0f draws/frame, digest %016llx\n", name,
+                    static_cast<double>(draws) / static_cast<double>(steady.size()),
+                    static_cast<unsigned long long>(digest.Value));
+        if (expected[profile]) {
+            Require(*expected[profile] == digest.Value, std::string("digest differs from the expected one: ") + name);
+        }
+        for (const bool evict : {false, true}) {
+            const auto cost = MeasurePrepare(steady, evict ? std::max<size_t>(1, rounds / 4) : rounds, evict);
+            std::printf("  %-18s matching %.4f analysis %.4f sampling %.4f total %.4f ms per guest frame\n",
+                        evict ? "plans out of cache" : "caches warm", cost.Matching, cost.Analysis, cost.Sampling,
+                        cost.Total());
+        }
+    }
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    std::puts("sm3dl_native_pica_visual_frame_equivalence_tests --prepare-bench: ok");
+    return 0;
 }
 
 void TestSyntheticLightingRevisionMemo() {
@@ -1470,6 +1746,8 @@ void TestWarmShaderStateMapPlanLookup() {
 } // namespace
 
 int main(int argc, char** argv) {
+    // The live code alone: the shipped defaults, before the reference's switches below.
+    if (argc > 1 && std::string_view(argv[1]) == "--prepare-bench") return PrepareBench(argc, argv);
     // The frozen sampler knows no lead; half lead is the default since 2026-11-29.
     setenv("SM3DL_FPS60_LEAD", "0", 1);
     // The reference sampler is the algorithm as it was before pairs made by

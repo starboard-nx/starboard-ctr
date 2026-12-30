@@ -2565,6 +2565,59 @@ inline uint16_t ActiveLoaderMask(
     return 0x0FFFU;
 }
 
+// Look-ahead for the loops over draw pairs. A frame's plans are several MiB,
+// written by the plan worker on another core, so on the console hardly any of
+// them is in the render thread's caches when a transition is prepared or
+// sampled; the fields a pair's analysis reads lie in some twenty cache lines
+// spread over the plan, and the next pair's plans are somewhere else again:
+// no hardware prefetcher follows that, and every pair waited for its lines one
+// after the other. The loops ask for the lines of a pair a few pairs ahead
+// instead, so they arrive while the pairs before it are worked on. Hints
+// only: no result depends on them.
+inline void PrefetchVisualLine(const void* address) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(address, 0, 3);
+#else
+    (void)address;
+#endif
+}
+
+// What the analysis of a pair reads of each plan whatever its state: the
+// composition, the zero masks, the vertex bindings, the target, viewport,
+// scissor and output merger state, the vertex counts, the light binding, the
+// vertex booleans and program, and the fragment constants.
+inline void PrefetchVisualPlanForAnalysis(const Sm3dlPicaVulkanDrawPlan& plan) noexcept {
+    PrefetchVisualLine(&plan.CompositionDomain);
+    PrefetchVisualLine(&plan.DeferredMetaValid);
+    PrefetchVisualLine(&plan.VertexBindings);
+    PrefetchVisualLine(&plan.State.Framebuffer);
+    PrefetchVisualLine(&plan.State.OutputMerger.Blend.ConstantColor);
+    PrefetchVisualLine(&plan.BaseVertex);
+    PrefetchVisualLine(&plan.LightBinding);
+    PrefetchVisualLine(&plan.VertexShader.Uniforms.BooleanMask);
+    PrefetchVisualLine(&plan.VertexShader.TemporalProgram);
+    PrefetchVisualLine(&plan.FragmentShader.Uniforms.LightingRevision);
+    PrefetchVisualLine(&plan.FragmentShader.Uniforms.TevConstants);
+    PrefetchVisualLine(&plan.FragmentShader.Uniforms.FogColor);
+    PrefetchVisualLine(&plan.FragmentShader.Uniforms.ShadowBiasConstant);
+}
+
+// The float uniform pages (4 rows, 64 bytes) of `pages`; a page may straddle
+// two cache lines.
+inline void PrefetchVisualPlanFloatPages(const Sm3dlPicaVulkanDrawPlan& plan, uint32_t pages) noexcept {
+    const auto* rows = plan.VertexShader.Uniforms.Floats.data();
+    static_assert(std::tuple_size_v<std::remove_cvref_t<decltype(plan.VertexShader.Uniforms.Floats)>> == 96U);
+    for (pages &= 0x00FFFFFFU; pages != 0U; pages &= pages - 1U) {
+        const size_t row = static_cast<size_t>(std::countr_zero(pages)) * 4U;
+        PrefetchVisualLine(&rows[row]);
+        PrefetchVisualLine(&rows[row + 3U]);
+    }
+}
+// How many draws ahead: the plan's fixed lines first, then (those have
+// arrived: the zero masks are among them) the uniform pages in use.
+constexpr size_t kVisualPrefetchPlanAhead = 4U;
+constexpr size_t kVisualPrefetchPagesAhead = 2U;
+
 bool ContinuousVertexUniformValuesDiffer(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current) {
@@ -8085,7 +8138,22 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
     };
 
     VisualLightingDiffMemo lightingDiffMemo;
-    for (size_t currentIndex = 0; currentIndex < current.Draws.size(); ++currentIndex) {
+    const size_t currentDrawCount = current.Draws.size();
+    for (size_t currentIndex = 0; currentIndex < currentDrawCount; ++currentIndex) {
+        // Look-ahead (PrefetchVisualLine): the pairs that come next.
+        if (const size_t ahead = currentIndex + kVisualPrefetchPlanAhead;
+            ahead < currentDrawCount && matching.PreviousByCurrent[ahead].has_value()) {
+            PrefetchVisualPlanForAnalysis(current.Draws[ahead]);
+            PrefetchVisualPlanForAnalysis(previous.Draws[matching.PreviousByCurrent[ahead]->PreviousIndex]);
+        }
+        if (const size_t ahead = currentIndex + kVisualPrefetchPagesAhead;
+            ahead < currentDrawCount && matching.PreviousByCurrent[ahead].has_value()) {
+            const auto& aheadCurrent = current.Draws[ahead];
+            const auto& aheadPrevious = previous.Draws[matching.PreviousByCurrent[ahead]->PreviousIndex];
+            const uint32_t pages = ActiveVertexFloatPageMask(aheadPrevious, aheadCurrent);
+            PrefetchVisualPlanFloatPages(aheadCurrent, pages);
+            PrefetchVisualPlanFloatPages(aheadPrevious, pages);
+        }
         if (!matching.PreviousByCurrent[currentIndex].has_value()) {
             continue;
         }
@@ -16035,7 +16103,34 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
     lightingSampleMemo.Count = 0U;
     lightingSampleMemo.NextEvict = 0U;
 
-    for (size_t currentIndex = 0; currentIndex < current.Draws.size(); ++currentIndex) {
+    const size_t currentDrawCount = current.Draws.size();
+    for (size_t currentIndex = 0; currentIndex < currentDrawCount; ++currentIndex) {
+        // Look-ahead (PrefetchVisualLine): a pair that blends reads its two
+        // plans' zero masks, vertex booleans and program, then the uniform
+        // pages that changed and the fragment constants.
+        if (const size_t ahead = currentIndex + kVisualPrefetchPlanAhead;
+            ahead < currentDrawCount && matching.PreviousByCurrent[ahead].has_value() &&
+            drawDeltas[ahead].Continuous) {
+            for (const auto* plan : {&current.Draws[ahead],
+                                     &previous.Draws[matching.PreviousByCurrent[ahead]->PreviousIndex]}) {
+                PrefetchVisualLine(&plan->DeferredMetaValid);
+                PrefetchVisualLine(&plan->VertexShader.Uniforms.BooleanMask);
+                PrefetchVisualLine(&plan->VertexShader.TemporalProgram);
+                if (drawDeltas[ahead].FragmentUniforms) {
+                    PrefetchVisualLine(&plan->FragmentShader.Uniforms.LightingRevision);
+                    PrefetchVisualLine(&plan->FragmentShader.Uniforms.TevConstants);
+                    PrefetchVisualLine(&plan->FragmentShader.Uniforms.FogColor);
+                }
+            }
+        }
+        if (const size_t ahead = currentIndex + kVisualPrefetchPagesAhead;
+            ahead < currentDrawCount && matching.PreviousByCurrent[ahead].has_value() &&
+            drawDeltas[ahead].VertexUniforms) {
+            const auto& aheadCurrent = current.Draws[ahead];
+            const auto& aheadPrevious = previous.Draws[matching.PreviousByCurrent[ahead]->PreviousIndex];
+            PrefetchVisualPlanFloatPages(aheadCurrent, ActiveVertexFloatPageMask(aheadPrevious, aheadCurrent));
+            PrefetchVisualPlanFloatPages(aheadPrevious, drawDeltas[ahead].ChangedVertexFloatPageMask);
+        }
         const auto& currentDraw = current.Draws[currentIndex];
         auto& sampled = output.Draws[currentIndex];
         sampled.BasePlan = &currentDraw;
