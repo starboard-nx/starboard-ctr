@@ -447,7 +447,8 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             const bool fusedMsaaLikely =
                 mTargets.MsaaSamples() == 2U && mScanoutPostMsaaFragment != nullptr &&
                 (!wantBloom ||
-                 (mScanoutBloomDownMsaaFragment != nullptr && mScanoutBloomBlurFragment != nullptr)) &&
+                 (mScanoutBloomDownMsaaVertex != nullptr && mScanoutBloomDownMsaaFragment != nullptr &&
+                  mScanoutBloomBlurFragment != nullptr)) &&
                 (!wantAo || mScanoutAoMsaaFragment != nullptr);
             const bool wantFxaaAlt =
                 !fusedMsaaLikely &&

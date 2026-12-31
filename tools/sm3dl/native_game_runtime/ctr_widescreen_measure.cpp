@@ -35,6 +35,7 @@ void CtrWidescreenFilter::PublishMeasureMemoStatsAtomic() noexcept {
     mMeasureMemoStatsAtomic[6].store(s.MaxLargeDrawVerts, std::memory_order_relaxed);
     mMeasureMemoStatsAtomic[7].store(s.LargeDrawPathMask, std::memory_order_relaxed);
     mMeasureMemoStatsAtomic[8].store(s.MaxLargeDrawVsHash, std::memory_order_relaxed);
+    mMeasureMemoStatsAtomic[9].store(s.LargeRawHits, std::memory_order_relaxed);
 }
 
 bool CtrWidescreenFilter::FlatRowsActive() const noexcept {

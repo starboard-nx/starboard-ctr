@@ -131,6 +131,7 @@ struct MemoStats {
     uint32_t MaxLargeDrawVerts = 0;
     uint32_t LargeDrawPathMask = 0;
     uint64_t MaxLargeDrawVsHash = 0;
+    uint64_t LargeRawHits = 0;
 };
 
 class NdcBoundsMemoCache;

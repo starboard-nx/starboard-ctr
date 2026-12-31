@@ -4647,6 +4647,231 @@ int main(int argc, char** argv) {
                 "RestoreState() must preserve FIFO side-table registers");
     }
 
+    // Phase 54B: Opt-in FastVertexMul (exact RCP/RSQ/LG2/EX2 guards + default
+    // byte-identity) and PositionOnly CFG backward-slicer + invariant gl_Position.
+    {
+        using nihstro::DestRegister;
+        using nihstro::OpCode;
+        using nihstro::RegisterType;
+        using nihstro::SourceRegister;
+
+        const auto v0 = SourceRegister::FromTypeAndIndex(RegisterType::Input, 0);
+        const auto v1 = SourceRegister::FromTypeAndIndex(RegisterType::Input, 1);
+        const auto c0 = SourceRegister::FromTypeAndIndex(RegisterType::FloatUniform, 0);
+        const auto c1 = SourceRegister::FromTypeAndIndex(RegisterType::FloatUniform, 1);
+        const auto c40 = SourceRegister::FromTypeAndIndex(RegisterType::FloatUniform, 40);
+        const auto c50 = SourceRegister::FromTypeAndIndex(RegisterType::FloatUniform, 50);
+        const auto c51 = SourceRegister::FromTypeAndIndex(RegisterType::FloatUniform, 51);
+        const auto r0s = SourceRegister::FromTypeAndIndex(RegisterType::Temporary, 0);
+        const auto r1s = SourceRegister::FromTypeAndIndex(RegisterType::Temporary, 1);
+        const auto r2s = SourceRegister::FromTypeAndIndex(RegisterType::Temporary, 2);
+        const auto r4s = SourceRegister::FromTypeAndIndex(RegisterType::Temporary, 4);
+        const auto r9s = SourceRegister::FromTypeAndIndex(RegisterType::Temporary, 9);
+        const auto r0d = DestRegister::FromTypeAndIndex(RegisterType::Temporary, 0);
+        const auto r1d = DestRegister::FromTypeAndIndex(RegisterType::Temporary, 1);
+        const auto r2d = DestRegister::FromTypeAndIndex(RegisterType::Temporary, 2);
+        const auto r4d = DestRegister::FromTypeAndIndex(RegisterType::Temporary, 4);
+        const auto r9d = DestRegister::FromTypeAndIndex(RegisterType::Temporary, 9);
+        const auto o0d = DestRegister::FromTypeAndIndex(RegisterType::Output, 0);
+        const auto o1d = DestRegister::FromTypeAndIndex(RegisterType::Output, 1);
+        const auto o2d = DestRegister::FromTypeAndIndex(RegisterType::Output, 2);
+
+        // (1) FastVertexMul exact transcendental guards + default byte-identity.
+        {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket pkt{};
+            pkt.Registers[0x4FU] = 1U;
+            pkt.Registers[0x50U] = 0x03020100U; // o0 = position.xyzw
+            pkt.Registers[0x2B9U] = 1U;
+            pkt.Registers[0x2BDU] = 1U;
+            pkt.VertexShader.Swizzles[0] = Swizzle(0xFU);
+            pkt.VertexShader.SwizzleWordCount = 1U;
+            auto& p = pkt.VertexShader.Program;
+            p[0] = ArithmeticInstruction(OpCode::Id::RCP, r0d, v0, SourceRegister{0U}, 0U);
+            p[1] = ArithmeticInstruction(OpCode::Id::RSQ, r1d, v0, SourceRegister{0U}, 0U);
+            p[2] = ArithmeticInstruction(OpCode::Id::LG2, r2d, r0s, SourceRegister{0U}, 0U);
+            p[3] = ArithmeticInstruction(OpCode::Id::EX2, r4d, r2s, SourceRegister{0U}, 0U);
+            p[4] = ArithmeticInstruction(OpCode::Id::MIN, r0d, r0s, r1s, 0U);
+            p[5] = ArithmeticInstruction(OpCode::Id::MAX, r1d, r0s, r4s, 0U);
+            p[6] = ArithmeticInstruction(OpCode::Id::MUL, r2d, r1s, c0, 0U);
+            p[7] = ArithmeticInstruction(OpCode::Id::DP4, o0d, c1, r2s, 0U);
+            p[8] = TrivialInstruction(OpCode::Id::END);
+            pkt.VertexShader.ProgramWordCount = 9U;
+
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+            Require(Sm3dlNativeGame::DecodeSm3dlPicaDrawState(pkt, st, &error), error);
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader legacyVs;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(pkt, st, legacyVs, &error), error);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader defaultOptVs;
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions defOpts{};
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(pkt, st, defaultOptVs, defOpts, &error),
+                    error);
+            Require(legacyVs.Source == defaultOptVs.Source && legacyVs.StateKey == defaultOptVs.StateKey,
+                    "Phase 54B: default VertexShaderGenOptions must stay 100% byte-identical to legacy");
+            Require(legacyVs.Source.find("sanitize_mul(") != std::string::npos &&
+                        legacyVs.Source.find("invariant gl_Position;") == std::string::npos,
+                    "Phase 54B: legacy vertex shader must keep sanitize_mul and omit invariant gl_Position");
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader fastVs;
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions fastOpts{};
+            fastOpts.FastVertexMul = true;
+            fastOpts.EmitInvariantPosition = true;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(pkt, st, fastVs, fastOpts, &error),
+                    error);
+            Require(fastVs.Source.find("sanitize_mul(") == std::string::npos,
+                    "Phase 54B: FastVertexMul must replace sanitize_mul with IEEE multiply");
+            Require(fastVs.Source.find("invariant gl_Position;") != std::string::npos,
+                    "Phase 54B: EmitInvariantPosition must emit invariant gl_Position;");
+            Require(fastVs.Source.find("!= 0.0) ? (1.0 / ") != std::string::npos &&
+                        fastVs.Source.find("> 0.0) ? inversesqrt(") != std::string::npos &&
+                        fastVs.Source.find("> 0.0) ? log2(") != std::string::npos &&
+                        fastVs.Source.find(": -1.0e30)") != std::string::npos &&
+                        fastVs.Source.find("exp2(min(") != std::string::npos &&
+                        fastVs.Source.find("126.0))") != std::string::npos,
+                    "Phase 54B: FastVertexMul must emit exact RCP/RSQ/LG2(-1e30)/EX2(min(x,126)) guards");
+            Require(fastVs.SourceIdentity != legacyVs.SourceIdentity && fastVs.SourceIdentity.Available(),
+                    "Phase 54B: FastVertexMul must produce a distinct SourceIdentity");
+        }
+
+        // (2) PositionOnly CFG backward-slicer: strips dead color/texcoord/IFU/CALL/RSQ
+        //     while preserving MOVA, LOOP, live CALL, live IFU, live IFC, and full-program
+        //     AnalyzeMayBeInf taint on live RSQ -> MUL; paired with invariant gl_Position;.
+        {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket pkt{};
+            pkt.Registers[0x4FU] = 3U;
+            pkt.Registers[0x50U] = 0x03020100U; // o0 = position.xyzw
+            pkt.Registers[0x51U] = 0x0B0A0908U; // o1 = color.rgba
+            pkt.Registers[0x52U] = 0x1F1F0D0CU; // o2 = texcoord0.xy
+            pkt.Registers[0x2B9U] = 2U;
+            pkt.Registers[0x2BDU] = 7U;
+            pkt.VertexShader.Swizzles[0] = Swizzle(0xFU);
+            pkt.VertexShader.SwizzleWordCount = 1U;
+            auto& p = pkt.VertexShader.Program;
+            // 0: MOVA v0 (live for addr-indexed DP4 at 2)
+            p[0] = MovaInstruction(v0, 0U);
+            // 1: LOOP i0 -> end pc 2
+            nihstro::Instruction loopInsn{0U};
+            loopInsn.opcode = OpCode::Id::LOOP;
+            loopInsn.flow_control.dest_offset = 2U;
+            loopInsn.flow_control.int_uniform_id = 0U;
+            p[1] = loopInsn.hex;
+            // 2: DP4 r0, c0[a0.x], v0 (live)
+            p[2] = ArithmeticInstruction(OpCode::Id::DP4, r0d, c0, v0, 0U, 1U);
+            // 3: IFU b0 else=5 num=0 (live for r0 -> o0)
+            p[3] = UniformBranchInstruction(0U, 5U, 0U);
+            // 4: CALL 15 len=2 (live position helper: RSQ r4, r0; MUL r0, r0, r4)
+            p[4] = CallInstruction(15U, 2U);
+            // 5: CMP c1, r0 (live for IFC at 6; c1 in 7-bit src1, r0 in 5-bit src2)
+            nihstro::Instruction cmpInsn{0U};
+            cmpInsn.opcode = OpCode::Id::CMP;
+            cmpInsn.common.src1 = c1;
+            cmpInsn.common.src2 = r0s;
+            cmpInsn.common.operand_desc_id = 0U;
+            cmpInsn.common.compare_op.x = nihstro::Instruction::Common::CompareOpType::LessThan;
+            cmpInsn.common.compare_op.y = nihstro::Instruction::Common::CompareOpType::Equal;
+            p[5] = cmpInsn.hex;
+            // 6: IFC cond.x else=8 num=0 (live for o0)
+            nihstro::Instruction ifcInsn{0U};
+            ifcInsn.opcode = OpCode::Id::IFC;
+            ifcInsn.flow_control.dest_offset = 8U;
+            ifcInsn.flow_control.num_instructions = 0U;
+            ifcInsn.flow_control.op = nihstro::Instruction::FlowControlType::JustX;
+            ifcInsn.flow_control.refx = 1U;
+            p[6] = ifcInsn.hex;
+            // 7: ADD r0, c1, r0 (live; c1 in 7-bit src1)
+            p[7] = ArithmeticInstruction(OpCode::Id::ADD, r0d, c1, r0s, 0U);
+            // 8: MOV o0, r0 (live position output!)
+            p[8] = ArithmeticInstruction(OpCode::Id::MOV, o0d, r0s, SourceRegister{0U}, 0U);
+            // 9: dead RSQ + MUL writing o1 using c40 (c40 in 7-bit src1)
+            p[9] = ArithmeticInstruction(OpCode::Id::RSQ, r9d, v1, SourceRegister{0U}, 0U);
+            p[10] = ArithmeticInstruction(OpCode::Id::MUL, o1d, c40, r9s, 0U);
+            // 11: dead CALL to color-only helper at 17 (reads c50)
+            p[11] = CallInstruction(17U, 1U);
+            // 12: dead IFU b1 else=14 num=0 writing only o2 using c51 (c51 in 7-bit src1)
+            p[12] = UniformBranchInstruction(1U, 14U, 0U);
+            p[13] = ArithmeticInstruction(OpCode::Id::MUL, o2d, c51, v1, 0U);
+            // 14: END
+            p[14] = TrivialInstruction(OpCode::Id::END);
+            // 15..16: live position helper (RSQ r4, r0; MUL r0, r0, r4)
+            p[15] = ArithmeticInstruction(OpCode::Id::RSQ, r4d, r0s, SourceRegister{0U}, 0U);
+            p[16] = ArithmeticInstruction(OpCode::Id::MUL, r0d, r0s, r4s, 0U);
+            // 17: dead color helper (MOV o1, c50)
+            p[17] = ArithmeticInstruction(OpCode::Id::MOV, o1d, c50, SourceRegister{0U}, 0U);
+            pkt.VertexShader.ProgramWordCount = 18U;
+
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+            Require(Sm3dlNativeGame::DecodeSm3dlPicaDrawState(pkt, st, &error), error);
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader unslicedPos;
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions unslicedOpts{};
+            unslicedOpts.PositionOnly = true;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(pkt, st, unslicedPos, unslicedOpts, &error),
+                    error);
+            Require(unslicedPos.Source.find("uniforms.f[40]") != std::string::npos &&
+                        unslicedPos.Source.find("uniforms.f[50]") != std::string::npos &&
+                        unslicedPos.Source.find("uniforms.f[51]") != std::string::npos,
+                    "Phase 54B baseline: unsliced PositionOnly keeps dead uniform fetches");
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader slicedAcc;
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions slicedAccOpts{};
+            slicedAccOpts.PositionOnly = true;
+            slicedAccOpts.SlicePositionOnly = true;
+            slicedAccOpts.EmitInvariantPosition = true;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(pkt, st, slicedAcc, slicedAccOpts, &error),
+                    error);
+            Require(slicedAcc.Source.find("invariant gl_Position;") != std::string::npos,
+                    "Phase 54B: sliced PositionOnly must emit invariant gl_Position;");
+            Require(slicedAcc.Source.find("uniforms.f[40]") == std::string::npos &&
+                        slicedAcc.Source.find("uniforms.f[50]") == std::string::npos &&
+                        slicedAcc.Source.find("uniforms.f[51]") == std::string::npos &&
+                        slicedAcc.Source.find("(uniforms.b & 2u)") == std::string::npos,
+                    "Phase 54B: PositionOnly CFG slicer must strip dead color/texcoord ops, CALL, and IFU b1");
+            Require(slicedAcc.Source.find("(uniforms.b & 1u)") != std::string::npos &&
+                        slicedAcc.Source.find("address_registers") != std::string::npos &&
+                        slicedAcc.Source.find("uniforms.i[0]") != std::string::npos &&
+                        slicedAcc.Source.find("sanitize_mul(") != std::string::npos,
+                    "Phase 54B: PositionOnly CFG slicer must preserve MOVA, LOOP, live IFU/CALL, and live RSQ sanitize_mul");
+
+            // Blueprint generation path must match direct generation path byte-for-byte.
+            auto bp = Sm3dlNativeGame::BuildSm3dlPicaVertexShaderBlueprint(pkt, st, 0U, 0U, false);
+            Require(bp != nullptr, "Phase 54B: blueprint build failed");
+            Sm3dlNativeGame::Sm3dlPicaVertexBlueprintGenOptions bpOpts{};
+            bpOpts.PositionOnly = true;
+            bpOpts.SlicePositionOnly = true;
+            bpOpts.EmitInvariantPosition = true;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader bpSliced;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShaderFromBlueprint(*bp, bpOpts, bpSliced, &error),
+                    error);
+            Require(bpSliced.Source == slicedAcc.Source,
+                    "Phase 54B: blueprint sliced PositionOnly GLSL must match direct generator");
+
+            // FastVertexMul + SlicePositionOnly together drop sanitize_mul too and stay distinct.
+            bpOpts.FastVertexMul = true;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader bpFastSliced;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShaderFromBlueprint(*bp, bpOpts, bpFastSliced, &error),
+                    error);
+            Require(bpFastSliced.Source.find("sanitize_mul(") == std::string::npos &&
+                        bpFastSliced.Source.find("uniforms.f[40]") == std::string::npos &&
+                        bpFastSliced.Source.find("invariant gl_Position;") != std::string::npos &&
+                        bpFastSliced.SourceIdentity != bpSliced.SourceIdentity,
+                    "Phase 54B: combined FastVertexMul + SlicePositionOnly must strip both sanitize_mul and dead ops");
+
+            // (3) Clean bail-out on SETEMIT: slicer must fall back cleanly to unsliced.
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket brkPkt = pkt;
+            nihstro::Instruction setEmitInsn{0U};
+            setEmitInsn.opcode = OpCode::Id::SETEMIT;
+            brkPkt.VertexShader.Program[2] = setEmitInsn.hex;
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState brkSt{};
+            Require(Sm3dlNativeGame::DecodeSm3dlPicaDrawState(brkPkt, brkSt, &error), error);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader brkSliced;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(brkPkt, brkSt, brkSliced, slicedAccOpts, &error),
+                    error);
+            Require(brkSliced.Source.find("uniforms.f[40]") != std::string::npos &&
+                        brkSliced.Source.find("invariant gl_Position;") != std::string::npos,
+                    "Phase 54B: SETEMIT bail-out must fall back cleanly to unsliced body while keeping invariant gl_Position;");
+        }
+    }
+
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
     return 0;
 }

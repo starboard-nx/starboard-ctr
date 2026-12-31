@@ -2470,6 +2470,74 @@ void TestWave47CutoutPrepassWarmPackSources() {
     }
 }
 
+void TestPhase54BPrimaryAlphaCacheUnsolvableAndUsedBoolMask() {
+    auto encF1 = [](uint32_t op, uint32_t dst, uint32_t s1, uint32_t s2, uint32_t desc) -> uint32_t {
+        return (op << 26U) | ((dst & 0x1FU) << 21U) | ((s1 & 0x7FU) << 12U) |
+               ((s2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    auto encCmp = [](uint32_t s1, uint32_t s2, uint32_t opX, uint32_t opY, uint32_t desc) -> uint32_t {
+        return (0x2EU << 26U) | ((opX & 7U) << 24U) | ((opY & 7U) << 21U) |
+               ((s1 & 0x7FU) << 12U) | ((s2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    auto encIfc = [](uint32_t dstPc, uint32_t num, uint32_t op, bool rx, bool ry) -> uint32_t {
+        return (0x28U << 26U) | ((rx ? 1U : 0U) << 25U) | ((ry ? 1U : 0U) << 24U) |
+               ((op & 3U) << 22U) | ((dstPc & 0xFFFU) << 10U) | (num & 0xFFU);
+    };
+    auto encIfu = [](uint32_t boolId, uint32_t dstPc, uint32_t num) -> uint32_t {
+        return (0x27U << 26U) | ((boolId & 0xFU) << 22U) |
+               ((dstPc & 0xFFFU) << 10U) | (num & 0xFFU);
+    };
+
+    Sm3dlPicaDrawSubmission sub = MakeSubmission(770U, 0U, 0x18000000U, false);
+    sub.State.ShaderInterface.OutputMask = 0x3U;
+    sub.Packet.Registers[0x04FU] = 1U;
+    sub.Packet.Registers[0x050U] = 0x03020100U;
+    sub.Packet.Registers[0x051U] = 0x0B0A0908U;
+    sub.Packet.Registers[0x2BDU] = 0x3U;
+    sub.Packet.VertexShader.Swizzles[0] = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+    sub.Packet.VertexShader.SwizzleWordCount = 1U;
+
+    // Shader using only b0 (IFU b0) + unrelated uniform guard (c10.x == c93.x) +
+    // unsolvable RCP/RSQ writing o1.w: irrelevant bool bits b1..b15 must be masked
+    // out, and 60 distinct c10.x draw variations must latch Unknown cleanly with
+    // zero unbounded PrimaryAlphaCache thrashing.
+    sub.Packet.VertexShader.Program[0] = encF1(0x13U, 0U, 0U, 0U, 0U);            // MOV o0, v0
+    sub.Packet.VertexShader.Program[1] = encIfu(0U, 3U, 0U);                      // IFU b0 (only b0 used)
+    sub.Packet.VertexShader.Program[2] = 0x21U << 26U;                            // NOP
+    sub.Packet.VertexShader.Program[3] = encF1(0x13U, 0x12U, 0x20U + 93U, 0U, 0U);// MOV r2, c93
+    sub.Packet.VertexShader.Program[4] = encCmp(0x20U + 10U, 0x12U, 0U, 0U, 0U);  // CMP c10, r2 (EQ)
+    sub.Packet.VertexShader.Program[5] = encIfc(8U, 2U, 2U, true, false);         // IFC cond.x
+    sub.Packet.VertexShader.Program[6] = encF1(0x0EU, 0x10U, 0U, 0U, 0U);         // RCP r0, v0
+    sub.Packet.VertexShader.Program[7] = encF1(0x13U, 1U, 0x10U, 0U, 0U);         // MOV o1, r0
+    sub.Packet.VertexShader.Program[8] = encF1(0x0FU, 0x10U, 0U, 0U, 0U);         // RSQ r0, v0
+    sub.Packet.VertexShader.Program[9] = encF1(0x13U, 1U, 0x10U, 0U, 0U);         // MOV o1, r0
+    sub.Packet.VertexShader.Program[10] = 0x22U << 26U;                           // END
+    sub.Packet.VertexShader.ProgramWordCount = 11U;
+    sub.Packet.VertexShader.FloatUniforms[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+
+    Sm3dlPicaVulkanShaderSourceCache cache;
+    cache.MinimalPlan = true;
+    cache.SkipTemporalProgram = true;
+    std::string err;
+
+    using Kind = Fast::Renderer3ds::PicaPrimaryColorAlphaKind;
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        // Flip unused upper bool bits (b1..b15) AND vary c10.x on every draw!
+        sub.Packet.Registers[0x2B0U] = (i << 1U) & 0xFFFEU;
+        sub.Packet.VertexShader.FloatUniforms[10] = {static_cast<float>(i), 0.0F, 0.0F, 0.0F};
+        Sm3dlPicaVulkanDrawPlan plan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+        Require(plan.VertexShader.PrimaryColorAlphaProvenance.Kind == Kind::Unknown,
+                "Phase 54B: unsolvable guarded shader must consistently return Unknown");
+    }
+    Require(cache.VertexStructuralStates.size() == 1U, "expected single structural entry");
+    const auto& vsEntry = cache.VertexStructuralStates.begin()->second;
+    Require(vsEntry.PrimaryAlphaUsedBoolMask == 0x0001U,
+            "Phase 54B: PrimaryAlphaUsedBoolMask must isolate only b0 (ignoring fluctuating b1..b15)");
+    Require(!vsEntry.PrimaryAlphaEverSolved && vsEntry.PrimaryAlphaUnknownMisses <= 16U,
+            "Phase 54B: unsolvable guarded shader must stop missing PrimaryAlphaCache (<= 16 misses across 64 draws)");
+}
+
 int main() {
     TestPlanBuildAllocations();
     TestResolvedFrameOutlivesItsBatch(true);
@@ -2490,6 +2558,7 @@ int main() {
     TestWave38GuardedPrimaryAlphaCache();
     TestWave40OutOfLineShaderSourceCacheLifecycle();
     TestWave47CutoutPrepassWarmPackSources();
+    TestPhase54BPrimaryAlphaCacheUnsolvableAndUsedBoolMask();
     std::cout << "sm3dl_native_pica_deferred_plan_tests: ok\n";
     return 0;
 }

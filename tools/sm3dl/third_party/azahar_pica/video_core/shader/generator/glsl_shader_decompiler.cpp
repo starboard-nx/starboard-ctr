@@ -52,10 +52,10 @@ struct Subroutine {
         return "sub_" + std::to_string(begin) + "_" + std::to_string(end);
     }
 
-    u32 begin;              ///< Entry point of the subroutine.
-    u32 end;                ///< Return point of the subroutine.
-    ExitMethod exit_method; ///< Exit method of the subroutine.
-    std::set<u32> labels;   ///< Addresses refereced by JMP instructions.
+    u32 begin = 0U;                                 ///< Entry point of the subroutine.
+    u32 end = 0U;                                   ///< Return point of the subroutine.
+    ExitMethod exit_method = ExitMethod::Undetermined; ///< Exit method of the subroutine.
+    std::set<u32> labels{};                         ///< Addresses refereced by JMP instructions.
 
     bool operator<(const Subroutine& rhs) const {
         return std::tie(begin, end) < std::tie(rhs.begin, rhs.end);
@@ -322,14 +322,21 @@ public:
     GLSLGenerator(const std::set<Subroutine>& subroutines, const ProgramCode& program_code,
                   const SwizzleData& swizzle_data, u32 main_offset,
                   const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
-                  bool sanitize_mul, std::optional<u16> specialized_bool_mask = std::nullopt)
+                  const DecompileOptions& options)
         : subroutines(subroutines), program_code(program_code), swizzle_data(swizzle_data),
           main_offset(main_offset), inputreg_getter(inputreg_getter),
-          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul),
-          specialized_bool_mask(specialized_bool_mask) {
+          outputreg_getter(outputreg_getter), sanitize_mul(options.sanitize_mul),
+          specialized_bool_mask(options.specialized_bool_mask),
+          slice_outputs(options.slice_outputs), live_output_mask(options.live_output_mask) {
 
+        // Always compute may-be-inf on the FULL unsliced program first so any
+        // surviving position instruction uses identical sanitize_mul decisions
+        // to the full paired vertex shader (prevents 1-ULP depth-prepass holes).
         if (sanitize_mul) {
             AnalyzeMayBeInf();
+        }
+        if (slice_outputs) {
+            AnalyzeOutputLiveness();
         }
         Generate();
     }
@@ -769,6 +776,731 @@ private:
         }
     }
 
+    struct LiveState {
+        std::uint64_t out = 0;
+        std::uint64_t tmp = 0;
+        // Bit 0: a0.x, Bit 1: a0.y, Bit 2: aL (loop counter), Bit 3: cmp.x, Bit 4: cmp.y
+        std::uint8_t extra = 0;
+
+        static constexpr std::uint8_t kAddrX = 0x01U;
+        static constexpr std::uint8_t kAddrY = 0x02U;
+        static constexpr std::uint8_t kAddrL = 0x04U;
+        static constexpr std::uint8_t kCmpX = 0x08U;
+        static constexpr std::uint8_t kCmpY = 0x10U;
+
+        bool operator==(const LiveState& rhs) const noexcept {
+            return out == rhs.out && tmp == rhs.tmp && extra == rhs.extra;
+        }
+        bool Merge(const LiveState& rhs) noexcept {
+            const std::uint64_t no = out | rhs.out;
+            const std::uint64_t nt = tmp | rhs.tmp;
+            const std::uint8_t ne = static_cast<std::uint8_t>(extra | rhs.extra);
+            const bool changed = (no != out) || (nt != tmp) || (ne != extra);
+            out = no;
+            tmp = nt;
+            extra = ne;
+            return changed;
+        }
+    };
+
+    struct StmtInfo {
+        u32 pc = 0U;
+        u32 fallthrough_pc = 0U;
+        bool has_fallthrough = false;
+    };
+
+    struct SubLiveness {
+        std::vector<StmtInfo> stmts;
+        std::map<u32, std::size_t> pc_to_stmt;
+        std::vector<LiveState> stmt_live_in;
+        std::vector<bool> stmt_live;
+        LiveState live_out{};
+        LiveState live_in{};
+        bool has_live_work = false;
+    };
+
+    static void AddSourceUse(LiveState& st, const SourceRegister& reg, u32 addr_reg_idx,
+                             const SwizzlePattern& swiz, int src_num, u8 lane_mask) noexcept {
+        if (lane_mask == 0U) {
+            return;
+        }
+        const auto type = reg.GetRegisterType();
+        if (type == RegisterType::Temporary) {
+            const u32 idx = static_cast<u32>(reg.GetIndex());
+            if (idx < 16U) {
+                for (u32 c = 0U; c < 4U; ++c) {
+                    if ((lane_mask & (1U << c)) != 0U) {
+                        const u32 comp = SelectorComp(swiz, src_num, c);
+                        st.tmp |= std::uint64_t{1} << (idx * 4U + comp);
+                    }
+                }
+            }
+        } else if (type == RegisterType::FloatUniform && addr_reg_idx != 0U) {
+            if (addr_reg_idx == 1U) {
+                st.extra |= LiveState::kAddrX;
+            } else if (addr_reg_idx == 2U) {
+                st.extra |= LiveState::kAddrY;
+            } else if (addr_reg_idx == 3U) {
+                st.extra |= LiveState::kAddrL;
+            }
+        }
+    }
+
+    static std::uint8_t ConditionReadBits(Instruction::FlowControlType flow_control,
+                                          bool& bail_out) noexcept {
+        using Op = Instruction::FlowControlType::Op;
+        switch (flow_control.op) {
+        case Op::JustX:
+            return LiveState::kCmpX;
+        case Op::JustY:
+            return LiveState::kCmpY;
+        case Op::Or:
+        case Op::And:
+            return static_cast<std::uint8_t>(LiveState::kCmpX | LiveState::kCmpY);
+        default:
+            bail_out = true;
+            return static_cast<std::uint8_t>(LiveState::kCmpX | LiveState::kCmpY);
+        }
+    }
+
+    static u8 DestLiveLanesAndKill(LiveState& st, const DestRegister& dst,
+                                   const SwizzlePattern& swiz) noexcept {
+        const auto type = dst.GetRegisterType();
+        const u32 idx = static_cast<u32>(dst.GetIndex());
+        if (idx >= 16U || (type != RegisterType::Output && type != RegisterType::Temporary)) {
+            return 0U;
+        }
+        std::uint64_t& word = (type == RegisterType::Output) ? st.out : st.tmp;
+        u8 live_lanes = 0U;
+        std::uint64_t kill_mask = 0ULL;
+        for (u32 c = 0U; c < 4U; ++c) {
+            if (swiz.DestComponentEnabled(static_cast<int>(c))) {
+                const std::uint64_t bit = std::uint64_t{1} << (idx * 4U + c);
+                if ((word & bit) != 0ULL) {
+                    live_lanes |= static_cast<u8>(1U << c);
+                }
+                kill_mask |= bit;
+            }
+        }
+        if (live_lanes != 0U) {
+            word &= ~kill_mask;
+        }
+        return live_lanes;
+    }
+
+    LiveState TransferSimpleInstrBack(u32 offset, const LiveState& live_out, bool& is_live,
+                                      bool& bail_out) const noexcept {
+        is_live = false;
+        if (offset >= PROGRAM_END) {
+            bail_out = true;
+            return live_out;
+        }
+        const Instruction instr = {program_code[offset]};
+        const auto& info = instr.opcode.Value().GetInfo();
+        if (info.type == OpCode::Type::Arithmetic) {
+            const std::size_t swiz_off = instr.common.operand_desc_id;
+            if (swiz_off >= swizzle_data.size()) {
+                bail_out = true;
+                return live_out;
+            }
+            const SwizzlePattern swiz = {swizzle_data[swiz_off]};
+            const bool inv = (0 != (info.subtype & OpCode::Info::SrcInversed));
+            const bool has_src2 = (0 != (info.subtype & OpCode::Info::Src2));
+            const SourceRegister s1 = instr.common.GetSrc1(inv);
+            const SourceRegister s2 = instr.common.GetSrc2(inv);
+            const u32 s1_addr = (!inv) ? static_cast<u32>(instr.common.address_register_index) : 0U;
+            const u32 s2_addr = inv ? static_cast<u32>(instr.common.address_register_index) : 0U;
+            const DestRegister dst = instr.common.dest.Value();
+            const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
+
+            LiveState live_in = live_out;
+            switch (op) {
+            case OpCode::Id::ADD:
+            case OpCode::Id::MUL:
+            case OpCode::Id::FLR:
+            case OpCode::Id::MAX:
+            case OpCode::Id::MIN:
+            case OpCode::Id::MOV:
+            case OpCode::Id::SGE:
+            case OpCode::Id::SGEI:
+            case OpCode::Id::SLT:
+            case OpCode::Id::SLTI: {
+                const u8 lanes = DestLiveLanesAndKill(live_in, dst, swiz);
+                if (lanes == 0U) {
+                    return live_out;
+                }
+                is_live = true;
+                AddSourceUse(live_in, s1, s1_addr, swiz, 1, lanes);
+                if (has_src2) {
+                    AddSourceUse(live_in, s2, s2_addr, swiz, 2, lanes);
+                }
+                return live_in;
+            }
+            case OpCode::Id::DP3:
+            case OpCode::Id::DP4:
+            case OpCode::Id::DPH:
+            case OpCode::Id::DPHI: {
+                const u8 lanes = DestLiveLanesAndKill(live_in, dst, swiz);
+                if (lanes == 0U) {
+                    return live_out;
+                }
+                is_live = true;
+                const u8 s1_lanes = (op == OpCode::Id::DP4) ? 0x0FU : 0x07U;
+                const u8 s2_lanes = (op == OpCode::Id::DP3) ? 0x07U : 0x0FU;
+                AddSourceUse(live_in, s1, s1_addr, swiz, 1, s1_lanes);
+                AddSourceUse(live_in, s2, s2_addr, swiz, 2, s2_lanes);
+                return live_in;
+            }
+            case OpCode::Id::RCP:
+            case OpCode::Id::RSQ:
+            case OpCode::Id::EX2:
+            case OpCode::Id::LG2: {
+                const u8 lanes = DestLiveLanesAndKill(live_in, dst, swiz);
+                if (lanes == 0U) {
+                    return live_out;
+                }
+                is_live = true;
+                AddSourceUse(live_in, s1, s1_addr, swiz, 1, 0x01U);
+                return live_in;
+            }
+            case OpCode::Id::MOVA: {
+                const std::uint8_t write_a0 =
+                    static_cast<std::uint8_t>((swiz.DestComponentEnabled(0) ? LiveState::kAddrX : 0U) |
+                                              (swiz.DestComponentEnabled(1) ? LiveState::kAddrY : 0U));
+                const std::uint8_t live_a0 = static_cast<std::uint8_t>(write_a0 & live_out.extra);
+                if (live_a0 == 0U) {
+                    return live_out;
+                }
+                is_live = true;
+                live_in.extra = static_cast<std::uint8_t>(live_in.extra & ~write_a0);
+                AddSourceUse(live_in, s1, s1_addr, swiz, 1, live_a0);
+                return live_in;
+            }
+            case OpCode::Id::CMP: {
+                using CompareOp = Instruction::Common::CompareOpType::Op;
+                const auto valid_cmp = [](CompareOp c) noexcept {
+                    return c == CompareOp::Equal || c == CompareOp::NotEqual ||
+                           c == CompareOp::LessThan || c == CompareOp::LessEqual ||
+                           c == CompareOp::GreaterThan || c == CompareOp::GreaterEqual;
+                };
+                if (!valid_cmp(instr.common.compare_op.x.Value()) ||
+                    !valid_cmp(instr.common.compare_op.y.Value())) {
+                    bail_out = true;
+                    return live_out;
+                }
+                const std::uint8_t live_cmp =
+                    static_cast<std::uint8_t>(live_out.extra & (LiveState::kCmpX | LiveState::kCmpY));
+                if (live_cmp == 0U) {
+                    return live_out;
+                }
+                is_live = true;
+                live_in.extra =
+                    static_cast<std::uint8_t>(live_in.extra & ~(LiveState::kCmpX | LiveState::kCmpY));
+                const u8 lanes = static_cast<u8>(
+                    ((live_cmp & LiveState::kCmpX) != 0U ? 0x01U : 0U) |
+                    ((live_cmp & LiveState::kCmpY) != 0U ? 0x02U : 0U));
+                AddSourceUse(live_in, s1, s1_addr, swiz, 1, lanes);
+                AddSourceUse(live_in, s2, s2_addr, swiz, 2, lanes);
+                return live_in;
+            }
+            default:
+                bail_out = true;
+                return live_out;
+            }
+        }
+        if (info.type == OpCode::Type::MultiplyAdd) {
+            const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
+            if (op != OpCode::Id::MAD && op != OpCode::Id::MADI) {
+                bail_out = true;
+                return live_out;
+            }
+            const std::size_t swiz_off = instr.mad.operand_desc_id;
+            if (swiz_off >= swizzle_data.size()) {
+                bail_out = true;
+                return live_out;
+            }
+            if (instr.mad.dest.Value() >= 0x20U) {
+                return live_out;
+            }
+            const SwizzlePattern swiz = {swizzle_data[swiz_off]};
+            const bool inv = (op == OpCode::Id::MADI);
+            const SourceRegister s1 = instr.mad.GetSrc1(inv);
+            const SourceRegister s2 = instr.mad.GetSrc2(inv);
+            const SourceRegister s3 = instr.mad.GetSrc3(inv);
+            const u32 s2_addr = (!inv) ? static_cast<u32>(instr.mad.address_register_index) : 0U;
+            const u32 s3_addr = inv ? static_cast<u32>(instr.mad.address_register_index) : 0U;
+            LiveState live_in = live_out;
+            const u8 lanes = DestLiveLanesAndKill(live_in, instr.mad.dest.Value(), swiz);
+            if (lanes == 0U) {
+                return live_out;
+            }
+            is_live = true;
+            AddSourceUse(live_in, s1, 0U, swiz, 1, lanes);
+            AddSourceUse(live_in, s2, s2_addr, swiz, 2, lanes);
+            AddSourceUse(live_in, s3, s3_addr, swiz, 3, lanes);
+            return live_in;
+        }
+        if (instr.opcode.Value() == OpCode::Id::NOP) {
+            return live_out;
+        }
+        // Any other unhandled opcode (EMIT, SETEMIT, BREAK, BREAKC, unknown): bail out cleanly.
+        bail_out = true;
+        return live_out;
+    }
+
+    void AnalyzeOutputLiveness() {
+        sub_liveness.clear();
+        slicing_active = false;
+        if (live_output_mask == 0ULL) {
+            return;
+        }
+        bool bail_out = false;
+        // 1. Validate all subroutines and partition each subroutine's reachable
+        //    top-level segments (starting at sub.begin and each jump label in
+        //    sub.labels, stopping each segment at END / unconditional AlwaysEnd /
+        //    unconditional specialized JMPU so we never walk past END into
+        //    unrelated program memory or zero padding).
+        for (const auto& sub : subroutines) {
+            if (sub.exit_method == ExitMethod::Undetermined || sub.begin > sub.end ||
+                sub.end > PROGRAM_END) {
+                bail_out = true;
+                break;
+            }
+            for (const u32 label : sub.labels) {
+                if (label < sub.begin || label > sub.end) {
+                    bail_out = true;
+                    break;
+                }
+            }
+            if (bail_out) {
+                break;
+            }
+            std::set<u32> seg_starts = sub.labels;
+            seg_starts.erase(sub.end);
+            seg_starts.insert(sub.begin);
+            auto& sl = sub_liveness[std::make_pair(sub.begin, sub.end)];
+            for (auto seg_it = seg_starts.begin(); seg_it != seg_starts.end(); ++seg_it) {
+                const u32 seg_begin = *seg_it;
+                auto next_seg_it = std::next(seg_it);
+                const u32 seg_end = (next_seg_it == seg_starts.end()) ? sub.end : *next_seg_it;
+                for (u32 pc = seg_begin; pc < seg_end && pc < PROGRAM_END;) {
+                    const Instruction instr = {program_code[pc]};
+                    const OpCode::Id op = instr.opcode.Value();
+                    if (op == OpCode::Id::EMIT || op == OpCode::Id::SETEMIT ||
+                        op == OpCode::Id::BREAK || op == OpCode::Id::BREAKC) {
+                        bail_out = true;
+                        break;
+                    }
+                    u32 next_pc = pc + 1U;
+                    bool falls_through = true;
+                    if (op == OpCode::Id::END) {
+                        falls_through = false;
+                    } else if (op == OpCode::Id::JMPU && specialized_bool_mask.has_value()) {
+                        const bool invert = (instr.flow_control.num_instructions & 1U) != 0U;
+                        if (EvalSpecializedBool(*specialized_bool_mask,
+                                                instr.flow_control.bool_uniform_id, invert)) {
+                            falls_through = false;
+                        }
+                    } else if (op == OpCode::Id::CALL ||
+                               (op == OpCode::Id::CALLU && specialized_bool_mask.has_value() &&
+                                EvalSpecializedBool(*specialized_bool_mask,
+                                                    instr.flow_control.bool_uniform_id, false))) {
+                        const u32 cb = instr.flow_control.dest_offset.Value();
+                        const u32 ce = cb + instr.flow_control.num_instructions.Value();
+                        const auto* callee = FindSubroutine(cb, ce);
+                        if (callee == nullptr) {
+                            bail_out = true;
+                            break;
+                        }
+                        if (callee->exit_method == ExitMethod::AlwaysEnd) {
+                            falls_through = false;
+                        }
+                    } else if (op == OpCode::Id::IFC || op == OpCode::Id::IFU) {
+                        const u32 else_b = instr.flow_control.dest_offset.Value();
+                        const u32 endif_b = else_b + instr.flow_control.num_instructions.Value();
+                        if (else_b <= pc || endif_b > sub.end) {
+                            bail_out = true;
+                            break;
+                        }
+                        auto lit = sub.labels.upper_bound(pc);
+                        if (lit != sub.labels.end() && *lit < endif_b) {
+                            bail_out = true;
+                            break;
+                        }
+                        next_pc = endif_b;
+                        if (op == OpCode::Id::IFU && specialized_bool_mask.has_value()) {
+                            if (EvalSpecializedBool(*specialized_bool_mask,
+                                                    instr.flow_control.bool_uniform_id, false)) {
+                                const auto* if_sub = FindSubroutine(pc + 1U, else_b);
+                                if (if_sub == nullptr) {
+                                    bail_out = true;
+                                    break;
+                                }
+                                if (if_sub->exit_method == ExitMethod::AlwaysEnd) {
+                                    falls_through = false;
+                                }
+                            } else if (instr.flow_control.num_instructions.Value() != 0U) {
+                                const auto* else_sub = FindSubroutine(else_b, endif_b);
+                                if (else_sub == nullptr) {
+                                    bail_out = true;
+                                    break;
+                                }
+                                if (else_sub->exit_method == ExitMethod::AlwaysEnd) {
+                                    falls_through = false;
+                                }
+                            }
+                        } else if (instr.flow_control.num_instructions.Value() != 0U) {
+                            const auto* if_sub = FindSubroutine(pc + 1U, else_b);
+                            const auto* else_sub = FindSubroutine(else_b, endif_b);
+                            if (if_sub == nullptr || else_sub == nullptr) {
+                                bail_out = true;
+                                break;
+                            }
+                            if (if_sub->exit_method == ExitMethod::AlwaysEnd &&
+                                else_sub->exit_method == ExitMethod::AlwaysEnd) {
+                                falls_through = false;
+                            }
+                        }
+                    } else if (op == OpCode::Id::LOOP) {
+                        const u32 le = instr.flow_control.dest_offset.Value() + 1U;
+                        if (le <= pc || le > sub.end) {
+                            bail_out = true;
+                            break;
+                        }
+                        auto lit = sub.labels.upper_bound(pc);
+                        if (lit != sub.labels.end() && *lit < le) {
+                            bail_out = true;
+                            break;
+                        }
+                        const auto* loop_sub = FindSubroutine(pc + 1U, le);
+                        if (loop_sub == nullptr) {
+                            bail_out = true;
+                            break;
+                        }
+                        next_pc = le;
+                        if (loop_sub->exit_method == ExitMethod::AlwaysEnd) {
+                            falls_through = false;
+                        }
+                    }
+                    const std::size_t stmt_idx = sl.stmts.size();
+                    sl.stmts.push_back(StmtInfo{pc, next_pc, falls_through});
+                    sl.pc_to_stmt.emplace(pc, stmt_idx);
+                    if (!falls_through) {
+                        break;
+                    }
+                    pc = next_pc;
+                }
+                if (bail_out) {
+                    break;
+                }
+            }
+            if (bail_out) {
+                break;
+            }
+            sl.stmt_live_in.assign(sl.stmts.size(), LiveState{});
+            sl.stmt_live.assign(sl.stmts.size(), false);
+        }
+        if (bail_out) {
+            sub_liveness.clear();
+            return;
+        }
+
+        // 2. Fixed-point interprocedural backward liveness per subroutine instance.
+        const LiveState exit_seed{live_output_mask, 0ULL, 0U};
+        bool changed = true;
+        constexpr u32 kMaxFixpointIters = 128U;
+        u32 iter = 0U;
+        while (changed && !bail_out && iter < kMaxFixpointIters) {
+            changed = false;
+            ++iter;
+            for (const auto& sub : subroutines) {
+                const auto key = std::make_pair(sub.begin, sub.end);
+                auto& sl = sub_liveness.at(key);
+                bool any_live = false;
+                for (std::size_t si = sl.stmts.size(); si > 0U; --si) {
+                    const std::size_t s = si - 1U;
+                    const StmtInfo& stmt = sl.stmts[s];
+                    const u32 pc = stmt.pc;
+                    LiveState live_after{};
+                    if (stmt.has_fallthrough) {
+                        if (stmt.fallthrough_pc == sub.end) {
+                            live_after = sl.live_out;
+                        } else {
+                            const auto fit = sl.pc_to_stmt.find(stmt.fallthrough_pc);
+                            if (fit == sl.pc_to_stmt.end()) {
+                                bail_out = true;
+                                break;
+                            }
+                            live_after = sl.stmt_live_in[fit->second];
+                        }
+                    }
+                    const Instruction instr = {program_code[pc]};
+                    const OpCode::Id op = instr.opcode.Value();
+                    LiveState in_st = live_after;
+                    bool is_live = false;
+
+                    if (op == OpCode::Id::END) {
+                        in_st = exit_seed;
+                        is_live = true;
+                    } else if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
+                        const u32 target = instr.flow_control.dest_offset.Value();
+                        LiveState target_live{};
+                        auto lookup_target = [&](LiveState& out_target) -> bool {
+                            if (target == sub.end) {
+                                out_target = sl.live_out;
+                                return true;
+                            }
+                            const auto tit = sl.pc_to_stmt.find(target);
+                            if (tit == sl.pc_to_stmt.end()) {
+                                return false;
+                            }
+                            out_target = sl.stmt_live_in[tit->second];
+                            return true;
+                        };
+                        if (op == OpCode::Id::JMPU && specialized_bool_mask.has_value()) {
+                            const bool invert = (instr.flow_control.num_instructions & 1U) != 0U;
+                            if (EvalSpecializedBool(*specialized_bool_mask,
+                                                    instr.flow_control.bool_uniform_id, invert)) {
+                                if (!lookup_target(target_live)) {
+                                    bail_out = true;
+                                    break;
+                                }
+                                in_st = target_live;
+                                is_live = true;
+                            } else {
+                                in_st = live_after;
+                                is_live = false;
+                            }
+                        } else {
+                            if (!lookup_target(target_live)) {
+                                bail_out = true;
+                                break;
+                            }
+                            in_st = live_after;
+                            in_st.Merge(target_live);
+                            if (op == OpCode::Id::JMPC) {
+                                in_st.extra |= ConditionReadBits(instr.flow_control, bail_out);
+                            }
+                            is_live = true;
+                        }
+                    } else if (op == OpCode::Id::CALL || op == OpCode::Id::CALLC ||
+                               op == OpCode::Id::CALLU) {
+                        bool unconditional = (op == OpCode::Id::CALL);
+                        bool skipped_const = false;
+                        if (op == OpCode::Id::CALLU && specialized_bool_mask.has_value()) {
+                            if (!EvalSpecializedBool(*specialized_bool_mask,
+                                                     instr.flow_control.bool_uniform_id, false)) {
+                                skipped_const = true;
+                            } else {
+                                unconditional = true;
+                            }
+                        }
+                        if (!skipped_const) {
+                            const u32 cb = instr.flow_control.dest_offset.Value();
+                            const u32 ce = cb + instr.flow_control.num_instructions.Value();
+                            const auto* callee = FindSubroutine(cb, ce);
+                            if (callee == nullptr) {
+                                bail_out = true;
+                                break;
+                            }
+                            auto& csl = sub_liveness.at(std::make_pair(cb, ce));
+                            if (callee->exit_method != ExitMethod::AlwaysEnd) {
+                                changed |= csl.live_out.Merge(live_after);
+                            }
+                            const bool callee_live =
+                                callee->exit_method != ExitMethod::AlwaysReturn || csl.has_live_work;
+                            if (callee_live) {
+                                is_live = true;
+                                if (unconditional) {
+                                    in_st = csl.live_in;
+                                } else {
+                                    in_st = live_after;
+                                    in_st.Merge(csl.live_in);
+                                    if (op == OpCode::Id::CALLC) {
+                                        in_st.extra |= ConditionReadBits(instr.flow_control, bail_out);
+                                    }
+                                }
+                            } else {
+                                is_live = false;
+                                in_st = live_after;
+                            }
+                        }
+                    } else if (op == OpCode::Id::IFC || op == OpCode::Id::IFU) {
+                        const u32 if_b = pc + 1U;
+                        const u32 else_b = instr.flow_control.dest_offset.Value();
+                        const u32 endif_b = else_b + instr.flow_control.num_instructions.Value();
+                        const bool has_else = instr.flow_control.num_instructions.Value() != 0U;
+                        if (op == OpCode::Id::IFU && specialized_bool_mask.has_value()) {
+                            if (EvalSpecializedBool(*specialized_bool_mask,
+                                                    instr.flow_control.bool_uniform_id, false)) {
+                                const auto* if_sub = FindSubroutine(if_b, else_b);
+                                if (if_sub == nullptr) {
+                                    bail_out = true;
+                                    break;
+                                }
+                                auto& isl = sub_liveness.at(std::make_pair(if_b, else_b));
+                                if (if_sub->exit_method != ExitMethod::AlwaysEnd) {
+                                    changed |= isl.live_out.Merge(live_after);
+                                }
+                                if (if_sub->exit_method != ExitMethod::AlwaysReturn || isl.has_live_work) {
+                                    is_live = true;
+                                    in_st = isl.live_in;
+                                } else {
+                                    is_live = false;
+                                    in_st = live_after;
+                                }
+                            } else if (has_else) {
+                                const auto* else_sub = FindSubroutine(else_b, endif_b);
+                                if (else_sub == nullptr) {
+                                    bail_out = true;
+                                    break;
+                                }
+                                auto& esl = sub_liveness.at(std::make_pair(else_b, endif_b));
+                                if (else_sub->exit_method != ExitMethod::AlwaysEnd) {
+                                    changed |= esl.live_out.Merge(live_after);
+                                }
+                                if (else_sub->exit_method != ExitMethod::AlwaysReturn || esl.has_live_work) {
+                                    is_live = true;
+                                    in_st = esl.live_in;
+                                } else {
+                                    is_live = false;
+                                    in_st = live_after;
+                                }
+                            } else {
+                                is_live = false;
+                                in_st = live_after;
+                            }
+                        } else {
+                            const auto* if_sub = FindSubroutine(if_b, else_b);
+                            if (if_sub == nullptr) {
+                                bail_out = true;
+                                break;
+                            }
+                            auto& isl = sub_liveness.at(std::make_pair(if_b, else_b));
+                            if (if_sub->exit_method != ExitMethod::AlwaysEnd) {
+                                changed |= isl.live_out.Merge(live_after);
+                            }
+                            const bool then_live =
+                                if_sub->exit_method != ExitMethod::AlwaysReturn || isl.has_live_work;
+                            bool else_live = false;
+                            const SubLiveness* esl_ptr = nullptr;
+                            if (has_else) {
+                                const auto* else_sub = FindSubroutine(else_b, endif_b);
+                                if (else_sub == nullptr) {
+                                    bail_out = true;
+                                    break;
+                                }
+                                auto& esl = sub_liveness.at(std::make_pair(else_b, endif_b));
+                                if (else_sub->exit_method != ExitMethod::AlwaysEnd) {
+                                    changed |= esl.live_out.Merge(live_after);
+                                }
+                                else_live =
+                                    else_sub->exit_method != ExitMethod::AlwaysReturn || esl.has_live_work;
+                                esl_ptr = &esl;
+                            }
+                            if (!then_live && !else_live) {
+                                is_live = false;
+                                in_st = live_after;
+                            } else {
+                                is_live = true;
+                                in_st = then_live ? isl.live_in : live_after;
+                                if (has_else) {
+                                    in_st.Merge(else_live ? esl_ptr->live_in : live_after);
+                                } else {
+                                    in_st.Merge(live_after);
+                                }
+                                if (op == OpCode::Id::IFC) {
+                                    in_st.extra |= ConditionReadBits(instr.flow_control, bail_out);
+                                }
+                            }
+                        }
+                    } else if (op == OpCode::Id::LOOP) {
+                        const u32 lb = pc + 1U;
+                        const u32 le = instr.flow_control.dest_offset.Value() + 1U;
+                        const auto* loop_sub = FindSubroutine(lb, le);
+                        if (loop_sub == nullptr) {
+                            bail_out = true;
+                            break;
+                        }
+                        auto& lsl = sub_liveness.at(std::make_pair(lb, le));
+                        if (loop_sub->exit_method != ExitMethod::AlwaysEnd) {
+                            changed |= lsl.live_out.Merge(live_after);
+                            changed |= lsl.live_out.Merge(lsl.live_in);
+                        }
+                        const bool loop_live =
+                            loop_sub->exit_method != ExitMethod::AlwaysReturn || lsl.has_live_work;
+                        if (loop_live) {
+                            is_live = true;
+                            in_st = lsl.live_in;
+                            // LOOP unconditionally initializes address_registers.z from uniforms.i[id].y.
+                            in_st.extra = static_cast<std::uint8_t>(in_st.extra & ~LiveState::kAddrL);
+                        } else {
+                            is_live = false;
+                            in_st = live_after;
+                        }
+                    } else {
+                        in_st = TransferSimpleInstrBack(pc, live_after, is_live, bail_out);
+                    }
+                    if (bail_out) {
+                        break;
+                    }
+                    if (sl.stmt_live_in[s].Merge(in_st)) {
+                        changed = true;
+                    }
+                    if (is_live && !sl.stmt_live[s]) {
+                        sl.stmt_live[s] = true;
+                        changed = true;
+                    }
+                    if (sl.stmt_live[s]) {
+                        any_live = true;
+                    }
+                }
+                if (bail_out) {
+                    break;
+                }
+                if (any_live && !sl.has_live_work) {
+                    sl.has_live_work = true;
+                    changed = true;
+                }
+                const LiveState new_in = sl.stmts.empty() ? sl.live_out : sl.stmt_live_in[0];
+                if (sl.live_in.Merge(new_in)) {
+                    changed = true;
+                }
+            }
+        }
+        if (bail_out || changed) {
+            sub_liveness.clear();
+            slicing_active = false;
+            return;
+        }
+        slicing_active = true;
+    }
+
+    bool IsSubroutineEmitted(const Subroutine& sub) const noexcept {
+        if (!slicing_active) {
+            return true;
+        }
+        if (sub.begin == main_offset && sub.end == PROGRAM_END) {
+            return true;
+        }
+        if (sub.exit_method != ExitMethod::AlwaysReturn) {
+            return true;
+        }
+        const auto it = sub_liveness.find(std::make_pair(sub.begin, sub.end));
+        return it == sub_liveness.end() || it->second.has_live_work;
+    }
+
+    bool IsCurrentStmtLive(u32 offset) const noexcept {
+        if (!slicing_active || current_sub_liveness == nullptr) {
+            return true;
+        }
+        const auto it = current_sub_liveness->pc_to_stmt.find(offset);
+        if (it == current_sub_liveness->pc_to_stmt.end()) {
+            return true;
+        }
+        return current_sub_liveness->stmt_live[it->second];
+    }
+
     bool IsForwardJumpDag(const Subroutine& subroutine) const {
         if (subroutine.begin > subroutine.end) {
             return false;
@@ -975,6 +1707,24 @@ private:
     u32 CompileInstr(u32 offset) {
         const Instruction instr = {program_code[offset]};
 
+        if (slicing_active && !IsCurrentStmtLive(offset)) {
+            const OpCode::Id dead_op = instr.opcode.Value();
+            if (dead_op == OpCode::Id::IFC || dead_op == OpCode::Id::IFU) {
+                offset_reg_cache.clear();
+                return instr.flow_control.dest_offset.Value() +
+                       instr.flow_control.num_instructions.Value();
+            }
+            if (dead_op == OpCode::Id::LOOP) {
+                offset_reg_cache.clear();
+                return instr.flow_control.dest_offset.Value() + 1U;
+            }
+            if (dead_op == OpCode::Id::CALL || dead_op == OpCode::Id::CALLC ||
+                dead_op == OpCode::Id::CALLU) {
+                offset_reg_cache.clear();
+            }
+            return offset + 1U;
+        }
+
         std::size_t swizzle_offset =
             instr.opcode.Value().GetInfo().type == OpCode::Type::MultiplyAdd
                 ? instr.mad.operand_desc_id
@@ -1099,21 +1849,23 @@ private:
 
             case OpCode::Id::RCP: {
                 if (!sanitize_mul) {
-                    // When accurate multiplication is OFF, NaN are not really handled. This is a
-                    // workaround to cheaply avoid NaN. Fixes graphical issues in Ocarina of Time.
-                    shader.AddLine("if ({}.x != 0.0)", src1);
+                    // Guarded IEEE reciprocal (zero-safe without leaving stale dst lanes).
+                    SetDest(swizzle, dest_reg,
+                            fmt::format("(({0}.x != 0.0) ? (1.0 / {0}.x) : 0.0)", src1), 4, 1);
+                } else {
+                    SetDest(swizzle, dest_reg, fmt::format("(1.0 / {}.x)", src1), 4, 1);
                 }
-                SetDest(swizzle, dest_reg, fmt::format("(1.0 / {}.x)", src1), 4, 1);
                 break;
             }
 
             case OpCode::Id::RSQ: {
                 if (!sanitize_mul) {
-                    // When accurate multiplication is OFF, NaN are not really handled. This is a
-                    // workaround to cheaply avoid NaN. Fixes graphical issues in Ocarina of Time.
-                    shader.AddLine("if ({}.x > 0.0)", src1);
+                    // Guarded IEEE inverse sqrt (zero/negative-safe without leaving stale dst lanes).
+                    SetDest(swizzle, dest_reg,
+                            fmt::format("(({0}.x > 0.0) ? inversesqrt({0}.x) : 0.0)", src1), 4, 1);
+                } else {
+                    SetDest(swizzle, dest_reg, fmt::format("inversesqrt({}.x)", src1), 4, 1);
                 }
-                SetDest(swizzle, dest_reg, fmt::format("inversesqrt({}.x)", src1), 4, 1);
                 break;
             }
 
@@ -1172,12 +1924,24 @@ private:
             }
 
             case OpCode::Id::EX2: {
-                SetDest(swizzle, dest_reg, fmt::format("exp2({}.x)", src1), 4, 1);
+                if (!sanitize_mul) {
+                    // Clamp only the top so exp2(+big) stays finite while exp2(-inf) / exp2(-1e30) == 0.0.
+                    SetDest(swizzle, dest_reg, fmt::format("exp2(min({}.x, 126.0))", src1), 4, 1);
+                } else {
+                    SetDest(swizzle, dest_reg, fmt::format("exp2({}.x)", src1), 4, 1);
+                }
                 break;
             }
 
             case OpCode::Id::LG2: {
-                SetDest(swizzle, dest_reg, fmt::format("log2({}.x)", src1), 4, 1);
+                if (!sanitize_mul) {
+                    // Return a large finite negative sentinel for x <= 0 so EX2(n * LG2(0))
+                    // still evaluates to pow(0, n) = 0 for n > 0 and pow(0, 0) = 1.
+                    SetDest(swizzle, dest_reg,
+                            fmt::format("(({0}.x > 0.0) ? log2({0}.x) : -1.0e30)", src1), 4, 1);
+                } else {
+                    SetDest(swizzle, dest_reg, fmt::format("log2({}.x)", src1), 4, 1);
+                }
                 break;
             }
 
@@ -1373,24 +2137,43 @@ private:
                     condition = GetUniformBool(instr.flow_control.bool_uniform_id);
                 }
 
+                auto& if_sub = GetSubroutine(if_offset, else_offset);
+                const bool then_live = IsSubroutineEmitted(if_sub);
+                const bool has_else = instr.flow_control.num_instructions != 0;
+                const Subroutine* else_sub_ptr =
+                    has_else ? &GetSubroutine(else_offset, endif_offset) : nullptr;
+                const bool else_live = else_sub_ptr != nullptr && IsSubroutineEmitted(*else_sub_ptr);
+
+                if (slicing_active && !then_live && !else_live) {
+                    offset = endif_offset - 1;
+                    break;
+                }
+                if (slicing_active && !then_live && else_live) {
+                    shader.AddLine("if (!({})) {{", condition);
+                    ++shader.scope;
+                    CallSubroutine(*else_sub_ptr);
+                    --shader.scope;
+                    shader.AddLine("}}");
+                    offset = endif_offset - 1;
+                    break;
+                }
+
                 shader.AddLine("if ({}) {{", condition);
                 ++shader.scope;
 
-                auto& if_sub = GetSubroutine(if_offset, else_offset);
                 CallSubroutine(if_sub);
-                offset = else_offset - 1;
+                offset = has_else ? (endif_offset - 1) : (else_offset - 1);
 
-                if (instr.flow_control.num_instructions != 0) {
+                if (has_else && (!slicing_active || else_live)) {
                     --shader.scope;
                     shader.AddLine("}} else {{");
                     ++shader.scope;
 
-                    auto& else_sub = GetSubroutine(else_offset, endif_offset);
-                    CallSubroutine(else_sub);
+                    CallSubroutine(*else_sub_ptr);
                     offset = endif_offset - 1;
 
                     if (if_sub.exit_method == ExitMethod::AlwaysEnd &&
-                        else_sub.exit_method == ExitMethod::AlwaysEnd) {
+                        else_sub_ptr->exit_method == ExitMethod::AlwaysEnd) {
                         offset = PROGRAM_END - 1;
                     }
                 }
@@ -1557,6 +2340,9 @@ private:
 
         // Add declarations for all subroutines
         for (const auto& subroutine : subroutines) {
+            if (!IsSubroutineEmitted(subroutine)) {
+                continue;
+            }
             shader.AddLine("bool {}();", subroutine.GetName());
         }
         shader.AddNewLine();
@@ -1570,6 +2356,11 @@ private:
 
         // Add definitions for all subroutines
         for (const auto& subroutine : subroutines) {
+            if (!IsSubroutineEmitted(subroutine)) {
+                continue;
+            }
+            const auto slit = sub_liveness.find(std::make_pair(subroutine.begin, subroutine.end));
+            current_sub_liveness = (slicing_active && slit != sub_liveness.end()) ? &slit->second : nullptr;
             std::set<u32> labels = subroutine.labels;
 
             shader.AddLine("bool {}() {{", subroutine.GetName());
@@ -1632,6 +2423,11 @@ private:
     const RegGetter& outputreg_getter;
     const bool sanitize_mul;
     const std::optional<u16> specialized_bool_mask;
+    const bool slice_outputs;
+    const u64 live_output_mask;
+    bool slicing_active = false;
+    std::map<std::pair<u32, u32>, SubLiveness> sub_liveness;
+    const SubLiveness* current_sub_liveness = nullptr;
     std::array<InfState, PROGRAM_END> pc_inf_state{};
     std::map<std::pair<u32, u32>, std::string> offset_reg_cache;
 
@@ -1640,20 +2436,31 @@ private:
 
 std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
                              u32 main_offset, const RegGetter& inputreg_getter,
-                             const RegGetter& outputreg_getter, bool sanitize_mul,
-                             std::optional<u16> specialized_bool_mask) {
+                             const RegGetter& outputreg_getter,
+                             const DecompileOptions& options) {
 
     try {
         auto subroutines =
-            ControlFlowAnalyzer(program_code, main_offset, specialized_bool_mask).MoveSubroutines();
+            ControlFlowAnalyzer(program_code, main_offset, options.specialized_bool_mask)
+                .MoveSubroutines();
         GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
-                                inputreg_getter, outputreg_getter, sanitize_mul,
-                                specialized_bool_mask);
+                                inputreg_getter, outputreg_getter, options);
         return generator.MoveShaderCode();
     } catch (const DecompileFail& exception) {
         LOG_INFO(HW_GPU, "Shader decompilation failed: {}", exception.what());
         return "";
     }
+}
+
+std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
+                             u32 main_offset, const RegGetter& inputreg_getter,
+                             const RegGetter& outputreg_getter, bool sanitize_mul,
+                             std::optional<u16> specialized_bool_mask) {
+    DecompileOptions options{};
+    options.sanitize_mul = sanitize_mul;
+    options.specialized_bool_mask = specialized_bool_mask;
+    return DecompileProgram(program_code, swizzle_data, main_offset, inputreg_getter,
+                            outputreg_getter, options);
 }
 
 } // namespace Pica::Shader::Generator::GLSL

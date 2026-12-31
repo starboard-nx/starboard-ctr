@@ -29,6 +29,7 @@ layout(std140, binding = 0) uniform BloomParams {
     vec4 pica_bloom3;       // x: pair count (8.0), y: lift - 1.0, z: gain / 16.0, w: scene-adaptive threshold weight [0..1]
 };
 layout(location = 0) in vec2 pica_uv;
+layout(location = 1) flat in vec2 pica_bloom_adapt;
 layout(location = 0) out vec4 pica_color;
 
 vec3 SatStep(vec3 c) {
@@ -61,44 +62,9 @@ void main() {
     int x2 = clamp(int(floor(centerPx.x + 1.5)), minCoord.x, maxCoord.x);
     int x3 = clamp(int(floor(centerPx.x + 3.5)), minCoord.x, maxCoord.x);
 
-    float effThreshold = pica_bloom0.x;
-    float effGainScale = pica_bloom3.z;
-    if (pica_bloom3.w > 0.0) {
-        float adapt = clamp(pica_bloom3.w, 0.0, 1.0);
-        vec2 contentPx = pica_params.zw * srcSize;
-        vec2 offsetPx = pica_offset.xy * srcSize;
-        int cx0 = clamp(int(floor((1.0 / 6.0) * contentPx.x + offsetPx.x)), minCoord.x, maxCoord.x);
-        int cx1 = clamp(int(floor(0.5 * contentPx.x + offsetPx.x)), minCoord.x, maxCoord.x);
-        int cx2 = clamp(int(floor((5.0 / 6.0) * contentPx.x + offsetPx.x)), minCoord.x, maxCoord.x);
-        int coarseRows = int(step(0.0, pica_bloom3.w)) * 3;
-        vec3 coarseSum = vec3(0.0);
-        for (int gy = 0; gy < coarseRows; ++gy) {
-            float sv = (float(gy) + 0.5) * (1.0 / 3.0);
-            int cy = clamp(int(floor(sv * contentPx.y + offsetPx.y)), minCoord.y, maxCoord.y);
-            vec3 s0 = texelFetch(pica_source_ms, ivec2(cx0, cy), 0).rgb;
-            vec3 s1 = texelFetch(pica_source_ms, ivec2(cx1, cy), 0).rgb;
-            vec3 s2 = texelFetch(pica_source_ms, ivec2(cx2, cy), 0).rgb;
-            if (pica_bloom0.w != 0.0) {
-                s0 = clamp(s0 * pica_bloom1.x, 0.0, 1.0);
-                s1 = clamp(s1 * pica_bloom1.x, 0.0, 1.0);
-                s2 = clamp(s2 * pica_bloom1.x, 0.0, 1.0);
-            }
-            coarseSum += s0 + s1 + s2;
-        }
-        float sceneMeanLuma = dot(coarseSum, vec3(0.299 / 9.0, 0.587 / 9.0, 0.114 / 9.0));
-        if (pica_bloom0.w != 0.0) {
-            if (pica_bloom1.y != 1.0) {
-                sceneMeanLuma = pow(max(sceneMeanLuma, 0.0), pica_bloom1.y);
-            }
-            if (pica_bloom2.x != 1.0) {
-                sceneMeanLuma = (sceneMeanLuma * pica_bloom2.x) / (1.0 + pica_bloom3.y * sceneMeanLuma);
-            }
-        }
-        float adaptedTh = clamp(max(pica_bloom0.x, sceneMeanLuma * 0.92), 0.10, 0.92);
-        effThreshold = mix(pica_bloom0.x, adaptedTh, adapt);
-        float adaptedGainScale = (0.333 / 16.0) / max(effThreshold * (1.0 - effThreshold), 0.04);
-        effGainScale = mix(pica_bloom3.z, adaptedGainScale, adapt);
-    }
+    // Scene-adaptive threshold + gain scale hoisted into scanout_bloom_down_msaa_vsh.
+    float effThreshold = pica_bloom_adapt.x;
+    float effGainScale = pica_bloom_adapt.y;
 
     int pairs = int(pica_bloom3.x);
     vec3 sum = vec3(0.0);

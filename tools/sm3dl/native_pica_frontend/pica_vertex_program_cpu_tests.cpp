@@ -4200,6 +4200,227 @@ void TestWave38UniformGuardedAlphaProvenance() {
     }
 }
 
+void TestPhase54BUniformOnlyIfcFolding() {
+    gSection = "Phase54BUniformOnlyIfcFolding";
+    using namespace PicaVertexProgramTestAssembler;
+
+    // 1. Uniform-only CMP(c89.w == c93.x) feeding IFC, CALLC, and JMPC must fold
+    //    into a straight-line Affine slice, record c89/c93 in FloatUniformReads,
+    //    switch arms cleanly via SetFloatUniforms, and stay bit-exact with reference.
+    {
+        Shader sh;
+        sh.Inputs[0] = {1.5F, -2.0F, 0.75F, 1.0F};
+        sh.Floats[0] = {2.0F, 0.0F, 0.0F, 0.25F};
+        sh.Floats[1] = {0.0F, 3.0F, 0.0F, -0.5F};
+        sh.Floats[2] = {0.0F, 0.0F, 1.0F, 0.0F};
+        sh.Floats[3] = {0.0F, 0.0F, 0.0F, 1.0F};
+        sh.Floats[4] = {-1.0F, 0.0F, 0.0F, 0.75F};
+        sh.Floats[5] = {0.0F, -2.0F, 0.0F, 0.125F};
+        sh.Floats[6] = {0.0F, 0.0F, 0.5F, 0.0F};
+        sh.Floats[7] = {0.0F, 0.0F, 0.0F, 1.0F};
+        sh.Floats[10] = {0.25F, 0.5F, 0.75F, 1.0F};
+        sh.Floats[11] = {0.5F, 0.25F, 0.125F, 0.0F};
+        sh.Floats[89] = {0.0F, 0.0F, 0.0F, 1.0F}; // shader mode selector
+        sh.Floats[93] = {1.0F, 2.0F, 0.0F, 0.0F}; // constants (1.0, 2.0)
+
+        const uint32_t dAll = sh.Desc("xyzw");
+        const uint32_t dCmp = sh.Desc("xyzw", "wwww", "xxxx"); // c89.w vs c93.x (1.0)
+        const uint32_t dCmp2 = sh.Desc("xyzw", "wwww", "yyyy"); // c89.w vs c93.y (2.0)
+        const uint32_t dx = sh.Desc("x");
+        const uint32_t dy = sh.Desc("y");
+        const uint32_t dz = sh.Desc("z");
+        const uint32_t dw = sh.Desc("w");
+        sh.Code = {
+            F1(MOV, R(2), C(93), 0, dAll),                  // 0: r2 = c93 (PICA CMP s2 is 5-bit v/r)
+            Cmp(C(89), R(2), EQ, EQ, dCmp),                 // 1: cond.x = (c89.w == c93.x)
+            F2(IFC, 7, 4, CondX, true, false),              // 2: then [3..6], else [7..10]
+            F1(DP4, O(0), C(0), V(0), dx),                  // 3
+            F1(DP4, O(0), C(1), V(0), dy),                  // 4
+            F1(DP4, O(0), C(2), V(0), dz),                  // 5
+            F1(DP4, O(0), C(3), V(0), dw),                  // 6
+            F1(DP4, O(0), C(4), V(0), dx),                  // 7
+            F1(DP4, O(0), C(5), V(0), dy),                  // 8
+            F1(DP4, O(0), C(6), V(0), dz),                  // 9
+            F1(DP4, O(0), C(7), V(0), dw),                  // 10
+            Cmp(C(89), R(2), EQ, EQ, dCmp2),                // 11: cond.x = (c89.w == c93.y)
+            F2(CALLC, 16, 1, CondX, true, false),           // 12: optional o0 offset
+            F2(JMPC, 15, 0, CondX, true, false),            // 13: skip o1 write when c89.w == 2
+            F1(MOV, O(1), C(10), 0, dAll),                  // 14
+            F2(END, 0, 0),                                  // 15
+            F1(ADD, O(0), O(0), C(11), dAll),               // 16: helper subroutine
+        };
+
+        auto checkMode = [&](float modeVal, const char* tag) {
+            sh.Floats[89][3] = modeVal;
+            std::array<uint64_t, 2> refReads{};
+            PicaVertexProgramCpuInput inp;
+            inp.Program = sh.Code;
+            inp.Swizzles = sh.Descriptors;
+            inp.FloatUniforms = &sh.Floats;
+            inp.IntegerUniforms = &sh.Integers;
+            inp.BooleanUniforms = &sh.Booleans;
+            inp.FloatUniformReads = &refReads;
+            const auto ref = ReferenceEvaluator::EvaluatePicaVertexProgramOnCpuReference(inp, sh.Inputs);
+            Require(ref.Completed, std::string(tag) + ": ref failed");
+
+            std::array<uint64_t, 2> fastReads{};
+            inp.FloatUniformReads = &fastReads;
+            const auto fast = EvaluatePicaVertexProgramOnCpu(inp, sh.Inputs);
+            Require(fast.Completed, std::string(tag) + ": fast failed");
+            RequireVector(fast.Outputs[0], ref.Outputs[0], std::string(tag) + ": o0 mismatch");
+            RequireVector(fast.Outputs[1], ref.Outputs[1], std::string(tag) + ": o1 mismatch");
+            Require((fastReads[1] & (uint64_t{1} << (89U - 64U))) != 0U &&
+                        (fastReads[1] & (uint64_t{1} << (93U - 64U))) != 0U,
+                    std::string(tag) + ": folded CMP uniforms c89/c93 must be recorded in FloatUniformReads");
+
+            std::array<uint64_t, 2> sessReads{};
+            inp.FloatUniformReads = &sessReads;
+            Sm3dlNativeGame::PicaVertexProgramOutputSession sess;
+            Require(sess.Init(inp, 0U), std::string(tag) + ": session init failed");
+            Require(sess.HasStraightLineSlice(),
+                    std::string(tag) + ": uniform-only IFC/CALLC/JMPC must fold into straight-line slice");
+            Require(sess.CanUseAffineBounds({0U, 1U, 2U, 3U}),
+                    std::string(tag) + ": folded uniform-only IFC must unlock Affine bounds");
+            Vec4 out0{};
+            Require(sess.Eval(sh.Inputs, out0), std::string(tag) + ": session eval failed");
+            sess.FlushReads();
+            RequireVector(out0, ref.Outputs[0], std::string(tag) + ": session o0 mismatch");
+            Require((sessReads[1] & (uint64_t{1} << (89U - 64U))) != 0U &&
+                        (sessReads[1] & (uint64_t{1} << (93U - 64U))) != 0U,
+                    std::string(tag) + ": session FlushReads must include folded c89/c93");
+        };
+
+        checkMode(1.0F, "mode-1-then");
+        checkMode(0.0F, "mode-0-else");
+        checkMode(2.0F, "mode-2-callc");
+
+        // Verify PicaVertexProgramOutputSession::SetFloatUniforms cleanly rebinds folded arm!
+        auto altFloats = sh.Floats;
+        sh.Floats[89][3] = 1.0F;
+        altFloats[89][3] = 2.0F;
+        PicaVertexProgramCpuInput inp;
+        inp.Program = sh.Code;
+        inp.Swizzles = sh.Descriptors;
+        inp.FloatUniforms = &sh.Floats;
+        inp.IntegerUniforms = &sh.Integers;
+        inp.BooleanUniforms = &sh.Booleans;
+        Sm3dlNativeGame::PicaVertexProgramOutputSession rebindSess;
+        Require(rebindSess.Init(inp, 0U), "rebind session init failed");
+        Vec4 outMode1{}, outMode2{};
+        Require(rebindSess.Eval(sh.Inputs, outMode1), "rebind eval mode 1 failed");
+        rebindSess.SetFloatUniforms(&altFloats);
+        Require(rebindSess.Eval(sh.Inputs, outMode2), "rebind eval mode 2 failed");
+        inp.FloatUniforms = &altFloats;
+        const auto refMode2 = ReferenceEvaluator::EvaluatePicaVertexProgramOnCpuReference(inp, sh.Inputs);
+        RequireVector(outMode2, refMode2.Outputs[0],
+                      "SetFloatUniforms must rebind folded uniform-only IFC slice when branch uniform changes");
+        Require(outMode1[0] != outMode2[0], "mode 1 and mode 2 outputs should differ");
+
+        // Negative: NaN in branch uniform must match ReferenceEvaluator bit-for-bit.
+        sh.Floats[89][3] = std::numeric_limits<float>::quiet_NaN();
+        inp.FloatUniforms = &sh.Floats;
+        const auto refNan = ReferenceEvaluator::EvaluatePicaVertexProgramOnCpuReference(inp, sh.Inputs);
+        const auto fastNan = EvaluatePicaVertexProgramOnCpu(inp, sh.Inputs);
+        Require(fastNan.Completed && refNan.Completed, "NaN branch eval failed");
+        RequireVector(fastNan.Outputs[0], refNan.Outputs[0], "NaN branch o0 mismatch");
+        Sm3dlNativeGame::PicaVertexProgramOutputSession nanSess;
+        Vec4 nanOut{};
+        Require(nanSess.Init(inp, 0U) && nanSess.Eval(sh.Inputs, nanOut), "NaN session eval failed");
+        RequireVector(nanOut, refNan.Outputs[0], "NaN session o0 mismatch");
+    }
+
+    // 2. Negative: vertex-dependent CMP + IFC writing o0 must NOT flatten.
+    {
+        Shader vtxDep;
+        vtxDep.Inputs[0] = {1.0F, 2.0F, 3.0F, 1.0F};
+        vtxDep.Floats[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+        vtxDep.Floats[1] = {1.0F, 0.0F, 0.0F, 0.0F};
+        vtxDep.Floats[2] = {2.0F, 0.0F, 0.0F, 0.0F};
+        const uint32_t dAll = vtxDep.Desc("xyzw");
+        vtxDep.Code = {
+            Cmp(V(0), C(0), LT, EQ, dAll),
+            F2(IFC, 3, 1, CondX, true, false),
+            F1(ADD, O(0), V(0), C(1), dAll),
+            F1(ADD, O(0), V(0), C(2), dAll),
+            F2(END, 0, 0),
+        };
+        PicaVertexProgramCpuInput inp;
+        inp.Program = vtxDep.Code;
+        inp.Swizzles = vtxDep.Descriptors;
+        inp.FloatUniforms = &vtxDep.Floats;
+        inp.IntegerUniforms = &vtxDep.Integers;
+        inp.BooleanUniforms = &vtxDep.Booleans;
+        Sm3dlNativeGame::PicaVertexProgramOutputSession s;
+        Require(s.Init(inp, 0U) && !s.HasStraightLineSlice(),
+                "vertex-dependent live CMP+IFC must not fold into straight-line slice");
+    }
+
+    // 3. Guarded PrimaryColor.a CFG unsolvable latch + NaN-first safety + UsedBoolMask masking.
+    {
+        using Kind = Sm3dlNativeGame::PicaOutputComponentProvenanceKind;
+        Shader unsolv;
+        const uint32_t dAll = unsolv.Desc("xyzw");
+        // Unrelated uniform guard (c10.x == c93.x) followed by an unsolvable RCP -> o1.w:
+        // every guard combination yields Unknown(Op); after 4 misses, Classify must latch
+        // CfgAlphaGuardedUnsolvable and return floatGuardDependent=false with GuardCount=0.
+        unsolv.Code = {
+            F1(MOV, R(2), C(93), 0, dAll),
+            Cmp(C(10), R(2), EQ, EQ, dAll),
+            F2(IFC, 5, 1, CondX, true, false),
+            F1(RCP, R(0), V(0), 0, dAll),
+            F1(MOV, O(1), R(0), 0, dAll),
+            F1(RSQ, R(0), V(0), 0, dAll),
+            F1(MOV, O(1), R(0), 0, dAll),
+            F2(END, 0, 0),
+        };
+        std::array<std::array<float, 4>, 96> fu{};
+        fu[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+        bool fDep = false;
+        uint16_t usedBools = 0xFFFFU;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            fu[10] = {static_cast<float>(attempt), 0.0F, 0.0F, 0.0F};
+            const auto p = Sm3dlNativeGame::ClassifyPicaPrimaryColorAlphaProvenance(
+                unsolv.Code, unsolv.Descriptors, 0U, 0xA55AU, false, true, 1U, 3U,
+                0x54B9001ULL, 0x54B9001ULL, nullptr, nullptr, nullptr, &fu, &fDep, &usedBools);
+            Require(p.Kind == Kind::Unknown && usedBools == 0U,
+                    "unsolvable guarded shader must report Unknown and UsedBoolMask=0");
+        }
+        // 5th call must hit the latched CfgAlphaGuardedUnsolvable fast-path (fDep=false, GuardCount=0)!
+        fu[10] = {0.0F, 0.0F, 0.0F, 0.0F};
+        fDep = true;
+        const auto latched = Sm3dlNativeGame::ClassifyPicaPrimaryColorAlphaProvenance(
+            unsolv.Code, unsolv.Descriptors, 0U, 0xFFFFU, false, true, 1U, 3U,
+            0x54B9001ULL, 0x54B9001ULL, nullptr, nullptr, nullptr, &fu, &fDep, &usedBools);
+        Require(latched.Kind == Kind::Unknown && latched.GuardCount == 0U && !fDep,
+                "unsolvable guarded shader must latch CfgAlphaGuardedUnsolvable after 4 misses");
+
+        // NaN-first safety: seeing NaN on call 1 of a solvable guarded shader MUST NOT
+        // latch CfgAlphaGuardedUnsolvable and break subsequent finite calls!
+        Shader solv;
+        const uint32_t dS = solv.Desc("xyzw");
+        solv.Code = {
+            F1(MOV, R(2), C(93), 0, dS),
+            Cmp(C(89), R(2), EQ, EQ, dS),
+            F2(IFC, 4, 1, CondX, true, false),
+            F1(MOV, O(1), C(8), 0, dS),
+            F1(RCP, O(1), V(0), 0, dS),
+            F2(END, 0, 0),
+        };
+        fu[89] = {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F, 0.0F};
+        const auto pNanFirst = Sm3dlNativeGame::ClassifyPicaPrimaryColorAlphaProvenance(
+            solv.Code, solv.Descriptors, 0U, 0U, false, true, 1U, 3U,
+            0x54B9002ULL, 0x54B9002ULL, nullptr, nullptr, nullptr, &fu, &fDep);
+        Require(pNanFirst.Kind == Kind::Unknown, "NaN-first call must fail closed to Unknown");
+        fu[89] = {0.0F, 0.0F, 0.0F, 0.0F};
+        const auto pFiniteAfterNan = Sm3dlNativeGame::ClassifyPicaPrimaryColorAlphaProvenance(
+            solv.Code, solv.Descriptors, 0U, 0U, false, true, 1U, 3U,
+            0x54B9002ULL, 0x54B9002ULL, nullptr, nullptr, nullptr, &fu, &fDep);
+        Require(pFiniteAfterNan.Kind == Kind::Uniform && pFiniteAfterNan.UniformRow == 8U &&
+                    pFiniteAfterNan.GuardCount == 1U && fDep,
+                "NaN-first call must NOT poison subsequent finite guarded PrimaryColor.a resolution");
+    }
+}
+
 int main() {
     TestEncoders();
     TestBinaryArithmetic();
@@ -4227,6 +4448,7 @@ int main() {
     TestPrimaryColorAlphaProvenance();
     TestWave37StaticCfgTaint();
     TestWave38UniformGuardedAlphaProvenance();
+    TestPhase54BUniformOnlyIfcFolding();
     std::cout << "sm3dl_pica_vertex_program_cpu_tests: ok\n";
     return 0;
 }

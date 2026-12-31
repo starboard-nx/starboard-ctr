@@ -582,6 +582,16 @@ struct TitleHooks {
     // allocator-lock hitches; titles or users can opt in via
     // EnableRuntimeVertexBoolSpec = true or config/vs_bool_spec=1.
     bool EnableRuntimeVertexBoolSpec = false;
+    // Opt-in fast IEEE vertex multiplication + guarded RCP/RSQ/LG2/EX2 dialect
+    // (kShaderDialectFastVertexMul, 0x200). False by default so existing titles
+    // remain 100% bit-identical; draws with non-finite vertex float uniforms
+    // automatically fall back to the accurate variant.
+    bool EnableFastVertexMul = false;
+    // Opt-in PICA bytecode CFG backward-slicing for PositionOnly vertex shaders
+    // (kShaderDialectPositionOnlySliced, 0x400), paired with `invariant
+    // gl_Position;` on both full and PositionOnly stages. False by default so
+    // existing shader packs remain 100% byte-identical.
+    bool EnablePositionOnlyVertexSlicing = false;
     // Optional 1-frame-lagged async GPU depth-probe readback (<= 8 probes,
     // 0 GPU stalls, supports 1x & 2x MSAA + CBC-compressed depth on deko3d).
     TitleDepthProbeHooks DepthProbes{};

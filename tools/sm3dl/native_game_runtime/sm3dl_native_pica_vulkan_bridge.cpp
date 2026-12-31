@@ -510,6 +510,11 @@ struct VertexSpecTracker {
     Sm3dl::Renderer::PicaShaderSourceIdentity PosOnlyIdentity{};
     std::shared_ptr<const std::string> PosOnlySource;
 
+    // Unspecialized opt-in variant slot (FastVertexMul and/or PositionOnlySliced
+    // when bool specialization is inactive or ineligible for this VS).
+    MaskSlot UnspecOptInSlot{};
+    bool HasUnspecOptInSlot = false;
+
     std::array<MaskSlot, kMaxMasksPerVs> Masks{};
     uint8_t MaskCount = 0U;
 };
@@ -1219,14 +1224,34 @@ bool WithSm3dlPicaVulkanDrawView(
             (isNoColorWrite() && !effectiveAlphaTest && isPlainNoSideEffectFragment());
         const auto* blueprint = plan.VertexShader.Blueprint.get();
         const uint16_t usedBoolMask = plan.VertexShader.UsedBoolMask;
+        const bool wantFastMul = IsFastVertexMulEnabled();
+        const bool wantSlicePosOnly = IsPositionOnlyVertexSlicingEnabled();
+        const uint32_t nonZeroFloatPages =
+            (overrides != nullptr && overrides->VertexUniforms != nullptr)
+                ? 0x00FFFFFFU
+                : plan.VertexFloatUniformNonZeroPageMask;
+        // Non-finite float uniforms (e.g. Inf in unused bone palette rows)
+        // require PICA's accurate 0 * Inf = 0 sanitize_mul semantics. When
+        // FastVertexMul is requested and any active uniform page is non-finite,
+        // both the depth-only prepass copy and main draw cleanly fall back to
+        // the accurate generic vertex shader family (matching arithmetic dialect).
+        const bool nonFiniteFastMulFallback =
+            wantFastMul &&
+            HasNonFiniteSm3dlPicaVertexFloatUniforms(vertexUniformState,
+                                                     nonZeroFloatPages);
+        const bool effectiveFastMul = wantFastMul && !nonFiniteFastMulFallback;
         // Keep boolSpecEligible independent of positionOnlyEligible so a
         // draw's depth-only prepass copy and main color draw always agree.
         const bool boolSpecEligible =
+            !nonFiniteFastMulFallback &&
             IsRuntimeVertexBoolSpecEnabled() &&
             blueprint != nullptr && usedBoolMask != 0U &&
             (plan.VertexShader.CodeWords >= 96U ||
              plan.VertexShader.UsesAddressRegister ||
              std::popcount(usedBoolMask) >= 2);
+        const bool unspecOptInEligible =
+            !nonFiniteFastMulFallback && !boolSpecEligible &&
+            blueprint != nullptr && (effectiveFastMul || wantSlicePosOnly);
         const auto setFallbackToNormal = [&](bool preferWarmPosOnly) noexcept {
             if (preferWarmPosOnly &&
                 plan.VertexShader.PositionOnlyPrewarmedDkshKey != 0U) {
@@ -1245,29 +1270,44 @@ bool WithSm3dlPicaVulkanDrawView(
         };
 
         bool swappedVertex = false;
-        if (boolSpecEligible) {
+        if (boolSpecEligible || unspecOptInEligible) {
             auto& specCache = scratch.EnsureVertexSpecCache();
             const uint64_t curFrame = specCache.CurrentFrame;
+            const uint16_t extraOptDialect = static_cast<uint16_t>(
+                (effectiveFastMul ? Fast::Deko3d::kShaderDialectFastVertexMul : 0U) |
+                (wantSlicePosOnly ? Fast::Deko3d::kShaderDialectPositionOnlySliced : 0U));
+            const uint16_t trackerDialect = static_cast<uint16_t>(
+                plan.VertexShader.DialectFlags | extraOptDialect);
             auto& tracker = specCache.FindOrCreate(
-                plan.VertexShader.StateKey, plan.VertexShader.DialectFlags);
-            const uint16_t effectiveB = CanonicalizeSm3dlPicaVertexBoolMask(
-                *blueprint, static_cast<uint16_t>(vertexUniformState.BooleanMask));
+                plan.VertexShader.StateKey, trackerDialect);
+            std::optional<uint16_t> optBoolMask = std::nullopt;
             VertexSpecTracker::MaskSlot* slot = nullptr;
-            for (uint8_t i = 0U; i < tracker.MaskCount; ++i) {
-                if (tracker.Masks[i].EffectiveMask == effectiveB) {
-                    slot = &tracker.Masks[i];
-                    break;
+            uint32_t requiredStabilityFrames = 1U;
+            if (boolSpecEligible) {
+                const uint16_t effectiveB = CanonicalizeSm3dlPicaVertexBoolMask(
+                    *blueprint, static_cast<uint16_t>(vertexUniformState.BooleanMask));
+                optBoolMask = effectiveB;
+                requiredStabilityFrames = VertexSpecTracker::kMinStabilityFrames;
+                for (uint8_t i = 0U; i < tracker.MaskCount; ++i) {
+                    if (tracker.Masks[i].EffectiveMask == effectiveB) {
+                        slot = &tracker.Masks[i];
+                        break;
+                    }
                 }
-            }
-            if (slot == nullptr &&
-                tracker.MaskCount < VertexSpecTracker::kMaxMasksPerVs) {
-                slot = &tracker.Masks[tracker.MaskCount++];
-                slot->EffectiveMask = effectiveB;
+                if (slot == nullptr &&
+                    tracker.MaskCount < VertexSpecTracker::kMaxMasksPerVs) {
+                    slot = &tracker.Masks[tracker.MaskCount++];
+                    slot->EffectiveMask = effectiveB;
+                }
+            } else {
+                tracker.HasUnspecOptInSlot = true;
+                slot = &tracker.UnspecOptInSlot;
+                requiredStabilityFrames = 1U;
             }
             if (slot != nullptr) {
                 if (slot->LastSeenFrame != curFrame) {
                     slot->LastSeenFrame = curFrame;
-                    if (slot->FramesSeen < VertexSpecTracker::kMinStabilityFrames) {
+                    if (slot->FramesSeen < requiredStabilityFrames) {
                         ++slot->FramesSeen;
                     }
                 }
@@ -1277,11 +1317,15 @@ bool WithSm3dlPicaVulkanDrawView(
                     }
                     slot->StateInitialized[mIdx] = true;
                     slot->StateKey[mIdx] =
-                        DeriveSm3dlPicaBoolSpecializedVertexStateKey(
-                            plan.VertexShader.StateKey, effectiveB);
+                        optBoolMask.has_value()
+                            ? DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+                                  plan.VertexShader.StateKey, *optBoolMask)
+                            : plan.VertexShader.StateKey;
                     slot->DialectFlags[mIdx] = static_cast<uint16_t>(
-                        plan.VertexShader.DialectFlags |
-                        Fast::Deko3d::kShaderDialectBoolSpecialized |
+                        plan.VertexShader.DialectFlags | extraOptDialect |
+                        (optBoolMask.has_value()
+                             ? Fast::Deko3d::kShaderDialectBoolSpecialized
+                             : 0U) |
                         (mIdx == 1U ? Fast::Deko3d::kShaderDialectPositionOnly
                                     : 0U));
                 };
@@ -1346,11 +1390,16 @@ bool WithSm3dlPicaVulkanDrawView(
                         }
                     }
                     if (slot->Source[mIdx] == nullptr) {
+                        Sm3dlPicaVertexBlueprintGenOptions bpOpts{};
+                        bpOpts.PositionOnly = (mIdx == 1U);
+                        bpOpts.SpecializedBoolMask = optBoolMask;
+                        bpOpts.FastVertexMul = effectiveFastMul;
+                        bpOpts.SlicePositionOnly = (mIdx == 1U) && wantSlicePosOnly;
+                        bpOpts.EmitInvariantPosition = wantSlicePosOnly;
                         Sm3dlPicaGeneratedVertexShader specGenerated(
                             kSm3dlPicaUninitialized);
                         if (!GenerateSm3dlPicaVertexShaderFromBlueprint(
-                                *blueprint, mIdx == 1U, effectiveB,
-                                specGenerated)) {
+                                *blueprint, bpOpts, specGenerated)) {
                             slot->CompileFailed[mIdx] = true;
                             return false;
                         }
@@ -1390,16 +1439,16 @@ bool WithSm3dlPicaVulkanDrawView(
                 const size_t modeIdx = positionOnlyEligible ? 1U : 0U;
                 // Skip multi-frame stability wait ONLY when the warm pack/cache
                 // already has verified-ready DKSH stage(s) via HasReadyShaderKey.
-                if (slot->FramesSeen < VertexSpecTracker::kMinStabilityFrames) {
+                if (slot->FramesSeen < requiredStabilityFrames) {
                     const bool warmHit =
                         requirePrepassPair
                             ? (tryWarmReady(0U) && tryWarmReady(1U))
                             : tryWarmReady(modeIdx);
                     if (warmHit) {
-                        slot->FramesSeen = VertexSpecTracker::kMinStabilityFrames;
+                        slot->FramesSeen = requiredStabilityFrames;
                     }
                 }
-                if (slot->FramesSeen >= VertexSpecTracker::kMinStabilityFrames) {
+                if (slot->FramesSeen >= requiredStabilityFrames) {
                     if (slot->FamilyDecisionFrame != curFrame) {
                         slot->FamilyDecisionFrame = curFrame;
                         if (requirePrepassPair) {
@@ -1908,6 +1957,42 @@ void SetPicaDistanceFogEnabled(bool enabled) noexcept {
 
 bool PicaDistanceFogDisabled() noexcept {
     return PicaDistanceFogStrengthPercent() == 0U;
+}
+
+bool HasNonFiniteSm3dlPicaVertexFloatUniforms(
+    const Sm3dlPicaVertexUniformState& uniforms,
+    uint32_t nonZeroPageMask) noexcept {
+    uint32_t mask = nonZeroPageMask & 0x00FFFFFFU;
+    if (mask == 0U) {
+        return false;
+    }
+    const auto* base = reinterpret_cast<const uint32_t*>(uniforms.Floats.data());
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint32x4_t expMask = vdupq_n_u32(0x7F800000U);
+    uint32x4_t anyNonFinite = vdupq_n_u32(0U);
+    while (mask != 0U) {
+        const uint32_t page = static_cast<uint32_t>(std::countr_zero(mask));
+        mask &= mask - 1U;
+        const uint32_t* p = base + static_cast<size_t>(page) * 16U;
+        anyNonFinite = vorrq_u32(anyNonFinite, vceqq_u32(vandq_u32(vld1q_u32(p + 0U), expMask), expMask));
+        anyNonFinite = vorrq_u32(anyNonFinite, vceqq_u32(vandq_u32(vld1q_u32(p + 4U), expMask), expMask));
+        anyNonFinite = vorrq_u32(anyNonFinite, vceqq_u32(vandq_u32(vld1q_u32(p + 8U), expMask), expMask));
+        anyNonFinite = vorrq_u32(anyNonFinite, vceqq_u32(vandq_u32(vld1q_u32(p + 12U), expMask), expMask));
+    }
+    return vmaxvq_u32(anyNonFinite) != 0U;
+#else
+    while (mask != 0U) {
+        const uint32_t page = static_cast<uint32_t>(std::countr_zero(mask));
+        mask &= mask - 1U;
+        const uint32_t* p = base + static_cast<size_t>(page) * 16U;
+        for (size_t i = 0U; i < 16U; ++i) {
+            if ((p[i] & 0x7F800000U) == 0x7F800000U) {
+                return true;
+            }
+        }
+    }
+    return false;
+#endif
 }
 
 bool SubmitSm3dlPicaVulkanDrawPlan(

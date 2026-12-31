@@ -1207,13 +1207,27 @@ std::array<SemanticSource, 24> DecodeOutputSemantics(
     return semantics;
 }
 
+uint64_t ComputePositionLiveOutputMask(
+    const std::array<SemanticSource, 24>& semantics) noexcept {
+    uint64_t mask = 0ULL;
+    for (size_t s = 0U; s < 4U; ++s) {
+        if (semantics[s].Present && semantics[s].Register < 16U &&
+            semantics[s].Component < 4U) {
+            mask |= uint64_t{1} << (static_cast<uint32_t>(semantics[s].Register) * 4U +
+                                    static_cast<uint32_t>(semantics[s].Component));
+        }
+    }
+    return mask;
+}
+
 std::string AssembleVertexShaderGlsl(
     const std::string& body,
     const std::array<SemanticSource, 24>& semantics,
     bool positionOnly,
     bool canonicalizeNormalQuaternion,
     Sm3dlPicaTemporalVertexProgram* temporalProgram,
-    size_t* registerStateBeginOut = nullptr) {
+    size_t* registerStateBeginOut = nullptr,
+    bool emitInvariantPosition = false) {
     using Sm3dl::Renderer::PicaVertexShaderHook;
     const auto setHook = [&](PicaVertexShaderHook hook, size_t offset) {
         if (temporalProgram != nullptr) {
@@ -1229,6 +1243,9 @@ std::string AssembleVertexShaderGlsl(
 
     PicaShaderSourceBuilder source(body.size() + 4096U);
     source << "#version 450\n";
+    if (emitInvariantPosition) {
+        source << "invariant gl_Position;\n";
+    }
     for (size_t index = 0; index < 16U; ++index) {
         source << "layout(location=" << index << ") in vec4 "
                << InputRegisterName(static_cast<uint32_t>(index)) << ";\n";
@@ -1940,12 +1957,27 @@ bool GenerateSm3dlPicaVertexShader(
         SetError(error, "native vertex program is not in the translated title family; runtime translation is disabled");
         return false;
     }
+    std::array<uint32_t, 7> outputMapRegs{};
+    for (size_t i = 0U; i < outputMapRegs.size(); ++i) {
+        outputMapRegs[i] = packet.Registers[0x50U + i];
+    }
+    const auto semantics = DecodeOutputSemantics(
+        state.ShaderInterface.OutputMask, outputMapRegs);
+
+    Pica::Shader::Generator::GLSL::DecompileOptions decompileOptions{};
+    decompileOptions.sanitize_mul =
+        kAccuratePicaMultiplication && !options.FastVertexMul;
+    decompileOptions.specialized_bool_mask = options.SpecializedBoolMask;
+    if (options.PositionOnly && options.SlicePositionOnly) {
+        decompileOptions.slice_outputs = true;
+        decompileOptions.live_output_mask = ComputePositionLiveOutputMask(semantics);
+    }
+
     std::string body = Pica::Shader::Generator::GLSL::DecompileProgram(
         packet.VertexShader.Program.Values(),
         packet.VertexShader.Swizzles.Values(),
         state.ShaderInterface.VertexMainOffset, InputRegisterName,
-        OutputRegisterName, kAccuratePicaMultiplication,
-        options.SpecializedBoolMask);
+        OutputRegisterName, decompileOptions);
     if (body.empty()) {
         shader.Uniforms = {};
         SetError(error, "PICA vertex program could not be decompiled");
@@ -1955,12 +1987,6 @@ bool GenerateSm3dlPicaVertexShader(
     using Sm3dl::Renderer::PicaVertexShaderHook;
     using Sm3dl::Renderer::PicaVertexShaderSemantic;
     std::shared_ptr<Sm3dlPicaTemporalVertexProgram> temporalProgram;
-    std::array<uint32_t, 7> outputMapRegs{};
-    for (size_t i = 0U; i < outputMapRegs.size(); ++i) {
-        outputMapRegs[i] = packet.Registers[0x50U + i];
-    }
-    const auto semantics = DecodeOutputSemantics(
-        state.ShaderInterface.OutputMask, outputMapRegs);
     if (options.BuildTemporalProgram && !options.PositionOnly) {
         temporalProgram = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
         temporalProgram->AffineLayout = DescribeSm3dlAffineUniforms(packet, state);
@@ -2064,7 +2090,7 @@ bool GenerateSm3dlPicaVertexShader(
     std::string generatedSource = AssembleVertexShaderGlsl(
         body, semantics, options.PositionOnly,
         options.CanonicalizeNormalQuaternion, temporalProgram.get(),
-        &registerStateBegin);
+        &registerStateBegin, options.EmitInvariantPosition);
 
     const uint64_t baseStateKey = ComputeSm3dlPicaVertexShaderStateKey(
         packet, options.CanonicalizeNormalQuaternion);
@@ -2107,8 +2133,7 @@ bool GenerateSm3dlPicaVertexShader(
 
 bool GenerateSm3dlPicaVertexShaderFromBlueprint(
     const Sm3dlPicaVertexShaderBlueprint& blueprint,
-    bool positionOnly,
-    std::optional<uint16_t> specializedBoolMask,
+    const Sm3dlPicaVertexBlueprintGenOptions& options,
     Sm3dlPicaGeneratedVertexShader& shader,
     std::string* error) {
     shader.StateKey = 0U;
@@ -2131,26 +2156,49 @@ bool GenerateSm3dlPicaVertexShaderFromBlueprint(
     std::copy(blueprint.SwizzleWords.begin(), blueprint.SwizzleWords.end(),
               swizzleData->begin());
 
+    const auto semantics = DecodeOutputSemantics(
+        blueprint.OutputMask, blueprint.OutputMapRegisters);
+    Pica::Shader::Generator::GLSL::DecompileOptions decompileOptions{};
+    decompileOptions.sanitize_mul =
+        kAccuratePicaMultiplication && !options.FastVertexMul;
+    decompileOptions.specialized_bool_mask = options.SpecializedBoolMask;
+    if (options.PositionOnly && options.SlicePositionOnly) {
+        decompileOptions.slice_outputs = true;
+        decompileOptions.live_output_mask = ComputePositionLiveOutputMask(semantics);
+    }
+
     std::string body = Pica::Shader::Generator::GLSL::DecompileProgram(
         *programCode, *swizzleData, blueprint.VertexMainOffset,
-        InputRegisterName, OutputRegisterName, kAccuratePicaMultiplication,
-        specializedBoolMask);
+        InputRegisterName, OutputRegisterName, decompileOptions);
     if (body.empty()) {
         SetError(error, "PICA vertex shader blueprint could not be decompiled");
         return false;
     }
-    const auto semantics = DecodeOutputSemantics(
-        blueprint.OutputMask, blueprint.OutputMapRegisters);
     shader.Source = AssembleVertexShaderGlsl(
-        body, semantics, positionOnly,
-        !positionOnly && blueprint.CanonicalizeNormquat, nullptr, nullptr);
-    shader.StateKey = specializedBoolMask.has_value()
+        body, semantics, options.PositionOnly,
+        !options.PositionOnly && blueprint.CanonicalizeNormquat, nullptr,
+        nullptr, options.EmitInvariantPosition);
+    shader.StateKey = options.SpecializedBoolMask.has_value()
                           ? DeriveSm3dlPicaBoolSpecializedVertexStateKey(
-                                blueprint.BaseStateKey, *specializedBoolMask)
+                                blueprint.BaseStateKey,
+                                *options.SpecializedBoolMask)
                           : blueprint.BaseStateKey;
     shader.SourceIdentity =
         Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);
     return true;
+}
+
+bool GenerateSm3dlPicaVertexShaderFromBlueprint(
+    const Sm3dlPicaVertexShaderBlueprint& blueprint,
+    bool positionOnly,
+    std::optional<uint16_t> specializedBoolMask,
+    Sm3dlPicaGeneratedVertexShader& shader,
+    std::string* error) {
+    Sm3dlPicaVertexBlueprintGenOptions options{};
+    options.PositionOnly = positionOnly;
+    options.SpecializedBoolMask = specializedBoolMask;
+    return GenerateSm3dlPicaVertexShaderFromBlueprint(
+        blueprint, options, shader, error);
 }
 
 bool GenerateSm3dlPicaVertexShader(

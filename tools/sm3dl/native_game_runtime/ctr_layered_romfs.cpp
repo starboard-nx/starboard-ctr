@@ -2243,6 +2243,25 @@ void CtrLayeredRomFs::EvictLazyBuffersForLocked(uint64_t incomingBytes,
     }
 }
 
+void CtrLayeredRomFs::SetLazyPrefetchSettleDelay(std::chrono::milliseconds delay) noexcept {
+    const auto clamped = delay.count() > 0 ? delay : std::chrono::milliseconds{0};
+    {
+        std::lock_guard<std::mutex> lock(mPrefetchMutex);
+        mPrefetchSettleDelay = clamped;
+        if (clamped.count() == 0) {
+            mPrefetchNotBefore = {};
+        } else if (!mPrefetchQueue.empty()) {
+            mPrefetchNotBefore = std::chrono::steady_clock::now() + clamped;
+        }
+    }
+    mPrefetchCv.notify_all();
+}
+
+std::chrono::milliseconds CtrLayeredRomFs::LazyPrefetchSettleDelay() const noexcept {
+    std::lock_guard<std::mutex> lock(mPrefetchMutex);
+    return mPrefetchSettleDelay;
+}
+
 void CtrLayeredRomFs::LazyPrefetchWorkerMain() {
 #if defined(__SWITCH__)
     (void)svcSetThreadCoreMask(threadGetCurHandle(), 2, 0x6U);
@@ -2253,9 +2272,26 @@ void CtrLayeredRomFs::LazyPrefetchWorkerMain() {
         bool hasMore = false;
         {
             std::unique_lock<std::mutex> lock(mPrefetchMutex);
-            mPrefetchCv.wait(lock, [this]() { return mPrefetchStop || !mPrefetchQueue.empty(); });
-            if (mPrefetchStop) {
-                return;
+            for (;;) {
+                mPrefetchCv.wait(lock, [this]() { return mPrefetchStop || !mPrefetchQueue.empty(); });
+                if (mPrefetchStop) {
+                    return;
+                }
+                if (mPrefetchSettleDelay.count() > 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now < mPrefetchNotBefore) {
+                        const auto deadline = mPrefetchNotBefore;
+                        mPrefetchCv.wait_until(lock, deadline, [this, deadline]() {
+                            return mPrefetchStop || mPrefetchQueue.empty() ||
+                                   mPrefetchNotBefore != deadline;
+                        });
+                        if (mPrefetchStop) {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                break;
             }
             item = mPrefetchQueue.front();
             mPrefetchQueue.pop_front();
@@ -2370,6 +2406,9 @@ void CtrLayeredRomFs::EnqueueLazyPrefetchFollowers(size_t generatorIndex) {
             }
             mPrefetchQueue.push_back(PrefetchWorkItem{cand, batchEpoch});
             addedAny = true;
+        }
+        if (mPrefetchSettleDelay.count() > 0 && !mPrefetchQueue.empty()) {
+            mPrefetchNotBefore = std::chrono::steady_clock::now() + mPrefetchSettleDelay;
         }
         if (addedAny && !mPrefetchStarted) {
             mPrefetchStarted = true;

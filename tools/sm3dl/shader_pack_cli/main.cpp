@@ -231,7 +231,9 @@ int RunExtract(const std::filesystem::path& romfsPath,
                const std::filesystem::path& extraFragmentStatesPath,
                const std::filesystem::path& extraVertexBoolMasksPath,
                const std::string& outArg,
-               bool fastMath) {
+               bool fastMath,
+               bool fastVertexMul,
+               bool slicePositionOnly) {
     SetFastMathEnv(fastMath);
 
     std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs;
@@ -241,6 +243,8 @@ int RunExtract(const std::filesystem::path& romfsPath,
                                            : Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceExact;
     extractOpts.ExtraFragmentStatesPath = extraFragmentStatesPath;
     extractOpts.ExtraVertexBoolMasksPath = extraVertexBoolMasksPath;
+    extractOpts.FastVertexMul = fastVertexMul;
+    extractOpts.SlicePositionOnly = slicePositionOnly;
     std::string err;
     if (!Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
             romfsPath, codePath, jobs, extractOpts, &stats, &err)) {
@@ -303,6 +307,8 @@ int RunBuild(const std::filesystem::path& romfsPath,
              const std::filesystem::path& outPackPath,
              const std::filesystem::path& outStampPath,
              bool fastMath,
+             bool fastVertexMul,
+             bool slicePositionOnly,
              unsigned requestedJobs) {
     SetFastMathEnv(fastMath);
 
@@ -313,6 +319,8 @@ int RunBuild(const std::filesystem::path& romfsPath,
                                            : Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceExact;
     extractOpts.ExtraFragmentStatesPath = extraFragmentStatesPath;
     extractOpts.ExtraVertexBoolMasksPath = extraVertexBoolMasksPath;
+    extractOpts.FastVertexMul = fastVertexMul;
+    extractOpts.SlicePositionOnly = slicePositionOnly;
     std::string err;
     if (!Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
             romfsPath, codePath, jobs, extractOpts, &stats, &err)) {
@@ -562,9 +570,9 @@ void PrintUsage() {
     std::fprintf(stderr,
                  "usage:\n"
                  "  starboard-shader-pack --info\n"
-                 "  starboard-shader-pack --extract --romfs <path> --code <path> [--fast 1|0] [--extra-fragment-states <path>] [--extra-vertex-bool-masks <path>] --out <path|->\n"
+                 "  starboard-shader-pack --extract --romfs <path> --code <path> [--fast 1|0] [--extra-fragment-states <path>] [--extra-vertex-bool-masks <path>] [--fast-vertex-mul] [--slice-position-only] --out <path|->\n"
                  "  starboard-shader-pack --uam-worker\n"
-                 "  starboard-shader-pack --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0] [--extra-fragment-states <path>] [--extra-vertex-bool-masks <path>] [--jobs <N>]\n");
+                 "  starboard-shader-pack --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0] [--extra-fragment-states <path>] [--extra-vertex-bool-masks <path>] [--fast-vertex-mul] [--slice-position-only] [--jobs <N>]\n");
 }
 
 } // namespace
@@ -599,6 +607,8 @@ int main(int argc, char** argv) {
     std::filesystem::path outStampPath;
     std::string outArg;
     bool fastMath = true;
+    bool fastVertexMul = false;
+    bool slicePositionOnly = false;
     unsigned requestedJobs = 0U;
 
     for (int i = 2; i < argc; ++i) {
@@ -642,6 +652,10 @@ int main(int argc, char** argv) {
             const char* v = needValue("--fast");
             if (!v) return 2;
             fastMath = (std::string_view(v) != "0");
+        } else if (arg == "--fast-vertex-mul") {
+            fastVertexMul = true;
+        } else if (arg == "--slice-position-only") {
+            slicePositionOnly = true;
         } else if (arg == "--jobs" || arg == "-j") {
             const char* v = needValue("--jobs");
             if (!v) return 2;
@@ -665,7 +679,8 @@ int main(int argc, char** argv) {
             return 2;
         }
         return RunExtract(romfsPath, codePath, extraFragmentStatesPath,
-                          extraVertexBoolMasksPath, outArg, fastMath);
+                          extraVertexBoolMasksPath, outArg, fastMath,
+                          fastVertexMul, slicePositionOnly);
     }
     if (mode == "--build") {
         if (romfsPath.empty() || codePath.empty() || outPackPath.empty()) {
@@ -674,7 +689,7 @@ int main(int argc, char** argv) {
         }
         return RunBuild(romfsPath, codePath, extraFragmentStatesPath,
                         extraVertexBoolMasksPath, outPackPath, outStampPath,
-                        fastMath, requestedJobs);
+                        fastMath, fastVertexMul, slicePositionOnly, requestedJobs);
     }
 
     PrintUsage();

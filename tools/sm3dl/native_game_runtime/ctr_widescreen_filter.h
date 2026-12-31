@@ -101,15 +101,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] const CtrWidescreenMeasureDetail::MemoStats& MeasureMemoStats() const noexcept;
     [[nodiscard]] CtrWidescreenMeasureDetail::MemoStats MeasureMemoStatsAtomic() const noexcept {
         return {
-            mMeasureMemoStatsAtomic[0].load(std::memory_order_relaxed),
-            mMeasureMemoStatsAtomic[1].load(std::memory_order_relaxed),
-            mMeasureMemoStatsAtomic[2].load(std::memory_order_relaxed),
-            mMeasureMemoStatsAtomic[3].load(std::memory_order_relaxed),
-            mMeasureMemoStatsAtomic[4].load(std::memory_order_relaxed),
-            mMeasureMemoStatsAtomic[5].load(std::memory_order_relaxed),
-            static_cast<uint32_t>(mMeasureMemoStatsAtomic[6].load(std::memory_order_relaxed)),
-            static_cast<uint32_t>(mMeasureMemoStatsAtomic[7].load(std::memory_order_relaxed)),
-            mMeasureMemoStatsAtomic[8].load(std::memory_order_relaxed),
+            .Hits = mMeasureMemoStatsAtomic[0].load(std::memory_order_relaxed),
+            .VersionHits = mMeasureMemoStatsAtomic[1].load(std::memory_order_relaxed),
+            .ContentHits = mMeasureMemoStatsAtomic[2].load(std::memory_order_relaxed),
+            .Misses = mMeasureMemoStatsAtomic[3].load(std::memory_order_relaxed),
+            .LargeDraws = mMeasureMemoStatsAtomic[4].load(std::memory_order_relaxed),
+            .LargeDrawEvals = mMeasureMemoStatsAtomic[5].load(std::memory_order_relaxed),
+            .MaxLargeDrawVerts = static_cast<uint32_t>(mMeasureMemoStatsAtomic[6].load(std::memory_order_relaxed)),
+            .LargeDrawPathMask = static_cast<uint32_t>(mMeasureMemoStatsAtomic[7].load(std::memory_order_relaxed)),
+            .MaxLargeDrawVsHash = mMeasureMemoStatsAtomic[8].load(std::memory_order_relaxed),
+            .LargeRawHits = mMeasureMemoStatsAtomic[9].load(std::memory_order_relaxed),
         };
     }
     void SetFlatRowsEnabled(bool enabled) noexcept { mFlatRows = enabled; }
@@ -1683,7 +1684,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     // (as opposed to clean Eye-1 depthless scratch/post contents).
     bool mInterleavedRightEyeColorDirty = false;
     void PublishMeasureMemoStatsAtomic() noexcept;
-    std::array<std::atomic<uint64_t>, 9> mMeasureMemoStatsAtomic{};
+    std::array<std::atomic<uint64_t>, 10> mMeasureMemoStatsAtomic{};
     std::atomic<bool> mInterleavedRightEyeArmedAtomic{false};
     std::atomic<uint64_t> mDroppedRightEyeDrawsAtomic{0U};
     std::array<TaintedRightEyeRange, kMaxTaintedRightEyeRanges> mTaintedRightEyeRanges{};

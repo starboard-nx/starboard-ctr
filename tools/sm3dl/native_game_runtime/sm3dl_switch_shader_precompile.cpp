@@ -1756,7 +1756,9 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
                            std::unordered_set<uint64_t>& seenVertexKeys,
                            std::vector<StaticPrecompileShaderJob>& outJobs,
                            StaticPrecompileExtractionStats& stats,
-                           const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr) {
+                           const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr,
+                           bool fastVertexMul = false,
+                           bool slicePositionOnly = false) {
     Sm3dlPicaVertexShaderGenOptions baseOpts{};
     baseOpts.BuildTemporalSources = false;
     baseOpts.BuildTemporalProgram = false;
@@ -1783,6 +1785,33 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
     posOnlyOpts.CanonicalizeNormalQuaternion = false;
     posOnlyOpts.PositionOnly = true;
     EmitSingleVertexJob(packet, state, posOnlyOpts, seenVertexKeys, outJobs, stats);
+
+    if (fastVertexMul || slicePositionOnly) {
+        Sm3dlPicaVertexShaderGenOptions optFull{};
+        optFull.BuildTemporalSources = false;
+        optFull.BuildTemporalProgram = false;
+        optFull.FastVertexMul = fastVertexMul;
+        optFull.EmitInvariantPosition = slicePositionOnly;
+#if defined(__SWITCH__)
+        optFull.CanonicalizeNormalQuaternion =
+            StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
+        EmitSingleVertexJob(packet, state, optFull, seenVertexKeys, outJobs, stats);
+#else
+        optFull.CanonicalizeNormalQuaternion = false;
+        EmitSingleVertexJob(packet, state, optFull, seenVertexKeys, outJobs, stats);
+        optFull.CanonicalizeNormalQuaternion = true;
+        EmitSingleVertexJob(packet, state, optFull, seenVertexKeys, outJobs, stats);
+#endif
+        Sm3dlPicaVertexShaderGenOptions optPos{};
+        optPos.BuildTemporalSources = false;
+        optPos.BuildTemporalProgram = false;
+        optPos.CanonicalizeNormalQuaternion = false;
+        optPos.PositionOnly = true;
+        optPos.FastVertexMul = fastVertexMul;
+        optPos.SlicePositionOnly = slicePositionOnly;
+        optPos.EmitInvariantPosition = slicePositionOnly;
+        EmitSingleVertexJob(packet, state, optPos, seenVertexKeys, outJobs, stats);
+    }
 
     if (extraVertexBoolMasks == nullptr || extraVertexBoolMasks->Empty()) {
         return;
@@ -1823,6 +1852,8 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
         specOpts.BuildTemporalSources = false;
         specOpts.BuildTemporalProgram = false;
         specOpts.SpecializedBoolMask = effMask;
+        specOpts.FastVertexMul = fastVertexMul;
+        specOpts.EmitInvariantPosition = slicePositionOnly;
 #if defined(__SWITCH__)
         specOpts.CanonicalizeNormalQuaternion =
             StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
@@ -1839,6 +1870,9 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
         specPosOpts.CanonicalizeNormalQuaternion = false;
         specPosOpts.PositionOnly = true;
         specPosOpts.SpecializedBoolMask = effMask;
+        specPosOpts.FastVertexMul = fastVertexMul;
+        specPosOpts.SlicePositionOnly = slicePositionOnly;
+        specPosOpts.EmitInvariantPosition = slicePositionOnly;
         EmitSingleVertexJob(packet, state, specPosOpts, seenVertexKeys, outJobs, stats);
     }
 }
@@ -1847,12 +1881,15 @@ void EmitVertexJobsFromBytes(std::span<const uint8_t> raw,
                              std::unordered_set<uint64_t>& seenVertexKeys,
                              std::vector<StaticPrecompileShaderJob>& outJobs,
                              StaticPrecompileExtractionStats& stats,
-                             const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr) {
+                             const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr,
+                             bool fastVertexMul = false,
+                             bool slicePositionOnly = false) {
     if (!ContainsAscii4(raw, "DVLB")) return;
     const auto extracted = ExtractPicaDvlbVertexPrograms(raw, true);
     for (const auto& entry : extracted) {
         EmitVertexJobVariants(entry.Packet, entry.State, seenVertexKeys,
-                              outJobs, stats, extraVertexBoolMasks);
+                              outJobs, stats, extraVertexBoolMasks,
+                              fastVertexMul, slicePositionOnly);
     }
 }
 
@@ -1968,7 +2005,9 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
                         std::vector<StaticPrecompileShaderJob>& outVertexJobs,
                         UniqueRegCollector& fragRegs,
                         StaticPrecompileExtractionStats& stats,
-                        const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr) {
+                        const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr,
+                        bool fastVertexMul = false,
+                        bool slicePositionOnly = false) {
     if (blob.size() < 0x40U || std::memcmp(blob.data(), "SPBD", 4U) != 0) return;
 
     // 1. Pre-baked PICA200 vertex shader command lists starting with (param=0, hdr=0x000F02CB).
@@ -2054,7 +2093,8 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
         packet.Registers[0x0280U] = 0U;
 
         EmitVertexJobVariants(packet, state, seenVertexKeys, outVertexJobs,
-                              stats, extraVertexBoolMasks);
+                              stats, extraVertexBoolMasks, fastVertexMul,
+                              slicePositionOnly);
     }
 
     // 2. Pre-baked particle fragment TEV + MATC blocks starting with 0x804F00C0.
@@ -2686,6 +2726,8 @@ struct ArchiveWorkerAccum {
     LutAbsMap BchLutAbs;
     StaticPrecompileExtractionStats Stats;
     const ExtraVertexBoolMaskSet* ExtraVertexBoolMasks = nullptr;
+    bool FastVertexMul = false;
+    bool SlicePositionOnly = false;
     bool SawFlyt = false;
     bool SawBch = false;
     bool SawCmb = false;
@@ -2710,11 +2752,13 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
         std::memcmp(dec.data() + 0x80U, "DVLB", 4U) == 0) {
         EmitVertexJobsFromBytes(dec.subspan(0x80U),
                                 acc.SeenVertexKeys, acc.VertexJobs, acc.Stats,
-                                acc.ExtraVertexBoolMasks);
+                                acc.ExtraVertexBoolMasks, acc.FastVertexMul,
+                                acc.SlicePositionOnly);
         return;
     }
     EmitVertexJobsFromBytes(dec, acc.SeenVertexKeys, acc.VertexJobs, acc.Stats,
-                            acc.ExtraVertexBoolMasks);
+                            acc.ExtraVertexBoolMasks, acc.FastVertexMul,
+                            acc.SlicePositionOnly);
     if (ExtractCmbMaterials(dec, acc.DeferredCmbMaterials, acc.Stats)) {
         acc.SawCmb = true;
     }
@@ -2741,7 +2785,8 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
         }
         if (blob.size() >= 0x40U && std::memcmp(blob.data(), "SPBD", 4U) == 0) {
             ExtractSpbdShaders(blob, acc.SeenVertexKeys, acc.VertexJobs, acc.FragRegs, acc.Stats,
-                               acc.ExtraVertexBoolMasks);
+                               acc.ExtraVertexBoolMasks, acc.FastVertexMul,
+                               acc.SlicePositionOnly);
             continue;
         }
         if (blob.size() >= 0x38U && std::memcmp(blob.data(), "BCH\0", 4U) == 0) {
@@ -3357,7 +3402,8 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             return false;
         }
         EmitVertexJobsFromBytes(codeBytes, seenVertexKeys, outJobs, stats,
-                                extraVertexBoolMasksPtr);
+                                extraVertexBoolMasksPtr, options.FastVertexMul,
+                                options.SlicePositionOnly);
         CollectCodeBinFragmentRegs(codeBytes, fragRegs, stats.FoundCodeBinEftTable);
         reportProgress(1U, 1U, "code", true);
         if (options.YieldCallback) {
@@ -3396,6 +3442,8 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         if (workers <= 1U) {
             ArchiveWorkerAccum acc;
             acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
+            acc.FastVertexMul = options.FastVertexMul;
+            acc.SlicePositionOnly = options.SlicePositionOnly;
             std::vector<uint8_t> buf;
             for (size_t idx = 0U; idx < extents.size(); ++idx) {
                 if (isCancelled()) {
@@ -3424,7 +3472,11 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         } else {
             img.close();
             std::vector<ArchiveWorkerAccum> accums(workers);
-            for (auto& acc : accums) acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
+            for (auto& acc : accums) {
+                acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
+                acc.FastVertexMul = options.FastVertexMul;
+                acc.SlicePositionOnly = options.SlicePositionOnly;
+            }
             std::atomic<size_t> nextIdx{0U};
             std::atomic<size_t> doneIdx{0U};
             RunParallelWorkerLoop(workers, [&](unsigned w) {
@@ -3471,6 +3523,8 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         if (workers <= 1U) {
             ArchiveWorkerAccum acc;
             acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
+            acc.FastVertexMul = options.FastVertexMul;
+            acc.SlicePositionOnly = options.SlicePositionOnly;
             std::vector<uint8_t> buf;
             for (size_t idx = 0U; idx < szsFiles.size(); ++idx) {
                 if (isCancelled()) {
@@ -3493,7 +3547,11 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch, sawCmb);
         } else {
             std::vector<ArchiveWorkerAccum> accums(workers);
-            for (auto& acc : accums) acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
+            for (auto& acc : accums) {
+                acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
+                acc.FastVertexMul = options.FastVertexMul;
+                acc.SlicePositionOnly = options.SlicePositionOnly;
+            }
             std::atomic<size_t> nextIdx{0U};
             std::atomic<size_t> doneIdx{0U};
             RunParallelWorkerLoop(workers, [&](unsigned w) {

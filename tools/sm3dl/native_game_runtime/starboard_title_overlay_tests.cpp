@@ -158,8 +158,13 @@ void TestTitleFontGlyphUpscale() {
     Require(TitleFontGlyphUpscale(26U, 0U, true, 4U, true) == 1U, "no extent: no upscale");
     TitleOverlayInputResult defaultOverlay{};
     Require(!defaultOverlay.OpaqueFullscreen, "OpaqueFullscreen defaults to false");
+    Require(!defaultOverlay.HideHud, "HideHud defaults to false");
+    Require(!defaultOverlay.SuppressAutoModal, "SuppressAutoModal defaults to false");
+    Require(!defaultOverlay.SuppressSubtitleStrip, "SuppressSubtitleStrip defaults to false");
     defaultOverlay.OpaqueFullscreen = true;
-    Require(defaultOverlay.OpaqueFullscreen, "OpaqueFullscreen can be toggled true");
+    defaultOverlay.HideHud = true;
+    Require(defaultOverlay.OpaqueFullscreen && defaultOverlay.HideHud,
+            "OpaqueFullscreen and HideHud can be toggled true");
 }
 
 void TestTextureReadinessInterface() {

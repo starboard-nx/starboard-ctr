@@ -1155,6 +1155,8 @@ void TestTransferAndScanout() {
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFxaaFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kDepthOnlyFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutPostFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomDownVertexDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomDownMsaaVertexDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomDownFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomDownMsaaFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomBlurFragmentDksh)),
@@ -7793,6 +7795,10 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
   }
   auditDksh(kScanoutAoFragmentDksh, sizeof(kScanoutAoFragmentDksh), 1U,
             "kScanoutAoFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutBloomDownVertexDksh, sizeof(kScanoutBloomDownVertexDksh), 0U,
+            "kScanoutBloomDownVertexDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutBloomDownMsaaVertexDksh, sizeof(kScanoutBloomDownMsaaVertexDksh), 0U,
+            "kScanoutBloomDownMsaaVertexDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutBloomDownFragmentDksh, sizeof(kScanoutBloomDownFragmentDksh), 1U,
             "kScanoutBloomDownFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutBloomDownMsaaFragmentDksh, sizeof(kScanoutBloomDownMsaaFragmentDksh), 1U,
@@ -19302,6 +19308,51 @@ int main() {
       }
     }
     std::puts("sm3dl_deko3d_backend_tests: Phase 54A EarlySubmit + StageResolve + NonCurtainTexCap + StripParity: ok");
+  }
+  // Phase 54B: Hoisted bloom-adapt VS/FS DKSH budgets & Rank 2B/2C dialect predicates.
+  {
+    using namespace Fast::Deko3d;
+    static_assert(kShaderDialectFastVertexMul == (1U << 9U));
+    static_assert(kShaderDialectPositionOnlySliced == (1U << 10U));
+    static_assert(!IsOptionalReadyOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectFastVertexMul));
+    static_assert(!IsOptionalReadyOnlyVertexVariant(
+        ShaderStage::Vertex, kShaderDialectPositionOnly | kShaderDialectPositionOnlySliced));
+    static_assert(IsOptionalReadyOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectPositionOnly));
+    static_assert(IsOptimizationOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectFastVertexMul));
+    static_assert(IsOptimizationOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectPositionOnlySliced));
+    static_assert(!IsOptimizationOnlyVertexVariant(ShaderStage::Fragment, kShaderDialectFastVertexMul));
+    static_assert(!ShouldBlockForPicaStageResolve(
+        ShaderStage::Vertex, kShaderDialectFastVertexMul, true, true));
+    static_assert(!ShouldBlockForPicaStageResolve(
+        ShaderStage::Vertex, kShaderDialectPositionOnly | kShaderDialectPositionOnlySliced,
+        true, true));
+    static_assert(ShouldBlockForPicaStageResolve(
+        ShaderStage::Vertex, kShaderDialectFastVertexMul, false, true));
+#if !defined(SM3DL_HAS_BLOOM_ADAPT_VS_HOIST)
+#error "Expected SM3DL_HAS_BLOOM_ADAPT_VS_HOIST to be defined in gfx_deko3d_scanout_dksh.h"
+#endif
+    auto checkRealDksh = [](const uint8_t* data, size_t size, size_t maxBytes, uint32_t maxGprs,
+                            uint32_t expectedType, const char* label) {
+      Require(size >= 128U && size <= maxBytes, label);
+      Require(data[0] == 'D' && data[1] == 'K' && data[2] == 'S' && data[3] == 'H', label);
+      uint32_t progOff = 0U, progType = 0U, gprs = 0U, perWarpScratch = 0U;
+      std::memcpy(&progOff, data + 16U, sizeof(progOff));
+      Require(progOff + 24U <= size, label);
+      std::memcpy(&progType, data + progOff + 0U, sizeof(progType));
+      std::memcpy(&gprs, data + progOff + 8U, sizeof(gprs));
+      std::memcpy(&perWarpScratch, data + progOff + 20U, sizeof(perWarpScratch));
+      Require(progType == expectedType && gprs > 0U && gprs <= maxGprs && perWarpScratch == 0U,
+              label);
+    };
+    checkRealDksh(kScanoutBloomDownVertexDksh, sizeof(kScanoutBloomDownVertexDksh),
+                  3072U, 28U, 0U, "Phase 54B: kScanoutBloomDownVertexDksh size/GPR/scratch budget");
+    checkRealDksh(kScanoutBloomDownMsaaVertexDksh, sizeof(kScanoutBloomDownMsaaVertexDksh),
+                  3072U, 28U, 0U, "Phase 54B: kScanoutBloomDownMsaaVertexDksh size/GPR/scratch budget");
+    checkRealDksh(kScanoutBloomDownFragmentDksh, sizeof(kScanoutBloomDownFragmentDksh),
+                  3584U, 28U, 1U, "Phase 54B: hoisted kScanoutBloomDownFragmentDksh slimmed budget");
+    checkRealDksh(kScanoutBloomDownMsaaFragmentDksh, sizeof(kScanoutBloomDownMsaaFragmentDksh),
+                  3584U, 28U, 1U, "Phase 54B: hoisted kScanoutBloomDownMsaaFragmentDksh slimmed budget");
+    std::puts("sm3dl_deko3d_backend_tests: Phase 54B bloomadapt VS hoist + FastMul/PosSlice dialect: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

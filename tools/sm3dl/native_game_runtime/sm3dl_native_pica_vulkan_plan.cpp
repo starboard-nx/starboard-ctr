@@ -951,6 +951,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         0U,
                         0U,
                         vertDialectFlags,
+                        0U,
                         0U});
                 shaderCache->VertexTemporalPrograms.emplace(
                     plan.VertexShader.StateKey,
@@ -1280,7 +1281,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     submission.State.ShaderInterface.VertexMainOffset);
                 std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> blueprint;
                 if (!warmPosVtxHit ||
-                    (vtxStats.UsedBoolMask != 0U && IsRuntimeVertexBoolSpecEnabled())) {
+                    (vtxStats.UsedBoolMask != 0U && IsRuntimeVertexBoolSpecEnabled()) ||
+                    IsFastVertexMulEnabled() ||
+                    IsPositionOnlyVertexSlicingEnabled()) {
                     blueprint = BuildSm3dlPicaVertexShaderBlueprint(
                         submission.Packet, submission.State, vertexShaderKey,
                         vertDialectFlags, canonicalizeNormquat);
@@ -1543,8 +1546,10 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         plan.VertexShader.PrimaryColorAlphaProvenance.UnknownWhy =
             Fast::Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::Gs;
     } else {
-        const uint16_t effBoolMask = static_cast<uint16_t>(
+        const uint16_t rawBoolMask = static_cast<uint16_t>(
             plan.VertexShader.Uniforms.BooleanMask & 0xFFFFU);
+        uint16_t effBoolMask = static_cast<uint16_t>(
+            rawBoolMask & (vertexEntry != nullptr ? vertexEntry->PrimaryAlphaUsedBoolMask : 0xFFFFU));
         const auto& intUniforms = packet.VertexShader.IntegerUniforms;
         const auto& floatUniforms = packet.VertexShader.FloatUniforms;
         const auto matchesPrimaryAlphaGuards =
@@ -1595,39 +1600,60 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     vertexEntry->PrimaryAlphaCache[0].Provenance;
                 primaryAlphaHit = true;
             } else {
-                const auto matchesPrimaryAlphaEntry =
+                const auto matchesKeys =
                     [&](const Sm3dlPicaVulkanCachedVertexStructuralState::PrimaryAlphaCacheEntry& e) noexcept -> bool {
-                    if ((vertexEntry->PrimaryAlphaBoolDependent &&
-                         e.BoolMask != effBoolMask) ||
-                        (vertexEntry->PrimaryAlphaLoopIntDependent &&
-                         e.IntUniforms != intUniforms)) {
-                        return false;
+                    return (!vertexEntry->PrimaryAlphaBoolDependent || e.BoolMask == effBoolMask) &&
+                           (!vertexEntry->PrimaryAlphaLoopIntDependent || e.IntUniforms == intUniforms);
+                };
+                const auto matchesSpecific =
+                    [&](const Sm3dlPicaVulkanCachedVertexStructuralState::PrimaryAlphaCacheEntry& e) noexcept -> bool {
+                    if (!matchesKeys(e)) return false;
+                    if (e.Provenance.Kind != Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown) {
+                        return matchesPrimaryAlphaGuards(e.Provenance);
                     }
-                    return (e.Provenance.Kind != Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown)
-                               ? matchesPrimaryAlphaGuards(e.Provenance)
-                               : (!e.FloatDependent ||
-                                  (e.Provenance.GuardCount > 0U &&
-                                   matchesPrimaryAlphaGuards(e.Provenance)));
+                    return e.Provenance.GuardCount > 0U && matchesPrimaryAlphaGuards(e.Provenance);
                 };
                 const uint8_t mruSlot = vertexEntry->PrimaryAlphaLastSlot;
                 if (mruSlot < vertexEntry->PrimaryAlphaCacheCount &&
-                    matchesPrimaryAlphaEntry(vertexEntry->PrimaryAlphaCache[mruSlot])) {
+                    matchesSpecific(vertexEntry->PrimaryAlphaCache[mruSlot])) {
                     plan.VertexShader.PrimaryColorAlphaProvenance =
                         vertexEntry->PrimaryAlphaCache[mruSlot].Provenance;
                     primaryAlphaHit = true;
                 } else {
+                    int wildcardSlot = -1;
                     for (uint8_t i = 0U; i < vertexEntry->PrimaryAlphaCacheCount; ++i) {
-                        if (i == mruSlot) continue;
                         const auto& e = vertexEntry->PrimaryAlphaCache[i];
-                        if (matchesPrimaryAlphaEntry(e)) {
+                        if (i != mruSlot && matchesSpecific(e)) {
                             plan.VertexShader.PrimaryColorAlphaProvenance = e.Provenance;
                             vertexEntry->PrimaryAlphaLastSlot = i;
                             primaryAlphaHit = true;
                             break;
                         }
+                        if (wildcardSlot < 0 && matchesKeys(e) &&
+                            e.Provenance.Kind == Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown &&
+                            !e.FloatDependent) {
+                            wildcardSlot = static_cast<int>(i);
+                        }
+                    }
+                    if (!primaryAlphaHit && wildcardSlot >= 0) {
+                        plan.VertexShader.PrimaryColorAlphaProvenance =
+                            vertexEntry->PrimaryAlphaCache[static_cast<size_t>(wildcardSlot)].Provenance;
+                        vertexEntry->PrimaryAlphaLastSlot = static_cast<uint8_t>(wildcardSlot);
+                        primaryAlphaHit = true;
                     }
                 }
             }
+        }
+        // Circuit breaker: if an uber-shader has never solved to a known
+        // PrimaryColor.a across 16+ distinct cache misses, fail closed in O(1)
+        // instead of burning render-thread time re-running CFG fixpoint analysis.
+        if (!primaryAlphaHit && vertexEntry != nullptr &&
+            !vertexEntry->PrimaryAlphaEverSolved &&
+            vertexEntry->PrimaryAlphaUnknownMisses >= 16U) {
+            plan.VertexShader.PrimaryColorAlphaProvenance = {};
+            plan.VertexShader.PrimaryColorAlphaProvenance.UnknownWhy =
+                Fast::Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::Branch;
+            primaryAlphaHit = true;
         }
         if (!primaryAlphaHit) {
             uint8_t sem11Reg = 0U;
@@ -1655,6 +1681,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             bool boolDependent = false;
             bool loopIntDependent = false;
             bool floatGuardDependent = false;
+            uint16_t usedBoolMask = 0U;
             std::array<std::array<float, 4>, 96> flatFloatUniforms{};
             floatUniforms.CopyTo(flatFloatUniforms);
             const auto rawProv = ClassifyPicaPrimaryColorAlphaProvenance(
@@ -1662,11 +1689,12 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                                           packet.VertexShader.ProgramWordCount),
                 std::span<const uint32_t>(packet.VertexShader.Swizzles.data(),
                                           packet.VertexShader.SwizzleWordCount),
-                submission.State.ShaderInterface.VertexMainOffset, effBoolMask,
+                submission.State.ShaderInterface.VertexMainOffset, rawBoolMask,
                 false, sem11Present, sem11Reg, sem11Comp,
                 packet.VertexShader.Program.MutationIdentity(),
                 packet.VertexShader.Swizzles.MutationIdentity(), &boolDependent,
-                &intUniforms, &loopIntDependent, &flatFloatUniforms, &floatGuardDependent);
+                &intUniforms, &loopIntDependent, &flatFloatUniforms, &floatGuardDependent,
+                &usedBoolMask);
             Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance provenance{
                 static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaKind>(
                     static_cast<uint8_t>(rawProv.Kind)),
@@ -1724,6 +1752,16 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
             plan.VertexShader.PrimaryColorAlphaProvenance = provenance;
             if (vertexEntry != nullptr) {
+                vertexEntry->PrimaryAlphaUsedBoolMask = usedBoolMask;
+                effBoolMask = static_cast<uint16_t>(rawBoolMask & usedBoolMask);
+                if (provenance.Kind != Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown &&
+                    provenance.Kind != Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unmapped) {
+                    vertexEntry->PrimaryAlphaEverSolved = true;
+                } else if (provenance.Kind == Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown) {
+                    if (vertexEntry->PrimaryAlphaUnknownMisses < 0xFFFFU) {
+                        ++vertexEntry->PrimaryAlphaUnknownMisses;
+                    }
+                }
                 vertexEntry->PrimaryAlphaCached = true;
                 vertexEntry->PrimaryAlphaBoolDependent =
                     vertexEntry->PrimaryAlphaBoolDependent || boolDependent;
@@ -2350,7 +2388,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         warmFrag.DkshKey,
                         warmFrag.UsedUniformBytes,
                         fragDialectFlags,
-                        warmFrag.StageFlags});
+                        warmFrag.StageFlags,
+                        0U});
                 ++shaderCache->WarmDkshFragmentHits;
                 ++shaderCache->FragmentHits;
             } else {
@@ -2384,7 +2423,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                             0U,
                             0U,
                             fragDialectFlags,
-                            plan.FragmentShader.PrewarmedStageFlags});
+                            plan.FragmentShader.PrewarmedStageFlags,
+                            0U});
                     shaderCache->FragmentHooks.insert_or_assign(
                         fragmentCacheKey,
                         plan.FragmentShader.Hooks);
@@ -2524,7 +2564,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                                     warmAlt.DkshKey,
                                     warmAlt.UsedUniformBytes,
                                     fragDialectFlags,
-                                    warmAlt.StageFlags});
+                                    warmAlt.StageFlags,
+                                    0U});
                             resolvedNoDiscard = true;
                         }
                     }
@@ -2558,7 +2599,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                                     noDiscardPrewarmedDkshKey,
                                     noDiscardPrewarmedUsedUniformBytes,
                                     fragDialectFlags,
-                                    noDiscardPrewarmedStageFlags});
+                                    noDiscardPrewarmedStageFlags,
+                                    0U});
                             shaderCache->FragmentHooks.insert_or_assign(
                                 noDiscardCacheKey, altFrag->Hooks);
                         }
@@ -3431,33 +3473,57 @@ bool ResolveSm3dlPicaTextureContentIdentity(
     return ResolveTextureContentIdentity(texture, error);
 }
 
-bool IsRuntimeVertexBoolSpecEnabled() noexcept {
 #if defined(__SWITCH__)
-    static const int sConfigOverride = []() noexcept -> int {
-        std::ifstream file(
-            StarboardCtr::GetTitleIdentity().SwitchConfigPath("vs_bool_spec"));
-        if (!file.is_open()) {
-            return -1;
+static int ReadSwitchBoolConfigOverride(const char* name) noexcept {
+    std::ifstream file(
+        StarboardCtr::GetTitleIdentity().SwitchConfigPath(name));
+    if (!file.is_open()) {
+        return -1;
+    }
+    std::string line;
+    if (!std::getline(file, line)) {
+        return 1;
+    }
+    for (const char ch : line) {
+        if (ch == '0' || ch == 'f' || ch == 'F' || ch == 'n' || ch == 'N') {
+            return 0;
         }
-        std::string line;
-        if (!std::getline(file, line)) {
+        if (ch == '1' || ch == 't' || ch == 'T' || ch == 'y' || ch == 'Y') {
             return 1;
         }
-        for (const char ch : line) {
-            if (ch == '0' || ch == 'f' || ch == 'F' || ch == 'n' || ch == 'N') {
-                return 0;
-            }
-            if (ch == '1' || ch == 't' || ch == 'T' || ch == 'y' || ch == 'Y') {
-                return 1;
-            }
-        }
-        return 1;
-    }();
+    }
+    return 1;
+}
+#endif
+
+bool IsRuntimeVertexBoolSpecEnabled() noexcept {
+#if defined(__SWITCH__)
+    static const int sConfigOverride = ReadSwitchBoolConfigOverride("vs_bool_spec");
     if (sConfigOverride >= 0) {
         return sConfigOverride != 0;
     }
 #endif
     return StarboardCtr::GetTitleHooks().EnableRuntimeVertexBoolSpec;
+}
+
+bool IsFastVertexMulEnabled() noexcept {
+#if defined(__SWITCH__)
+    static const int sConfigOverride = ReadSwitchBoolConfigOverride("vs_fast_mul");
+    if (sConfigOverride >= 0) {
+        return sConfigOverride != 0;
+    }
+#endif
+    return StarboardCtr::GetTitleHooks().EnableFastVertexMul;
+}
+
+bool IsPositionOnlyVertexSlicingEnabled() noexcept {
+#if defined(__SWITCH__)
+    static const int sConfigOverride = ReadSwitchBoolConfigOverride("vs_pos_slice");
+    if (sConfigOverride >= 0) {
+        return sConfigOverride != 0;
+    }
+#endif
+    return StarboardCtr::GetTitleHooks().EnablePositionOnlyVertexSlicing;
 }
 
 uint64_t GetSm3dlPicaShaderGenNanoseconds() noexcept {

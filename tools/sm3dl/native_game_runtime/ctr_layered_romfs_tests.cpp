@@ -2070,6 +2070,115 @@ void TestLazyBufferCacheByteCapAnd32SlotLru() {
     }
 }
 
+void TestLazyPrefetchSettleDelayAndWakeOnStop() {
+    TempDirGuard tmp("prefetch_settle");
+    SyntheticRomFsBuilder builder;
+    builder.AddFile("World/a.bin", MakePattern(2048U, 0x11U));
+    builder.AddFile("World/b.bin", MakePattern(2048U, 0x22U));
+    const auto romfsPath = tmp.Path / "settle.romfs";
+    WriteBytes(romfsPath, builder.Build(/*wrapIvfc=*/true));
+
+    // Part A: Configurable settle delay defers follower prefetch during the settle
+    // window, then runs it cleanly once the window expires.
+    {
+        std::atomic<int> genA{0};
+        std::atomic<int> genB{0};
+        Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
+        opts.BaseRomFsPath = romfsPath;
+        opts.BuildVirtualFiles = [&genA, &genB](
+                                     const StarboardCtr::TitleRomFsReader& reader,
+                                     std::vector<StarboardCtr::TitleVirtualRomFsFile>& out) {
+            const std::array<std::pair<const char*, std::atomic<int>*>, 2> specs{{
+                {"/World/a.bin", &genA},
+                {"/World/b.bin", &genB},
+            }};
+            for (const auto& [path, counter] : specs) {
+                uint64_t off = 0U, sz = 0U;
+                Require(reader.LocateFile(reader.Context, path, &off, &sz), "LocateFile settle");
+                StarboardCtr::TitleVirtualRomFsFile vf{};
+                vf.Path = path;
+                vf.VirtualSize = sz;
+                vf.PrefetchGroup = 1U;
+                if (std::string_view(path) == "/World/a.bin") {
+                    vf.PrefetchNeighborPaths = {"/World/b.bin"};
+                }
+                vf.LazyGenerator = [counter, off, sz](
+                                       const StarboardCtr::TitleRomFsReadRangeFn& readRange,
+                                       std::vector<uint8_t>& bytes) -> bool {
+                    counter->fetch_add(1, std::memory_order_relaxed);
+                    bytes.resize(static_cast<size_t>(sz));
+                    return readRange(off, bytes);
+                };
+                out.push_back(std::move(vf));
+            }
+        };
+        std::string err;
+        auto layered = Sm3dlNativeGame::CtrLayeredRomFs::Build(opts, {}, &err);
+        Require(layered != nullptr && err.empty(), "Build settle-delay layered RomFS");
+        Require(layered->LazyPrefetchSettleDelay() == std::chrono::milliseconds{0},
+                "Host default prefetch settle delay must be 0 ms");
+        layered->SetLazyPrefetchSettleDelay(std::chrono::milliseconds{100});
+        Require(layered->LazyPrefetchSettleDelay() == std::chrono::milliseconds{100},
+                "SetLazyPrefetchSettleDelay must update delay");
+        Level3RomFsVerifier verifier(*layered);
+        Require(verifier.ReadVerified("World/a.bin").has_value() && genA.load() == 1,
+                "Demand read of a.bin succeeds");
+        std::this_thread::sleep_for(std::chrono::milliseconds{30});
+        Require(genB.load() == 0,
+                "Follower prefetch must remain quiet during active settle window");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{1000};
+        while (genB.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        Require(genB.load() == 1,
+                "Follower prefetch must run after settle window expires");
+    }
+
+    // Part B: Destructor wakes worker immediately out of a long wait_until without stalling.
+    {
+        std::atomic<int> genB{0};
+        Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
+        opts.BaseRomFsPath = romfsPath;
+        opts.BuildVirtualFiles = [&genB](
+                                     const StarboardCtr::TitleRomFsReader& reader,
+                                     std::vector<StarboardCtr::TitleVirtualRomFsFile>& out) {
+            for (const char* path : {"/World/a.bin", "/World/b.bin"}) {
+                uint64_t off = 0U, sz = 0U;
+                Require(reader.LocateFile(reader.Context, path, &off, &sz), "LocateFile wake");
+                StarboardCtr::TitleVirtualRomFsFile vf{};
+                vf.Path = path;
+                vf.VirtualSize = sz;
+                vf.PrefetchGroup = 1U;
+                const bool isB = (std::string_view(path) == "/World/b.bin");
+                if (!isB) {
+                    vf.PrefetchNeighborPaths = {"/World/b.bin"};
+                }
+                vf.LazyGenerator = [&genB, isB, off, sz](
+                                       const StarboardCtr::TitleRomFsReadRangeFn& readRange,
+                                       std::vector<uint8_t>& bytes) -> bool {
+                    if (isB) genB.fetch_add(1, std::memory_order_relaxed);
+                    bytes.resize(static_cast<size_t>(sz));
+                    return readRange(off, bytes);
+                };
+                out.push_back(std::move(vf));
+            }
+        };
+        std::string err;
+        auto layered = Sm3dlNativeGame::CtrLayeredRomFs::Build(opts, {}, &err);
+        Require(layered != nullptr && err.empty(), "Build wake-on-stop layered RomFS");
+        layered->SetLazyPrefetchSettleDelay(std::chrono::milliseconds{5000});
+        Level3RomFsVerifier verifier(*layered);
+        Require(verifier.ReadVerified("World/a.bin").has_value(), "Demand read triggers 5s wait_until");
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        const auto t0 = std::chrono::steady_clock::now();
+        layered.reset();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        Require(elapsedMs < 500 && genB.load() == 0,
+                "Destructor must wake prefetch worker immediately out of wait_until without running deferred job");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2090,6 +2199,7 @@ int main() {
     TestBootRomFsWarmPlannerIncludesLazyMemoryBaseRanges();
     TestLazyVirtualRomFsSpatialNeighborPrefetch();
     TestLazyBufferCacheByteCapAnd32SlotLru();
+    TestLazyPrefetchSettleDelayAndWakeOnStop();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);

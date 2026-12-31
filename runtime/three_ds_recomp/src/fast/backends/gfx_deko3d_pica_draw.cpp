@@ -91,6 +91,10 @@ constexpr uint64_t kScanoutPostSmaaFastGi1VibFragmentKey = 0xDE0C3D5CA000001FULL
 #if defined(SM3DL_HAS_MSAA_POST_FAST_NOGI_VIB)
 constexpr uint64_t kScanoutPostMsaaFastNoGiVibFragmentKey = 0xDE0C3D5CA0000020ULL;
 #endif
+#if defined(SM3DL_HAS_BLOOM_ADAPT_VS_HOIST)
+constexpr uint64_t kScanoutBloomDownVertexKey = 0xDE0C3D5CA0000021ULL;
+constexpr uint64_t kScanoutBloomDownMsaaVertexKey = 0xDE0C3D5CA0000022ULL;
+#endif
 
 std::atomic<uint64_t> gLeanSmaaPostPasses{0U};
 
@@ -415,6 +419,15 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mShaders.Embedded(kScanoutPostFragmentKey, std::span<const uint8_t>(kScanoutPostFragmentDksh));
     mScanoutAoFragment =
         mShaders.Embedded(kScanoutAoFragmentKey, std::span<const uint8_t>(kScanoutAoFragmentDksh));
+#if defined(SM3DL_HAS_BLOOM_ADAPT_VS_HOIST)
+    mScanoutBloomDownVertex =
+        mShaders.Embedded(kScanoutBloomDownVertexKey, std::span<const uint8_t>(kScanoutBloomDownVertexDksh));
+    mScanoutBloomDownMsaaVertex = mShaders.Embedded(
+        kScanoutBloomDownMsaaVertexKey, std::span<const uint8_t>(kScanoutBloomDownMsaaVertexDksh));
+#else
+    mScanoutBloomDownVertex = mScanoutVertex;
+    mScanoutBloomDownMsaaVertex = mScanoutVertex;
+#endif
     mScanoutBloomDownFragment =
         mShaders.Embedded(kScanoutBloomDownFragmentKey, std::span<const uint8_t>(kScanoutBloomDownFragmentDksh));
     mScanoutBloomDownMsaaFragment = mShaders.Embedded(
@@ -4853,9 +4866,11 @@ static void EmitPicaPostBarrier(Device& device, DkCmdBuf cmd, const Deko3d::Pica
 bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScanoutUvParams& sourceUv,
                                             PicaBloomPlan* planOut, bool sourceHwCompressed, bool applyGrade,
                                             bool sourceIsMsaa) {
+    const DkShader* downVertShader = sourceIsMsaa ? mScanoutBloomDownMsaaVertex : mScanoutBloomDownVertex;
     const DkShader* downShader = sourceIsMsaa ? mScanoutBloomDownMsaaFragment : mScanoutBloomDownFragment;
-    if (mScanoutVertex == nullptr || downShader == nullptr || mScanoutBloomBlurFragment == nullptr ||
-        sourceSlot >= PicaResources::kMaxImages || sourceUv.RcpTexU <= 0.0F || sourceUv.RcpTexV <= 0.0F) {
+    if (mScanoutVertex == nullptr || downVertShader == nullptr || downShader == nullptr ||
+        mScanoutBloomBlurFragment == nullptr || sourceSlot >= PicaResources::kMaxImages ||
+        sourceUv.RcpTexU <= 0.0F || sourceUv.RcpTexV <= 0.0F) {
         return false;
     }
     const auto allocW = static_cast<uint32_t>(std::max(1.0F, std::round(1.0F / sourceUv.RcpTexU)));
@@ -4939,14 +4954,18 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
         const DkImageView* colors[] = {&images.View[outputs[pass]]};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
         UnbindPicaGeometryShaderIfActive(cmd);
-        const DkShader* shaders[] = {mScanoutVertex,
+        const DkShader* shaders[] = {pass == 0 ? downVertShader : mScanoutVertex,
                                      pass == 0 ? downShader : mScanoutBloomBlurFragment};
         dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
-        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0,
-                                  params.Gpu + static_cast<DkGpuAddr>(pass) * DK_UNIFORM_BUF_ALIGNMENT,
-                                  DK_UNIFORM_BUF_ALIGNMENT);
+        const DkGpuAddr passUboGpu = params.Gpu + static_cast<DkGpuAddr>(pass) * DK_UNIFORM_BUF_ALIGNMENT;
+        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, passUboGpu, DK_UNIFORM_BUF_ALIGNMENT);
         const uint32_t passSampler = (pass == 0 && sourceIsMsaa) ? mNearestClampSampler : mLinearClampSampler;
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(inputs[pass], passSampler));
+        const DkResHandle passTexHandle = dkMakeTextureHandle(inputs[pass], passSampler);
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, passTexHandle);
+        if (pass == 0) {
+            dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, passUboGpu, DK_UNIFORM_BUF_ALIGNMENT);
+            dkCmdBufBindTexture(cmd, DkStage_Vertex, 0, passTexHandle);
+        }
         dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
         mDevice.NoteRenderTargetWrite();
     }
@@ -5931,7 +5950,8 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
 
 bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target, const PicaScanoutUvParams& uvParams,
                                                               PicaBloomPlan* planOut, bool applyGrade) {
-    if (!FusedSmaaPostShadersReady() || mScanoutBloomDownFragment == nullptr || mScanoutBloomBlurFragment == nullptr ||
+    if (!FusedSmaaPostShadersReady() || mScanoutBloomDownVertex == nullptr ||
+        mScanoutBloomDownFragment == nullptr || mScanoutBloomBlurFragment == nullptr ||
         target.MsaaSamples > 1U || target.Memory == nullptr || target.ColorSlot >= PicaResources::kMaxImages ||
         uvParams.RcpTexU <= 0.0F || uvParams.RcpTexV <= 0.0F) {
         return false;
@@ -6087,10 +6107,14 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
     const DkImageView* bloom0Rt[] = {&images.View[outputs[0]]};
     dkCmdBufBindRenderTargets(cmd, bloom0Rt, 1, nullptr);
     UnbindPicaGeometryShaderIfActive(cmd);
-    const DkShader* bloomDownShaders[] = {mScanoutVertex, mScanoutBloomDownFragment};
+    const DkShader* bloomDownShaders[] = {mScanoutBloomDownVertex, mScanoutBloomDownFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, bloomDownShaders, 2);
-    dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, bloomUboGpu(0U), DK_UNIFORM_BUF_ALIGNMENT);
-    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
+    const DkGpuAddr bloom0UboGpu = bloomUboGpu(0U);
+    const DkResHandle bloom0TexHandle = dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler);
+    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, bloom0UboGpu, DK_UNIFORM_BUF_ALIGNMENT);
+    dkCmdBufBindTexture(cmd, DkStage_Vertex, 0, bloom0TexHandle);
+    dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, bloom0UboGpu, DK_UNIFORM_BUF_ALIGNMENT);
+    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, bloom0TexHandle);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
     mDevice.NoteRenderTargetWrite();
 
@@ -6275,7 +6299,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         sceneDepth != nullptr && sceneDepth->MsaaHwCompressed,
         sceneDepth != nullptr && sceneDepth->PendingMsaaClear,
         mScanoutAoMsaaFragment != nullptr,
-        mScanoutBloomDownMsaaFragment != nullptr && mScanoutBloomBlurFragment != nullptr);
+        mScanoutBloomDownMsaaVertex != nullptr && mScanoutBloomDownMsaaFragment != nullptr &&
+        mScanoutBloomBlurFragment != nullptr);
     uint32_t fusedColorMsaaSlot = PicaResources::kMaxImages;
     uint32_t fusedDepthMsaaSlot = PicaResources::kMaxImages;
     if (useFusedMsaa2x) {

@@ -4492,6 +4492,114 @@ int main() {
                     specBackend.LastPrewarmedDksh == (0x10000ULL + 17U * 2U),
                 "Phase 54A: overflow past 64 masks must NEVER brick existing tracked slots");
 
+        // Phase 54B: HasNonFiniteSm3dlPicaVertexFloatUniforms + paired FastVertexMul /
+        // PositionOnlySliced (bool-spec & unspec opt-in slot) + non-finite fallback.
+        {
+            Sm3dlNativeGame::Sm3dlPicaVertexUniformState uFinite{};
+            for (size_t r = 0U; r < 96U; ++r) {
+                uFinite.Floats[r] = {1.0F, -2.5F, 0.0F, 42.0F};
+            }
+            Require(!Sm3dlNativeGame::HasNonFiniteSm3dlPicaVertexFloatUniforms(uFinite, 0x00FFFFFFU),
+                    "Phase 54B: all-finite float uniforms must report false");
+            auto uInf = uFinite;
+            uInf.Floats[5][2] = std::numeric_limits<float>::infinity(); // page 1 (rows 4..7)
+            Require(!Sm3dlNativeGame::HasNonFiniteSm3dlPicaVertexFloatUniforms(uInf, 1U << 0U),
+                    "Phase 54B: masked-out page with +Inf must not trigger non-finite");
+            Require(Sm3dlNativeGame::HasNonFiniteSm3dlPicaVertexFloatUniforms(uInf, 1U << 1U),
+                    "Phase 54B: active page with +Inf must report true");
+            auto uNan = uFinite;
+            uNan.Floats[95][3] = std::numeric_limits<float>::quiet_NaN(); // page 23
+            Require(Sm3dlNativeGame::HasNonFiniteSm3dlPicaVertexFloatUniforms(uNan, 1U << 23U),
+                    "Phase 54B: active page 23 with NaN must report true");
+            auto uNegInf = uFinite;
+            uNegInf.Floats[0][0] = -std::numeric_limits<float>::infinity(); // page 0
+            Require(Sm3dlNativeGame::HasNonFiniteSm3dlPicaVertexFloatUniforms(uNegInf, 1U << 0U),
+                    "Phase 54B: active page 0 with -Inf must report true");
+
+            // Paired bool-spec + FastVertexMul + PositionOnlySliced + non-finite fallback.
+            Sm3dlNativeGame::ResetSm3dlPicaVertexSpecCache();
+            gMock = {};
+            auto hooks54B = savedTitleHooks;
+            hooks54B.EnableRuntimeVertexBoolSpec = true;
+            hooks54B.EnableFastVertexMul = true;
+            hooks54B.EnablePositionOnlyVertexSlicing = true;
+            StarboardCtr::SetTitleHooks(hooks54B);
+
+            const uint16_t dFull54B = static_cast<uint16_t>(
+                Fast::Deko3d::kShaderDialectBoolSpecialized |
+                Fast::Deko3d::kShaderDialectFastVertexMul |
+                Fast::Deko3d::kShaderDialectPositionOnlySliced);
+            const uint16_t dPos54B = static_cast<uint16_t>(
+                dFull54B | Fast::Deko3d::kShaderDialectPositionOnly);
+            gMock.WarmMap[warmStateKey ^ (static_cast<uint64_t>(dFull54B) << 48U)] = 0x54B1ULL;
+            gMock.WarmMap[warmStateKey ^ (static_cast<uint64_t>(dPos54B) << 48U)] = 0x54B2ULL;
+            gMock.ReadyKeys.insert(0x54B1ULL);
+            gMock.ReadyKeys.insert(0x54B2ULL);
+
+            auto plan54B = specPlan;
+            plan54B.VertexShader.Uniforms.BooleanMask = warmMask;
+            plan54B.VertexShader.Uniforms.Floats = uFinite.Floats;
+            plan54B.VertexFloatUniformNonZeroPageMask = 0x00FFFFFFU;
+
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error, 0U, &depthOv),
+                    error);
+            Require(specBackend.LastDialect == dPos54B && specBackend.LastPrewarmedDksh == 0x54B2ULL,
+                    "Phase 54B: finite prepass must select FastVertexMul + PositionOnlySliced variant");
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error), error);
+            Require(specBackend.LastDialect == dFull54B && specBackend.LastPrewarmedDksh == 0x54B1ULL,
+                    "Phase 54B: finite main draw must select paired FastVertexMul + invariant-Position full variant");
+
+            // Inject +Inf into active uniform page 2 -> BOTH prepass & main draw fall back to accurate generic!
+            plan54B.VertexShader.Uniforms.Floats[8][1] = std::numeric_limits<float>::infinity();
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error, 0U, &depthOv),
+                    error);
+            Require((specBackend.LastDialect & (Fast::Deko3d::kShaderDialectFastVertexMul |
+                                                Fast::Deko3d::kShaderDialectPositionOnlySliced |
+                                                Fast::Deko3d::kShaderDialectBoolSpecialized)) == 0U,
+                    "Phase 54B: +Inf float uniform must fall prepass back to accurate generic VS");
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error), error);
+            Require((specBackend.LastDialect & (Fast::Deko3d::kShaderDialectFastVertexMul |
+                                                Fast::Deko3d::kShaderDialectPositionOnlySliced |
+                                                Fast::Deko3d::kShaderDialectBoolSpecialized)) == 0U,
+                    "Phase 54B: +Inf float uniform must fall main draw back to accurate generic VS");
+
+            // Inject NaN -> BOTH fall back; restore finite -> BOTH resume fast+sliced pair!
+            plan54B.VertexShader.Uniforms.Floats[8][1] = std::numeric_limits<float>::quiet_NaN();
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error), error);
+            Require((specBackend.LastDialect & Fast::Deko3d::kShaderDialectFastVertexMul) == 0U,
+                    "Phase 54B: NaN float uniform must fall back to accurate generic VS");
+            plan54B.VertexShader.Uniforms.Floats[8][1] = 1.0F;
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error, 0U, &depthOv),
+                    error);
+            Require(specBackend.LastDialect == dPos54B && specBackend.LastPrewarmedDksh == 0x54B2ULL,
+                    "Phase 54B: restoring finite uniforms must resume fast+sliced prepass");
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error), error);
+            Require(specBackend.LastDialect == dFull54B && specBackend.LastPrewarmedDksh == 0x54B1ULL,
+                    "Phase 54B: restoring finite uniforms must resume fast+sliced main draw");
+
+            // UnspecOptInSlot: EnableRuntimeVertexBoolSpec=false, FastMul+SlicePosOnly=true.
+            Sm3dlNativeGame::ResetSm3dlPicaVertexSpecCache();
+            gMock = {};
+            hooks54B.EnableRuntimeVertexBoolSpec = false;
+            StarboardCtr::SetTitleHooks(hooks54B);
+            const uint16_t dUnspecFull = static_cast<uint16_t>(
+                Fast::Deko3d::kShaderDialectFastVertexMul |
+                Fast::Deko3d::kShaderDialectPositionOnlySliced);
+            const uint16_t dUnspecPos = static_cast<uint16_t>(
+                dUnspecFull | Fast::Deko3d::kShaderDialectPositionOnly);
+            gMock.WarmMap[bp->BaseStateKey ^ (static_cast<uint64_t>(dUnspecFull) << 48U)] = 0x54B3ULL;
+            gMock.WarmMap[bp->BaseStateKey ^ (static_cast<uint64_t>(dUnspecPos) << 48U)] = 0x54B4ULL;
+            gMock.ReadyKeys.insert(0x54B3ULL);
+            gMock.ReadyKeys.insert(0x54B4ULL);
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error, 0U, &depthOv),
+                    error);
+            Require(specBackend.LastDialect == dUnspecPos && specBackend.LastPrewarmedDksh == 0x54B4ULL,
+                    "Phase 54B: UnspecOptInSlot must bind unspecialized fast+sliced prepass");
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, plan54B, &error), error);
+            Require(specBackend.LastDialect == dUnspecFull && specBackend.LastPrewarmedDksh == 0x54B3ULL,
+                    "Phase 54B: UnspecOptInSlot must bind unspecialized fast+sliced full VS");
+        }
+
         Sm3dlNativeGame::ResetSm3dlPicaVertexSpecCache();
         StarboardCtr::SetTitleHooks(savedTitleHooks);
         hookSlot = savedWarmHooks;

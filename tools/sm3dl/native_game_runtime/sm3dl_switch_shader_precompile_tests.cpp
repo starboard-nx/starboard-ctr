@@ -2698,6 +2698,43 @@ void RunSyntheticTests() {
                 "Phase 54A: mask 0x0002 must canonicalize/dedup with 0x0000 leaving exactly 2 canonical masks (0x0000 and 0x0003)");
         Require(maskedStats.UniqueVertexJobs > baseStats.UniqueVertexJobs,
                 "Phase 54A: --extra-vertex-bool-masks must emit additional specialized vertex jobs");
+
+        // Phase 54B: opt-in FastVertexMul + SlicePositionOnly preserve 100% of default
+        // baseline vertex keys while adding paired invariant-Position + fast-mul variants.
+        Sm3dlNativeGame::StaticPrecompileExtractOptions opt54B = baseOpts;
+        opt54B.FastVertexMul = true;
+        opt54B.SlicePositionOnly = true;
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> opt54BJobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats opt54BStats{};
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                    maskRomDir, maskCodePath, opt54BJobs, opt54B, &opt54BStats, &maskErr),
+                ("Phase 54B opt-in extract failed: " + maskErr).c_str());
+        std::unordered_set<uint64_t> opt54BKeys;
+        bool sawInvariantFull = false;
+        bool sawInvariantPos = false;
+        for (const auto& j : opt54BJobs) {
+            if (j.Stage != Fast::Deko3d::ShaderStage::Vertex) continue;
+            opt54BKeys.insert(j.Key);
+            if (j.Glsl.find("invariant gl_Position;") != std::string::npos) {
+                if (j.Glsl.find("pica_color") != std::string::npos ||
+                    j.Glsl.find("pica_texcoord") != std::string::npos ||
+                    j.Glsl.find("pica_output0") != std::string::npos) {
+                    sawInvariantFull = true;
+                }
+                if (j.Glsl.find("PositionOnly") != std::string::npos ||
+                    j.Glsl.find("pica_color") == std::string::npos) {
+                    sawInvariantPos = true;
+                }
+            }
+        }
+        for (const auto& j : baseJobs) {
+            if (j.Stage != Fast::Deko3d::ShaderStage::Vertex) continue;
+            Require(opt54BKeys.count(j.Key) == 1U,
+                    "Phase 54B: opt-in FastVertexMul+SlicePositionOnly must preserve every generic fallback key");
+        }
+        Require(opt54BStats.UniqueVertexJobs > baseStats.UniqueVertexJobs &&
+                    sawInvariantFull && sawInvariantPos,
+                "Phase 54B: opt-in FastVertexMul+SlicePositionOnly must emit paired invariant gl_Position jobs");
     }
 
     std::filesystem::remove_all(tmpDir, ec);

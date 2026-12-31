@@ -1400,8 +1400,11 @@ bool NativeA32WindowSession::RunFrame() {
       // Live 3D title scenes keep Upper3dSceneActive() true even when a lower-screen
       // prompt activates SubtitleStrip, whereas 2D cinema/prologue murals have
       // Upper3dSceneActive() == false so the shortcut pill stays hidden there.
+      // When a title overlay explicitly hides HUD (e.g. letterbox/in-game dialog
+      // with no lower HUD), keep the shortcut pill suppressed as well.
       const bool onLiveTitleScreen =
           !bottomScreenAutoHiddenAfterBoot && !ovShortcut.ModalOpen &&
+          !titleOverlayLastResult.HideHud &&
           widescreenFilterStorage->LastMatchedLowerHudMask() == 0U &&
           widescreenFilterStorage->Upper3dSceneActive() &&
           !widescreenFilterStorage->UpperDimScrimActive() &&

@@ -284,6 +284,8 @@ struct StaticPrecompileExtractOptions {
     Sm3dlPicaFastMathDialect FastMathDialect = Sm3dlPicaFastMathDialect::GlobalDefault;
     std::filesystem::path ExtraFragmentStatesPath;
     std::filesystem::path ExtraVertexBoolMasksPath;
+    bool FastVertexMul = false;
+    bool SlicePositionOnly = false;
     bool SingleThreaded = false;
     const std::atomic<bool>* CancelRequested = nullptr;
     std::function<void()> YieldCallback{};

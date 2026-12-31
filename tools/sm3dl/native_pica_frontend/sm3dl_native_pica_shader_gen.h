@@ -298,6 +298,17 @@ struct Sm3dlPicaVertexShaderGenOptions {
     bool CanonicalizeNormalQuaternion = false;
     bool PositionOnly = false;
     std::optional<uint16_t> SpecializedBoolMask = std::nullopt;
+    bool FastVertexMul = false;
+    bool SlicePositionOnly = false;
+    bool EmitInvariantPosition = false;
+};
+
+struct Sm3dlPicaVertexBlueprintGenOptions {
+    bool PositionOnly = false;
+    std::optional<uint16_t> SpecializedBoolMask = std::nullopt;
+    bool FastVertexMul = false;
+    bool SlicePositionOnly = false;
+    bool EmitInvariantPosition = false;
 };
 
 struct Sm3dlPicaVertexShaderBlueprint {
@@ -443,6 +454,12 @@ bool GenerateSm3dlPicaVertexShader(
     const Sm3dlPicaDecodedDrawState& state,
     Sm3dlPicaGeneratedVertexShader& shader,
     const Sm3dlPicaVertexShaderGenOptions& options,
+    std::string* error = nullptr);
+
+bool GenerateSm3dlPicaVertexShaderFromBlueprint(
+    const Sm3dlPicaVertexShaderBlueprint& blueprint,
+    const Sm3dlPicaVertexBlueprintGenOptions& options,
+    Sm3dlPicaGeneratedVertexShader& shader,
     std::string* error = nullptr);
 
 bool GenerateSm3dlPicaVertexShaderFromBlueprint(

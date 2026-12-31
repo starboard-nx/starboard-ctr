@@ -4,6 +4,7 @@
 #include "starboard_title_hooks.h"
 
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -198,10 +199,17 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     uint64_t LazyBufferCacheBytes() const noexcept;
     uint64_t LazyBufferCacheMaxBytes() const noexcept { return mLazyBufferCacheMaxBytes; }
     size_t LazyBufferCacheEntryCount() const noexcept;
+    void SetLazyPrefetchSettleDelay(std::chrono::milliseconds delay) noexcept;
+    std::chrono::milliseconds LazyPrefetchSettleDelay() const noexcept;
 
     static constexpr size_t kLazyBufferCacheSlots = 32U;
     static constexpr uint64_t kDefaultLazyBufferCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
     static constexpr size_t kMaxLazyPrefetchNeighbors = 8U;
+#if defined(__SWITCH__)
+    static constexpr uint32_t kDefaultLazyPrefetchSettleDelayMs = 150U;
+#else
+    static constexpr uint32_t kDefaultLazyPrefetchSettleDelayMs = 0U;
+#endif
 
   private:
     CtrLayeredRomFs() = default;
@@ -283,9 +291,11 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     mutable std::mutex mLazyBufferMutex;
     std::condition_variable mLazyBufferCv;
 
-    std::mutex mPrefetchMutex;
+    mutable std::mutex mPrefetchMutex;
     std::condition_variable mPrefetchCv;
     std::deque<PrefetchWorkItem> mPrefetchQueue;
+    std::chrono::milliseconds mPrefetchSettleDelay{kDefaultLazyPrefetchSettleDelayMs};
+    std::chrono::steady_clock::time_point mPrefetchNotBefore{};
     bool mPrefetchStop = false;
     bool mPrefetchStarted = false;
     std::thread mPrefetchThread;

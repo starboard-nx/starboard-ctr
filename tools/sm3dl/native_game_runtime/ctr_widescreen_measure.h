@@ -2023,6 +2023,16 @@ class NdcBoundsMemoCache {
         mSwizzleWordPool.clear();
         mCertProbe.Reset();
         mCertProbeFrame = ~uint64_t{0U};
+        mLargeRawNextSlot = 0U;
+        for (auto& lr : mLargeRawMemo) {
+            lr.Valid = false;
+            lr.FrameState = 0U;
+            lr.TotalRawBytes = 0U;
+            lr.RawBytes.clear();
+            lr.ReadUniformValues.clear();
+            lr.StoredProgramWords.clear();
+            lr.StoredSwizzleWords.clear();
+        }
     }
 
     void BeginBatch() noexcept { mCertProbe.BeginBatch(); }
@@ -2171,6 +2181,8 @@ class NdcBoundsMemoCache {
         // Layer 1: zero-gather version-keyed fast hit path.
         bool versionEligible =
             memory.HasNativeMemory() && !memory.HasPhysicalAliases() && hasProgramId;
+        const bool smallDraw = input.VertexCount <= kMaxContentMemoVertices;
+        bool largeMetaValid = !smallDraw;
         uint16_t activeLoaderMask = 0U;
         uint8_t activeLoaderCount = 0U;
         std::array<uint32_t, kMaxVersionLoaders> curLoaderPhys{};
@@ -2186,20 +2198,20 @@ class NdcBoundsMemoCache {
         uint64_t baseVersionKey = 0U;
         uint64_t versionKey = 0U;
 
-        const bool smallDraw = input.VertexCount <= kMaxContentMemoVertices;
         uint16_t genMismatchSlot = IndexT::kEmpty;
         uint64_t genMismatchCert = 0U;
         uint64_t genMismatchIdxGen = 0U;
         std::array<uint64_t, kMaxVersionLoaders> genMismatchLoaderGens{};
         bool genMismatchCertifiable = false;
 
-        if (versionEligible) {
+        if (versionEligible || largeMetaValid) {
             const uint32_t* loaderRegs = &registers[0x203U];
             for (size_t l = 0U; l < 12U; ++l, loaderRegs += 3U) {
                 const uint32_t w2 = loaderRegs[2U];
                 if ((w2 & 0xF0000000U) == 0U || (w2 & 0x00FF0000U) == 0U) continue;
                 if (activeLoaderCount >= kMaxVersionLoaders) {
                     versionEligible = false;
+                    largeMetaValid = false;
                     break;
                 }
                 activeLoaderMask |= static_cast<uint16_t>(1U << l);
@@ -2210,7 +2222,7 @@ class NdcBoundsMemoCache {
                 ++activeLoaderCount;
             }
         }
-        if (versionEligible) {
+        if (versionEligible || largeMetaValid) {
             attrFmtRegs = uint64_t{registers[0x201U]} | (uint64_t{registers[0x202U]} << 32U);
             inputMapRegs = uint64_t{registers[0x2BBU]} | (uint64_t{registers[0x2BCU]} << 32U);
             const uint32_t clampedAttrCount = std::min<uint32_t>(input.AttributeCount, 12U);
@@ -2229,6 +2241,8 @@ class NdcBoundsMemoCache {
                            (uint64_t{swizCount} << 16U) |
                            (uint64_t{activeLoaderCount} << 12U) |
                            uint64_t{activeLoaderMask};
+        }
+        if (versionEligible) {
             versionKey = versionMeta0 ^ (versionMeta1 * 0x9E3779B97F4A7C15ULL);
             versionKey = (versionKey ^ programIdentity) * 0x9E3779B97F4A7C15ULL;
             versionKey = (versionKey ^ (swizCount != 0U ? swizzleIdentity : 0ULL)) *
@@ -2496,7 +2510,7 @@ class NdcBoundsMemoCache {
                         memory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
                 }
             }
-            if (!fetcherInitialized && (smallDraw || versionEligible)) {
+            if (!fetcherInitialized && (smallDraw || versionEligible || largeMetaValid)) {
                 const uint16_t liveFilter =
                     (!smallDraw || !hasProgReadMask) ? uint16_t{0xFFFFU} : progLiveInputMask;
                 fetcher.Init(defaultAttrs, state, /*needFullBase=*/!smallDraw, liveFilter);
@@ -2655,11 +2669,109 @@ class NdcBoundsMemoCache {
                            readBuf.data(), readCount);
         };
 
-        // Large draw (> kMaxContentMemoVertices): evaluate via fast path
-        // (probe/affine/MOVA/dedup) and store a version-only entry when
-        // certifiable (never memoizing deferred probe rejections whose data
-        // write generations were skipped).
+        // Large draw (> kMaxContentMemoVertices): first check the bounded exact
+        // raw-span memcmp memo (catches large draws whose 4 KiB write-gen page
+        // bumped without changing their index/vertex bytes, in ~5-10 us with
+        // zero vertex decode/eval), then evaluate via fast path (probe/affine/
+        // MOVA/dedup) and store version + raw-span entries when eligible.
         if (!smallDraw) {
+            if (largeMetaValid) {
+                for (auto& lr : mLargeRawMemo) {
+                    if (!lr.Valid) continue;
+                    if ((!requireConstantW && lr.Bounds.NonConstantW) ||
+                        lr.VersionMeta0 != versionMeta0 ||
+                        lr.VersionMeta1 != versionMeta1 ||
+                        lr.AttrFmtRegs != attrFmtRegs ||
+                        lr.InputMapRegs != inputMapRegs ||
+                        lr.IndexOrOffset != indexOrOffset ||
+                        lr.IndexBytes != indexBytes ||
+                        lr.DefaultAttrMask != defaultAttrMask ||
+                        lr.BoolMask != boolMask ||
+                        lr.LoaderCount != activeLoaderCount ||
+                        !SameBytes16(&lr.IntegerUniforms, shaderView.IntegerUniforms)) {
+                        continue;
+                    }
+                    const bool sameProg =
+                        (lr.ProgramIdentity != 0U && programIdentity != 0U)
+                            ? (lr.ProgramIdentity == programIdentity)
+                            : (lr.StoredProgramWords.size() == progCount &&
+                               std::memcmp(lr.StoredProgramWords.data(),
+                                           shaderView.Program.data(),
+                                           progCount * sizeof(uint32_t)) == 0);
+                    if (!sameProg) continue;
+                    const bool sameSwiz =
+                        swizCount == 0U ||
+                        ((lr.SwizzleIdentity != 0U && swizzleIdentity != 0U)
+                             ? (lr.SwizzleIdentity == swizzleIdentity)
+                             : (lr.StoredSwizzleWords.size() == swizCount &&
+                                std::memcmp(lr.StoredSwizzleWords.data(),
+                                            shaderView.Swizzles.data(),
+                                            swizCount * sizeof(uint32_t)) == 0));
+                    if (!sameSwiz) continue;
+                    bool metaMatch = true;
+                    for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                        if (lr.Loaders[k].PhysicalAddress != curLoaderPhys[k] ||
+                            lr.Loaders[k].Layout64 != curLoaderLayout[k]) {
+                            metaMatch = false;
+                            break;
+                        }
+                    }
+                    if (!metaMatch) continue;
+                    for (uint16_t bits = defaultAttrMask; bits != 0U;
+                         bits &= static_cast<uint16_t>(bits - 1U)) {
+                        const size_t attrIdx = static_cast<size_t>(std::countr_zero(bits));
+                        if (!SameBytes16(&lr.DefaultAttrs[attrIdx], &defaultAttrs[attrIdx])) {
+                            metaMatch = false;
+                            break;
+                        }
+                    }
+                    if (!metaMatch) continue;
+                    {
+                        size_t rIdx = 0U;
+                        for (size_t half = 0U; half < 2U && metaMatch; ++half) {
+                            for (uint64_t bits = lr.FloatUniformReads[half]; bits != 0U;
+                                 bits &= bits - 1U) {
+                                const size_t row =
+                                    half * 64U + static_cast<size_t>(std::countr_zero(bits));
+                                if (rIdx >= lr.ReadUniformValues.size() ||
+                                    !SameBytes16(&lr.ReadUniformValues[rIdx++],
+                                                 &(*shaderView.FloatUniforms)[row])) {
+                                    metaMatch = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!metaMatch) continue;
+                    // Exact byte comparison of index span + active loader spans.
+                    bool bytesMatch = true;
+                    if (indexBytes != 0U) {
+                        const auto iv = memory.View(input.IndexPhysicalAddress, indexBytes);
+                        if (!iv.has_value() || iv->size() != indexBytes ||
+                            std::memcmp(iv->data(), lr.RawBytes.data(), indexBytes) != 0) {
+                            bytesMatch = false;
+                        }
+                    }
+                    for (uint8_t k = 0U; k < activeLoaderCount && bytesMatch; ++k) {
+                        const auto& ls = lr.Loaders[k];
+                        if (ls.SpanBytes == 0U) continue;
+                        const auto lv = memory.View(ls.SpanStart, ls.SpanBytes);
+                        if (!lv.has_value() || lv->size() != ls.SpanBytes ||
+                            std::memcmp(lv->data(), lr.RawBytes.data() + ls.BufferOffset,
+                                        ls.SpanBytes) != 0) {
+                            bytesMatch = false;
+                        }
+                    }
+                    if (!bytesMatch) continue;
+                    if (lr.FrameState != hitStamp) {
+                        lr.FrameState = hitStamp;
+                    }
+                    ++mStats.Hits;
+                    ++mStats.ContentHits;
+                    ++mStats.LargeRawHits;
+                    return lr.Bounds;
+                }
+            }
             ++mStats.Misses;
             ++mStats.LargeDraws;
             std::array<uint64_t, 2> uniformReads{};
@@ -2709,7 +2821,7 @@ class NdcBoundsMemoCache {
             };
             const NdcBoundsResult bounds = MeasureNdcFastUncached(
                 state, memory, shaderView, defaultAttrs, posInfo,
-                versionEligible ? &uniformReads : nullptr,
+                (versionEligible || largeMetaValid) ? &uniformReads : nullptr,
                 nullptr, fetcherInitialized ? &fetcher : nullptr,
                 &mScratchActiveInputs, &localEvals, &learnedLiveMask,
                 requireConstantW, &localPathBit, onBeforeFullScan);
@@ -2736,6 +2848,123 @@ class NdcBoundsMemoCache {
                 mEntries[slot].ActiveRegMask = 0U;
                 storeCommonUniformAndProgram(slot, uniformReads, bounds);
                 storeVersionFields(slot);
+            }
+            // Populate bounded exact raw-span memcmp memo (<= 64 KiB total raw
+            // index + loader spans) when full batch spans were resolved.
+            if (largeMetaValid && fetcherInitialized && fetcher.FastLayout && fetcher.BatchReady &&
+                fetcher.LoaderCount == activeLoaderCount &&
+                (bounds.Valid || bounds.NonConstantW || bounds.InvalidClip)) {
+                const uint64_t spanCount =
+                    static_cast<uint64_t>(fetcher.BatchMaxVertex) - fetcher.BatchMinVertex + 1U;
+                uint64_t totalBytes64 = indexBytes;
+                std::array<LargeRawLoaderSpan, kMaxVersionLoaders> spans{};
+                bool spansOk = true;
+                for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                    const uint64_t spanStart64 =
+                        uint64_t{curLoaderPhys[k]} +
+                        uint64_t{fetcher.BatchMinVertex} * curLoaderStride[k];
+                    const uint64_t spanBytes64 = spanCount * curLoaderStride[k];
+                    if (spanStart64 > 0xFFFFFFFFULL || spanBytes64 == 0U ||
+                        spanBytes64 > kLargeRawMemoMaxBytes ||
+                        totalBytes64 + spanBytes64 > kLargeRawMemoMaxBytes) {
+                        spansOk = false;
+                        break;
+                    }
+                    spans[k] = {
+                        curLoaderLayout[k],
+                        curLoaderPhys[k],
+                        static_cast<uint32_t>(spanStart64),
+                        static_cast<uint32_t>(spanBytes64),
+                        static_cast<uint32_t>(totalBytes64),
+                    };
+                    totalBytes64 += spanBytes64;
+                }
+                if (spansOk && totalBytes64 > 0U && totalBytes64 <= kLargeRawMemoMaxBytes) {
+                    // Verify all views exist before mutating the victim slot.
+                    std::optional<std::span<const uint8_t>> idxView;
+                    if (indexBytes != 0U) {
+                        idxView = memory.View(input.IndexPhysicalAddress, indexBytes);
+                        if (!idxView.has_value() || idxView->size() != indexBytes) {
+                            spansOk = false;
+                        }
+                    }
+                    std::array<std::span<const uint8_t>, kMaxVersionLoaders> loaderViews{};
+                    for (uint8_t k = 0U; k < activeLoaderCount && spansOk; ++k) {
+                        const auto lv = memory.View(spans[k].SpanStart, spans[k].SpanBytes);
+                        if (!lv.has_value() || lv->size() != spans[k].SpanBytes) {
+                            spansOk = false;
+                            break;
+                        }
+                        loaderViews[k] = *lv;
+                    }
+                    if (spansOk) {
+                        size_t victim = mLargeRawNextSlot;
+                        for (size_t probe = 0U; probe < kLargeRawMemoSlots; ++probe) {
+                            const size_t cand = mLargeRawNextSlot;
+                            mLargeRawNextSlot = (mLargeRawNextSlot + 1U) % kLargeRawMemoSlots;
+                            const uint64_t fs = mLargeRawMemo[cand].FrameState;
+                            if (!mLargeRawMemo[cand].Valid || (fs & 1U) == 0U ||
+                                (fs >> 1U) + 1U < currentFrame) {
+                                victim = cand;
+                                break;
+                            }
+                        }
+                        auto& dst = mLargeRawMemo[victim];
+                        dst.Valid = true;
+                        dst.FrameState = currentFrame << 1U;
+                        dst.VersionMeta0 = versionMeta0;
+                        dst.VersionMeta1 = versionMeta1;
+                        dst.ProgramIdentity = programIdentity;
+                        dst.SwizzleIdentity = swizCount != 0U ? swizzleIdentity : 0ULL;
+                        if (programIdentity == 0U) {
+                            dst.StoredProgramWords.assign(shaderView.Program.begin(),
+                                                          shaderView.Program.end());
+                        } else {
+                            dst.StoredProgramWords.clear();
+                        }
+                        if (swizCount != 0U && swizzleIdentity == 0U) {
+                            dst.StoredSwizzleWords.assign(shaderView.Swizzles.begin(),
+                                                          shaderView.Swizzles.end());
+                        } else {
+                            dst.StoredSwizzleWords.clear();
+                        }
+                        dst.AttrFmtRegs = attrFmtRegs;
+                        dst.InputMapRegs = inputMapRegs;
+                        dst.IndexOrOffset = indexOrOffset;
+                        dst.IndexBytes = indexBytes;
+                        dst.DefaultAttrMask = defaultAttrMask;
+                        dst.BoolMask = boolMask;
+                        dst.LoaderCount = activeLoaderCount;
+                        for (uint16_t bits = defaultAttrMask; bits != 0U;
+                             bits &= static_cast<uint16_t>(bits - 1U)) {
+                            const size_t attrIdx = static_cast<size_t>(std::countr_zero(bits));
+                            dst.DefaultAttrs[attrIdx] = defaultAttrs[attrIdx];
+                        }
+                        dst.IntegerUniforms = *shaderView.IntegerUniforms;
+                        dst.FloatUniformReads = uniformReads;
+                        dst.ReadUniformValues.clear();
+                        for (size_t half = 0U; half < 2U; ++half) {
+                            for (uint64_t bits = uniformReads[half]; bits != 0U; bits &= bits - 1U) {
+                                const size_t row =
+                                    half * 64U + static_cast<size_t>(std::countr_zero(bits));
+                                if (row < shaderView.FloatUniforms->size()) {
+                                    dst.ReadUniformValues.push_back((*shaderView.FloatUniforms)[row]);
+                                }
+                            }
+                        }
+                        dst.Loaders = spans;
+                        dst.TotalRawBytes = static_cast<uint32_t>(totalBytes64);
+                        dst.RawBytes.resize(static_cast<size_t>(totalBytes64));
+                        if (indexBytes != 0U) {
+                            std::memcpy(dst.RawBytes.data(), idxView->data(), indexBytes);
+                        }
+                        for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                            std::memcpy(dst.RawBytes.data() + spans[k].BufferOffset,
+                                        loaderViews[k].data(), spans[k].SpanBytes);
+                        }
+                        dst.Bounds = bounds;
+                    }
+                }
             }
             return bounds;
         }
@@ -3092,7 +3321,44 @@ class NdcBoundsMemoCache {
         uint8_t NextWay = 0U;
     };
 
+    static constexpr size_t kLargeRawMemoSlots = 8U;
+    static constexpr uint32_t kLargeRawMemoMaxBytes = 64U * 1024U;
+    struct LargeRawLoaderSpan {
+        uint64_t Layout64 = 0U;
+        uint32_t PhysicalAddress = 0U;
+        uint32_t SpanStart = 0U;
+        uint32_t SpanBytes = 0U;
+        uint32_t BufferOffset = 0U;
+    };
+    struct LargeRawSpanEntry {
+        bool Valid = false;
+        uint64_t FrameState = 0U;
+        uint64_t VersionMeta0 = 0U;
+        uint64_t VersionMeta1 = 0U;
+        uint64_t ProgramIdentity = 0U;
+        uint64_t SwizzleIdentity = 0U;
+        std::vector<uint32_t> StoredProgramWords;
+        std::vector<uint32_t> StoredSwizzleWords;
+        uint64_t AttrFmtRegs = 0U;
+        uint64_t InputMapRegs = 0U;
+        uint32_t IndexOrOffset = 0U;
+        uint32_t IndexBytes = 0U;
+        uint16_t DefaultAttrMask = 0U;
+        uint16_t BoolMask = 0U;
+        uint8_t LoaderCount = 0U;
+        std::array<std::array<float, 4>, 12> DefaultAttrs{};
+        std::array<std::array<uint8_t, 4>, 4> IntegerUniforms{};
+        std::array<uint64_t, 2> FloatUniformReads{};
+        std::vector<std::array<float, 4>> ReadUniformValues;
+        std::array<LargeRawLoaderSpan, kMaxVersionLoaders> Loaders{};
+        uint32_t TotalRawBytes = 0U;
+        std::vector<uint8_t> RawBytes;
+        NdcBoundsResult Bounds{};
+    };
+
     std::array<MemoEntry, kMemoEntries> mEntries{};
+    std::array<LargeRawSpanEntry, kLargeRawMemoSlots> mLargeRawMemo{};
+    size_t mLargeRawNextSlot = 0U;
     std::array<uint64_t, kMemoEntries> mContentKeys{};
     MemoBucketIndex<kMemoEntries> mContentIndex{};
     std::array<uint64_t, kMemoEntries> mVersionKeys{};

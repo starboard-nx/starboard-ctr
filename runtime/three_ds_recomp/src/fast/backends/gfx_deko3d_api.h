@@ -508,6 +508,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutRoundFragment = nullptr; // PresentRoundMask
     const DkShader* mScanoutPostFragment = nullptr;  // config/post_grade
     const DkShader* mScanoutAoFragment = nullptr;    // config/post_ao (half-res crease AO)
+    const DkShader* mScanoutBloomDownVertex = nullptr;
+    const DkShader* mScanoutBloomDownMsaaVertex = nullptr;
     const DkShader* mScanoutBloomDownFragment = nullptr;
     const DkShader* mScanoutBloomDownMsaaFragment = nullptr;
     const DkShader* mScanoutBloomBlurFragment = nullptr;

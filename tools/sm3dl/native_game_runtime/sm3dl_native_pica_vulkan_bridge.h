@@ -35,6 +35,13 @@ void SetPicaDistanceFogStrengthPercent(uint32_t percent) noexcept;
 void SetPicaDistanceFogEnabled(bool enabled) noexcept;
 [[nodiscard]] bool PicaDistanceFogDisabled() noexcept;
 
+// Fast scan of active 4-row float uniform pages (bit p = rows 4p..4p+3) for
+// IEEE NaN/Inf values so FastVertexMul draws cleanly fall back to accurate
+// PICA sanitize_mul semantics when unused bone/uniform rows hold non-finite bits.
+[[nodiscard]] bool HasNonFiniteSm3dlPicaVertexFloatUniforms(
+    const Sm3dlPicaVertexUniformState& uniforms,
+    uint32_t nonZeroPageMask = 0x00FFFFFFU) noexcept;
+
 bool SubmitSm3dlPicaVulkanDrawPlan(
     Sm3dl::Renderer::PicaRenderBackend& renderingApi,
     const Sm3dlPicaVulkanDrawPlan& plan,

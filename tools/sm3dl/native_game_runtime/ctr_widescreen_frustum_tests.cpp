@@ -1634,6 +1634,171 @@ void RunMemoCacheAndInvalidationTests() {
             }
         }
     }
+
+    // Phase 54B Rank 6B-1: Uniform-only CMP+IFC (shader-mode switch) folds into
+    // Fast Path 1 Affine on large (>128 vert) draws and invalidates cleanly when
+    // the branch uniform changes.
+    {
+        cache.Clear();
+        // Swizzle 5: dst=xyzw, src1=wwww, src2=xxxx (compare c89.w == c93.x).
+        std::array<uint32_t, 6> modeSwz{};
+        for (size_t i = 0U; i < swz.size(); ++i) modeSwz[i] = swz[i];
+        modeSwz[5] = PicaAsm::Desc(0xFU, PicaAsm::Swz(3U, 3U, 3U, 3U), false, PicaAsm::Swz(0U, 0U, 0U, 0U));
+        const std::array<uint32_t, 12> modeProg{
+            PicaAsm::F1(PicaAsm::kMov, PicaAsm::R(2U), PicaAsm::C(93U), 0U, 4U),              // 0: r2 = c93
+            PicaAsm::Cmp(0U, 0U, PicaAsm::C(89U), PicaAsm::R(2U), 5U),                        // 1: c89.w == r2.x (c93.x)
+            PicaAsm::Ifc(2U, true, false, 7U, 4U),                                            // 2: if (cond.x) [3..6] else [7..10]
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(80U), PicaAsm::V(0U), 0U),  // 3
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(81U), PicaAsm::V(0U), 1U),  // 4
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(82U), PicaAsm::V(0U), 2U),  // 5
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(83U), PicaAsm::V(0U), 3U),  // 6
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(86U), PicaAsm::V(0U), 0U),  // 7
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(87U), PicaAsm::V(0U), 1U),  // 8
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(88U), PicaAsm::V(0U), 2U),  // 9
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(89U), PicaAsm::V(0U), 3U),  // 10
+            PicaAsm::End(),                                                                   // 11
+        };
+        auto modeFloats = floats;
+        modeFloats[80] = {0.5F, 0.0F, 0.0F, 0.1F};
+        modeFloats[81] = {0.0F, 0.5F, 0.0F, -0.1F};
+        modeFloats[82] = {0.0F, 0.0F, 1.0F, 0.0F};
+        modeFloats[83] = {0.0F, 0.0F, 0.0F, 1.0F};
+        modeFloats[86] = {-0.25F, 0.0F, 0.0F, 0.2F};
+        modeFloats[87] = {0.0F, 0.25F, 0.0F, 0.3F};
+        modeFloats[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+        modeFloats[89] = {0.0F, 0.0F, 0.0F, 1.0F}; // w=1.0 -> matches c93.x=1.0
+        modeFloats[93] = {1.0F, 0.0F, 0.0F, 0.0F};
+
+        constexpr uint32_t kModeVerts = 192U;
+        std::array<std::array<float, 4>, kModeVerts> modeVerts{};
+        for (uint32_t i = 0U; i < kModeVerts; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(kModeVerts - 1U);
+            modeVerts[i] = {-0.8F + 1.6F * t, -0.5F + 1.0F * t, 0.1F, 1.0F};
+        }
+        mem.WriteRaw(kPhysBase + kVtxOff, modeVerts.data(), sizeof(modeVerts));
+        auto modeRegs = regs;
+        modeRegs[0x228U] = kModeVerts;
+        TestDrawState modeSt{};
+        DecodeTestDrawState(modeRegs, false, modeSt);
+        ShaderProgramView modeSv{modeProg, modeSwz, 0x54B01U, 0x54B02U, &modeFloats, &ints, &bools};
+
+        evals = 0U;
+        const auto refThen = ReferenceMeasureDrawNdcBounds(modeSt, mem, modeSv, defaults, pos0);
+        const auto resThen = cache.Measure(modeRegs, modeSt, mem, modeSv, defaults, pos0, 400U, &evals);
+        Require(resThen.Valid && BitExactBounds(resThen, refThen) && evals <= 8U,
+                "Phase 54B: uniform-only IFC large draw must take Fast Path 1 Affine (<= 8 evals)");
+
+        // Switch c89.w from 1.0 -> 2.0 (else arm): must invalidate & match reference!
+        modeFloats[89][3] = 2.0F;
+        evals = 0U;
+        const auto refElse = ReferenceMeasureDrawNdcBounds(modeSt, mem, modeSv, defaults, pos0);
+        const auto resElse = cache.Measure(modeRegs, modeSt, mem, modeSv, defaults, pos0, 401U, &evals);
+        Require(resElse.Valid && BitExactBounds(resElse, refElse) && evals <= 8U &&
+                    !BitExactBounds(resElse, resThen),
+                "Phase 54B: changing folded branch uniform c89.w must invalidate cache and match else arm");
+    }
+
+    // Phase 54B Rank 6B-2: Bounded <= 64 KiB LargeRawSpanMemo exact memcmp cache
+    // recovers hits when a shared 4 KiB page write-gen bumps without changing the
+    // draw's own bytes, and misses on any 1-byte index/vertex/uniform mutation.
+    {
+        cache.Clear();
+        const std::array<uint32_t, 12> nonAffProg{
+            PicaAsm::F1(PicaAsm::kMov, PicaAsm::R(3U), PicaAsm::C(0U), 0U, 4U),               // 0: r3 = c0
+            PicaAsm::Cmp(2U, 0U, PicaAsm::V(0U), PicaAsm::R(3U), 4U),                         // 1: v0.x < c0.x
+            PicaAsm::Ifc(2U, true, false, 7U, 4U),                                            // 2
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(80U), PicaAsm::V(0U), 0U),  // 3
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(81U), PicaAsm::V(0U), 1U),  // 4
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(82U), PicaAsm::V(0U), 2U),  // 5
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(83U), PicaAsm::V(0U), 3U),  // 6
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(86U), PicaAsm::V(0U), 0U),  // 7
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(87U), PicaAsm::V(0U), 1U),  // 8
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(88U), PicaAsm::V(0U), 2U),  // 9
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(89U), PicaAsm::V(0U), 3U),  // 10
+            PicaAsm::End(),                                                                   // 11
+        };
+        auto lgFloats = floats;
+        lgFloats[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+        lgFloats[80] = {0.8F, 0.0F, 0.0F, 0.0F};
+        lgFloats[81] = {0.0F, 0.8F, 0.0F, 0.0F};
+        lgFloats[82] = {0.0F, 0.0F, 1.0F, 0.0F};
+        lgFloats[83] = {0.0F, 0.0F, 0.0F, 1.0F};
+        lgFloats[86] = {0.6F, 0.0F, 0.0F, 0.05F};
+        lgFloats[87] = {0.0F, 0.6F, 0.0F, -0.05F};
+        lgFloats[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+        lgFloats[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+
+        constexpr uint32_t kNumUnique = 192U;
+        constexpr uint32_t kNumIdx = 256U;
+        constexpr uint32_t kLgVtxOff = 0x4000U;
+        constexpr uint32_t kLgIdxOff = 0x6000U;
+        std::array<std::array<float, 4>, kNumUnique> lgVerts{};
+        for (uint32_t i = 0U; i < kNumUnique; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(kNumUnique - 1U);
+            lgVerts[i] = {-0.7F + 1.4F * t, -0.4F + 0.8F * t, 0.25F, 1.0F};
+        }
+        std::array<uint16_t, kNumIdx> lgIdx{};
+        for (uint32_t i = 0U; i < kNumIdx; ++i) {
+            lgIdx[i] = static_cast<uint16_t>(i % kNumUnique);
+        }
+        mem.WriteRaw(kPhysBase + kLgVtxOff, lgVerts.data(), sizeof(lgVerts));
+        mem.WriteRaw(kPhysBase + kLgIdxOff, lgIdx.data(), sizeof(lgIdx));
+
+        auto lgRegs = regs;
+        lgRegs[0x203U] = kLgVtxOff;
+        lgRegs[0x227U] = 0x80000000U | kLgIdxOff;
+        lgRegs[0x228U] = kNumIdx;
+        TestDrawState lgSt{};
+        DecodeTestDrawState(lgRegs, true, lgSt);
+        ShaderProgramView lgSv{nonAffProg, swz, 0x54B10U, 0x54B11U, &lgFloats, &ints, &bools};
+
+        // Cold fill -> evaluates vertices and stores in LargeRawSpanMemo.
+        evals = 0U;
+        const auto refLg = ReferenceMeasureDrawNdcBounds(lgSt, mem, lgSv, defaults, pos0);
+        const auto lg1 = cache.Measure(lgRegs, lgSt, mem, lgSv, defaults, pos0, 500U, &evals);
+        Require(lg1.Valid && BitExactBounds(lg1, refLg) && evals > 0U,
+                "Phase 54B: large indexed draw cold measure must match reference");
+
+        // Bump page write-gen on an unrelated byte in the SAME 4 KiB page as kLgVtxOff
+        // (after vertex data) -> VersionHits misses, LargeRawSpanMemo hits with 0 evals!
+        const uint8_t scratchByte = 0x5AU;
+        mem.WriteRaw(kPhysBase + kLgVtxOff + sizeof(lgVerts) + 16U, &scratchByte, 1U);
+        evals = 0U;
+        const uint64_t largeHitsBefore = cache.Stats().LargeRawHits;
+        const auto lg2 = cache.Measure(lgRegs, lgSt, mem, lgSv, defaults, pos0, 501U, &evals);
+        Require(lg2.Valid && BitExactBounds(lg2, refLg) && evals == 0U &&
+                    cache.Stats().LargeRawHits == largeHitsBefore + 1U,
+                "Phase 54B: unrelated same-page write-gen bump must hit LargeRawSpanMemo with 0 evals");
+
+        // Negative 1: mutate 1 index entry -> MUST miss LargeRawSpanMemo and match reference.
+        lgIdx[128] = 0U;
+        mem.WriteRaw(kPhysBase + kLgIdxOff, lgIdx.data(), sizeof(lgIdx));
+        evals = 0U;
+        const auto refIdxMut = ReferenceMeasureDrawNdcBounds(lgSt, mem, lgSv, defaults, pos0);
+        const auto lgIdxMut = cache.Measure(lgRegs, lgSt, mem, lgSv, defaults, pos0, 502U, &evals);
+        Require(lgIdxMut.Valid && BitExactBounds(lgIdxMut, refIdxMut) && evals > 0U &&
+                    cache.Stats().LargeRawHits == largeHitsBefore + 1U,
+                "Phase 54B: 1-index mutation must miss LargeRawSpanMemo and re-evaluate");
+
+        // Negative 2: mutate 1 vertex float -> MUST miss LargeRawSpanMemo and match reference.
+        lgVerts[191][0] = 0.95F;
+        mem.WriteRaw(kPhysBase + kLgVtxOff, lgVerts.data(), sizeof(lgVerts));
+        evals = 0U;
+        const auto refVtxMut = ReferenceMeasureDrawNdcBounds(lgSt, mem, lgSv, defaults, pos0);
+        const auto lgVtxMut = cache.Measure(lgRegs, lgSt, mem, lgSv, defaults, pos0, 503U, &evals);
+        Require(lgVtxMut.Valid && BitExactBounds(lgVtxMut, refVtxMut) && evals > 0U &&
+                    cache.Stats().LargeRawHits == largeHitsBefore + 1U,
+                "Phase 54B: 1-vertex mutation must miss LargeRawSpanMemo and re-evaluate");
+
+        // Negative 3: mutate 1 read uniform -> MUST miss LargeRawSpanMemo and match reference.
+        lgFloats[80][0] = 0.9F;
+        evals = 0U;
+        const auto refUniMut = ReferenceMeasureDrawNdcBounds(lgSt, mem, lgSv, defaults, pos0);
+        const auto lgUniMut = cache.Measure(lgRegs, lgSt, mem, lgSv, defaults, pos0, 504U, &evals);
+        Require(lgUniMut.Valid && BitExactBounds(lgUniMut, refUniMut) && evals > 0U &&
+                    cache.Stats().LargeRawHits == largeHitsBefore + 1U,
+                "Phase 54B: 1-uniform mutation must miss LargeRawSpanMemo and re-evaluate");
+    }
 }
 
 void RunDecodedStateForwardingTests() {

@@ -813,6 +813,8 @@ inline constexpr uint16_t kShaderDialectPositionOnly = 1U << 5U;
 inline constexpr uint16_t kShaderDialectBoolSpecialized = 1U << 6U;
 inline constexpr uint16_t kShaderDialectFastMathV10 = 1U << 7U;
 inline constexpr uint16_t kShaderDialectFastMathV11 = 1U << 8U;
+inline constexpr uint16_t kShaderDialectFastVertexMul = 1U << 9U;
+inline constexpr uint16_t kShaderDialectPositionOnlySliced = 1U << 10U;
 
 // Optional optimization vertex-shader variants (PositionOnly, 0x20/0x28, added
 // in shader-pack recipe 10) must only be used when already ready in the shader
@@ -823,15 +825,18 @@ inline constexpr uint16_t kShaderDialectFastMathV11 = 1U << 8U;
                                                               uint16_t dialectFlags) noexcept {
     return stage == ShaderStage::Vertex &&
            (dialectFlags & kShaderDialectPositionOnly) != 0U &&
-           (dialectFlags & kShaderDialectBoolSpecialized) == 0U;
+           (dialectFlags & (kShaderDialectBoolSpecialized | kShaderDialectFastVertexMul |
+                            kShaderDialectPositionOnlySliced)) == 0U;
 }
 
-// Optimization-only vertex variants (bool-specialized or position-only) must
-// never stall the render thread when a ready generic fallback exists.
+// Optimization-only vertex variants (bool-specialized, fast-mul, or
+// position-only/sliced) must never stall the render thread when a ready
+// generic fallback exists.
 [[nodiscard]] constexpr bool IsOptimizationOnlyVertexVariant(ShaderStage stage,
                                                              uint16_t dialectFlags) noexcept {
     return stage == ShaderStage::Vertex &&
-           (dialectFlags & (kShaderDialectBoolSpecialized | kShaderDialectPositionOnly)) != 0U;
+           (dialectFlags & (kShaderDialectBoolSpecialized | kShaderDialectPositionOnly |
+                            kShaderDialectFastVertexMul | kShaderDialectPositionOnlySliced)) != 0U;
 }
 
 [[nodiscard]] constexpr bool ShouldBlockForPicaStageResolve(ShaderStage stage,

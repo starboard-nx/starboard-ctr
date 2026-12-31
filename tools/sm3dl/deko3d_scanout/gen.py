@@ -54,6 +54,8 @@ def main():
         round_fsh = compile_stage(args.uam, "frag", HERE / "scanout_round_fsh.glsl", workdir)
         post = compile_stage(args.uam, "frag", HERE / "scanout_post_fsh.glsl", workdir)
         ao = compile_stage(args.uam, "frag", HERE / "scanout_ao_fsh.glsl", workdir)
+        bloom_down_vsh = compile_stage(args.uam, "vert", HERE / "scanout_bloom_down_vsh.glsl", workdir)
+        bloom_down_msaa_vsh = compile_stage(args.uam, "vert", HERE / "scanout_bloom_down_msaa_vsh.glsl", workdir)
         bloom_down = compile_stage(args.uam, "frag", HERE / "scanout_bloom_down_fsh.glsl", workdir)
         bloom_down_msaa = compile_stage(args.uam, "frag", HERE / "scanout_bloom_down_msaa_fsh.glsl", workdir)
         bloom_blur = compile_stage(args.uam, "frag", HERE / "scanout_bloom_blur_fsh.glsl", workdir)
@@ -156,9 +158,12 @@ def main():
         "#define SM3DL_HAS_FUSED_SMAA_POST_PERMUTATIONS 1",
         "#define SM3DL_HAS_FUSED_SMAA_POST_VIB_ONLY 1",
         "#define SM3DL_HAS_MSAA_POST_FAST_NOGI_VIB 1",
+        "#define SM3DL_HAS_BLOOM_ADAPT_VS_HOIST 1",
         "",
         "namespace Fast::Deko3d {",
         array("kScanoutVertexDksh", vsh),
+        array("kScanoutBloomDownVertexDksh", bloom_down_vsh),
+        array("kScanoutBloomDownMsaaVertexDksh", bloom_down_msaa_vsh),
         array("kScanoutFragmentDksh", fsh),
         array("kScanoutFxaaFragmentDksh", fxaa),
         array("kDepthOnlyFragmentDksh", depth),
@@ -194,7 +199,8 @@ def main():
     out_path.write_text(text)
     print(f"{out_path}: vertex {len(vsh)} B, fragment {len(fsh)} B, fxaa {len(fxaa)} B, "
           f"depth-only {len(depth)} B, round {len(round_fsh)} B, post {len(post)} B, "
-          f"ao {len(ao)} B, bloom down {len(bloom_down)} B, bloom down msaa {len(bloom_down_msaa)} B, "
+          f"ao {len(ao)} B, bloom down vsh {len(bloom_down_vsh)} B, bloom down msaa vsh {len(bloom_down_msaa_vsh)} B, "
+          f"bloom down {len(bloom_down)} B, bloom down msaa {len(bloom_down_msaa)} B, "
           f"bloom blur {len(bloom_blur)} B, "
           f"xbrz freescale {len(xbrz_freescale)} B, art upscale {len(art_upscale)} B, depth resolve {len(depth_resolve)} B, "
           f"color resolve {len(color_resolve)} B, ao msaa {len(ao_msaa)} B, "

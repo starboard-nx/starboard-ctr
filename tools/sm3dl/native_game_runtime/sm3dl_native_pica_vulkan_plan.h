@@ -1120,11 +1120,14 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
         bool FloatDependent = false;
         Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance Provenance{};
     };
-    static constexpr uint8_t kPrimaryAlphaCacheCapacity = 32U;
+    static constexpr uint8_t kPrimaryAlphaCacheCapacity = 64U;
     bool PrimaryAlphaCached = false;
     bool PrimaryAlphaBoolDependent = false;
     bool PrimaryAlphaLoopIntDependent = false;
     bool PrimaryAlphaFloatGuarded = false;
+    bool PrimaryAlphaEverSolved = false;
+    uint16_t PrimaryAlphaUsedBoolMask = 0xFFFFU;
+    uint16_t PrimaryAlphaUnknownMisses = 0U;
     uint8_t PrimaryAlphaCacheCount = 0U;
     uint8_t PrimaryAlphaCacheNext = 0U;
     uint8_t PrimaryAlphaLastSlot = 0U;
@@ -1572,6 +1575,14 @@ inline Sm3dlPicaVertexSemanticLocations ResolveSm3dlCmbVertexSemanticLocations(
 // Returns whether runtime PICA vertex-shader boolean specialization is active
 // (TitleHooks::EnableRuntimeVertexBoolSpec, overridden on Switch by config/vs_bool_spec).
 [[nodiscard]] bool IsRuntimeVertexBoolSpecEnabled() noexcept;
+
+// Returns whether opt-in fast IEEE vertex multiplication is active
+// (TitleHooks::EnableFastVertexMul, overridden on Switch by config/vs_fast_mul).
+[[nodiscard]] bool IsFastVertexMulEnabled() noexcept;
+
+// Returns whether opt-in CFG backward-sliced PositionOnly vertex shaders are active
+// (TitleHooks::EnablePositionOnlyVertexSlicing, overridden on Switch by config/vs_pos_slice).
+[[nodiscard]] bool IsPositionOnlyVertexSlicingEnabled() noexcept;
 
 // Advances the per-frame epoch used by VertexSpecTracker for frame-based
 // admission and prepass/main family pairing (called once per visual frame).
