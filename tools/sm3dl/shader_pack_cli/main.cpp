@@ -233,7 +233,8 @@ int RunExtract(const std::filesystem::path& romfsPath,
                const std::string& outArg,
                bool fastMath,
                bool fastVertexMul,
-               bool slicePositionOnly) {
+               bool slicePositionOnly,
+               bool biasTexcoordV) {
     SetFastMathEnv(fastMath);
 
     std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs;
@@ -245,6 +246,7 @@ int RunExtract(const std::filesystem::path& romfsPath,
     extractOpts.ExtraVertexBoolMasksPath = extraVertexBoolMasksPath;
     extractOpts.FastVertexMul = fastVertexMul;
     extractOpts.SlicePositionOnly = slicePositionOnly;
+    extractOpts.BiasTexcoordVForTopDownFlip = biasTexcoordV;
     std::string err;
     if (!Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
             romfsPath, codePath, jobs, extractOpts, &stats, &err)) {
@@ -309,6 +311,7 @@ int RunBuild(const std::filesystem::path& romfsPath,
              bool fastMath,
              bool fastVertexMul,
              bool slicePositionOnly,
+             bool biasTexcoordV,
              unsigned requestedJobs) {
     SetFastMathEnv(fastMath);
 
@@ -321,6 +324,7 @@ int RunBuild(const std::filesystem::path& romfsPath,
     extractOpts.ExtraVertexBoolMasksPath = extraVertexBoolMasksPath;
     extractOpts.FastVertexMul = fastVertexMul;
     extractOpts.SlicePositionOnly = slicePositionOnly;
+    extractOpts.BiasTexcoordVForTopDownFlip = biasTexcoordV;
     std::string err;
     if (!Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
             romfsPath, codePath, jobs, extractOpts, &stats, &err)) {
@@ -609,6 +613,7 @@ int main(int argc, char** argv) {
     bool fastMath = true;
     bool fastVertexMul = false;
     bool slicePositionOnly = false;
+    bool biasTexcoordV = false;
     unsigned requestedJobs = 0U;
 
     for (int i = 2; i < argc; ++i) {
@@ -656,6 +661,8 @@ int main(int argc, char** argv) {
             fastVertexMul = true;
         } else if (arg == "--slice-position-only") {
             slicePositionOnly = true;
+        } else if (arg == "--bias-texcoord-v") {
+            biasTexcoordV = true;
         } else if (arg == "--jobs" || arg == "-j") {
             const char* v = needValue("--jobs");
             if (!v) return 2;
@@ -680,7 +687,7 @@ int main(int argc, char** argv) {
         }
         return RunExtract(romfsPath, codePath, extraFragmentStatesPath,
                           extraVertexBoolMasksPath, outArg, fastMath,
-                          fastVertexMul, slicePositionOnly);
+                          fastVertexMul, slicePositionOnly, biasTexcoordV);
     }
     if (mode == "--build") {
         if (romfsPath.empty() || codePath.empty() || outPackPath.empty()) {
@@ -689,7 +696,8 @@ int main(int argc, char** argv) {
         }
         return RunBuild(romfsPath, codePath, extraFragmentStatesPath,
                         extraVertexBoolMasksPath, outPackPath, outStampPath,
-                        fastMath, fastVertexMul, slicePositionOnly, requestedJobs);
+                        fastMath, fastVertexMul, slicePositionOnly, biasTexcoordV,
+                        requestedJobs);
     }
 
     PrintUsage();

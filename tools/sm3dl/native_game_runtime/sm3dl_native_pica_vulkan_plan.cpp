@@ -864,8 +864,11 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         shaderCache->TevMode == Sm3dlPicaTevMode::Parametric;
     const bool canonicalizeNormquat =
         StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
+    const bool biasTexcoordV =
+        StarboardCtr::GetTitleIdentity().ExactPicaBottomUpTexcoordV;
     const uint16_t vertDialectFlags = static_cast<uint16_t>(
         (canonicalizeNormquat ? Fast::Deko3d::kShaderDialectCanonicalizeNormquat : 0U) |
+        (biasTexcoordV ? Fast::Deko3d::kShaderDialectBiasTexcoordV : 0U) |
         (parametricVertex ? Fast::Deko3d::kShaderDialectParametric : 0U));
     const uint16_t posOnlyDialectFlags = static_cast<uint16_t>(
         vertDialectFlags | Fast::Deko3d::kShaderDialectPositionOnly);
@@ -889,7 +892,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     if (geometryShaderEnabled) {
         clearVertexSpecializationFields();
         vertexShaderKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(
-            gsConfig, canonicalizeNormquat);
+            gsConfig, canonicalizeNormquat, biasTexcoordV);
         canonicalVertexProgramId = vertexShaderKey;
         const auto cachedVertex =
             shaderCache != nullptr
@@ -922,17 +925,34 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         } else {
             GenerateSm3dlPicaGeometryPassthroughVertexShader(
                 gsConfig, submission.State.Framebuffer.Flipped,
-                plan.VertexShader, canonicalizeNormquat);
+                plan.VertexShader, canonicalizeNormquat, biasTexcoordV);
             plan.VertexShader.PrewarmedDkshKey = 0U;
             plan.VertexShader.PrewarmedUsedUniformBytes = 0U;
             plan.VertexShader.DialectFlags = vertDialectFlags;
             plan.VertexFloatUniformNonZeroPageMask = 0U;
             std::shared_ptr<const std::string> fallbackSource;
-            if (canonicalizeNormquat) {
-                std::string fallbackGlsl =
-                    BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
-                        plan.VertexShader.Source);
-                if (!fallbackGlsl.empty()) {
+            if (canonicalizeNormquat || biasTexcoordV) {
+                std::string fallbackGlsl = plan.VertexShader.Source;
+                bool fallbackChanged = false;
+                if (biasTexcoordV) {
+                    std::string unbiased =
+                        BuildSm3dlPicaUnbiasedTexcoordVVertexFallbackSource(
+                            fallbackGlsl);
+                    if (!unbiased.empty()) {
+                        fallbackGlsl = std::move(unbiased);
+                        fallbackChanged = true;
+                    }
+                }
+                if (canonicalizeNormquat) {
+                    std::string nonCanon =
+                        BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
+                            fallbackGlsl);
+                    if (!nonCanon.empty()) {
+                        fallbackGlsl = std::move(nonCanon);
+                        fallbackChanged = true;
+                    }
+                }
+                if (fallbackChanged) {
                     fallbackSource = std::make_shared<const std::string>(
                         std::move(fallbackGlsl));
                 }
@@ -1067,11 +1087,13 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     Sm3dlPicaVulkanCachedVertexStructuralState cachedState;
                     cachedState.ShaderStateKey =
                         ComputeSm3dlPicaVertexShaderStateKey(
-                            submission.Packet, canonicalizeNormquat);
+                            submission.Packet, canonicalizeNormquat,
+                            biasTexcoordV);
                     cachedState.CanonicalProgramId =
                         BuildSm3dlPicaCanonicalVertexProgramId(
                             submission.Packet, submission.State);
                     cachedState.CanonicalizeNormquat = canonicalizeNormquat;
+                    cachedState.BiasTexcoordV = biasTexcoordV;
                     cached = shaderCache->VertexStructuralStates.emplace(
                         std::move(structuralKey), std::move(cachedState)).first;
                 }
@@ -1087,18 +1109,20 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
         }
         vertexEntry = &vNode->second;
-        if (vertexEntry->CanonicalizeNormquat != canonicalizeNormquat) {
+        if (vertexEntry->CanonicalizeNormquat != canonicalizeNormquat ||
+            vertexEntry->BiasTexcoordV != biasTexcoordV) {
             vertexEntry->ShaderStateKey = ComputeSm3dlPicaVertexShaderStateKey(
-                submission.Packet, canonicalizeNormquat);
+                submission.Packet, canonicalizeNormquat, biasTexcoordV);
             vertexEntry->HasSource = false;
             vertexEntry->PrimaryAlphaState.Ptr = nullptr;
             vertexEntry->CanonicalizeNormquat = canonicalizeNormquat;
+            vertexEntry->BiasTexcoordV = biasTexcoordV;
         }
         vertexShaderKey = vertexEntry->ShaderStateKey;
         canonicalVertexProgramId = vertexEntry->CanonicalProgramId;
     } else {
         vertexShaderKey = ComputeSm3dlPicaVertexShaderStateKey(
-            submission.Packet, canonicalizeNormquat);
+            submission.Packet, canonicalizeNormquat, biasTexcoordV);
     }
 
     const bool prevFloatPageMaskValid =
@@ -1287,7 +1311,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     IsPositionOnlyVertexSlicingEnabled()) {
                     blueprint = BuildSm3dlPicaVertexShaderBlueprint(
                         submission.Packet, submission.State, vertexShaderKey,
-                        vertDialectFlags, canonicalizeNormquat);
+                        vertDialectFlags, canonicalizeNormquat, biasTexcoordV);
                 }
                 plan.VertexShader.StateKey = vertexShaderKey;
                 plan.VertexShader.PrewarmedDkshKey = warmVtx.DkshKey;
@@ -1409,7 +1433,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 const bool vtxOk = GenerateSm3dlPicaVertexShader(
                     submission.Packet, submission.State, plan.VertexShader,
                     error, parametricVertex, !minimalPlan, buildTemporalProgram,
-                    canonicalizeNormquat);
+                    canonicalizeNormquat, biasTexcoordV);
                 RecordShaderGenElapsed(genStarted);
                 if (!vtxOk) {
                     return false;
@@ -1431,7 +1455,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     BuildSm3dlPicaVertexShaderBlueprint(
                         submission.Packet, submission.State,
                         plan.VertexShader.StateKey, vertDialectFlags,
-                        canonicalizeNormquat);
+                        canonicalizeNormquat, biasTexcoordV);
                 plan.VertexShader.PrewarmedDkshKey = 0U;
                 plan.VertexShader.PrewarmedUsedUniformBytes = 0U;
                 plan.VertexShader.DialectFlags = vertDialectFlags;
@@ -1463,11 +1487,28 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                             .NonZeroPageMask();
                 }
                 std::shared_ptr<const std::string> fallbackSource;
-                if (canonicalizeNormquat) {
-                    std::string fallbackGlsl =
-                        BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
-                            plan.VertexShader.Source);
-                    if (!fallbackGlsl.empty()) {
+                if (canonicalizeNormquat || biasTexcoordV) {
+                    std::string fallbackGlsl = plan.VertexShader.Source;
+                    bool fallbackChanged = false;
+                    if (biasTexcoordV) {
+                        std::string unbiased =
+                            BuildSm3dlPicaUnbiasedTexcoordVVertexFallbackSource(
+                                fallbackGlsl);
+                        if (!unbiased.empty()) {
+                            fallbackGlsl = std::move(unbiased);
+                            fallbackChanged = true;
+                        }
+                    }
+                    if (canonicalizeNormquat) {
+                        std::string nonCanon =
+                            BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
+                                fallbackGlsl);
+                        if (!nonCanon.empty()) {
+                            fallbackGlsl = std::move(nonCanon);
+                            fallbackChanged = true;
+                        }
+                    }
+                    if (fallbackChanged) {
                         fallbackSource = std::make_shared<const std::string>(
                             std::move(fallbackGlsl));
                     }

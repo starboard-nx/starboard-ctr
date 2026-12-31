@@ -1227,7 +1227,8 @@ std::string AssembleVertexShaderGlsl(
     bool canonicalizeNormalQuaternion,
     Sm3dlPicaTemporalVertexProgram* temporalProgram,
     size_t* registerStateBeginOut = nullptr,
-    bool emitInvariantPosition = false) {
+    bool emitInvariantPosition = false,
+    bool biasTexcoordV = false) {
     using Sm3dl::Renderer::PicaVertexShaderHook;
     const auto setHook = [&](PicaVertexShaderHook hook, size_t offset) {
         if (temporalProgram != nullptr) {
@@ -1338,6 +1339,17 @@ std::string AssembleVertexShaderGlsl(
                << component(19, "1.0") << ", " << component(20, "1.0") << ");\n"
                << "    pica_texcoord2 = vec2(" << component(22, "1.0") << ", "
                << component(23, "1.0") << ");\n";
+        if (biasTexcoordV) {
+            if (semantics[13].Present) {
+                source << "    pica_texcoord0.y += 3.0517578125e-5;\n";
+            }
+            if (semantics[15].Present) {
+                source << "    pica_texcoord1.y += 3.0517578125e-5;\n";
+            }
+            if (semantics[23].Present) {
+                source << "    pica_texcoord2.y += 3.0517578125e-5;\n";
+            }
+        }
     }
     setHook(PicaVertexShaderHook::MainBodyEnd,
             StreamOffset(source));
@@ -1621,7 +1633,8 @@ BuildSm3dlPicaVertexShaderBlueprint(
     const Sm3dlPicaDecodedDrawState& state,
     uint64_t baseStateKey,
     uint16_t baseDialectFlags,
-    bool canonicalizeNormalQuaternion) {
+    bool canonicalizeNormalQuaternion,
+    bool biasTexcoordV) {
     const size_t progWords = std::min<size_t>(
         packet.VertexShader.ProgramWordCount, packet.VertexShader.Program.size());
     const size_t swizWords = std::min<size_t>(
@@ -1633,6 +1646,7 @@ BuildSm3dlPicaVertexShaderBlueprint(
     bp->BaseStateKey = baseStateKey;
     bp->BaseDialectFlags = baseDialectFlags;
     bp->CanonicalizeNormquat = canonicalizeNormalQuaternion;
+    bp->BiasTexcoordV = biasTexcoordV;
     bp->VertexMainOffset = state.ShaderInterface.VertexMainOffset;
     bp->OutputMask = state.ShaderInterface.OutputMask;
     for (size_t i = 0U; i < bp->OutputMapRegisters.size(); ++i) {
@@ -1649,7 +1663,8 @@ BuildSm3dlPicaVertexShaderBlueprint(
 
 uint64_t ComputeSm3dlPicaVertexShaderStateKey(
     const Sm3dlPicaDrawPacket& packet,
-    bool canonicalizeNormalQuaternion) {
+    bool canonicalizeNormalQuaternion,
+    bool biasTexcoordV) {
     constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
     const size_t progWords = packet.VertexShader.ProgramWordCount;
     const size_t swizWords = packet.VertexShader.SwizzleWordCount;
@@ -1797,6 +1812,10 @@ uint64_t ComputeSm3dlPicaVertexShaderStateKey(
     if (canonicalizeNormalQuaternion) {
         constexpr uint32_t kCanonicalizeNormquatTag = 0x434E5131U; // "CNQ1"
         key = HashWords(key, &kCanonicalizeNormquatTag, 1U);
+    }
+    if (biasTexcoordV) {
+        constexpr uint32_t kBiasTexcoordVTag = 0x42545631U; // "BTV1"
+        key = HashWords(key, &kBiasTexcoordVTag, 1U);
     }
     return key;
 }
@@ -2092,10 +2111,12 @@ bool GenerateSm3dlPicaVertexShader(
     std::string generatedSource = AssembleVertexShaderGlsl(
         body, semantics, options.PositionOnly,
         options.CanonicalizeNormalQuaternion, temporalProgram.get(),
-        &registerStateBegin, options.EmitInvariantPosition);
+        &registerStateBegin, options.EmitInvariantPosition,
+        !options.PositionOnly && options.BiasTexcoordVForTopDownFlip);
 
     const uint64_t baseStateKey = ComputeSm3dlPicaVertexShaderStateKey(
-        packet, options.CanonicalizeNormalQuaternion);
+        packet, options.CanonicalizeNormalQuaternion,
+        options.BiasTexcoordVForTopDownFlip);
     shader.StateKey = options.SpecializedBoolMask.has_value()
                           ? DeriveSm3dlPicaBoolSpecializedVertexStateKey(
                                 baseStateKey, *options.SpecializedBoolMask)
@@ -2179,7 +2200,8 @@ bool GenerateSm3dlPicaVertexShaderFromBlueprint(
     shader.Source = AssembleVertexShaderGlsl(
         body, semantics, options.PositionOnly,
         !options.PositionOnly && blueprint.CanonicalizeNormquat, nullptr,
-        nullptr, options.EmitInvariantPosition);
+        nullptr, options.EmitInvariantPosition,
+        !options.PositionOnly && blueprint.BiasTexcoordV);
     shader.StateKey = options.SpecializedBoolMask.has_value()
                           ? DeriveSm3dlPicaBoolSpecializedVertexStateKey(
                                 blueprint.BaseStateKey,
@@ -2208,12 +2230,14 @@ bool GenerateSm3dlPicaVertexShader(
     const Sm3dlPicaDecodedDrawState& state,
     Sm3dlPicaGeneratedVertexShader& shader, std::string* error,
     bool requireTranslatedProgram, bool buildTemporalSources,
-    bool buildTemporalProgram, bool canonicalizeNormalQuaternion) {
+    bool buildTemporalProgram, bool canonicalizeNormalQuaternion,
+    bool biasTexcoordV) {
     Sm3dlPicaVertexShaderGenOptions options{};
     options.RequireTranslatedProgram = requireTranslatedProgram;
     options.BuildTemporalSources = buildTemporalSources;
     options.BuildTemporalProgram = buildTemporalProgram;
     options.CanonicalizeNormalQuaternion = canonicalizeNormalQuaternion;
+    options.BiasTexcoordVForTopDownFlip = biasTexcoordV;
     return GenerateSm3dlPicaVertexShader(packet, state, shader, options, error);
 }
 

@@ -815,6 +815,7 @@ inline constexpr uint16_t kShaderDialectFastMathV10 = 1U << 7U;
 inline constexpr uint16_t kShaderDialectFastMathV11 = 1U << 8U;
 inline constexpr uint16_t kShaderDialectFastVertexMul = 1U << 9U;
 inline constexpr uint16_t kShaderDialectPositionOnlySliced = 1U << 10U;
+inline constexpr uint16_t kShaderDialectBiasTexcoordV = 1U << 11U;
 
 // Optional optimization vertex-shader variants (PositionOnly, 0x20/0x28, added
 // in shader-pack recipe 10) must only be used when already ready in the shader

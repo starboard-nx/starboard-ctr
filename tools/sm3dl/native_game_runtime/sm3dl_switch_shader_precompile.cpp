@@ -1759,15 +1759,21 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
                            StaticPrecompileExtractionStats& stats,
                            const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr,
                            bool fastVertexMul = false,
-                           bool slicePositionOnly = false) {
+                           bool slicePositionOnly = false,
+                           bool biasTexcoordV = false) {
     Sm3dlPicaVertexShaderGenOptions baseOpts{};
     baseOpts.BuildTemporalSources = false;
     baseOpts.BuildTemporalProgram = false;
 #if defined(__SWITCH__)
+    const bool effectiveBiasTexcoordV =
+        biasTexcoordV || StarboardCtr::GetTitleIdentity().ExactPicaBottomUpTexcoordV;
+    baseOpts.BiasTexcoordVForTopDownFlip = effectiveBiasTexcoordV;
     baseOpts.CanonicalizeNormalQuaternion =
         StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
     EmitSingleVertexJob(packet, state, baseOpts, seenVertexKeys, outJobs, stats);
 #else
+    const bool effectiveBiasTexcoordV = biasTexcoordV;
+    baseOpts.BiasTexcoordVForTopDownFlip = effectiveBiasTexcoordV;
     // Host shader-pack builds cover titles with and without vertex normquat
     // canonicalization: emit standard v6 VS plus the canonicalized VS variant
     // (automatically deduped by ShaderTextKey when the VS does not output
@@ -1793,6 +1799,7 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
         optFull.BuildTemporalProgram = false;
         optFull.FastVertexMul = fastVertexMul;
         optFull.EmitInvariantPosition = slicePositionOnly;
+        optFull.BiasTexcoordVForTopDownFlip = effectiveBiasTexcoordV;
 #if defined(__SWITCH__)
         optFull.CanonicalizeNormalQuaternion =
             StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
@@ -1824,11 +1831,14 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
     }
     std::vector<uint16_t> rawMasks = extraVertexBoolMasks->GlobalMasks;
     if (!extraVertexBoolMasks->PerStateMasks.empty()) {
-        const uint64_t stdKey = ComputeSm3dlPicaVertexShaderStateKey(packet, false);
-        const uint64_t canonKey = ComputeSm3dlPicaVertexShaderStateKey(packet, true);
+        const uint64_t stdKey = ComputeSm3dlPicaVertexShaderStateKey(packet, false, false);
+        const uint64_t canonKey = ComputeSm3dlPicaVertexShaderStateKey(packet, true, false);
+        const uint64_t stdBiasKey = ComputeSm3dlPicaVertexShaderStateKey(packet, false, true);
+        const uint64_t canonBiasKey = ComputeSm3dlPicaVertexShaderStateKey(packet, true, true);
         for (const auto& entry : extraVertexBoolMasks->PerStateMasks) {
             if (entry.StateKey == 0U || entry.StateKey == stdKey ||
-                entry.StateKey == canonKey) {
+                entry.StateKey == canonKey || entry.StateKey == stdBiasKey ||
+                entry.StateKey == canonBiasKey) {
                 rawMasks.push_back(entry.RawMask);
             }
         }
@@ -1855,6 +1865,7 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
         specOpts.SpecializedBoolMask = effMask;
         specOpts.FastVertexMul = fastVertexMul;
         specOpts.EmitInvariantPosition = slicePositionOnly;
+        specOpts.BiasTexcoordVForTopDownFlip = effectiveBiasTexcoordV;
 #if defined(__SWITCH__)
         specOpts.CanonicalizeNormalQuaternion =
             StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
@@ -1884,13 +1895,14 @@ void EmitVertexJobsFromBytes(std::span<const uint8_t> raw,
                              StaticPrecompileExtractionStats& stats,
                              const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr,
                              bool fastVertexMul = false,
-                             bool slicePositionOnly = false) {
+                             bool slicePositionOnly = false,
+                             bool biasTexcoordV = false) {
     if (!ContainsAscii4(raw, "DVLB")) return;
     const auto extracted = ExtractPicaDvlbVertexPrograms(raw, true);
     for (const auto& entry : extracted) {
         EmitVertexJobVariants(entry.Packet, entry.State, seenVertexKeys,
                               outJobs, stats, extraVertexBoolMasks,
-                              fastVertexMul, slicePositionOnly);
+                              fastVertexMul, slicePositionOnly, biasTexcoordV);
     }
 }
 
@@ -2008,7 +2020,8 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
                         StaticPrecompileExtractionStats& stats,
                         const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr,
                         bool fastVertexMul = false,
-                        bool slicePositionOnly = false) {
+                        bool slicePositionOnly = false,
+                        bool biasTexcoordV = false) {
     if (blob.size() < 0x40U || std::memcmp(blob.data(), "SPBD", 4U) != 0) return;
 
     // 1. Pre-baked PICA200 vertex shader command lists starting with (param=0, hdr=0x000F02CB).
@@ -2095,7 +2108,7 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
 
         EmitVertexJobVariants(packet, state, seenVertexKeys, outVertexJobs,
                               stats, extraVertexBoolMasks, fastVertexMul,
-                              slicePositionOnly);
+                              slicePositionOnly, biasTexcoordV);
     }
 
     // 2. Pre-baked particle fragment TEV + MATC blocks starting with 0x804F00C0.
@@ -2729,6 +2742,7 @@ struct ArchiveWorkerAccum {
     const ExtraVertexBoolMaskSet* ExtraVertexBoolMasks = nullptr;
     bool FastVertexMul = false;
     bool SlicePositionOnly = false;
+    bool BiasTexcoordV = false;
     bool SawFlyt = false;
     bool SawBch = false;
     bool SawCmb = false;
@@ -2754,12 +2768,12 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
         EmitVertexJobsFromBytes(dec.subspan(0x80U),
                                 acc.SeenVertexKeys, acc.VertexJobs, acc.Stats,
                                 acc.ExtraVertexBoolMasks, acc.FastVertexMul,
-                                acc.SlicePositionOnly);
+                                acc.SlicePositionOnly, acc.BiasTexcoordV);
         return;
     }
     EmitVertexJobsFromBytes(dec, acc.SeenVertexKeys, acc.VertexJobs, acc.Stats,
                             acc.ExtraVertexBoolMasks, acc.FastVertexMul,
-                            acc.SlicePositionOnly);
+                            acc.SlicePositionOnly, acc.BiasTexcoordV);
     if (ExtractCmbMaterials(dec, acc.DeferredCmbMaterials, acc.Stats)) {
         acc.SawCmb = true;
     }
@@ -2787,7 +2801,7 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
         if (blob.size() >= 0x40U && std::memcmp(blob.data(), "SPBD", 4U) == 0) {
             ExtractSpbdShaders(blob, acc.SeenVertexKeys, acc.VertexJobs, acc.FragRegs, acc.Stats,
                                acc.ExtraVertexBoolMasks, acc.FastVertexMul,
-                               acc.SlicePositionOnly);
+                               acc.SlicePositionOnly, acc.BiasTexcoordV);
             continue;
         }
         if (blob.size() >= 0x38U && std::memcmp(blob.data(), "BCH\0", 4U) == 0) {
@@ -3404,7 +3418,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         }
         EmitVertexJobsFromBytes(codeBytes, seenVertexKeys, outJobs, stats,
                                 extraVertexBoolMasksPtr, options.FastVertexMul,
-                                options.SlicePositionOnly);
+                                options.SlicePositionOnly, options.BiasTexcoordVForTopDownFlip);
         CollectCodeBinFragmentRegs(codeBytes, fragRegs, stats.FoundCodeBinEftTable);
         reportProgress(1U, 1U, "code", true);
         if (options.YieldCallback) {
@@ -3445,6 +3459,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
             acc.FastVertexMul = options.FastVertexMul;
             acc.SlicePositionOnly = options.SlicePositionOnly;
+            acc.BiasTexcoordV = options.BiasTexcoordVForTopDownFlip;
             std::vector<uint8_t> buf;
             for (size_t idx = 0U; idx < extents.size(); ++idx) {
                 if (isCancelled()) {
@@ -3477,6 +3492,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
                 acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
                 acc.FastVertexMul = options.FastVertexMul;
                 acc.SlicePositionOnly = options.SlicePositionOnly;
+                acc.BiasTexcoordV = options.BiasTexcoordVForTopDownFlip;
             }
             std::atomic<size_t> nextIdx{0U};
             std::atomic<size_t> doneIdx{0U};
@@ -3526,6 +3542,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
             acc.FastVertexMul = options.FastVertexMul;
             acc.SlicePositionOnly = options.SlicePositionOnly;
+            acc.BiasTexcoordV = options.BiasTexcoordVForTopDownFlip;
             std::vector<uint8_t> buf;
             for (size_t idx = 0U; idx < szsFiles.size(); ++idx) {
                 if (isCancelled()) {
@@ -3552,6 +3569,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
                 acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
                 acc.FastVertexMul = options.FastVertexMul;
                 acc.SlicePositionOnly = options.SlicePositionOnly;
+                acc.BiasTexcoordV = options.BiasTexcoordVForTopDownFlip;
             }
             std::atomic<size_t> nextIdx{0U};
             std::atomic<size_t> doneIdx{0U};
@@ -4511,6 +4529,10 @@ void PopulateOnConsolePrecompileExtractOptions(
         (policy.PositionOnlySliceConfigOverride >= 0)
             ? (policy.PositionOnlySliceConfigOverride != 0)
             : policy.EnablePositionOnlyVertexSlicing;
+#if defined(__SWITCH__)
+    outOpts.BiasTexcoordVForTopDownFlip =
+        StarboardCtr::GetTitleIdentity().ExactPicaBottomUpTexcoordV;
+#endif
 }
 
 bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDir,
@@ -4741,6 +4763,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                 bgConfig.ExtraVertexBoolMasksPath = std::move(bgExtractOpts.ExtraVertexBoolMasksPath);
                 bgConfig.FastVertexMul = bgExtractOpts.FastVertexMul;
                 bgConfig.SlicePositionOnly = bgExtractOpts.SlicePositionOnly;
+                bgConfig.BiasTexcoordVForTopDownFlip = bgExtractOpts.BiasTexcoordVForTopDownFlip;
                 bgConfig.UamIdentity = uamIdentity;
                 bgConfig.RomfsSize = romfsSize;
                 bgConfig.CodeSize = codeSize;
@@ -5732,6 +5755,7 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
     extractOpts.ExtraVertexBoolMasksPath = mConfig.ExtraVertexBoolMasksPath;
     extractOpts.FastVertexMul = mConfig.FastVertexMul;
     extractOpts.SlicePositionOnly = mConfig.SlicePositionOnly;
+    extractOpts.BiasTexcoordVForTopDownFlip = mConfig.BiasTexcoordVForTopDownFlip;
     extractOpts.SingleThreaded = true;
     extractOpts.CancelRequested = &mCancel;
     size_t scanYieldTicks = 0U;

@@ -58,6 +58,12 @@ struct TitleIdentity {
     // tangent input, avoiding antipodal quaternion interpolation seams
     // without modifying fragment shaders.
     bool CanonicalizeVertexNormalQuaternion = true;
+    // Restore exact bottom-up PICA200 half-open texel boundary semantics
+    // (H - 1 - floor(v * H)) under top-down texture upload + (1.0 - v) by
+    // adding +2^-15 to mapped vertex texcoord V outputs so exact integer
+    // boundaries k/H on included quad edges never bleed +1 texel into the
+    // adjacent sprite row below.
+    bool ExactPicaBottomUpTexcoordV = false;
 
     // GameFontArchive, then each non-empty fallback.
     [[nodiscard]] std::vector<std::string_view> GameFontArchives() const {

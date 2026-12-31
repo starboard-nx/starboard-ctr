@@ -286,6 +286,7 @@ struct StaticPrecompileExtractOptions {
     std::filesystem::path ExtraVertexBoolMasksPath;
     bool FastVertexMul = false;
     bool SlicePositionOnly = false;
+    bool BiasTexcoordVForTopDownFlip = false;
     bool SingleThreaded = false;
     const std::atomic<bool>* CancelRequested = nullptr;
     std::function<void()> YieldCallback{};
@@ -588,6 +589,7 @@ struct BackgroundShaderUpgradeConfig {
     std::filesystem::path ExtraVertexBoolMasksPath;
     bool FastVertexMul = false;
     bool SlicePositionOnly = false;
+    bool BiasTexcoordVForTopDownFlip = false;
     std::string UamIdentity;
     uint64_t RomfsSize = 0U;
     uint64_t CodeSize = 0U;

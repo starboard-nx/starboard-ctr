@@ -970,7 +970,8 @@ void NativeA32WindowSession::PresentVisualFrame(
         const float liveHudScale =
             Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
         const bool liveHideHud =
-            Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn();
+            Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn() ||
+            titleOverlayLastResult.HideHud;
         clearedStepBottomPresents = true;
         renderStream.Submit([&, topSelection, topPresentRect, completedFrame, supersededFrames,
                              frameActors,

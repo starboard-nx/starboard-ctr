@@ -1172,6 +1172,7 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
     bool HasSource = false;
     bool ParametricVertex = false;
     bool CanonicalizeNormquat = false;
+    bool BiasTexcoordV = false;
     std::shared_ptr<const std::string> Source;
     Sm3dl::Renderer::PicaShaderSourceIdentity Identity;
     std::shared_ptr<const std::string> FallbackSource;

@@ -296,6 +296,7 @@ struct Sm3dlPicaVertexShaderGenOptions {
     bool BuildTemporalSources = true;
     bool BuildTemporalProgram = true;
     bool CanonicalizeNormalQuaternion = false;
+    bool BiasTexcoordVForTopDownFlip = false;
     bool PositionOnly = false;
     std::optional<uint16_t> SpecializedBoolMask = std::nullopt;
     bool FastVertexMul = false;
@@ -315,6 +316,7 @@ struct Sm3dlPicaVertexShaderBlueprint {
     uint64_t BaseStateKey = 0U;
     uint16_t BaseDialectFlags = 0U;
     bool CanonicalizeNormquat = false;
+    bool BiasTexcoordV = false;
     uint32_t VertexMainOffset = 0U;
     uint32_t OutputMask = 0U;
     std::array<uint32_t, 7> OutputMapRegisters{};
@@ -432,11 +434,13 @@ BuildSm3dlPicaVertexShaderBlueprint(
     const Sm3dlPicaDecodedDrawState& state,
     uint64_t baseStateKey,
     uint16_t baseDialectFlags,
-    bool canonicalizeNormalQuaternion);
+    bool canonicalizeNormalQuaternion,
+    bool biasTexcoordV = false);
 
 uint64_t ComputeSm3dlPicaVertexShaderStateKey(
     const Sm3dlPicaDrawPacket& packet,
-    bool canonicalizeNormalQuaternion = false);
+    bool canonicalizeNormalQuaternion = false,
+    bool biasTexcoordV = false);
 
 void PopulateSm3dlPicaVertexUniformState(
     const Sm3dlPicaDrawPacket& packet,
@@ -477,7 +481,31 @@ bool GenerateSm3dlPicaVertexShader(
     bool requireTranslatedProgram = false,
     bool buildTemporalSources = true,
     bool buildTemporalProgram = true,
-    bool canonicalizeNormalQuaternion = false);
+    bool canonicalizeNormalQuaternion = false,
+    bool biasTexcoordV = false);
+
+// Strips the optional bottom-up texcoord V boundary bias lines from a
+// generated canonical GLSL 4.50 vertex shader to recover the exact unbiased
+// source for zero-wait OTA fallback against older shader packs.
+// Returns an empty string when no texcoord V bias line is present.
+[[nodiscard]] inline std::string BuildSm3dlPicaUnbiasedTexcoordVVertexFallbackSource(
+    std::string_view biasedGlsl) {
+    static constexpr std::array<std::string_view, 3> kLines{{
+        "    pica_texcoord0.y += 3.0517578125e-5;\n",
+        "    pica_texcoord1.y += 3.0517578125e-5;\n",
+        "    pica_texcoord2.y += 3.0517578125e-5;\n",
+    }};
+    std::string out(biasedGlsl);
+    bool removed = false;
+    for (const std::string_view line : kLines) {
+        const size_t pos = out.find(line);
+        if (pos != std::string::npos) {
+            out.erase(pos, line.size());
+            removed = true;
+        }
+    }
+    return removed ? out : std::string{};
+}
 
 // Strips the optional normal-quaternion canonicalization uniform and block
 // from a generated canonical GLSL 4.50 vertex shader to recover the exact

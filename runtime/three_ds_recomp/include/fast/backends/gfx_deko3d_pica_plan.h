@@ -6156,7 +6156,8 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
                                                         uint32_t nativeMipLevels = 1U,
                                                         bool isBumpMap = false,
                                                         bool isSoftTranslucentVfx = false,
-                                                        bool isAlphaTestDissolve = false) noexcept {
+                                                        bool isAlphaTestDissolve = false,
+                                                        bool isPointSampled = false) noexcept {
     if (isRenderTarget || isBumpMap || IsPicaScaleForceNonColorDataFormat(nativeFormat)) {
         return false;
     }
@@ -6170,13 +6171,13 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     const bool is1xReplacement =
         hasReplacement && replacementWidth == nativeWidth && replacementHeight == nativeHeight;
     const bool worldBackdropOnFallback2d =
-        enabled && is2dUi && !IsPicaScaleForceFontOrMaskFormat(nativeFormat) &&
+        enabled && is2dUi && !isPointSampled && !IsPicaScaleForceFontOrMaskFormat(nativeFormat) &&
         (nativeMipLevels > 1U ||
          (!isDynamic && (nativeWidth > kPicaScaleForceDynamicDimThreshold ||
                          nativeHeight > kPicaScaleForceDynamicDimThreshold)));
     const bool effectiveIs2dUi = is2dUi && !worldBackdropOnFallback2d;
     if (effectiveIs2dUi) {
-        if (!allowLargeUnreplaced2d || (hasReplacement && !is1xReplacement) || isDynamic ||
+        if (!allowLargeUnreplaced2d || isPointSampled || (hasReplacement && !is1xReplacement) || isDynamic ||
             IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
             return false;
         }
@@ -6212,9 +6213,10 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 [[nodiscard]] constexpr bool ShouldUseSmooth2dArtworkScaleForce(
     bool enabled, bool is2dUi, bool isRenderTarget, uint32_t nativeWidth, uint32_t nativeHeight,
     bool hasReplacement = false, bool allowLargeUnreplaced2d = false, uint8_t nativeFormat = 0U,
-    bool isDynamic = false, uint32_t nativeMipLevels = 1U, bool isBumpMap = false) noexcept {
+    bool isDynamic = false, uint32_t nativeMipLevels = 1U, bool isBumpMap = false,
+    bool isPointSampled = false) noexcept {
     if (isRenderTarget || isBumpMap || IsPicaScaleForceNonColorDataFormat(nativeFormat) || !is2dUi ||
-        !allowLargeUnreplaced2d || hasReplacement || isDynamic ||
+        !allowLargeUnreplaced2d || isPointSampled || hasReplacement || isDynamic ||
         IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
         return false;
     }

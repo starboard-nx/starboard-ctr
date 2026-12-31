@@ -5199,20 +5199,24 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const PicaWrap wrapS = MapPicaWrap(view.NativeWrapS);
     const PicaWrap wrapT = MapPicaWrap(view.NativeWrapT);
     const bool unsupportedWrap = (wrapS == PicaWrap::Unsupported || wrapT == PicaWrap::Unsupported);
+    const bool isPointSampled = !view.MinLinear && !view.MagLinear;
     const bool allowLargeUnreplaced2d =
         mFrameGpuScaleForceLarge2dActive && levels == 1U && view.MinMipLevel == 0U && !unsupportedWrap;
     const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
         /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels,
-        isBumpMap, isSoftTranslucentVfx, isAlphaTestDissolve);
+        isBumpMap, isSoftTranslucentVfx, isAlphaTestDissolve, isPointSampled);
     const bool smooth2dArtworkBase = ShouldUseSmooth2dArtworkScaleForce(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
-        /*hasReplacement=*/false, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels, isBumpMap);
+        /*hasReplacement=*/false, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels, isBumpMap,
+        isPointSampled);
     uint32_t upscaleFactor = 1U;
     bool isWorldUpscale = false;
     if (mFrameUiUpscaleActive && !isBumpMap && !unsupportedWrap && !(is2dUi && wantGpuScaleForceBase)) {
         if (is2dUi) {
-            upscaleFactor = Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat);
+            if (!isPointSampled) {
+                upscaleFactor = Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat);
+            }
         } else if (allowWorldUpscale && view.PhysicalAddress != 0U) {
             upscaleFactor = Sm3dl::PicaWorldUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat);
             isWorldUpscale = upscaleFactor > 1U;
@@ -5311,7 +5315,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                        /*isRenderTarget=*/false, view.Width, view.Height, /*hasReplacement=*/true,
                                        replTex.ReplacementWidth, replTex.ReplacementHeight,
                                        allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels,
-                                       isBumpMap, isSoftTranslucentVfx, effCutout)) {
+                                       isBumpMap, isSoftTranslucentVfx, effCutout, isPointSampled)) {
             uint64_t* sfLastUsed = nullptr;
             bool sfMultiLevel = false;
             int8_t sfLodBiasQuarters = 0;

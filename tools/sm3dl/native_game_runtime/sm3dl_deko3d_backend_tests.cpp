@@ -12910,8 +12910,11 @@ int main() {
           Require(ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, true, 12U, false, 1U) &&
                       !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 512U, 512U, true, 12U, false, 1U) &&
                       !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, false, 12U, false, 1U) &&
-                      !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, true, 11U, false, 1U),
-                  "Wave 24B: 1.0x 2D/ortho pack backdrops upscale when allowLargeUnreplaced2d is active");
+                      !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, true, 11U, false, 1U) &&
+                      !ShouldGpuScaleForceTexture(true, true, false, 512U, 256U, false, 0U, 0U, true, 0U, false, 1U, false, false, false, true) &&
+                      !Fast::Deko3d::ShouldUseSmooth2dArtworkScaleForce(true, true, false, 512U, 256U, false, true, 0U, false, 1U, false, true) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, false, 0U, false, 1U, false, false, false, true),
+                  "Wave 24B: 1.0x 2D/ortho pack backdrops upscale when linear while point-sampled 2D UI atlases stay native");
 
           // Soft translucent VFX & 32x64/64x32 shadow-gradient atlases stay native while
           // 64x64 / 128x64 blended decals and opaque 32x64 world textures upscale via EASU.

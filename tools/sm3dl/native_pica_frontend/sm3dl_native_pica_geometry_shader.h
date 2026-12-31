@@ -99,7 +99,8 @@ struct Sm3dlPicaGeometryLoaderSlice {
 
 [[nodiscard]] inline uint64_t ComputeSm3dlPicaGeometryPassthroughVertexKey(
     const Sm3dlPicaGeometryPipelineConfig& cfg,
-    bool canonicalizeNormalQuaternion = false) noexcept {
+    bool canonicalizeNormalQuaternion = false,
+    bool biasTexcoordV = false) noexcept {
     constexpr uint64_t kFnvPrime = 1099511628211ULL;
     uint64_t hash = 0x6773506173733031ULL; // distinct passthrough domain
     const auto mix32 = [&](uint32_t v) noexcept {
@@ -116,6 +117,9 @@ struct Sm3dlPicaGeometryLoaderSlice {
     if (canonicalizeNormalQuaternion) {
         mix32(0x434E5131U); // "CNQ1"
     }
+    if (biasTexcoordV) {
+        mix32(0x42545631U); // "BTV1"
+    }
     return hash;
 }
 
@@ -126,7 +130,8 @@ inline bool GenerateSm3dlPicaGeometryPassthroughVertexShader(
     const Sm3dlPicaGeometryPipelineConfig& cfg,
     bool framebufferFlipped,
     Sm3dlPicaGeneratedVertexShader& shader,
-    bool canonicalizeNormalQuaternion = false) {
+    bool canonicalizeNormalQuaternion = false,
+    bool biasTexcoordV = false) {
     struct SemanticSlot {
         bool Present = false;
         uint8_t InputIndex = 0;
@@ -219,11 +224,22 @@ inline bool GenerateSm3dlPicaGeometryPassthroughVertexShader(
            << "    pica_view = vec3(" << componentExpr(18, "1.0") << ", "
            << componentExpr(19, "1.0") << ", " << componentExpr(20, "1.0") << ");\n"
            << "    pica_texcoord2 = vec2(" << componentExpr(22, "1.0") << ", "
-           << componentExpr(23, "1.0") << ");\n"
-              "}\n";
+           << componentExpr(23, "1.0") << ");\n";
+    if (biasTexcoordV) {
+        if (semantics[13].Present) {
+            source << "    pica_texcoord0.y += 3.0517578125e-5;\n";
+        }
+        if (semantics[15].Present) {
+            source << "    pica_texcoord1.y += 3.0517578125e-5;\n";
+        }
+        if (semantics[23].Present) {
+            source << "    pica_texcoord2.y += 3.0517578125e-5;\n";
+        }
+    }
+    source << "}\n";
 
     shader.StateKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(
-        cfg, canonicalizeNormalQuaternion);
+        cfg, canonicalizeNormalQuaternion, biasTexcoordV);
     shader.Source = source.str();
     shader.SourceIdentity = Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);
     shader.TemporalProgram = std::move(temporalProgram);

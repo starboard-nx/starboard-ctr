@@ -2975,6 +2975,87 @@ int main(int argc, char** argv) {
             Require(Sm3dlNativeGame::BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(gsOn.Source) == gsOff.Source,
                     "geometry passthrough VS OTA fallback helper must recover byte-identical v6 GLSL");
         }
+
+        // 2d. ExactPicaBottomUpTexcoordV (BiasTexcoordVForTopDownFlip):
+        //     adds +2^-15 (3.0517578125e-5) only to mapped V outputs so
+        //     top-down floor((1.0 - v) * H) matches bottom-up H - 1 - floor(v * H)
+        //     at exact texel boundaries k/H, with distinct StateKey and
+        //     byte-exact OTA fallback helper.
+        {
+            auto pktNoTc = makeTestPacket(false);
+            auto stNoTc = makeTestState(false);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader vNoTcOff, vNoTcOn;
+            std::string err;
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions optOff{};
+            optOff.CanonicalizeNormalQuaternion = false;
+            optOff.BiasTexcoordVForTopDownFlip = false;
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions optOn = optOff;
+            optOn.BiasTexcoordVForTopDownFlip = true;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(*pktNoTc, stNoTc, vNoTcOff, optOff, &err) &&
+                        Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(*pktNoTc, stNoTc, vNoTcOn, optOn, &err),
+                    err);
+            Require(vNoTcOff.Source == vNoTcOn.Source,
+                    "VS without mapped texcoord V must stay byte-identical under BiasTexcoordVForTopDownFlip");
+            Require(vNoTcOff.StateKey != vNoTcOn.StateKey,
+                    "BiasTexcoordVForTopDownFlip must separate vertex StateKey");
+            Require(Sm3dlNativeGame::BuildSm3dlPicaUnbiasedTexcoordVVertexFallbackSource(vNoTcOn.Source).empty(),
+                    "VS without texcoord V bias must produce empty unbiased fallback");
+
+            // Map texcoord0 (12, 13) and texcoord1 (14, 15) on output reg 1.
+            auto pktTc = makeTestPacket(false);
+            pktTc->Registers[0x4FU] = 1U; // 2 outputs (pos + tc0/tc1)
+            pktTc->Registers[0x51U] = 0x0F0E0D0CU; // x=tc0.u(12), y=tc0.v(13), z=tc1.u(14), w=tc1.v(15)
+            auto stTc = makeTestState(false);
+            stTc.ShaderInterface.OutputMask = 0x3U;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader vTcOff, vTcOn, vTcPosOnly;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(*pktTc, stTc, vTcOff, optOff, &err) &&
+                        Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(*pktTc, stTc, vTcOn, optOn, &err),
+                    err);
+            Require(vTcOff.Source.find("3.0517578125e-5") == std::string::npos &&
+                        vTcOn.Source.find("    pica_texcoord0.y += 3.0517578125e-5;\n") != std::string::npos &&
+                        vTcOn.Source.find("    pica_texcoord1.y += 3.0517578125e-5;\n") != std::string::npos &&
+                        vTcOn.Source.find("    pica_texcoord2.y += 3.0517578125e-5;\n") == std::string::npos,
+                    "BiasTexcoordVForTopDownFlip must bias only mapped texcoord V channels");
+            Require(Sm3dlNativeGame::BuildSm3dlPicaUnbiasedTexcoordVVertexFallbackSource(vTcOn.Source) == vTcOff.Source,
+                    "unbiased texcoord V fallback helper must recover byte-identical pre-bias VS");
+
+            auto optPosOn = optOn;
+            optPosOn.PositionOnly = true;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(*pktTc, stTc, vTcPosOnly, optPosOn, &err), err);
+            Require(vTcPosOnly.Source.find("3.0517578125e-5") == std::string::npos,
+                    "PositionOnly VS must never emit texcoord V bias");
+
+            // Blueprint generation preserves BiasTexcoordV.
+            const auto bpBias = Sm3dlNativeGame::BuildSm3dlPicaVertexShaderBlueprint(
+                *pktTc, stTc, vTcOn.StateKey, 0U, false, true);
+            Require(bpBias != nullptr && bpBias->BiasTexcoordV,
+                    "vertex blueprint must preserve BiasTexcoordV");
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader bpOut;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShaderFromBlueprint(
+                        *bpBias, false, std::nullopt, bpOut, &err),
+                    err);
+            Require(bpOut.Source == vTcOn.Source,
+                    "blueprint VS with BiasTexcoordV must match direct VS generation");
+
+            // Geometry passthrough VS also honors biasTexcoordV.
+            Sm3dlNativeGame::Sm3dlPicaGeometryPipelineConfig gsTc{};
+            gsTc.GsOutputMask = 0x3U;
+            gsTc.OutmapTotal = 2U;
+            gsTc.OutmapRegs[0] = 0x03020100U;
+            gsTc.OutmapRegs[1] = 0x17160D0CU; // tc0.u(12), tc0.v(13), tc2.u(22), tc2.v(23)
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader gsTcOff, gsTcOn;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaGeometryPassthroughVertexShader(
+                        gsTc, false, gsTcOff, false, false) &&
+                        Sm3dlNativeGame::GenerateSm3dlPicaGeometryPassthroughVertexShader(
+                            gsTc, false, gsTcOn, false, true),
+                    "geometry passthrough VS with biasTexcoordV generation failed");
+            Require(gsTcOff.StateKey != gsTcOn.StateKey &&
+                        gsTcOn.Source.find("    pica_texcoord0.y += 3.0517578125e-5;\n") != std::string::npos &&
+                        gsTcOn.Source.find("    pica_texcoord1.y += 3.0517578125e-5;\n") == std::string::npos &&
+                        gsTcOn.Source.find("    pica_texcoord2.y += 3.0517578125e-5;\n") != std::string::npos &&
+                        Sm3dlNativeGame::BuildSm3dlPicaUnbiasedTexcoordVVertexFallbackSource(gsTcOn.Source) == gsTcOff.Source,
+                    "geometry passthrough VS must bias only mapped V channels with byte-exact fallback");
+        }
     }
 
     // 0-draw command list P3D ordering (e.g. right-eye-skipped stereo pass):
