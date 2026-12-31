@@ -448,6 +448,7 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                              1000.0 / static_cast<double>(presentedWindow)
                        : 0.0)
                << " drs_pair_ms=" << current.DrsPairMs
+               << " drs_budget_ms=" << current.DrsBudgetMs
                << " drs_changes=" << (current.Drs.Changes - previous.Drs.Changes)
                << " drs_downs=" << (current.Drs.Downs - previous.Drs.Downs)
                << " drs_ups=" << (current.Drs.Ups - previous.Drs.Ups)

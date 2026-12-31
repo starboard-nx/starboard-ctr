@@ -136,7 +136,8 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
   const uint32_t rateHz = realtimePacer.TargetRateHz() != 0U
                               ? realtimePacer.TargetRateHz()
                               : 60U;
-  if (interpolationPacingConfigured && rateHz == interpolationPacingRateHz) {
+  if (interpolationPacingConfigured && rateHz == interpolationPacingRateHz &&
+      visualInterpolationEnabled == interpolationPacingVisualInterpolation) {
     // A backend reset (InitNativePica) forgets the namespace scale.
     if (interpolationPacing.ReducedAvailable() &&
         api.PicaNamespaceResolutionScale(kReducedVisualRenderTargetNamespace) !=
@@ -150,6 +151,9 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
   const bool firstConfiguration = !interpolationPacingConfigured;
   interpolationPacingConfigured = true;
   interpolationPacingRateHz = rateHz;
+  interpolationPacingVisualInterpolation = visualInterpolationEnabled;
+  drsPrepassExemptTracker.Reset();
+  drsPairingTracker.Reset();
   const auto &options = interpolationPacingOptions;
   const float baseScale =
       api.PicaNamespaceResolutionScale(kVisualInterpolationRenderTargetNamespace);
@@ -367,6 +371,8 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
 #endif
   constexpr uint8_t kDeko3dVariantDepthPrepass = 1U << 0U;
   constexpr uint8_t kDeko3dVariantSuppressDrs = 1U << 1U;
+  constexpr uint8_t kDeko3dVariantPrepassDrsExempt = 1U << 2U;
+  constexpr uint8_t kDeko3dVariantUnpairedSingleFrame = 1U << 3U;
   const uint64_t fastLoadReleaseNow = Sm3dlNativeGame::SwitchFastLoadReleaseCount();
   if (fastLoadReleaseNow != lastFastLoadReleaseCount) {
     lastFastLoadReleaseCount = fastLoadReleaseNow;
@@ -444,17 +450,35 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
                                                  : nullptr;
   const std::string_view drsStageView =
       drsStageName != nullptr ? std::string_view(drsStageName) : std::string_view{};
+  bool drsStageChangedNow = false;
+  const uint64_t drsStageGenNow =
+      drsStageChangeGeneration.load(std::memory_order_acquire);
+  if (drsStageGenNow != lastDrsStageChangeGeneration) {
+    lastDrsStageChangeGeneration = drsStageGenNow;
+    drsStageChangedNow = true;
+  }
   if (drsStageView != lastDrsStageName) {
     const bool seamlessTileTransition =
         IsSameSeamlessWorldTileTransition(lastDrsStageName, drsStageView);
     const bool enteredRealStage = !drsStageView.empty();
+    const bool distinctRealStage =
+        enteredRealStage && drsStageView != lastDrsNonEmptyStageName;
     lastDrsStageName.assign(drsStageView);
-    if (enteredRealStage && !seamlessTileTransition) {
-      drsWarmupGraceFrames =
-          std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
-      drsConsecutiveUploadSuppressFrames = 0U;
-      drsConsecutiveShaderCompileSuppressFrames = 0U;
+    if (enteredRealStage) {
+      lastDrsNonEmptyStageName.assign(drsStageView);
+      if (!seamlessTileTransition) {
+        drsWarmupGraceFrames =
+            std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
+        drsConsecutiveUploadSuppressFrames = 0U;
+        drsConsecutiveShaderCompileSuppressFrames = 0U;
+      }
+      if (distinctRealStage) {
+        drsStageChangedNow = true;
+      }
     }
+  }
+  if (drsStageChangedNow && dynamicResolutionActive) {
+    dynamicResolution.NotifyStageChange();
   }
   const auto drsGpuStats = apiPointer->GetNativePicaBackendStats();
   bool uploadBurstNow = false;
@@ -524,7 +548,12 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     --pauseResumeDrsGraceFrames;
   }
   const bool drsActiveNonStageScene =
-      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Map;
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Map ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Title ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::TitleMenu ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Menu;
   const bool non3dOrTransitionNow =
       !Sm3dlNativeGame::Sm3dlPicaLastPictureHad3dDraws() ||
       sceneTransitionActiveForRender.load(std::memory_order_acquire) ||
@@ -535,13 +564,25 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
       autoSaveDrsGrace || pauseOrResumeGrace || screenshotDrsGrace,
       non3dOrTransitionNow, warmupOrUploadActive);
   Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
+  const bool prepassUsedThisFrame =
+      Sm3dlNativeGame::Sm3dlPicaLastPictureUsedDepthPrepass();
+  const bool prepassTrialOrCheckNow =
+      Sm3dlNativeGame::Sm3dlPicaLastPictureDepthPrepassTrialOrCheck();
+  const bool prepassDrsExemptNow = drsPrepassExemptTracker.ObserveFrame(
+      prepassUsedThisFrame, prepassTrialOrCheckNow);
+  const bool isStepFrameNow =
+      kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
+  const bool unpairedSingleFrameNow =
+      !visualInterpolationEnabled ||
+      drsPairingTracker.ObserveRenderedFrame(isStepFrameNow,
+                                             cadenceGovernor.DropsInBetween());
   const bool gpuAvailable = timer.Available() || deko3dTiming;
   if (deko3dTiming) {
     const uint8_t variant =
-        (Sm3dlNativeGame::Sm3dlPicaLastPictureUsedDepthPrepass()
-             ? kDeko3dVariantDepthPrepass
-             : 0U) |
-        (suppressDrsNow ? kDeko3dVariantSuppressDrs : 0U);
+        (prepassUsedThisFrame ? kDeko3dVariantDepthPrepass : 0U) |
+        (suppressDrsNow ? kDeko3dVariantSuppressDrs : 0U) |
+        (prepassDrsExemptNow ? kDeko3dVariantPrepassDrsExempt : 0U) |
+        (unpairedSingleFrameNow ? kDeko3dVariantUnpairedSingleFrame : 0U);
     Fast::Deko3dTagFrame(kind, costCpuMs, variant);
   }
   timer.EndFrame(kind, costCpuMs);
@@ -557,10 +598,16 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     glFlush();
   }
 #endif
+  const double singlePeriodMs =
+      interpolationPacingRateHz > 0U
+          ? (1000.0 / static_cast<double>(interpolationPacingRateHz))
+          : (1000.0 / 60.0);
   Sm3dlNativeGame::HandheldGpuDrainBatch handheldDrain{};
   const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result,
                                bool tailLate, bool suppressDrsSample,
-                               bool rawTailMissedSwap = false) {
+                               bool rawTailMissedSwap = false,
+                               bool prepassDrsExempt = false,
+                               bool unpairedSingleFrame = false) {
     if (result.Kind >= gpuMs.size()) return;
     spikeGpuMs = result.Milliseconds; // newest GPU result (logs/spikes.txt)
     spikeGpuKind = result.Kind;
@@ -571,19 +618,25 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     gpuMs[result.Kind] += result.Milliseconds;
     ++gpuFrames[result.Kind];
     // Dynamic resolution learns the GPU side only (a smaller image saves
-    // no render-thread time): the step frame, twice while interpolating
-    // (the in-between frame is one more replay of the same scene).
-    // tour19: on the governor's terms (sm3dl_native_dynamic_resolution.h):
-    // its shedding of in-between frames counts when the GPU, not the render
-    // thread's own work, is the larger side of the pair.
-    if (dynamicResolutionActive && !suppressDrsSample &&
+    // no render-thread time): the step frame, twice while paired-interpolating
+    // (the in-between frame is one more replay of the same scene), or once
+    // against the single-refresh budget when presenting unpaired native 60 Hz.
+    // Prepass Trial/Check and toggle-transition frames are exempt from DRS
+    // sampling while still feeding the prepass tuner itself.
+    const bool drsExemptSample = suppressDrsSample || prepassDrsExempt;
+    if (dynamicResolutionActive && !drsExemptSample &&
         result.Kind ==
             static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step)) {
-      const double pairMs = visualInterpolationEnabled
-                                ? 2.0 * result.Milliseconds
-                                : result.Milliseconds;
+      const bool useSingleFrameBudget =
+          !visualInterpolationEnabled || unpairedSingleFrame;
+      const double effectiveDrsBudgetMs =
+          useSingleFrameBudget ? singlePeriodMs : (2.0 * singlePeriodMs);
+      dynamicResolution.SetBudgetMs(effectiveDrsBudgetMs);
+      const double pairMs = useSingleFrameBudget
+                                ? result.Milliseconds
+                                : (2.0 * result.Milliseconds);
       const bool shedding =
-          visualInterpolationEnabled &&
+          !useSingleFrameBudget && visualInterpolationEnabled &&
           (interpolationPacing.Level() != interpolationPacing.PreferredLevel() ||
            cadenceGovernor.DropsInBetween());
       const double busyPairMs = 2.0 * drsRenderBusyAverageMs;
@@ -602,11 +655,10 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
           shedding &&
               pairMs + dynamicResolution.Config().HiddenGpuMs >= busyPairMs,
           tailLate, false, freezeDrsDown, rawTailMissedSwap);
-    } else if (dynamicResolutionActive && suppressDrsSample &&
+    } else if (dynamicResolutionActive && drsExemptSample &&
                result.Kind ==
                    static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step)) {
-      // A suppressed step sample (stage load, transition, pause, warmup) ends
-      // a run of stall outliers.
+      // A suppressed or prepass-probe step sample ends a run of stall outliers.
       dynamicResolution.ResetOutlierStreak();
     }
     // Both sides of a frame overlap the neighbouring frames: the pair fits
@@ -618,11 +670,18 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     }
   };
   timer.Poll([&](const Sm3dlNativeGame::NativeGpuFrameTime &result) {
-    onGpuResult(result, false, suppressDrsNow);
+    onGpuResult(result, false, suppressDrsNow, false, prepassDrsExemptNow,
+                unpairedSingleFrameNow);
   });
   for (Fast::Deko3dGpuFrame frame; deko3dTiming && Fast::Deko3dTakeGpuFrame(frame);) {
     const bool frameSuppressDrs =
         suppressDrsNow || (frame.Variant & kDeko3dVariantSuppressDrs) != 0U;
+    const bool framePrepassDrsExempt =
+        prepassDrsExemptNow ||
+        (frame.Variant & kDeko3dVariantPrepassDrsExempt) != 0U;
+    const bool frameUnpairedSingleFrame =
+        !visualInterpolationEnabled ||
+        (frame.Variant & kDeko3dVariantUnpairedSingleFrame) != 0U;
     // config/depth_prepass = auto: feed gpu_ms directly when GPU timestamps are
     // active so render-thread CPU time never hides a real GPU prepass win.
     if (!frameSuppressDrs &&
@@ -643,7 +702,8 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
         hitchPendingTailLateGpuMs = frame.Milliseconds;
       }
     }
-    onGpuResult(result, frame.TailLate, frameSuppressDrs, frame.RawTailMissedSwap);
+    onGpuResult(result, frame.TailLate, frameSuppressDrs, frame.RawTailMissedSwap,
+                framePrepassDrsExempt, frameUnpairedSingleFrame);
   }
   handheldDrain.ApplyToSample(
       handheldClockSampleValid, handheldClockSampleDropped,
@@ -689,6 +749,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   perf.DecisionBudgetMs = interpolationPacing.DecisionBudgetMs();
   perf.DrsScale = dynamicResolutionActive ? dynamicResolution.Scale() : 0.0F;
   perf.DrsPairMs = dynamicResolution.AveragePairMs();
+  perf.DrsBudgetMs = dynamicResolution.BudgetMs();
   perf.Drs = dynamicResolution.Stats();
 }
 

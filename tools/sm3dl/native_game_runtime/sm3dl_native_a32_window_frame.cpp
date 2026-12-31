@@ -1189,6 +1189,9 @@ bool NativeA32WindowSession::RunFrame() {
       const std::string_view modeView = modePtr != nullptr ? std::string_view(modePtr) : std::string_view{};
       const bool stageChanged = !stageView.empty() && stageView != sceneTransitionPrevStage;
       const bool modeChanged = !modeView.empty() && modeView != sceneTransitionPrevMode;
+      if (stageChanged) {
+        drsStageChangeGeneration.fetch_add(1U, std::memory_order_release);
+      }
       if (!stageView.empty()) {
         sceneTransitionPrevStage.assign(stageView);
       }
@@ -4160,6 +4163,9 @@ bool NativeA32WindowSession::RunFrame() {
         modePtrPost != nullptr ? std::string_view(modePtrPost) : std::string_view{};
     const bool stageChangedPost = !stageViewPost.empty() && stageViewPost != sceneTransitionPrevStage;
     const bool modeChangedPost = !modeViewPost.empty() && modeViewPost != sceneTransitionPrevMode;
+    if (stageChangedPost) {
+      drsStageChangeGeneration.fetch_add(1U, std::memory_order_release);
+    }
     if (!stageViewPost.empty()) {
       sceneTransitionPrevStage.assign(stageViewPost);
     }

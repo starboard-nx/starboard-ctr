@@ -815,6 +815,8 @@ private:
   uint32_t pauseResumeDrsGraceFrames = 0U;
   std::atomic<uint64_t> savestateLoadGeneration{0U};
   uint64_t lastSavestateLoadGeneration = 0U;
+  std::atomic<uint64_t> drsStageChangeGeneration{0U};
+  uint64_t lastDrsStageChangeGeneration = 0U;
   uint32_t drsWarmupGraceFrames = Sm3dlNativeGame::kDrsWarmupGraceFrames;
   uint32_t drsUploadGraceFrames = 0U;
   uint32_t drsConsecutiveUploadSuppressFrames = 0U;
@@ -827,6 +829,9 @@ private:
   uint64_t drsPrevTextureCreateNs = 0U;
   uint64_t drsPrevProgramLoadNs = 0U;
   std::string lastDrsStageName;
+  std::string lastDrsNonEmptyStageName;
+  Sm3dlNativeGame::DynamicResolutionPrepassExemptTracker drsPrepassExemptTracker;
+  Sm3dlNativeGame::DynamicResolutionPairingTracker drsPairingTracker;
   // Presentation cadence (render thread): counters and the locked 30.
   Sm3dlNativeGame::NativeCadenceGovernor cadenceGovernor;
   bool cadenceGovernorConfigured = false;
@@ -848,6 +853,7 @@ private:
   Sm3dlNativeGame::ReducedReplayScratch reducedReplayScratch;
   bool interpolationPacingConfigured = false;
   uint32_t interpolationPacingRateHz = 0U;
+  bool interpolationPacingVisualInterpolation = false;
   bool skipNativeReplay = false;
   uint64_t lastDependencyFlushNamespace = 0U;
   // Work taken off the game thread (config/offload_*; sm3dl_native_offload.h).
@@ -1023,6 +1029,7 @@ private:
     float DrsScale = 0.0F;
     float DrsMinScale = 0.0F;
     double DrsPairMs = 0.0;
+    double DrsBudgetMs = 0.0;
     Sm3dlNativeGame::DynamicResolutionStats Drs{};
   };
   std::mutex interpolationPerfMutex;

@@ -119,6 +119,10 @@ struct DynamicResolutionConfig {
   // - DownSettleSteps: settle steps after a down-step (0 uses SettleSteps).
   // - TailLateImmediateAboveDown: step down immediately on the first GPU-bound
   //   late tail when raw pairMs >= DownFraction * budget.
+  // Up-step hold window (in observed step frames) armed on StageChanged
+  // transitions so crossing a stage/region boundary never bounces DRS back up
+  // before the new area settles, while still permitting down-steps.
+  uint32_t StageChangeHoldUpSteps = 120U;
   double EmergencyDownFraction = 0.0;
   double SevereDownFraction = 0.0;
   uint32_t EmergencyAfter = 1U;
@@ -152,6 +156,84 @@ inline constexpr uint32_t kDrsMaxConsecutiveOutlierDiscards = 3U;
 inline constexpr uint32_t kDrsSustainedRawTailMissWindowSteps = 30U;
 inline constexpr uint32_t kDrsSustainedRawTailMissDownCount = 12U;
 inline constexpr double kDrsSustainedRawTailMissGpuFloorFraction = 0.78;
+// Default up-step hold window after StageChanged (~2 s at native 60 Hz; 60
+// step frames = 120 display frames = ~2 s in 30->60 interpolated mode).
+inline constexpr uint32_t kDrsStageChangeHoldUpSteps = 120U;
+inline constexpr uint32_t kDrsStageChangeHoldUpStepsInterpolated = 60U;
+// Trailing frames exempt from DRS sampling after a depth-prepass state toggle
+// or exiting a Trial/Check block so lagged GPU timestamps cannot poison DRS.
+inline constexpr uint32_t kDrsPrepassToggleGraceFrames = 4U;
+// Consecutive non-locked-30 Step frames required to recognize unpaired native
+// 60 Hz presentation (e.g. native 60 FPS non-stage 3D menus/maps inside a
+// 30->60 interpolated session) and apply the single-refresh 16.67 ms budget.
+inline constexpr uint32_t kDrsUnpairedNativeStepThreshold = 4U;
+
+// Tracks depth-prepass Trial/Check blocks and prepass ON/OFF toggle transitions
+// so DRS sampling skips probe/transition frames (while still letting the
+// depth-prepass tuner itself consume every frame's GPU timestamp).
+struct DynamicResolutionPrepassExemptTracker {
+  bool HasLastPrepassState = false;
+  bool LastPrepassUsed = false;
+  bool LastTrialOrCheck = false;
+  uint32_t ToggleGraceRemaining = 0U;
+
+  void Reset() noexcept {
+    HasLastPrepassState = false;
+    LastPrepassUsed = false;
+    LastTrialOrCheck = false;
+    ToggleGraceRemaining = 0U;
+  }
+
+  // Called once per rendered picture at frame tag time.
+  // Returns true when this picture must be exempt from DRS sampling.
+  [[nodiscard]] bool ObserveFrame(bool prepassUsedNow,
+                                  bool trialOrCheckNow) noexcept {
+    const bool toggled =
+        (HasLastPrepassState && prepassUsedNow != LastPrepassUsed) ||
+        (LastTrialOrCheck && !trialOrCheckNow);
+    HasLastPrepassState = true;
+    LastPrepassUsed = prepassUsedNow;
+    LastTrialOrCheck = trialOrCheckNow;
+    if (toggled) {
+      ToggleGraceRemaining = kDrsPrepassToggleGraceFrames;
+    }
+    const bool exempt = trialOrCheckNow || ToggleGraceRemaining > 0U;
+    if (!trialOrCheckNow && ToggleGraceRemaining > 0U) {
+      --ToggleGraceRemaining;
+    }
+    return exempt;
+  }
+};
+
+// Detects when a 30->60 interpolated session is presenting unpaired native-rate
+// Step frames (every refresh is a Step with no in-between pictures and cadence
+// is not locked to 30 Hz) so DRS evaluates each frame against the single-frame
+// 16.67 ms budget rather than a 33.33 ms pair budget.
+struct DynamicResolutionPairingTracker {
+  uint32_t ConsecutiveUnpairedSteps = 0U;
+  bool UnpairedNativeActive = false;
+
+  void Reset() noexcept {
+    ConsecutiveUnpairedSteps = 0U;
+    UnpairedNativeActive = false;
+  }
+
+  [[nodiscard]] bool ObserveRenderedFrame(bool isStepFrame,
+                                          bool isThirtyLockedStep) noexcept {
+    if (isThirtyLockedStep || !isStepFrame) {
+      ConsecutiveUnpairedSteps = 0U;
+      UnpairedNativeActive = false;
+      return false;
+    }
+    if (ConsecutiveUnpairedSteps < kDrsUnpairedNativeStepThreshold) {
+      ++ConsecutiveUnpairedSteps;
+    }
+    if (ConsecutiveUnpairedSteps >= kDrsUnpairedNativeStepThreshold) {
+      UnpairedNativeActive = true;
+    }
+    return UnpairedNativeActive;
+  }
+};
 
 [[nodiscard]] constexpr bool IsDynamicResolutionUploadBurst(
     uint64_t texturesNew, uint64_t programsNew, uint64_t textureCreateDeltaNs,
@@ -208,6 +290,7 @@ inline void ApplyDynamicResolutionBackendProfile(
       cfg.TailLateGpuFloorFraction = 0.92;
       cfg.TailLateDownCount = 3U;
       cfg.TailLateHoldUpSteps = 45U;
+      cfg.StageChangeHoldUpSteps = kDrsStageChangeHoldUpSteps;
     } else {
       cfg.HiddenGpuMs = 1.5;
       cfg.FixedFraction = 0.35;
@@ -225,6 +308,7 @@ inline void ApplyDynamicResolutionBackendProfile(
       cfg.TailLateGpuFloorFraction = 0.0;
       cfg.TailLateDownCount = 2U;
       cfg.TailLateHoldUpSteps = 180U;
+      cfg.StageChangeHoldUpSteps = kDrsStageChangeHoldUpSteps;
     }
   } else {
     if (deko3dTiming) {
@@ -244,6 +328,7 @@ inline void ApplyDynamicResolutionBackendProfile(
       cfg.TailLateGpuFloorFraction = 0.90;
       cfg.TailLateDownCount = 3U;
       cfg.TailLateHoldUpSteps = 25U;
+      cfg.StageChangeHoldUpSteps = kDrsStageChangeHoldUpStepsInterpolated;
     } else {
       cfg.HiddenGpuMs = 3.0;
       cfg.FixedFraction = 0.35;
@@ -261,6 +346,7 @@ inline void ApplyDynamicResolutionBackendProfile(
       cfg.TailLateGpuFloorFraction = 0.0;
       cfg.TailLateDownCount = 2U;
       cfg.TailLateHoldUpSteps = 180U;
+      cfg.StageChangeHoldUpSteps = kDrsStageChangeHoldUpStepsInterpolated;
     }
   }
 }
@@ -405,9 +491,44 @@ public:
     mTailLateWindowSteps = 0U;
     mTailLateWindowCount = 0U;
     mTailLateHoldUp = 0U;
+    mStageChangeHoldUp = 0U;
     mWasFreezeDown = false;
     mOutlierStreak = 0U;
     mBackoff.fill(1U);
+  }
+
+  // Updates the active frame/pair budget (e.g. switching between paired 30->60
+  // 33.33 ms and unpaired native 60 Hz 16.67 ms) while preserving the current
+  // scale level, bounce backoff table, and stage-change hold window.
+  void SetBudgetMs(double budgetMs) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &budgetMs, sizeof bits);
+    if (((bits >> 52) & 0x7FFU) == 0x7FFU || !(budgetMs > 0.0)) {
+      return;
+    }
+    if (std::fabs(budgetMs - mBudgetMs) <= 1.0e-3) {
+      return;
+    }
+    mBudgetMs = budgetMs;
+    mAverageMs = 0.0;
+    mOver = 0U;
+    mEmergencyOver = 0U;
+    mUnder = 0U;
+  }
+
+  // Arms an up-step hold window after StageChanged transitions (defaulting to
+  // StageChangeHoldUpSteps when holdSteps == 0). Suppresses upward scale steps
+  // until the hold expires while still allowing emergency/sustained down-steps.
+  void NotifyStageChange(uint32_t holdSteps = 0U) noexcept {
+    const uint32_t steps =
+        holdSteps > 0U ? holdSteps : mConfig.StageChangeHoldUpSteps;
+    if (steps > mStageChangeHoldUp) {
+      mStageChangeHoldUp = steps;
+    }
+    mUnder = 0U;
+  }
+  [[nodiscard]] uint32_t StageChangeHoldUpRemaining() const noexcept {
+    return mStageChangeHoldUp;
   }
 
   // Level 0 is MaxScale; level n is n steps below.
@@ -505,6 +626,10 @@ public:
         (totalPairMs >= kDrsSustainedRawTailMissGpuFloorFraction * mBudgetMs);
     pairMs = totalPairMs;
     ++mStats.Steps;
+    const bool stageChangeHoldUp = mStageChangeHoldUp > 0U;
+    if (mStageChangeHoldUp > 0U) {
+      --mStageChangeHoldUp;
+    }
     if (mLastWasUp && mSinceUp < mConfig.BounceWindow &&
         ++mSinceUp >= mConfig.BounceWindow) {
       // The level reached by the last up step held: no more backoff there.
@@ -615,7 +740,7 @@ public:
       }
       mOver = 0U;
     }
-    if (mLevel == 0U || freezeUp) {
+    if (mLevel == 0U || freezeUp || stageChangeHoldUp) {
       mUnder = 0U;
       return false;
     }
@@ -689,6 +814,7 @@ private:
   uint32_t mRawTailMissWindowSteps = 0U;
   uint32_t mRawTailMissWindowCount = 0U;
   uint32_t mTailLateHoldUp = 0U;
+  uint32_t mStageChangeHoldUp = 0U;
   bool mWasFreezeDown = false;
   uint32_t mOutlierStreak = 0U;
   std::array<uint32_t, kMaxLevels> mBackoff{};

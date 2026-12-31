@@ -2,6 +2,7 @@
 // limits, hysteresis, settling after a change, bounce backoff and the
 // config parser.
 #include "sm3dl_native_dynamic_resolution.h"
+#include "sm3dl_native_gpu_variant_tuner.h"
 #include "fast/backends/gl_pica_dynamic_scale.h"
 
 #include <cmath>
@@ -1483,6 +1484,370 @@ void TestSustainedRawTailMissedSwapFallback() {
   }
 }
 
+// Item 1: StageChanged up-step hold window (~2s: 120 frames at native 60 Hz,
+// 60 steps = 120 display frames in 30->60 interpolated mode). Prevents rapid
+// scale bounces across overworld/stage transitions while still allowing
+// immediate emergency/sustained down-steps.
+void TestStageChangeHoldUpWindow() {
+  using Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile;
+  using Sm3dlNativeGame::kDrsStageChangeHoldUpSteps;
+  using Sm3dlNativeGame::kDrsStageChangeHoldUpStepsInterpolated;
+
+  static_assert(kDrsStageChangeHoldUpSteps == 120U);
+  static_assert(kDrsStageChangeHoldUpStepsInterpolated == 60U);
+
+  const double budget60 = 1000.0 / 60.0;
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 3.0F;
+  cfg.MinScale = 2.0F;
+  ApplyDynamicResolutionBackendProfile(cfg, /*visualInterpolationEnabled=*/false,
+                                       /*deko3dTiming=*/true);
+  CHECK(cfg.StageChangeHoldUpSteps == kDrsStageChangeHoldUpSteps);
+
+  DynamicResolutionConfig interpCfg;
+  interpCfg.MaxScale = 3.0F;
+  interpCfg.MinScale = 2.0F;
+  ApplyDynamicResolutionBackendProfile(interpCfg, /*visualInterpolationEnabled=*/true,
+                                       /*deko3dTiming=*/true);
+  CHECK(interpCfg.StageChangeHoldUpSteps == kDrsStageChangeHoldUpStepsInterpolated);
+
+  // 1) Overworld boundary transition at 2.50x: brief ample-room GPU dip (9.0 ms)
+  //    must NOT bounce 2.50 -> 2.75 -> 3.00 within the 120-frame hold window,
+  //    even though ampleRoom normally accelerates recovery 2x in ~18 frames.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    // Drop to 2.50x under sustained severe load.
+    CHECK(!c.ObservePair(19.0));
+    CHECK(c.ObservePair(19.0));
+    CHECK(Near(c.Scale(), 2.5));
+    // Trigger StageChanged (e.g. seamless overworld tile crossing Area_A19 -> Area_A20).
+    c.NotifyStageChange();
+    CHECK(c.StageChangeHoldUpRemaining() == 120U);
+    // Outliers and invalid samples must not burn the stage hold window.
+    CHECK(!c.ObservePair(0.0));
+    CHECK(!c.ObservePair(std::nan("")));
+    CHECK(!c.ObservePair(250.0));
+    CHECK(c.StageChangeHoldUpRemaining() == 120U);
+    // 120 light ample-room frames (9.0 ms) stay strictly at 2.50x.
+    for (uint32_t i = 0U; i < 120U; ++i) {
+      CHECK(!c.ObservePair(9.0));
+      CHECK(Near(c.Scale(), 2.5));
+    }
+    CHECK(c.StageChangeHoldUpRemaining() == 0U);
+    CHECK(c.Stats().Ups == 0U);
+    CHECK(c.Stats().Bounces == 0U);
+    // Once the hold expires, sustained headroom recovers cleanly to 2.75x -> 3.00x.
+    bool climbed = false;
+    for (uint32_t i = 0U; i < 40U; ++i) {
+      if (c.ObservePair(9.0)) {
+        climbed = true;
+        break;
+      }
+    }
+    CHECK(climbed && Near(c.Scale(), 2.75));
+  }
+
+  // 2) Emergency and sustained down-steps remain 100% active during the hold,
+  //    and a down-step preserves the remaining hold frames without clearing them.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    c.NotifyStageChange();
+    CHECK(c.StageChangeHoldUpRemaining() == 120U);
+    // Enter heavy new stage at 3.00x -> emergency down-step fires immediately.
+    CHECK(!c.ObservePair(17.0));
+    CHECK(c.ObservePair(17.0));
+    CHECK(Near(c.Scale(), 2.75));
+    CHECK(c.Stats().Downs == 1U);
+    CHECK(c.StageChangeHoldUpRemaining() == 118U);
+    // Brief dip right after emergency drop cannot bounce back to 3.00x until
+    // the remaining 118 hold frames expire.
+    for (uint32_t i = 0U; i < 118U; ++i) {
+      CHECK(!c.ObservePair(9.0));
+      CHECK(Near(c.Scale(), 2.75));
+    }
+    CHECK(c.StageChangeHoldUpRemaining() == 0U);
+    // Additional severe load still steps down immediately even if re-armed.
+    c.NotifyStageChange();
+    CHECK(!c.ObservePair(19.5));
+    CHECK(c.ObservePair(19.5));
+    CHECK(Near(c.Scale(), 2.25));
+  }
+
+  // 3) Re-arming with a shorter explicit hold never shortens a longer active hold;
+  //    Configure() clears any pending hold.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    c.NotifyStageChange(120U);
+    c.NotifyStageChange(30U);
+    CHECK(c.StageChangeHoldUpRemaining() == 120U);
+    c.Configure(cfg, budget60);
+    CHECK(c.StageChangeHoldUpRemaining() == 0U);
+  }
+}
+
+// Item 2: Depth-prepass Trial/Check blocks and ON/OFF toggle transition frames
+// are 100% exempt from DRS sampling while the prepass tuner itself still
+// observes GPU times and settles cleanly.
+void TestPrepassTrialAndToggleDrsExemption() {
+  using Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile;
+  using Sm3dlNativeGame::DynamicResolutionPrepassExemptTracker;
+  using Sm3dlNativeGame::GpuVariantTuner;
+  using Sm3dlNativeGame::kDrsPrepassToggleGraceFrames;
+  using Sm3dlNativeGame::MakeDepthPrepassTunerConfig;
+
+  static_assert(kDrsPrepassToggleGraceFrames == 4U);
+
+  // 1) Coupled GpuVariantTuner + DynamicResolutionPrepassExemptTracker +
+  //    DynamicResolutionController with 3-frame GPU timestamp lag:
+  //    Prepass=ON fits at 13.0 ms, Prepass=OFF spikes to 19.5 ms.
+  //    Running an entire Trial + trailing toggle grace must NEVER drop DRS,
+  //    while the tuner still converges to Hold(B) (prepass=ON).
+  {
+    const double budgetPair = 2000.0 / 60.0;
+    DynamicResolutionConfig drsCfg;
+    drsCfg.MaxScale = 3.0F;
+    drsCfg.MinScale = 2.0F;
+    ApplyDynamicResolutionBackendProfile(drsCfg, /*visualInterpolationEnabled=*/true,
+                                         /*deko3dTiming=*/true);
+    DynamicResolutionController drs;
+    drs.Configure(drsCfg, budgetPair);
+
+    GpuVariantTuner tuner(MakeDepthPrepassTunerConfig(/*docked=*/false,
+                                                      /*startWithB=*/false));
+    DynamicResolutionPrepassExemptTracker exemptTracker;
+
+    struct QueuedGpuFrame {
+      bool UsedPrepass = false;
+      bool PrepassDrsExempt = false;
+      double GpuMs = 0.0;
+    };
+    constexpr size_t kLag = 3U;
+    std::array<QueuedGpuFrame, kLag> pipe{};
+    size_t head = 0U;
+    size_t filled = 0U;
+
+    bool sawTrial = false;
+    uint32_t exemptFrames = 0U;
+    for (int step = 0; step < 120; ++step) {
+      const bool inTrialOrCheck = tuner.InTrialOrCheck();
+      if (inTrialOrCheck) {
+        sawTrial = true;
+      }
+      const bool usePrepass = tuner.NextPicture();
+      const bool exemptNow = exemptTracker.ObserveFrame(usePrepass, inTrialOrCheck);
+      if (exemptNow) {
+        ++exemptFrames;
+      }
+      // First 2 frames are 11.0 ms (triggers Idle -> Trial since EnterMs=10.5 ms
+      // while staying well below DRS DownFraction 0.91 * 33.33 = 30.33 ms).
+      // Once in Trial, prepass=OFF spikes to 19.5 ms (39.0 ms pair > SevereDown!)
+      // while prepass=ON runs comfortably at 13.0 ms (26.0 ms pair).
+      const double gpuMs =
+          usePrepass ? 13.0 : (inTrialOrCheck ? 19.5 : 11.0);
+
+      if (filled == kLag) {
+        const auto drained = pipe[head];
+        // Prepass tuner ALWAYS observes GPU time (never blocked by DRS exemption).
+        tuner.Observe(drained.UsedPrepass, drained.GpuMs);
+        // DRS skips any frame tagged exempt OR draining while exemptNow is active.
+        const bool frameExempt = exemptNow || drained.PrepassDrsExempt;
+        if (!frameExempt) {
+          CHECK(!drs.ObservePair(2.0 * drained.GpuMs));
+        } else {
+          drs.ResetOutlierStreak();
+        }
+      } else {
+        ++filled;
+      }
+      pipe[head] = {usePrepass, exemptNow, gpuMs};
+      head = (head + 1U) % kLag;
+    }
+
+    CHECK(sawTrial);
+    CHECK(exemptFrames > 0U);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+    CHECK(Near(drs.Scale(), 3.0));
+    CHECK(drs.Stats().Downs == 0U);
+    CHECK(drs.Stats().Changes == 0U);
+
+    // 2) After settling in Hold(ON), a genuine sustained overload (15.5 ms with
+    //    prepass=ON, no toggle) STILL steps down DRS cleanly!
+    for (int i = 0; i < 6; ++i) {
+      const bool exempt = exemptTracker.ObserveFrame(/*prepassUsedNow=*/true,
+                                                     /*trialOrCheckNow=*/false);
+      CHECK(!exempt);
+    }
+    bool droppedAfterHold = false;
+    for (int i = 0; i < 16; ++i) {
+      if (drs.ObservePair(2.0 * 15.5)) {
+        droppedAfterHold = true;
+        break;
+      }
+    }
+    CHECK(droppedAfterHold);
+    CHECK(Near(drs.Scale(), 2.75));
+    CHECK(drs.Stats().Downs == 1U);
+  }
+
+  // 3) Direct prepass toggle (Hold(ON) -> Idle(OFF), e.g. manual menu toggle
+  //    or spike revert) exempts exactly kDrsPrepassToggleGraceFrames frames so
+  //    adjacent off-toggle frames cannot trigger DRS down-step 6 frames later.
+  {
+    DynamicResolutionPrepassExemptTracker tracker;
+    CHECK(!tracker.ObserveFrame(true, false));
+    CHECK(!tracker.ObserveFrame(true, false));
+    // Toggle ON -> OFF: next 4 frames exempt, 5th frame resumes normal sampling.
+    for (uint32_t i = 0U; i < kDrsPrepassToggleGraceFrames; ++i) {
+      CHECK(tracker.ObserveFrame(false, false));
+    }
+    CHECK(!tracker.ObserveFrame(false, false));
+    // Check block (trialOrCheckNow=true) followed by Hold: exempt throughout
+    // Check plus kDrsPrepassToggleGraceFrames trailing frames.
+    CHECK(tracker.ObserveFrame(true, true));
+    CHECK(tracker.ObserveFrame(false, true));
+    CHECK(tracker.ObserveFrame(false, true));
+    for (uint32_t i = 0U; i < kDrsPrepassToggleGraceFrames; ++i) {
+      CHECK(tracker.ObserveFrame(true, false));
+    }
+    CHECK(!tracker.ObserveFrame(true, false));
+  }
+}
+
+// Item 3: Unpaired native 60 FPS scenes inside a 30->60 interpolated session
+// (e.g. non-stage 3D menus/maps presenting consecutive Step frames with no
+// in-between pictures) switch DRS to the 16.67 ms single-frame budget so
+// 16.3-20.7 ms GPU overloads react cleanly, without regressing paired 30->60
+// gameplay, locked-30 cadence, or static pause screens.
+void TestUnpairedNative60HzBudgetSwitching() {
+  using Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile;
+  using Sm3dlNativeGame::DynamicResolutionPairingTracker;
+  using Sm3dlNativeGame::kDrsUnpairedNativeStepThreshold;
+
+  static_assert(kDrsUnpairedNativeStepThreshold == 4U);
+
+  // 1) DynamicResolutionPairingTracker state machine verification:
+  {
+    DynamicResolutionPairingTracker tracker;
+    // Normal paired 30->60 (Step, Full, Step, Full...): NEVER unpaired.
+    for (int i = 0; i < 40; ++i) {
+      CHECK(!tracker.ObserveRenderedFrame(/*isStepFrame=*/true,
+                                          /*isThirtyLockedStep=*/false));
+      CHECK(!tracker.ObserveRenderedFrame(/*isStepFrame=*/false,
+                                          /*isThirtyLockedStep=*/false));
+    }
+    // Locked 30 Hz (every present is Step, but isThirtyLockedStep=true): NEVER unpaired.
+    for (int i = 0; i < 40; ++i) {
+      CHECK(!tracker.ObserveRenderedFrame(/*isStepFrame=*/true,
+                                          /*isThirtyLockedStep=*/true));
+    }
+    // Static pause / non-Step Other frames: NEVER unpaired.
+    for (int i = 0; i < 10; ++i) {
+      CHECK(!tracker.ObserveRenderedFrame(/*isStepFrame=*/false,
+                                          /*isThirtyLockedStep=*/false));
+    }
+    // Unpaired native 60 Hz (consecutive Step frames, not locked-30):
+    // activates on the 4th consecutive Step frame.
+    CHECK(!tracker.ObserveRenderedFrame(true, false));
+    CHECK(!tracker.ObserveRenderedFrame(true, false));
+    CHECK(!tracker.ObserveRenderedFrame(true, false));
+    CHECK(tracker.ObserveRenderedFrame(true, false));
+    CHECK(tracker.ObserveRenderedFrame(true, false));
+    // Returning to paired 30->60 (one non-Step in-between frame) immediately
+    // exits unpaired mode.
+    CHECK(!tracker.ObserveRenderedFrame(false, false));
+    CHECK(!tracker.ObserveRenderedFrame(true, false));
+  }
+
+  // 2) Controller budget switching on 16.3-20.7 ms native 60 Hz non-stage 3D
+  //    menu/map inside a 30->60 interpolated session:
+  {
+    const double kSingleBudget = 1000.0 / 60.0;
+    const double kPairBudget = 2000.0 / 60.0;
+    DynamicResolutionConfig cfg;
+    cfg.MaxScale = 3.0F;
+    cfg.MinScale = 2.0F;
+    ApplyDynamicResolutionBackendProfile(cfg, /*visualInterpolationEnabled=*/true,
+                                         /*deko3dTiming=*/true);
+
+    // Without budget switching (legacy bug: single-frame 16.3-20.7 ms evaluated
+    // against 33.33 ms pair budget), DRS never reacted at all.
+    {
+      DynamicResolutionController legacy;
+      legacy.Configure(cfg, kPairBudget);
+      for (int i = 0; i < 60; ++i) {
+        CHECK(!legacy.ObservePair(18.5));
+      }
+      CHECK(Near(legacy.Scale(), 3.0));
+      CHECK(legacy.Stats().Downs == 0U);
+    }
+
+    // With unpaired single-frame budget (16.67 ms):
+    // a) 16.3 ms GPU (+ 0.5 hidden = 16.8 >= 1.00 * 16.67) drops cleanly.
+    {
+      DynamicResolutionController c;
+      c.Configure(cfg, kPairBudget);
+      CHECK(Near(c.BudgetMs(), kPairBudget));
+      c.SetBudgetMs(kSingleBudget);
+      CHECK(Near(c.BudgetMs(), kSingleBudget));
+      CHECK(!c.ObservePair(16.3));
+      CHECK(c.ObservePair(16.3));
+      CHECK(Near(c.Scale(), 2.75));
+      CHECK(c.Stats().Downs == 1U);
+    }
+    // b) 20.7 ms GPU (+ 0.5 = 21.2 >= 1.12 * 16.67 severe) drops 2 steps.
+    {
+      DynamicResolutionController c;
+      c.Configure(cfg, kPairBudget);
+      c.SetBudgetMs(kSingleBudget);
+      CHECK(!c.ObservePair(20.7));
+      CHECK(c.ObservePair(20.7));
+      CHECK(Near(c.Scale(), 2.5));
+      CHECK(c.Stats().Downs == 1U);
+    }
+    // c) Comfortable 13.5 ms native 60 Hz menu holds crisp 3.00x with 0 drops.
+    {
+      DynamicResolutionController c;
+      c.Configure(cfg, kPairBudget);
+      c.SetBudgetMs(kSingleBudget);
+      for (int i = 0; i < 120; ++i) {
+        CHECK(!c.ObservePair(13.5));
+      }
+      CHECK(Near(c.Scale(), 3.0));
+      CHECK(c.Stats().Changes == 0U);
+    }
+    // d) Switching back to paired 30->60 (33.33 ms) preserves scale and stage-hold,
+    //    resets EMA cleanly, and evaluates paired 2*gpuMs accurately.
+    {
+      DynamicResolutionController c;
+      c.Configure(cfg, kPairBudget);
+      c.SetBudgetMs(kSingleBudget);
+      CHECK(!c.ObservePair(16.3));
+      CHECK(c.ObservePair(16.3));
+      CHECK(Near(c.Scale(), 2.75));
+      c.NotifyStageChange(60U);
+      c.SetBudgetMs(kPairBudget);
+      CHECK(Near(c.BudgetMs(), kPairBudget));
+      CHECK(Near(c.Scale(), 2.75));
+      CHECK(c.StageChangeHoldUpRemaining() == 60U);
+      CHECK(Near(c.AveragePairMs(), 0.0));
+      // Invalid / NaN budget updates are safely ignored.
+      c.SetBudgetMs(0.0);
+      c.SetBudgetMs(std::nan(""));
+      c.SetBudgetMs(HUGE_VAL);
+      CHECK(Near(c.BudgetMs(), kPairBudget));
+      // Paired gameplay at 2 * 13.5 = 27.0 ms initializes EMA cleanly in pair space.
+      for (int i = 0; i < 10; ++i) {
+        CHECK(!c.ObservePair(27.0));
+      }
+      CHECK(c.AveragePairMs() > 26.0 && c.AveragePairMs() < 29.0);
+      CHECK(Near(c.Scale(), 2.75));
+    }
+  }
+}
+
 int main() {
   TestTour19WaterTempleHiddenGpu();
   TestTour19FittingAreasStay();
@@ -1498,6 +1863,9 @@ int main() {
   TestDeko3dInterpolatedBackendProfile();
   TestSustainedOutlierCap();
   TestSustainedRawTailMissedSwapFallback();
+  TestStageChangeHoldUpWindow();
+  TestPrepassTrialAndToggleDrsExemption();
+  TestUnpairedNative60HzBudgetSwitching();
   TestUploadBurstAndWarmupSuppression();
   TestBackendAppliesAtFirstDraw();
   TestParser();

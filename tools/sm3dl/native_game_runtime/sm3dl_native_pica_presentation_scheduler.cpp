@@ -1193,6 +1193,9 @@ GpuVariantTuner &DepthPrepassTuner() {
 // Whether the last presented picture was drawn with depth-only copies (the
 // tag its GPU time comes back with). Render thread.
 std::atomic<bool> gLastPictureUsedDepthPrepass{false};
+// Whether the last presented picture was emitted during an auto depth-prepass
+// Trial or Check probe block (used to exempt probe frames from DRS sampling).
+std::atomic<bool> gLastPictureDepthPrepassTrialOrCheck{false};
 // Whether the last presented picture contained any 3D / depth-tested draws
 // (false on pure 2D loading cards / splash screens so DRS and depth_prepass=auto
 // freeze instead of ramping up right before a heavy 3D scene reveal).
@@ -1272,14 +1275,25 @@ void ConsumePendingDepthPrepassSceneChange(GpuVariantTuner &tuner) noexcept {
 bool DepthPrepassEnabled() {
   const int menu = gDepthPrepassMenuMode.load(std::memory_order_relaxed);
   const DepthPrepassMode mode = menu >= 0 ? static_cast<DepthPrepassMode>(menu) : ConfiguredDepthPrepassMode();
-  if (menu < 0 && Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kDepthPrepass)) return mode == DepthPrepassMode::Off;
-  if (mode == DepthPrepassMode::On) return true;
-  if (mode == DepthPrepassMode::Off) return false;
+  if (menu < 0 && Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kDepthPrepass)) {
+    gLastPictureDepthPrepassTrialOrCheck.store(false, std::memory_order_relaxed);
+    return mode == DepthPrepassMode::Off;
+  }
+  if (mode == DepthPrepassMode::On) {
+    gLastPictureDepthPrepassTrialOrCheck.store(false, std::memory_order_relaxed);
+    return true;
+  }
+  if (mode == DepthPrepassMode::Off) {
+    gLastPictureDepthPrepassTrialOrCheck.store(false, std::memory_order_relaxed);
+    return false;
+  }
   auto &tuner = DepthPrepassTuner();
   ConsumePendingDepthPrepassSceneChange(tuner);
   if (gDepthPrepassSamplingSuppressed.load(std::memory_order_relaxed)) {
+    gLastPictureDepthPrepassTrialOrCheck.store(false, std::memory_order_relaxed);
     return tuner.HeldVariant();
   }
+  gLastPictureDepthPrepassTrialOrCheck.store(tuner.InTrialOrCheck(), std::memory_order_relaxed);
   return tuner.NextPicture();
 }
 
@@ -1927,6 +1941,9 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   }
   if (presentation) {
     gLastPictureUsedDepthPrepass.store(!mDepthPrepassSegments.empty(), std::memory_order_relaxed);
+    if (!backend.SupportsPicaDepthOnlyDraws()) {
+      gLastPictureDepthPrepassTrialOrCheck.store(false, std::memory_order_relaxed);
+    }
     bool had3dDraws = false;
     for (size_t index = 0U; index < sample.Draws.size(); ++index) {
       if (skipDraw(index) || sample.Draws[index].BasePlan == nullptr) {
@@ -3105,6 +3122,10 @@ Sm3dlPicaPresentationScheduler::MakeSnapshotTarget(
 
 bool Sm3dlPicaLastPictureUsedDepthPrepass() noexcept {
   return gLastPictureUsedDepthPrepass.load(std::memory_order_relaxed);
+}
+
+bool Sm3dlPicaLastPictureDepthPrepassTrialOrCheck() noexcept {
+  return gLastPictureDepthPrepassTrialOrCheck.load(std::memory_order_relaxed);
 }
 
 bool Sm3dlPicaLastPictureHad3dDraws() noexcept {

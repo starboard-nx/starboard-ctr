@@ -400,6 +400,9 @@ class GpuVariantTuner {
 
     [[nodiscard]] const Config& ActiveConfig() const noexcept { return mConfig; }
     [[nodiscard]] State CurrentState() const noexcept { return mState; }
+    [[nodiscard]] bool InTrialOrCheck() const noexcept {
+        return mState == State::Trial || mState == State::Check;
+    }
     [[nodiscard]] bool ChosenB() const noexcept { return mChosenB; }
     [[nodiscard]] bool ProvenB() const noexcept { return mProvenB; }
     [[nodiscard]] uint64_t Trials() const noexcept { return mTrials; }
