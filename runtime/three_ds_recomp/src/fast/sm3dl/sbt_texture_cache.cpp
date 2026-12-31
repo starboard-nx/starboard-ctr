@@ -609,9 +609,47 @@ inline void PackBc7ConstantBlock(uint8_t r, uint8_t g, uint8_t b, uint8_t a, uin
     return totalErr;
 }
 
+// Returns true when alpha == 0 texels carry spatially varying non-black RGB
+// (e.g. material/specular/gloss masks stored in the alpha channel, or
+// edge-bled transparency), as opposed to constant transparent cutout padding.
+[[nodiscard]] inline bool HasTexturedZeroAlphaRgb(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept {
+    if (rgba8 == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    uint8_t minR = 255U, maxR = 0U;
+    uint8_t minG = 255U, maxG = 0U;
+    uint8_t minB = 255U, maxB = 0U;
+    bool anyNonBlack = false;
+    for (size_t i = 0U; i < pixelCount; ++i) {
+        const uint8_t* p = rgba8 + i * 4U;
+        if (p[3] != 0U) {
+            continue;
+        }
+        const uint8_t r = p[0];
+        const uint8_t g = p[1];
+        const uint8_t b = p[2];
+        if (r > 4U || g > 4U || b > 4U) {
+            anyNonBlack = true;
+        }
+        if (r < minR) minR = r;
+        if (r > maxR) maxR = r;
+        if (g < minG) minG = g;
+        if (g > maxG) maxG = g;
+        if (b < minB) minB = b;
+        if (b > maxB) maxB = b;
+        if (anyNonBlack &&
+            (static_cast<uint32_t>(maxR - minR) + static_cast<uint32_t>(maxG - minG) +
+             static_cast<uint32_t>(maxB - minB)) >= 16U) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline bool RefineBc7EndpointsLeastSquares(const uint8_t r[16], const uint8_t g[16], const uint8_t b[16],
-                                           const uint8_t a[16], const uint8_t active[16], bool opaque,
-                                           const uint8_t idx[16],
+                                           const uint8_t a[16], const uint8_t active[16], bool alphaFixed,
+                                           uint8_t fixedAlphaValue, const uint8_t idx[16],
                                            uint8_t& ioE0r, uint8_t& ioE0g, uint8_t& ioE0b, uint8_t& ioE0a,
                                            uint8_t& ioE1r, uint8_t& ioE1g, uint8_t& ioE1b,
                                            uint8_t& ioE1a) noexcept {
@@ -641,7 +679,7 @@ inline bool RefineBc7EndpointsLeastSquares(const uint8_t r[16], const uint8_t g[
             yg += wb * gi;
             yb += wb * bi;
         }
-        if (!opaque) {
+        if (!alphaFixed) {
             aaA += w2a;
             bbA += w2b;
             abA += wab;
@@ -652,7 +690,7 @@ inline bool RefineBc7EndpointsLeastSquares(const uint8_t r[16], const uint8_t g[
     }
 
     const int64_t detRgb = aaRgb * bbRgb - abRgb * abRgb;
-    const int64_t detA = opaque ? 0 : (aaA * bbA - abA * abA);
+    const int64_t detA = alphaFixed ? 0 : (aaA * bbA - abA * abA);
     if (detRgb <= 0 && detA <= 0) {
         return false;
     }
@@ -667,14 +705,15 @@ inline bool RefineBc7EndpointsLeastSquares(const uint8_t r[16], const uint8_t g[
         ne1g = SolveBc7LeastSquaresChannel(aaRgb * yg - abRgb * xg, detRgb);
         ne1b = SolveBc7LeastSquaresChannel(aaRgb * yb - abRgb * xb, detRgb);
     }
-    if (opaque) {
-        ne0a = 255U;
-        ne1a = 255U;
+    if (alphaFixed) {
+        ne0a = fixedAlphaValue;
+        ne1a = fixedAlphaValue;
     } else if (detA > 0) {
         ne0a = SolveBc7LeastSquaresChannel(bbA * xa - abA * ya, detA);
         ne1a = SolveBc7LeastSquaresChannel(aaA * ya - abA * xa, detA);
     }
 
+    const bool opaque = alphaFixed && fixedAlphaValue == 255U;
     const uint8_t p0 = ChooseBc7EndpointPBit(ne0r, ne0g, ne0b, ne0a, opaque);
     const uint8_t p1 = ChooseBc7EndpointPBit(ne1r, ne1g, ne1b, ne1a, opaque);
     QuantizeBc7Endpoint(ne0r, ne0g, ne0b, ne0a, p0);
@@ -1588,7 +1627,7 @@ void EncodeBc1BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
 }
 
 void EncodeBc3BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
-                          uint8_t out16[16]) noexcept {
+                          uint8_t out16[16], bool weightByAlpha = true) noexcept {
     uint8_t block[64];
     FetchBlock4x4(rgba8, width, height, x0, y0, block);
     uint8_t a[16];
@@ -1596,24 +1635,24 @@ void EncodeBc3BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
         a[i] = block[i * 4U + 3U];
     }
     EncodeBc3AlphaBlockScalar(a, out16);
-    EncodeBc1BlockScalar(block, 4U, 4U, 0U, 0U, out16 + 8U, /*weightByAlpha=*/true);
+    EncodeBc1BlockScalar(block, 4U, 4U, 0U, 0U, out16 + 8U, weightByAlpha);
 }
 
 void EncodeBc3BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
-                        uint8_t out16[16]) noexcept {
+                        uint8_t out16[16], bool weightByAlpha = true) noexcept {
 #if defined(__aarch64__) && defined(__ARM_NEON)
     alignas(16) uint8_t block[64];
     FetchBlock4x4(rgba8, width, height, x0, y0, block);
     const uint8x16x4_t px = vld4q_u8(block);
     EncodeBc3AlphaBlockNeon(px.val[3], out16);
-    EncodeBc1BlockNeon(block, 4U, 4U, 0U, 0U, out16 + 8U, /*weightByAlpha=*/true);
+    EncodeBc1BlockNeon(block, 4U, 4U, 0U, 0U, out16 + 8U, weightByAlpha);
 #else
-    EncodeBc3BlockScalar(rgba8, width, height, x0, y0, out16);
+    EncodeBc3BlockScalar(rgba8, width, height, x0, y0, out16, weightByAlpha);
 #endif
 }
 
 void EncodeBc7BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
-                          uint8_t out16[16]) noexcept {
+                          uint8_t out16[16], bool preserveZeroAlphaRgb = false) noexcept {
     uint8_t block[64];
     FetchBlock4x4(rgba8, width, height, x0, y0, block);
 
@@ -1632,14 +1671,13 @@ void EncodeBc7BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
         active[i] = w;
         activeCount += w;
     }
-    if (activeCount == 0U) {
-        PackBc7ConstantBlock(0U, 0U, 0U, 0U, out16);
-        return;
-    }
 
     const bool opaque = (minA == 255U && maxA == 255U);
-    const bool hasZeroAlpha = (minA == 0U);
-    if (!hasZeroAlpha) {
+    const bool allZeroAlpha = (maxA == 0U);
+    const bool alphaFixed = opaque || allZeroAlpha;
+    const uint8_t fixedAlphaValue = opaque ? 255U : 0U;
+    const bool maskZeroAlpha = (minA == 0U && !allZeroAlpha && !preserveZeroAlphaRgb);
+    if (!maskZeroAlpha) {
         for (uint32_t i = 0U; i < 16U; ++i) {
             active[i] = 1U;
         }
@@ -1672,7 +1710,7 @@ void EncodeBc7BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
         sumRG += static_cast<int32_t>(ri) * static_cast<int32_t>(gi);
         sumRB += static_cast<int32_t>(ri) * static_cast<int32_t>(bi);
         sumGB += static_cast<int32_t>(gi) * static_cast<int32_t>(bi);
-        if (!opaque) {
+        if (!alphaFixed) {
             sumA += ai;
             sumRA += static_cast<int32_t>(ri) * static_cast<int32_t>(ai);
             sumGA += static_cast<int32_t>(gi) * static_cast<int32_t>(ai);
@@ -1694,14 +1732,14 @@ void EncodeBc7BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
     const int32_t covRG = n * sumRG - sumR * sumG;
     const int32_t covRB = n * sumRB - sumR * sumB;
     const int32_t covGB = n * sumGB - sumG * sumB;
-    const int32_t covRA = opaque ? 0 : (n * sumRA - sumR * sumA);
-    const int32_t covGA = opaque ? 0 : (n * sumGA - sumG * sumA);
-    const int32_t covBA = opaque ? 0 : (n * sumBA - sumB * sumA);
+    const int32_t covRA = alphaFixed ? 0 : (n * sumRA - sumR * sumA);
+    const int32_t covGA = alphaFixed ? 0 : (n * sumGA - sumG * sumA);
+    const int32_t covBA = alphaFixed ? 0 : (n * sumBA - sumB * sumA);
 
     const uint32_t spanR = static_cast<uint32_t>(maxR - minR);
     const uint32_t spanG = static_cast<uint32_t>(maxG - minG);
     const uint32_t spanB = static_cast<uint32_t>(maxB - minB);
-    const uint32_t spanA = opaque ? 0U : static_cast<uint32_t>(maxA - minA);
+    const uint32_t spanA = alphaFixed ? 0U : static_cast<uint32_t>(maxA - minA);
     if (spanG >= spanR && spanG >= spanB && spanG >= spanA) {
         if (covRG < 0) std::swap(e0r, e1r);
         if (covGB < 0) std::swap(e0b, e1b);
@@ -1726,18 +1764,18 @@ void EncodeBc7BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
     QuantizeBc7Endpoint(e1r, e1g, e1b, e1a, p1);
 
     uint8_t bestIdx[16];
-    uint32_t bestErr = ScoreBc7Mode6Scalar(r, g, b, a, active, opaque, hasZeroAlpha,
+    uint32_t bestErr = ScoreBc7Mode6Scalar(r, g, b, a, active, alphaFixed, maskZeroAlpha,
                                            e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, bestIdx);
 
     for (uint32_t pass = 0U; pass < 2U && bestErr > 0U; ++pass) {
         uint8_t ne0r = e0r, ne0g = e0g, ne0b = e0b, ne0a = e0a;
         uint8_t ne1r = e1r, ne1g = e1g, ne1b = e1b, ne1a = e1a;
-        if (!RefineBc7EndpointsLeastSquares(r, g, b, a, active, opaque, bestIdx,
+        if (!RefineBc7EndpointsLeastSquares(r, g, b, a, active, alphaFixed, fixedAlphaValue, bestIdx,
                                             ne0r, ne0g, ne0b, ne0a, ne1r, ne1g, ne1b, ne1a)) {
             break;
         }
         uint8_t refIdx[16];
-        const uint32_t refErr = ScoreBc7Mode6Scalar(r, g, b, a, active, opaque, hasZeroAlpha,
+        const uint32_t refErr = ScoreBc7Mode6Scalar(r, g, b, a, active, alphaFixed, maskZeroAlpha,
                                                     ne0r, ne0g, ne0b, ne0a, ne1r, ne1g, ne1b, ne1a, refIdx);
         if (refErr < bestErr) {
             bestErr = refErr;
@@ -1753,7 +1791,7 @@ void EncodeBc7BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
 }
 
 void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
-                        uint8_t out16[16]) noexcept {
+                        uint8_t out16[16], bool preserveZeroAlphaRgb = false) noexcept {
 #if defined(__aarch64__) && defined(__ARM_NEON)
     alignas(16) uint8_t block[64];
     FetchBlock4x4(rgba8, width, height, x0, y0, block);
@@ -1765,16 +1803,14 @@ void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
 
     const uint8_t minA = vminvq_u8(va);
     const uint8_t maxA = vmaxvq_u8(va);
-    if (maxA == 0U) {
-        PackBc7ConstantBlock(0U, 0U, 0U, 0U, out16);
-        return;
-    }
-
     const bool opaque = (minA == 255U && maxA == 255U);
-    const bool hasZeroAlpha = (minA == 0U);
+    const bool allZeroAlpha = (maxA == 0U);
+    const bool alphaFixed = opaque || allZeroAlpha;
+    const uint8_t fixedAlphaValue = opaque ? 255U : 0U;
+    const bool maskZeroAlpha = (minA == 0U && !allZeroAlpha && !preserveZeroAlphaRgb);
     uint8x16_t vmask = vdupq_n_u8(0xFFU);
     uint32_t activeCount = 16U;
-    if (hasZeroAlpha) {
+    if (maskZeroAlpha) {
         vmask = vcgtq_u8(va, vdupq_n_u8(0U));
         activeCount = vaddlvq_u8(vandq_u8(vmask, vdupq_n_u8(1U)));
     }
@@ -1804,7 +1840,7 @@ void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
     const int32_t sumGB = static_cast<int32_t>(NeonDotU8(vgAct, vbAct));
 
     int32_t sumA = 0, sumRA = 0, sumGA = 0, sumBA = 0;
-    if (!opaque) {
+    if (!alphaFixed) {
         const uint8x16_t vaAct = vandq_u8(va, vmask);
         sumA = static_cast<int32_t>(vaddlvq_u8(vaAct));
         sumRA = static_cast<int32_t>(NeonDotU8(vrAct, vaAct));
@@ -1821,14 +1857,14 @@ void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
     const int32_t covRG = n * sumRG - sumR * sumG;
     const int32_t covRB = n * sumRB - sumR * sumB;
     const int32_t covGB = n * sumGB - sumG * sumB;
-    const int32_t covRA = opaque ? 0 : (n * sumRA - sumR * sumA);
-    const int32_t covGA = opaque ? 0 : (n * sumGA - sumG * sumA);
-    const int32_t covBA = opaque ? 0 : (n * sumBA - sumB * sumA);
+    const int32_t covRA = alphaFixed ? 0 : (n * sumRA - sumR * sumA);
+    const int32_t covGA = alphaFixed ? 0 : (n * sumGA - sumG * sumA);
+    const int32_t covBA = alphaFixed ? 0 : (n * sumBA - sumB * sumA);
 
     const uint32_t spanR = static_cast<uint32_t>(maxR - minR);
     const uint32_t spanG = static_cast<uint32_t>(maxG - minG);
     const uint32_t spanB = static_cast<uint32_t>(maxB - minB);
-    const uint32_t spanA = opaque ? 0U : static_cast<uint32_t>(maxA - minA);
+    const uint32_t spanA = alphaFixed ? 0U : static_cast<uint32_t>(maxA - minA);
     if (spanG >= spanR && spanG >= spanB && spanG >= spanA) {
         if (covRG < 0) std::swap(e0r, e1r);
         if (covGB < 0) std::swap(e0b, e1b);
@@ -1853,7 +1889,7 @@ void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
     QuantizeBc7Endpoint(e1r, e1g, e1b, e1a, p1);
 
     alignas(16) uint8_t bestIdx[16];
-    uint32_t bestErr = ScoreBc7Mode6Neon(vr, vg, vb, va, vmask, opaque, hasZeroAlpha,
+    uint32_t bestErr = ScoreBc7Mode6Neon(vr, vg, vb, va, vmask, alphaFixed, maskZeroAlpha,
                                          e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, bestIdx);
 
     if (bestErr > 0U) {
@@ -1866,12 +1902,12 @@ void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
         for (uint32_t pass = 0U; pass < 2U && bestErr > 0U; ++pass) {
             uint8_t ne0r = e0r, ne0g = e0g, ne0b = e0b, ne0a = e0a;
             uint8_t ne1r = e1r, ne1g = e1g, ne1b = e1b, ne1a = e1a;
-            if (!RefineBc7EndpointsLeastSquares(r, g, b, a, active, opaque, bestIdx,
+            if (!RefineBc7EndpointsLeastSquares(r, g, b, a, active, alphaFixed, fixedAlphaValue, bestIdx,
                                                 ne0r, ne0g, ne0b, ne0a, ne1r, ne1g, ne1b, ne1a)) {
                 break;
             }
             alignas(16) uint8_t refIdx[16];
-            const uint32_t refErr = ScoreBc7Mode6Neon(vr, vg, vb, va, vmask, opaque, hasZeroAlpha,
+            const uint32_t refErr = ScoreBc7Mode6Neon(vr, vg, vb, va, vmask, alphaFixed, maskZeroAlpha,
                                                       ne0r, ne0g, ne0b, ne0a, ne1r, ne1g, ne1b, ne1a, refIdx);
             if (refErr < bestErr) {
                 bestErr = refErr;
@@ -1886,7 +1922,7 @@ void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
 
     PackBc7Mode6Block(e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, bestIdx, out16);
 #else
-    EncodeBc7BlockScalar(rgba8, width, height, x0, y0, out16);
+    EncodeBc7BlockScalar(rgba8, width, height, x0, y0, out16, preserveZeroAlphaRgb);
 #endif
 }
 
@@ -1922,6 +1958,7 @@ bool EncodeRgba8ToBc3(const uint8_t* rgba8, uint32_t width, uint32_t height, std
     if (rgba8 == nullptr || width == 0U || height == 0U) {
         return false;
     }
+    const bool weightByAlpha = !HasTexturedZeroAlphaRgb(rgba8, width, height);
     const uint32_t blkW = (width + 3U) / 4U;
     const uint32_t blkH = (height + 3U) / 4U;
     out.resize(static_cast<size_t>(blkW) * static_cast<size_t>(blkH) * 16U);
@@ -1935,9 +1972,9 @@ bool EncodeRgba8ToBc3(const uint8_t* rgba8, uint32_t width, uint32_t height, std
         const uint32_t y0 = by * 4U;
         for (uint32_t bx = 0U; bx < blkW; ++bx, dst += 16U) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
-            EncodeBc3BlockNeon(rgba8, width, height, bx * 4U, y0, dst);
+            EncodeBc3BlockNeon(rgba8, width, height, bx * 4U, y0, dst, weightByAlpha);
 #else
-            EncodeBc3BlockScalar(rgba8, width, height, bx * 4U, y0, dst);
+            EncodeBc3BlockScalar(rgba8, width, height, bx * 4U, y0, dst, weightByAlpha);
 #endif
         }
     }
@@ -1965,6 +2002,7 @@ bool EncodeRgba8ToBc3Scalar(const uint8_t* rgba8, uint32_t width, uint32_t heigh
     if (rgba8 == nullptr || width == 0U || height == 0U) {
         return false;
     }
+    const bool weightByAlpha = !HasTexturedZeroAlphaRgb(rgba8, width, height);
     const uint32_t blkW = (width + 3U) / 4U;
     const uint32_t blkH = (height + 3U) / 4U;
     out.resize(static_cast<size_t>(blkW) * static_cast<size_t>(blkH) * 16U);
@@ -1972,7 +2010,7 @@ bool EncodeRgba8ToBc3Scalar(const uint8_t* rgba8, uint32_t width, uint32_t heigh
     for (uint32_t by = 0U; by < blkH; ++by) {
         const uint32_t y0 = by * 4U;
         for (uint32_t bx = 0U; bx < blkW; ++bx, dst += 16U) {
-            EncodeBc3BlockScalar(rgba8, width, height, bx * 4U, y0, dst);
+            EncodeBc3BlockScalar(rgba8, width, height, bx * 4U, y0, dst, weightByAlpha);
         }
     }
     return true;
@@ -1983,6 +2021,7 @@ bool EncodeRgba8ToBc7(const uint8_t* rgba8, uint32_t width, uint32_t height, std
     if (rgba8 == nullptr || width == 0U || height == 0U) {
         return false;
     }
+    const bool preserveZeroAlphaRgb = HasTexturedZeroAlphaRgb(rgba8, width, height);
     const uint32_t blkW = (width + 3U) / 4U;
     const uint32_t blkH = (height + 3U) / 4U;
     out.resize(static_cast<size_t>(blkW) * static_cast<size_t>(blkH) * 16U);
@@ -1996,9 +2035,9 @@ bool EncodeRgba8ToBc7(const uint8_t* rgba8, uint32_t width, uint32_t height, std
         const uint32_t y0 = by * 4U;
         for (uint32_t bx = 0U; bx < blkW; ++bx, dst += 16U) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
-            EncodeBc7BlockNeon(rgba8, width, height, bx * 4U, y0, dst);
+            EncodeBc7BlockNeon(rgba8, width, height, bx * 4U, y0, dst, preserveZeroAlphaRgb);
 #else
-            EncodeBc7BlockScalar(rgba8, width, height, bx * 4U, y0, dst);
+            EncodeBc7BlockScalar(rgba8, width, height, bx * 4U, y0, dst, preserveZeroAlphaRgb);
 #endif
         }
     }
@@ -2009,6 +2048,7 @@ bool EncodeRgba8ToBc7Scalar(const uint8_t* rgba8, uint32_t width, uint32_t heigh
     if (rgba8 == nullptr || width == 0U || height == 0U) {
         return false;
     }
+    const bool preserveZeroAlphaRgb = HasTexturedZeroAlphaRgb(rgba8, width, height);
     const uint32_t blkW = (width + 3U) / 4U;
     const uint32_t blkH = (height + 3U) / 4U;
     out.resize(static_cast<size_t>(blkW) * static_cast<size_t>(blkH) * 16U);
@@ -2016,7 +2056,7 @@ bool EncodeRgba8ToBc7Scalar(const uint8_t* rgba8, uint32_t width, uint32_t heigh
     for (uint32_t by = 0U; by < blkH; ++by) {
         const uint32_t y0 = by * 4U;
         for (uint32_t bx = 0U; bx < blkW; ++bx, dst += 16U) {
-            EncodeBc7BlockScalar(rgba8, width, height, bx * 4U, y0, dst);
+            EncodeBc7BlockScalar(rgba8, width, height, bx * 4U, y0, dst, preserveZeroAlphaRgb);
         }
     }
     return true;

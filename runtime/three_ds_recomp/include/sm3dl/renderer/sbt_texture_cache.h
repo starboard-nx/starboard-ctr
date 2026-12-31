@@ -31,6 +31,7 @@ inline constexpr uint32_t kSbtFlagCrispWorldMips = 1U << 18U;
 inline constexpr uint32_t kSbtFlagNativeAlphaRgbRepair = 1U << 19U;
 inline constexpr uint32_t kSbtFlagUiProcessed = 1U << 20U;
 inline constexpr uint32_t kSbtEncodeFlagUiProcessed = kSbtFlagUiProcessed;
+inline constexpr uint32_t kSbtFlagPreserveZeroAlphaRgb = 1U << 21U;
 
 inline constexpr uint64_t kDefaultTextureCacheMaxBytes = 1024ULL << 20; // 1024 MiB
 
@@ -57,7 +58,8 @@ static_assert(sizeof(SbtFileHeader) == 64U);
                                                     bool autoCodecBc7 = true,
                                                     bool crispWorldMips = false,
                                                     bool nativeAlphaRgbRepair = true,
-                                                    bool uiProcessed = false) noexcept {
+                                                    bool uiProcessed = false,
+                                                    bool preserveZeroAlphaRgb = true) noexcept {
     const uint32_t clampedShift = std::min<uint32_t>(downscaleShift, 2U);
     const uint32_t clampedDim = std::min<uint32_t>(maxWorldDimension, 4096U);
     return (flipPngFiles ? kSbtFlagFlipPng : 0U) |
@@ -67,7 +69,8 @@ static_assert(sizeof(SbtFileHeader) == 64U);
            ((!pcPrebaked && autoCodecBc7) ? kSbtFlagAutoCodecBc7 : 0U) |
            (crispWorldMips ? kSbtFlagCrispWorldMips : 0U) |
            (nativeAlphaRgbRepair ? kSbtFlagNativeAlphaRgbRepair : 0U) |
-           (uiProcessed ? kSbtFlagUiProcessed : 0U);
+           (uiProcessed ? kSbtFlagUiProcessed : 0U) |
+           ((!uiProcessed && preserveZeroAlphaRgb) ? kSbtFlagPreserveZeroAlphaRgb : 0U);
 }
 
 [[nodiscard]] constexpr bool SbtFormatIsUncompressed(uint8_t format) noexcept {

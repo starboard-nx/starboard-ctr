@@ -3003,6 +3003,10 @@ struct PicaPostTuning {
     // so hardware MSAA silhouettes stay clean and the 9-GPR resolve+grade
     // shader runs whenever AO/Bloom/CAS/Lightroom are inactive.
     bool MsaaEdgeAaOverride = false;
+    // True when a non-cinematic look preset (neutral/scifi) dropped tone shifts,
+    // so non-bloom grading honors tuning.Lift (default 1.0) instead of
+    // substituting the legacy cinematic 1.15 mid-tone lift.
+    bool UseTuningLiftWithoutBloom = false;
 };
 
 // Named looks for config/post_tune ("look=NAME", then any key overrides it,
@@ -3041,6 +3045,7 @@ enum class PicaPostLook : uint8_t { Cinematic, Neutral, SciFi };
     tuning.Saturation = 0.0F;
     tuning.LightroomStrength = 0.0F;
     tuning.Lift = 1.0F;
+    tuning.UseTuningLiftWithoutBloom = true;
     if (look == PicaPostLook::SciFi) {
         tuning.GiStrength = 0.25F;
         tuning.Ao = 0.9F;
@@ -3679,8 +3684,12 @@ struct PicaLightroomBands {
 // color transform for the current tuning and bloom mode. When false (and no
 // CAS/Bloom/AO/EdgeAA is active), 2x+ MSAA targets bypass the post fragment
 // shader completely and resolve directly via fixed-function hardware resolve.
+[[nodiscard]] constexpr float EffectivePicaPostGradeLift(const PicaPostTuning& tuning, bool bloomMode) noexcept {
+    return (bloomMode || tuning.UseTuningLiftWithoutBloom) ? tuning.Lift : 1.15F;
+}
+
 [[nodiscard]] inline bool IsPicaPostGradeNonIdentity(const PicaPostTuning& tuning, bool bloomMode) noexcept {
-    const float effectiveLift = bloomMode ? tuning.Lift : 1.15F;
+    const float effectiveLift = EffectivePicaPostGradeLift(tuning, bloomMode);
     return std::fabs(tuning.Exposure - 1.0F) > 1.0e-4F ||
            std::fabs(tuning.Gamma - 1.0F) > 1.0e-4F ||
            std::fabs(tuning.Saturation) > 1.0e-4F ||
@@ -3766,7 +3775,7 @@ inline constexpr float kPicaBloomGradeSubtleVibranceMax = 0.05F;
         params.Gamma = tuning.Gamma;
         params.Saturation = tuning.Saturation;
         params.Vibrance = tuning.Vibrance;
-        params.Lift = bloom ? tuning.Lift : 1.15F;
+        params.Lift = EffectivePicaPostGradeLift(tuning, bloom);
         if (bloom) {
             params.Lightroom = tuning.LightroomStrength > 0.0F ? 1.0F : 0.0F;
             const PicaLightroomBands bands = BuildPicaLightroomBands(tuning.LightroomStrength);

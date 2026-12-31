@@ -8560,7 +8560,14 @@ void TestPass2HardwareHitchKillersAndZeroLossPost() {
             "alpha mismatch, multi-region, or narrower write rect keeps clear pass");
     Require(!ShouldAgeOutPooledCopyImage(entry, 100U + kPicaCopyImagePoolIdleFrames, 3U) &&
                 ShouldAgeOutPooledCopyImage(entry, 100U + kPicaCopyImagePoolIdleFrames + 1U, 3U),
-            "pooled copy images age out cleanly after kPicaCopyImagePoolIdleFrames");
+            "small pooled copy images age out cleanly after kPicaCopyImagePoolIdleFrames");
+    PicaCopyImagePoolMeta largeEntry = entry;
+    largeEntry.Width = 1152U;
+    largeEntry.Height = 2458U;
+    largeEntry.Bytes = 12U << 20;
+    Require(!ShouldAgeOutPooledCopyImage(largeEntry, 100U + kPicaCopyImagePoolLargeIdleFrames, 2U) &&
+                ShouldAgeOutPooledCopyImage(largeEntry, 100U + kPicaCopyImagePoolLargeIdleFrames + 1U, 2U),
+            "large multi-megapixel pooled copy images age out rapidly after DRS/scene changes");
   }
 
   // Fix 5: Center-merged hardware bilinear half-tap Gaussian blur params and
@@ -10175,6 +10182,19 @@ int main() {
                   !ShouldDeferPicaPostPassUntilRepaint(true, true, 101U, 100U) &&
                   !ShouldDeferPicaPostPassUntilRepaint(false, false, 101U, 100U),
               "ShouldDeferPicaPostPassUntilRepaint must defer Pass #1 pre-repaint FXAA only before repaint within window");
+      Require(ShouldDeferPicaPostPassUntilRepaint(true, false, 101U, 100U, 0U, 2U) &&
+                  ShouldDeferPicaPostPassUntilRepaint(true, true, 101U, 100U, 1U, 2U) &&
+                  !ShouldDeferPicaPostPassUntilRepaint(true, true, 101U, 100U, 2U, 2U) &&
+                  !ShouldDeferPicaPostPassUntilRepaint(true, true, 103U, 100U, 1U, 2U),
+              "ShouldDeferPicaPostPassUntilRepaint must defer intermediate repaints until final expected repaint");
+      Require(!IsPicaColorAddressSiblingActive(100U, 0U) &&
+                  IsPicaColorAddressSiblingActive(100U, 100U) &&
+                  IsPicaColorAddressSiblingActive(130U, 100U) &&
+                  !IsPicaColorAddressSiblingActive(131U, 100U),
+              "IsPicaColorAddressSiblingActive expires transient stale color-address siblings cleanly");
+      Require(kPicaCopyImagePoolMaxEntries == 36U &&
+                  kPicaCopyImagePoolMaxBytes == (96ULL << 20),
+              "PicaCopyImagePool caps accommodate multi-megapixel double-buffered copy chains");
       Require(ShouldSkipOffscreenPicaPostPass(true, false, true, false) &&
                   ShouldSkipOffscreenPicaPostPass(true, false, false, true) &&
                   !ShouldSkipOffscreenPicaPostPass(true, true, true, true) &&
@@ -10444,10 +10464,29 @@ int main() {
 
         // Wave 11B: Deep 2x MSAA fast path (identity-grade bypass, 9-GPR resolve+grade shader, active scissor)
         const PicaPostTuning neutralIdentity = ParsePicaPostTuning("look=neutral vib=0.0 cas=0.0");
-        Require(!IsPicaPostGradeNonIdentity(neutralIdentity, /*bloomMode=*/true),
-                "IsPicaPostGradeNonIdentity returns false for neutral identity grade with bloom lift=1.0");
-        Require(IsPicaPostGradeNonIdentity(neutralIdentity, /*bloomMode=*/false),
-                "IsPicaPostGradeNonIdentity returns true when bloom=false implies 1.15 mid-tone lift");
+        const PicaPostTuning scifiIdentity = ParsePicaPostTuning("look=scifi vib=0.0 cas=0.0");
+        const PicaPostTuning scifiCustomLift = ParsePicaPostTuning("look=scifi vib=0.0 cas=0.0 lift=1.08");
+        const PicaPostTuning cinematicZeroShift = ParsePicaPostTuning("ev=0.0 gamma=1.0 sat=0.0 vib=0.0 cas=0.0");
+        Require(!IsPicaPostGradeNonIdentity(neutralIdentity, /*bloomMode=*/true) &&
+                    !IsPicaPostGradeNonIdentity(neutralIdentity, /*bloomMode=*/false) &&
+                    !IsPicaPostGradeNonIdentity(scifiIdentity, /*bloomMode=*/false),
+                "IsPicaPostGradeNonIdentity honors tuning.Lift=1.0 without bloom for neutral and scifi looks");
+        Require(IsPicaPostGradeNonIdentity(scifiCustomLift, /*bloomMode=*/false) &&
+                    std::fabs(EffectivePicaPostGradeLift(scifiCustomLift, false) - 1.08F) < 1.0e-5F &&
+                    IsPicaPostGradeNonIdentity(cinematicZeroShift, /*bloomMode=*/false) &&
+                    std::fabs(EffectivePicaPostGradeLift(cinematicZeroShift, false) - 1.15F) < 1.0e-5F &&
+                    std::fabs(EffectivePicaPostGradeLift(scifiIdentity, false) - 1.0F) < 1.0e-5F,
+                "EffectivePicaPostGradeLift keeps 1.15 mid-tone lift for default cinematic without bloom only");
+        {
+          const PicaScanoutUvParams uv{};
+          const PicaScanoutPostParams scifiNoBloom =
+              BuildPicaScanoutPostParams(uv, false, true, /*bloom=*/false, scifiIdentity, false);
+          const PicaScanoutPostParams cinematicNoBloom =
+              BuildPicaScanoutPostParams(uv, false, true, /*bloom=*/false, cinematicZeroShift, false);
+          Require(std::fabs(scifiNoBloom.Lift - 1.0F) < 1.0e-5F &&
+                      std::fabs(cinematicNoBloom.Lift - 1.15F) < 1.0e-5F,
+                  "BuildPicaScanoutPostParams propagates EffectivePicaPostGradeLift without bloom");
+        }
         const PicaPostTuning neutralVib = ParsePicaPostTuning("look=neutral vib=0.15 cas=0.0");
         Require(IsPicaPostGradeNonIdentity(neutralVib, /*bloomMode=*/true),
                 "IsPicaPostGradeNonIdentity detects non-zero vibrance");

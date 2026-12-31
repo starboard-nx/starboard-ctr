@@ -2309,8 +2309,8 @@ bool PicaTargets::ColorAddressShared(uint64_t targetNamespace, uint32_t colorAdd
     }
     uint32_t matches = 0U;
     for (const auto& [key, target] : mTargets) {
-        (void)target;
-        if (key.Namespace == targetNamespace && key.ColorAddress == colorAddress) {
+        if (key.Namespace == targetNamespace && key.ColorAddress == colorAddress &&
+            IsPicaColorAddressSiblingActive(mFrame, target.LastUsedFrame)) {
             if (++matches > 1U) {
                 return true;
             }
@@ -2739,8 +2739,10 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
     DkImage image{};
     uint32_t slot = PicaResources::kMaxImages;
     uint32_t allocBytes = 0U;
+    PicaCopyImagePoolMeta reusedMeta{};
     if (!AcquireCopyImage(imageWidth, imageHeight, opaqueAlpha, "copy transfer",
-                          alloc, image, slot, allocBytes)) {
+                          alloc, image, slot, allocBytes,
+                          (directFromProducer && !resolution.CoversDeclaredLayout) ? &reusedMeta : nullptr)) {
         if (error != nullptr) {
             *error = "deko3d copy transfer memory";
         }
@@ -2779,24 +2781,61 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
     // intermediate derived copy.
     DkCmdBuf cmd = mDevice->Cmd();
     if (directFromProducer) {
-        if (!resolution.CoversDeclaredLayout) {
-            if (targetRebound != nullptr) {
-                *targetRebound = true;
-            }
-            BindTargetMsaaState(cmd, 1U);
-            const DkImageView* colors[] = {&stored.View};
-            dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
-            const DkScissor scissor = {0U, 0U, imageWidth, imageHeight};
-            dkCmdBufSetScissors(cmd, 0, &scissor, 1);
-            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F,
-                                    PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat) ? 0.0F : 1.0F);
-            dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-            mDevice->ClearRenderTargetDirty();
-            mDevice->ClearCompressedTargetDirty();
-        }
         const auto& group = resolution.Groups.front();
         const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
+        bool singleSolidRegion = false;
+        uint32_t writeMinX = imageWidth;
+        uint32_t writeMinY = imageHeight;
+        uint32_t writeMaxX = 0U;
+        uint32_t writeMaxY = 0U;
+        if (!resolution.CoversDeclaredLayout && group.Regions.size() == 1U) {
+            const auto rect = PicaRawCopy::ScaleCopyRegion(group.Regions.front(), producer.Meta, plan.Source.Width,
+                                                           plan.Source.Height, imageWidth, imageHeight);
+            if (rect.SourceX1 > rect.SourceX0 && rect.SourceY1 > rect.SourceY0 &&
+                rect.DestinationX1 > rect.DestinationX0 && rect.DestinationY1 > rect.DestinationY0) {
+                const uint32_t padL = std::min<uint32_t>(4U, rect.DestinationX0);
+                const uint32_t padR = (rect.DestinationX1 < imageWidth)
+                                          ? std::min<uint32_t>(4U, imageWidth - rect.DestinationX1)
+                                          : 0U;
+                const uint32_t padT = std::min<uint32_t>(4U, rect.DestinationY0);
+                const uint32_t padB = (rect.DestinationY1 < imageHeight)
+                                          ? std::min<uint32_t>(4U, imageHeight - rect.DestinationY1)
+                                          : 0U;
+                singleSolidRegion = true;
+                writeMinX = rect.DestinationX0 - padL;
+                writeMinY = rect.DestinationY0 - padT;
+                writeMaxX = rect.DestinationX1 + padR;
+                writeMaxY = rect.DestinationY1 + padB;
+            }
+        }
+        if (!resolution.CoversDeclaredLayout) {
+            const bool canSkipClear = CanSkipPooledDerivedCopyClear(
+                reusedMeta, opaqueAlpha, singleSolidRegion, writeMinX, writeMinY, writeMaxX, writeMaxY);
+            if (!canSkipClear) {
+                if (targetRebound != nullptr) {
+                    *targetRebound = true;
+                }
+                BindTargetMsaaState(cmd, 1U);
+                const DkImageView* colors[] = {&stored.View};
+                dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+                const DkScissor scissor = {0U, 0U, imageWidth, imageHeight};
+                dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+                dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F,
+                                        PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat) ? 0.0F : 1.0F);
+                dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+                mDevice->ClearRenderTargetDirty();
+                mDevice->ClearCompressedTargetDirty();
+            }
+            if (singleSolidRegion) {
+                stored.CleanBackground = true;
+                stored.CleanBackgroundOpaqueAlpha = opaqueAlpha;
+                stored.WrittenMinX = writeMinX;
+                stored.WrittenMinY = writeMinY;
+                stored.WrittenMaxX = writeMaxX;
+                stored.WrittenMaxY = writeMaxY;
+            }
+        }
         const uint32_t blitFlags = plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
         for (const auto& region : group.Regions) {
             const auto rect = PicaRawCopy::ScaleCopyRegion(region, producer.Meta, plan.Source.Width,

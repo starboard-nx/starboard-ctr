@@ -199,15 +199,36 @@ static BottomSkipDraw BottomSkipDrawOf(const Plan &plan) {
   return draw;
 }
 
+// Exact PICA DisplayTransfer byte footprint for one endpoint (input or output),
+// accounting for pixel format BPP (RGBA8=4, RGB8=3, 16-bit=2) and 2:1 scaling.
+static uint64_t DisplayTransferEndpointBytes(const Sm3dlPicaDisplayTransferSubmission &transfer,
+                                             bool output) noexcept {
+  if (transfer.Transfer.TextureCopyBytes != 0U) {
+    return transfer.Transfer.TextureCopyBytes;
+  }
+  const uint32_t size = output ? transfer.Transfer.OutputSize : transfer.Transfer.InputSize;
+  uint32_t w = size & 0xFFFFU;
+  uint32_t h = size >> 16U;
+  if (output) {
+    const uint32_t scaling = (transfer.Transfer.Flags >> 24U) & 3U;
+    if (scaling == 1U || scaling == 2U) {
+      w = std::max<uint32_t>(1U, w >> 1U);
+    }
+    if (scaling == 2U) {
+      h = std::max<uint32_t>(1U, h >> 1U);
+    }
+  }
+  const uint32_t fmt = (transfer.Transfer.Flags >> (output ? 12U : 8U)) & 7U;
+  const uint64_t bpp = fmt == 0U ? 4U : (fmt == 1U ? 3U : (fmt <= 4U ? 2U : 4U));
+  return static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * bpp;
+}
+
 // The transfer's output memory is sampled or rendered into by a draw of the
-// sample (4 bytes per pixel bound, as PlanBottomSkip).
+// sample. Uses the transfer's exact pixel-format byte size so contiguous RGB8
+// LCD rings packed directly before a render target never alias it.
 static bool TransferOutputRead(const Sm3dlPicaVisualFrameViewSample &sample,
                                const Sm3dlPicaDisplayTransferSubmission &transfer) {
-  const uint64_t bytes =
-      transfer.Transfer.TextureCopyBytes != 0U
-          ? transfer.Transfer.TextureCopyBytes
-          : static_cast<uint64_t>(transfer.Transfer.OutputSize & 0xFFFFU) *
-                (transfer.Transfer.OutputSize >> 16U) * 4U;
+  const uint64_t bytes = DisplayTransferEndpointBytes(transfer, /*output=*/true);
   const BottomSkipRange out{
       transfer.OutputPhysicalAddress,
       BottomSkipEnd(transfer.OutputPhysicalAddress, bytes == 0U ? 1U : bytes)};
@@ -230,11 +251,7 @@ static bool TransferOutputRead(const Sm3dlPicaVisualFrameViewSample &sample,
     }
     if (other.InputPhysicalAddress != 0U &&
         other.AfterDrawSubmissionId >= transfer.AfterDrawSubmissionId) {
-      const uint64_t otherBytes =
-          other.Transfer.TextureCopyBytes != 0U
-              ? other.Transfer.TextureCopyBytes
-              : static_cast<uint64_t>(other.Transfer.InputSize & 0xFFFFU) *
-                    (other.Transfer.InputSize >> 16U) * 4U;
+      const uint64_t otherBytes = DisplayTransferEndpointBytes(other, /*output=*/false);
       const BottomSkipRange otherIn{
           other.InputPhysicalAddress,
           BottomSkipEnd(other.InputPhysicalAddress, otherBytes == 0U ? 1U : otherBytes)};

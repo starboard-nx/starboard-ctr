@@ -118,10 +118,12 @@ struct PicaTarget {
     // Engine) and not by 3D draws: this target's depth is not that scene's, so
     // the pass runs without the depth AO.
     bool PostArmedByComposite = false;
-    // Under config/post_repaint, tracks whether a full-viewport copy
-    // repaint already arrived in this clear/frame and the most recent frame
-    // that saw one (so discarded pre-repaint Pass #1 ApplyTargetFxaa is skipped).
+    // Under config/post_repaint, tracks how many full-viewport copy repaints
+    // arrived in this clear/frame and the self-calibrated per-frame repaint
+    // count so pre-repaint ApplyTargetFxaa runs once after the final repaint.
     bool RepaintedSinceClear = false;
+    uint8_t RepaintsSinceClear = 0U;
+    uint8_t ExpectedRepaintsPerFrame = 1U;
     uint64_t LastRepaintFrame = 0U;
     // Lazily allocated alternate colour surface for zero-blit ping-pong FXAA.
     DkMemBlock FxaaAltMemory = nullptr;
@@ -183,6 +185,7 @@ inline void RearmPicaTargetPostPass(PicaTarget& target) noexcept {
     target.FxaaAppliedSinceClear = false;
     target.PostArmedByComposite = false;
     target.RepaintedSinceClear = false;
+    target.RepaintsSinceClear = 0U;
     target.PresentedSinceLastRearm = false;
     target.Saw1xColorDrawSinceMsaaExit = false;
     target.RawCopy1xPending = false;

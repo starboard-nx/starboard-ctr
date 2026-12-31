@@ -306,6 +306,33 @@ void TestBc3QualityAndParity() {
         tail[18U * 4U + 3U] = 254U;
         Require(Rgba8HasNonOpaqueAlphaNeon(tail.data(), 19U, 1U), "non-opaque at 19th pixel NEON tail");
     }
+
+    // 4. Material-mask texture carrying varying textured RGB under a==0 (matte rock/albedo)
+    //    alongside a>0 specular texels: must preserve ALL RGB including a==0 texels.
+    {
+        constexpr uint32_t kW = 32U;
+        constexpr uint32_t kH = 32U;
+        std::vector<uint8_t> mat(kW * kH * 4U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+                mat[off + 0U] = static_cast<uint8_t>(120U + (x * 110U) / (kW - 1U));
+                mat[off + 1U] = static_cast<uint8_t>(55U + (y * 80U) / (kH - 1U));
+                mat[off + 2U] = static_cast<uint8_t>(20U + ((x + y) * 30U) / (kW + kH - 2U));
+                mat[off + 3U] = ((x & 3U) == 3U && (y & 3U) == 3U) ? 180U : 0U;
+            }
+        }
+        std::vector<uint8_t> encNeon, encScalar;
+        Require(EncodeRgba8ToBc3(mat.data(), kW, kH, encNeon), "BC3 material-mask encode neon");
+        Require(EncodeRgba8ToBc3Scalar(mat.data(), kW, kH, encScalar), "BC3 material-mask encode scalar");
+        Require(encNeon == encScalar, "BC3 material-mask NEON vs scalar bit parity");
+        std::vector<uint32_t> dec(kW * kH);
+        Require(decode_bc3(encNeon.data(), kW, kH, dec.data()) == 1, "decode_bc3 material-mask");
+        Require(ComputeRgbPsnr(mat, dec, kW, kH, /*ignoreTransparent=*/false) >= 34.0,
+                "BC3 material-mask preserves textured RGB under a==0 (PSNR >= 34 dB)");
+        Require(ComputeAlphaPsnr(mat, dec, kW, kH) >= 40.0,
+                "BC3 material-mask preserves alpha channel (PSNR >= 40 dB)");
+    }
 }
 
 void TestBc7QualityAndParity() {
@@ -341,12 +368,10 @@ void TestBc7QualityAndParity() {
             Require(ComputeAlphaPsnr(solid, dec, 16U, 16U) >= 55.0, "BC7 solid Alpha PSNR >= 55 dB");
             const uint32_t px = dec[0];
             Require(static_cast<uint8_t>((px >> 24U) & 0xFFU) == c[3], "BC7 solid preserves exact alpha");
-            if (c[3] > 0U) {
-                Require(static_cast<uint8_t>((px >> 16U) & 0xFFU) == c[0] &&
-                            static_cast<uint8_t>((px >> 8U) & 0xFFU) == c[1] &&
-                            static_cast<uint8_t>((px >> 0U) & 0xFFU) == c[2],
-                        "BC7 solid constant block decodes with 0 error");
-            }
+            Require(static_cast<uint8_t>((px >> 16U) & 0xFFU) == c[0] &&
+                        static_cast<uint8_t>((px >> 8U) & 0xFFU) == c[1] &&
+                        static_cast<uint8_t>((px >> 0U) & 0xFFU) == c[2],
+                    "BC7 solid constant block decodes with 0 error including a==0 RGB");
         }
     }
 
@@ -541,6 +566,80 @@ void TestBc7QualityAndParity() {
         Require(!EncodeRgba8ToBc7(img.data(), 32U, 512U, aborted, abortAfterFirstCheck, nullptr),
                 "BC7 yield callback aborts encode cleanly");
     }
+
+    // 5a. All-zero-alpha textured RGB blocks (opaque surface using alpha as zero specular/mask):
+    //     must preserve full RGB detail (matching opaque RGB fidelity, never wiping to 0,0,0,0)
+    //     with exact alpha==0 and NEON==scalar parity.
+    {
+        constexpr uint32_t kW = 32U;
+        constexpr uint32_t kH = 32U;
+        std::vector<uint8_t> zeroAlpha(kW * kH * 4U);
+        std::vector<uint8_t> opaqueRef(kW * kH * 4U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+                const uint8_t r = static_cast<uint8_t>(96U + (x * 140U) / (kW - 1U));
+                const uint8_t g = static_cast<uint8_t>(40U + (y * 90U) / (kH - 1U));
+                const uint8_t b = static_cast<uint8_t>(16U + ((x + y) * 32U) / (kW + kH - 2U));
+                zeroAlpha[off + 0U] = r;
+                zeroAlpha[off + 1U] = g;
+                zeroAlpha[off + 2U] = b;
+                zeroAlpha[off + 3U] = 0U;
+                opaqueRef[off + 0U] = r;
+                opaqueRef[off + 1U] = g;
+                opaqueRef[off + 2U] = b;
+                opaqueRef[off + 3U] = 255U;
+            }
+        }
+        std::vector<uint8_t> encNeon, encScalar, encOpaque;
+        Require(EncodeRgba8ToBc7(zeroAlpha.data(), kW, kH, encNeon), "BC7 all-zero-alpha encode neon");
+        Require(EncodeRgba8ToBc7Scalar(zeroAlpha.data(), kW, kH, encScalar), "BC7 all-zero-alpha encode scalar");
+        Require(EncodeRgba8ToBc7(opaqueRef.data(), kW, kH, encOpaque), "BC7 opaque ref encode");
+        Require(encNeon == encScalar, "BC7 all-zero-alpha NEON vs scalar bit parity");
+        std::vector<uint32_t> dec(kW * kH), decOpaque(kW * kH);
+        Require(decode_bc7(encNeon.data(), kW, kH, dec.data()) == 1, "decode_bc7 all-zero-alpha");
+        Require(decode_bc7(encOpaque.data(), kW, kH, decOpaque.data()) == 1, "decode_bc7 opaque ref");
+        const double psnrZero = ComputeRgbPsnr(zeroAlpha, dec, kW, kH, /*ignoreTransparent=*/false);
+        const double psnrOpaque = ComputeRgbPsnr(opaqueRef, decOpaque, kW, kH, /*ignoreTransparent=*/false);
+        Require(psnrZero >= 40.0 && std::fabs(psnrZero - psnrOpaque) <= 1.5,
+                "BC7 all-zero-alpha textured RGB matches opaque RGB fidelity (PSNR >= 40 dB)");
+        bool allZeroAlphaExact = true;
+        for (const uint32_t px : dec) {
+            if (((px >> 24U) & 0xFFU) != 0U) {
+                allZeroAlphaExact = false;
+                break;
+            }
+        }
+        Require(allZeroAlphaExact, "BC7 all-zero-alpha preserves exact alpha==0 on every pixel");
+    }
+
+    // 5b. Mixed-alpha material-mask texture (varying albedo under a==0 + glossy highlights with a>0):
+    //     must preserve BOTH a==0 and a>0 RGB cleanly with NEON==scalar parity.
+    {
+        constexpr uint32_t kW = 32U;
+        constexpr uint32_t kH = 32U;
+        std::vector<uint8_t> mixed(kW * kH * 4U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+                const bool glossy = ((x & 3U) == 3U && (y & 3U) == 3U);
+                mixed[off + 0U] = static_cast<uint8_t>(110U + (x * 110U) / (kW - 1U));
+                mixed[off + 1U] = static_cast<uint8_t>(48U + (y * 84U) / (kH - 1U));
+                mixed[off + 2U] = static_cast<uint8_t>(18U + ((x + y) * 32U) / (kW + kH - 2U));
+                mixed[off + 3U] = glossy ? 200U : 0U;
+            }
+        }
+        std::vector<uint8_t> encNeon, encScalar;
+        Require(EncodeRgba8ToBc7(mixed.data(), kW, kH, encNeon), "BC7 mixed material-mask encode neon");
+        Require(EncodeRgba8ToBc7Scalar(mixed.data(), kW, kH, encScalar), "BC7 mixed material-mask encode scalar");
+        Require(encNeon == encScalar, "BC7 mixed material-mask NEON vs scalar bit parity");
+        std::vector<uint32_t> dec(kW * kH);
+        Require(decode_bc7(encNeon.data(), kW, kH, dec.data()) == 1, "decode_bc7 mixed material-mask");
+        Require(ComputeRgbPsnr(mixed, dec, kW, kH, /*ignoreTransparent=*/false) >= 36.0,
+                "BC7 mixed material-mask preserves a==0 and a>0 RGB (PSNR >= 36 dB)");
+        Require(ComputeAlphaPsnr(mixed, dec, kW, kH) >= 38.0,
+                "BC7 mixed material-mask preserves alpha channel (PSNR >= 38 dB)");
+    }
 }
 
 void TestSbtFormatAndDiskCache() {
@@ -675,6 +774,40 @@ void TestSbtFormatAndDiskCache() {
                 "auto-baked BC7 .sbt hits cleanly");
         Require(loadedNew.Format == kSbtFormatBc7Rgba && loadedNew.BasePixels->size() == 256U,
                 "auto-baked BC7 .sbt format and base size");
+    }
+
+    // 3c. Stale world BC7 .sbt without kSbtFlagPreserveZeroAlphaRgb automatically misses
+    //     under current world encode flags so old zero-alpha-wiped caches re-encode cleanly.
+    {
+        const uint64_t zeroAlphaHash = SbtCanonicalPathHash("world/cliff_material.png");
+        const uint32_t oldWorldFlags = MakeSbtEncodeFlags(
+            true, 0U, 1024U, false, true, false, false, false, /*preserveZeroAlphaRgb=*/false);
+        const uint32_t curWorldFlags = MakeSbtEncodeFlags(true, 0U, 1024U);
+        const uint32_t curUiFlags = MakeSbtEncodeFlags(
+            true, 0U, 1024U, false, false, false, false, /*uiProcessed=*/true);
+        Require((oldWorldFlags & kSbtFlagPreserveZeroAlphaRgb) == 0U &&
+                    (curWorldFlags & kSbtFlagPreserveZeroAlphaRgb) != 0U &&
+                    (curUiFlags & kSbtFlagPreserveZeroAlphaRgb) == 0U,
+                "kSbtFlagPreserveZeroAlphaRgb is set for world flags and omitted for UI/legacy flags");
+
+        std::vector<uint8_t> payloadBc7(static_cast<size_t>(SbtTotalPayloadBytes(16U, 16U, 5U, 16U)), 0x40U);
+        SbtFileHeader oldHdr{};
+        oldHdr.Format = kSbtFormatBc7Rgba;
+        oldHdr.MipCount = 5U;
+        oldHdr.Width = 16U;
+        oldHdr.Height = 16U;
+        oldHdr.SrcFileSize = 88888ULL;
+        oldHdr.SrcMtimeSec = 1722222222LL;
+        oldHdr.SrcPathHash = zeroAlphaHash;
+        oldHdr.EncodeFlags = oldWorldFlags;
+        Require(WriteSbtFileAtomic(root, zeroAlphaHash, oldHdr, payloadBc7), "write stale zero-alpha BC7 .sbt");
+        SbtLoadedTexture loaded{};
+        Require(!TryLoadSbtFile(root, zeroAlphaHash, 88888ULL, 1722222222LL, curWorldFlags, true, loaded),
+                "stale world BC7 .sbt without kSbtFlagPreserveZeroAlphaRgb misses cleanly");
+        oldHdr.EncodeFlags = curWorldFlags;
+        Require(WriteSbtFileAtomic(root, zeroAlphaHash, oldHdr, payloadBc7) &&
+                    TryLoadSbtFile(root, zeroAlphaHash, 88888ULL, 1722222222LL, curWorldFlags, true, loaded),
+                "re-encoded world BC7 .sbt with kSbtFlagPreserveZeroAlphaRgb hits cleanly");
     }
 
     // 4. Corruption rejection: flip 1 bit in payload -> checksum fails.

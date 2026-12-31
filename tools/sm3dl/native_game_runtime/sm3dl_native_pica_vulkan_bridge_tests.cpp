@@ -1330,7 +1330,7 @@ int main() {
         // copy producers or corrupting presentation replay.
         {
             Sm3dlNativeGame::Sm3dlPicaPresentationScheduler plainScheduler;
-            CapturingPicaBackend plainBackend;
+            RecordingBackend plainBackend;
             plainScheduler.BeginPresentation(204U);
             auto pd1 = firstPlan;
             pd1.SubmissionId = 41U;
@@ -3118,6 +3118,110 @@ int main() {
                             ringScheduler.LastPresentedTopTransfer()->CompletionId == xferA8.CompletionId,
                         "CurrentFrame must preserve priorTop8 presentation semantics");
             }
+        }
+
+        // 3k) Contiguous RGB8 240x400 LCD double-buffer ring packed directly
+        //     before the 3D color target (0x18000000 + 0x46500 = 0x18046500,
+        //     0x18046500 + 0x46500 = 0x1808CA00): exact 3 BPP output sizing
+        //     must prevent false TransferOutputRead overlap with 0x1808CA00 so
+        //     both InterpolatedFrame and RepeatedFrame promote 0x18046500 cleanly
+        //     instead of freezing on the stale 0x18000000 snapshot.
+        {
+            RecordingBackend rgb8Backend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler rgb8Scheduler;
+            rgb8Scheduler.SetBottomDisplayTransferNeeded(false);
+
+            constexpr uint32_t kRgb8RingA = 0x18000000U;
+            constexpr uint32_t kRgb8RingB = 0x18046500U; // 0x18000000 + 240 * 400 * 3
+            constexpr uint32_t kRgb8Color = 0x1808CA00U; // 0x18046500 + 240 * 400 * 3
+            constexpr uint32_t kRgb8Depth = 0x183FD200U;
+            constexpr uint32_t kRgb8OutFlags = 0x00001000U; // output format 1 (RGB8 = 3 BPP)
+
+            auto makeRgb8Draw = [&](uint64_t subId) {
+                auto d = MakeDrawPlan(subId, kRgb8Color);
+                d.State.Framebuffer.DepthPhysicalAddress = kRgb8Depth;
+                d.State.Framebuffer.Width = 240U;
+                d.State.Framebuffer.Height = 400U;
+                d.State.Framebuffer.ColorFormat = 0U;
+                d.State.Framebuffer.ColorWriteEnabled = true;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 200.0F;
+                d.State.Viewport.WidePlacement = 1U;
+                d.CompositionDomain = Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene;
+                d.Composition.Layer = Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld;
+                return d;
+            };
+            auto makeRgb8Xfer = [&](uint64_t cid, uint64_t afterSub, uint32_t outAddr) {
+                auto t = topTr;
+                t.CompletionId = cid;
+                t.AfterDrawSubmissionId = afterSub;
+                t.InputPhysicalAddress = kRgb8Color;
+                t.OutputPhysicalAddress = outAddr;
+                t.Transfer.InputSize = 240U | (400U << 16U);
+                t.Transfer.OutputSize = 240U | (400U << 16U);
+                t.Transfer.Flags = kRgb8OutFlags;
+                return t;
+            };
+
+            // Seed Ring A (0x18000000) so HasSnapshot(xferA) is true.
+            const auto xferA = makeRgb8Xfer(1400U, 1400U, kRgb8RingA);
+            rgb8Scheduler.Capture(makeRgb8Draw(1400U));
+            rgb8Scheduler.Capture(xferA);
+            auto seedFrame = rgb8Scheduler.FinishFrame(xferA);
+            Require(seedFrame.has_value(), "rgb8 adjacent ring seed frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample seedSample;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*seedFrame, seedSample),
+                    "rgb8 adjacent ring seed sample missing");
+            rgb8Scheduler.BeginPresentation(1400U);
+            Require(rgb8Scheduler.Execute(
+                        rgb8Backend, seedSample, 18U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            Require(rgb8Scheduler.HasSnapshot(xferA, 18U),
+                    "rgb8 adjacent ring seed must snapshot 0x18000000");
+
+            // Next guest frame draws to 0x1808CA00 and transfers RGB8 to 0x18046500
+            // while GSP still presents prior 0x18000000.
+            const auto xferB = makeRgb8Xfer(1401U, 1401U, kRgb8RingB);
+            rgb8Scheduler.Capture(makeRgb8Draw(1401U));
+            rgb8Scheduler.Capture(xferB);
+            auto nextFrame = rgb8Scheduler.FinishFrame(xferA);
+            Require(nextFrame.has_value(), "rgb8 adjacent ring next frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample nextSample;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*nextFrame, nextSample),
+                    "rgb8 adjacent ring next sample missing");
+
+            const std::string presentA = "present:" + std::to_string(xferA.CompletionId);
+            const std::string presentB = "present:" + std::to_string(xferB.CompletionId);
+
+            // InterpolatedFrame (Step) must promote and present xferB (0x18046500).
+            rgb8Backend.Operations.clear();
+            rgb8Scheduler.BeginPresentation(1401U);
+            Require(rgb8Scheduler.Execute(
+                        rgb8Backend, nextSample, 18U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::InterpolatedFrame,
+                        true, &error),
+                    error);
+            Require(std::find(rgb8Backend.Operations.begin(), rgb8Backend.Operations.end(),
+                              presentB) != rgb8Backend.Operations.end() &&
+                        std::find(rgb8Backend.Operations.begin(), rgb8Backend.Operations.end(),
+                                  presentA) == rgb8Backend.Operations.end(),
+                    "contiguous RGB8 0x18046500 before 0x1808CA00 must promote on InterpolatedFrame");
+
+            // RepeatedFrame (In-Between) must also promote and present xferB (0x18046500).
+            rgb8Backend.Operations.clear();
+            rgb8Scheduler.BeginPresentation(1402U);
+            Require(rgb8Scheduler.Execute(
+                        rgb8Backend, nextSample, 18U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::RepeatedFrame,
+                        true, &error),
+                    error);
+            Require(std::find(rgb8Backend.Operations.begin(), rgb8Backend.Operations.end(),
+                              presentB) != rgb8Backend.Operations.end() &&
+                        std::find(rgb8Backend.Operations.begin(), rgb8Backend.Operations.end(),
+                                  presentA) == rgb8Backend.Operations.end(),
+                    "contiguous RGB8 0x18046500 before 0x1808CA00 must promote on RepeatedFrame");
         }
 
         // 4) A lower transfer reading a shared 240x400 color target that received only

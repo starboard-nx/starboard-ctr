@@ -2377,6 +2377,14 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     if (repaintScene) {
         const bool wasPassed = target->FxaaAppliedSinceClear;
         target->RepaintedSinceClear = true;
+        if (target->RepaintsSinceClear < 4U) {
+            ++target->RepaintsSinceClear;
+        }
+        if (target->LastRepaintFrame == 0U || mDevice.Frame() > target->LastRepaintFrame + 2U) {
+            target->ExpectedRepaintsPerFrame = target->RepaintsSinceClear;
+        } else if (target->RepaintsSinceClear > target->ExpectedRepaintsPerFrame) {
+            target->ExpectedRepaintsPerFrame = target->RepaintsSinceClear;
+        }
         target->LastRepaintFrame = mDevice.Frame();
         target->FxaaAppliedSinceClear = false;
         if (wasPassed && mPostRepaintLogs < 2U) [[unlikely]] {
@@ -3154,7 +3162,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                                          target.Extent.Width, target.Extent.Height)) {
             const bool needMsaaSplit = target.MsaaActive && target.Saw3dDrawSinceClear;
             const bool deferPostForRepaint = Deko3d::ShouldDeferPicaPostPassUntilRepaint(
-                mPostRepaint, target.RepaintedSinceClear, mDevice.Frame(), target.LastRepaintFrame);
+                mPostRepaint, target.RepaintedSinceClear, mDevice.Frame(), target.LastRepaintFrame,
+                target.RepaintsSinceClear, target.ExpectedRepaintsPerFrame);
             const bool skipOffscreenPost = Deko3d::ShouldSkipOffscreenPicaPostPass(
                 mPostRepaint, target.HasPrimaryTopTransfer, target.PostArmedByComposite,
                 mTargets.HasPrimaryTopTargetInNamespace(targetNamespace));
@@ -4852,6 +4861,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // When that snapshot already captured this exact CompletionId, reuse it.
     // config/deko3d_direct_scanout "0" forces copies on every transfer.
     if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && plan.OutputHeight > 320U) {
+        if (source->RepaintsSinceClear > 0U && source->RepaintsSinceClear < source->ExpectedRepaintsPerFrame) {
+            source->ExpectedRepaintsPerFrame = source->RepaintsSinceClear;
+        }
         source->HasPrimaryTopTransfer = true;
         source->PresentedSinceLastRearm = true;
         if (source->SecondaryLowerScreen) {

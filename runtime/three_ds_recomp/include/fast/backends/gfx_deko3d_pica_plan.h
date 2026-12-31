@@ -7549,16 +7549,36 @@ inline constexpr float kPicaSceneCompositeMinCoverage = 0.9F;
                                          viewportHeight, framebufferWidth, framebufferHeight);
 }
 
-// Under config/post_repaint, once a target has recently received a
-// full-viewport copy repaint, suppress any pre-repaint ApplyTargetFxaa pass
-// that would be 100% overwritten by the repaint quad; ApplyTargetFxaa then
-// runs once per frame right after the repaint (or at no-HUD transfer).
+// Under config/post_repaint, once a target has recently received one or more
+// full-viewport copy repaints, suppress any pre-repaint ApplyTargetFxaa pass
+// that would be overwritten by a subsequent repaint quad; ApplyTargetFxaa then
+// runs once per frame after the final expected repaint (or at no-HUD transfer).
 [[nodiscard]] constexpr bool ShouldDeferPicaPostPassUntilRepaint(
     bool postRepaintEnabled, bool repaintedSinceClear,
-    uint64_t currentFrame, uint64_t lastRepaintFrame) noexcept {
+    uint64_t currentFrame, uint64_t lastRepaintFrame,
+    uint8_t repaintsSinceClear = 0U, uint8_t expectedRepaintsPerFrame = 1U) noexcept {
     constexpr uint64_t kRepaintExpectWindowFrames = 2U;
-    return postRepaintEnabled && !repaintedSinceClear &&
-           lastRepaintFrame != 0U && currentFrame <= lastRepaintFrame + kRepaintExpectWindowFrames;
+    if (!postRepaintEnabled || lastRepaintFrame == 0U ||
+        currentFrame > lastRepaintFrame + kRepaintExpectWindowFrames) {
+        return false;
+    }
+    const uint8_t required = expectedRepaintsPerFrame > 0U ? expectedRepaintsPerFrame : 1U;
+    if (required > 1U) {
+        return repaintsSinceClear < required;
+    }
+    return !repaintedSinceClear;
+}
+
+// A sibling colour target sharing the same (namespace, physical address)
+// keeps ColorAddressShared active only while it was touched within the
+// multi-screen recency window, preventing a transient boot/transition target
+// from latching permanent copy-on-write display snapshots after it goes idle.
+[[nodiscard]] constexpr bool IsPicaColorAddressSiblingActive(
+    uint64_t currentFrame, uint64_t siblingLastUsedFrame) noexcept {
+    constexpr uint64_t kSiblingExpiryFrames = 30U;
+    return currentFrame < kSiblingExpiryFrames ||
+           (siblingLastUsedFrame <= currentFrame &&
+            (currentFrame - siblingLastUsedFrame) <= kSiblingExpiryFrames);
 }
 
 // Under config/post_repaint, never allocate FxaaAlt or run ApplyTargetFxaa on
@@ -8394,9 +8414,11 @@ constexpr bool PicaTargetLazyMsaaConsumeResolveOrClear(PicaTargetLazyMsaaState& 
 
 // ---- reusable copy-surface & derived-copy GPU image pool policy ------------
 
-inline constexpr size_t kPicaCopyImagePoolMaxEntries = 24U;
-inline constexpr uint64_t kPicaCopyImagePoolMaxBytes = 48ULL << 20;
+inline constexpr size_t kPicaCopyImagePoolMaxEntries = 36U;
+inline constexpr uint64_t kPicaCopyImagePoolMaxBytes = 96ULL << 20;
 inline constexpr uint64_t kPicaCopyImagePoolIdleFrames = 120U;
+inline constexpr uint32_t kPicaCopyImagePoolLargeBytes = 4U << 20;
+inline constexpr uint64_t kPicaCopyImagePoolLargeIdleFrames = 8U;
 
 struct PicaCopyImagePoolMeta {
     uint32_t Width = 0U;
@@ -8434,8 +8456,11 @@ struct PicaCopyImagePoolMeta {
 
 [[nodiscard]] constexpr bool ShouldAgeOutPooledCopyImage(const PicaCopyImagePoolMeta& entry, uint64_t currentFrame,
                                                          uint64_t framesInFlight) noexcept {
+    const uint64_t idleFrames = entry.Bytes >= kPicaCopyImagePoolLargeBytes
+                                    ? kPicaCopyImagePoolLargeIdleFrames
+                                    : kPicaCopyImagePoolIdleFrames;
     return entry.RetiredFrame + framesInFlight <= currentFrame &&
-           entry.RetiredFrame + kPicaCopyImagePoolIdleFrames < currentFrame;
+           entry.RetiredFrame + idleFrames < currentFrame;
 }
 
 // A missing PICA color source during a display transfer can occur transiently
