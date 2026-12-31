@@ -813,6 +813,9 @@ class AzaharTexturePackRuntime final {
     // current scene-prewarm epoch becomes ready in the CPU replacement cache,
     // enabling O(1) zero-lock short-circuiting of live VRAM pre-upload trickles.
     [[nodiscard]] uint64_t CurrentScenePrewarmReadyRevision() const noexcept;
+    // Returns true when `hash` belongs to the active scene-prewarm epoch's
+    // hash set recorded via PrewarmSceneTextureByHash().
+    [[nodiscard]] bool IsCurrentScenePrewarmHash(uint64_t hash) const noexcept;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);

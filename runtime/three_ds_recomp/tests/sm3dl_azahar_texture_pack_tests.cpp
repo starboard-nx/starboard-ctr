@@ -4284,6 +4284,11 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsPrioritizesAct
         (void)rt.PrewarmSceneTextureByHash(hashSceneA, 16U, 16U, 0U, epoch2);
         (void)rt.PrewarmSceneTextureByHash(hashSceneB, 16U, 16U, 0U, epoch2);
         rt.WaitForPendingLoads();
+        EXPECT_TRUE(rt.IsCurrentScenePrewarmHash(hashSceneA));
+        EXPECT_TRUE(rt.IsCurrentScenePrewarmHash(hashSceneB));
+        EXPECT_FALSE(rt.IsCurrentScenePrewarmHash(hashOldScene));
+        EXPECT_FALSE(rt.IsCurrentScenePrewarmHash(hashBoot));
+        EXPECT_FALSE(rt.IsCurrentScenePrewarmHash(hashUnrelated));
         const uint64_t revAfterEpoch2 = rt.CurrentScenePrewarmReadyRevision();
         EXPECT_GT(revAfterEpoch2, revAfterUnrelated);
         // Duplicate PrewarmSceneTextureByHash in same epoch must not spuriously bump ready revision.

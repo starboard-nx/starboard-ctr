@@ -20127,6 +20127,89 @@ int main() {
     SetPendingReplacementUploads(false);
     Require(!HasPendingReplacementUploads(),
             "Wave 58A: live trickle gating leaves HasPendingReplacementUploads untouched");
+
+    // Edge Case A: Expired non-scene boot seeds must not re-upload during later
+    // gameplay curtains, and already-VRAM-resident Room A -> B -> A re-entry
+    // lifts with 0 hold frames (CurtainAlpha == 0.0F) and keeps live mTextures
+    // GPU-resident across epoch pruning.
+    static_assert(ShouldSkipAttemptedPreUpload(/*isCurrentSceneHash=*/false, /*alreadyAttempted=*/true));
+    static_assert(!ShouldSkipAttemptedPreUpload(/*isCurrentSceneHash=*/false, /*alreadyAttempted=*/false));
+    static_assert(!ShouldSkipAttemptedPreUpload(/*isCurrentSceneHash=*/true, /*alreadyAttempted=*/true));
+    static_assert(!ShouldSkipAttemptedPreUpload(/*isCurrentSceneHash=*/true, /*alreadyAttempted=*/false));
+    {
+      ClearReplacementHashesGpuResident();
+      // Adopted live mTextures hash from Room A survives Room B epoch pruning.
+      constexpr uint64_t kRoomALiveHash = 0xAA000001ULL;
+      constexpr uint64_t kRoomAUnusedPreHash = 0xAA000002ULL;
+      NoteReplacementHashGpuResident(kRoomALiveHash);       // adopted into live mTextures
+      NoteReplacementHashGpuResident(kRoomAUnusedPreHash);  // unused in mPreUploadedReplacements
+      // Room B advance prunes ONLY the unused pre-upload, never live mTextures:
+      ReleaseReplacementHashGpuResident(kRoomAUnusedPreHash);
+      Require(IsReplacementHashGpuResident(kRoomALiveHash) &&
+                  !IsReplacementHashGpuResident(kRoomAUnusedPreHash),
+              "Edge Case A: epoch pruning preserves adopted live mTextures GPU residency");
+      // Room A re-entry blackout with 0 pending loads & 0 pending GPU uploads -> 0 hold frames!
+      TransitionCurtainDrainState reentryState{};
+      for (uint32_t f = 0U; f < 4U; ++f) {
+        const auto blk = reentryState.Observe({
+            .UpperBlackout = true,
+            .StageOrModeChanged = (f == 1U),
+            .PackActive = true,
+            .PendingPackLoads = 0U,
+            .PendingGpuUploads = false,
+            .Upper3dSceneSeen = false,
+        });
+        Require(!blk.HoldBlackCurtain && blk.CurtainAlpha == 0.0F,
+                "Edge Case A: blackout frames with 0 pending keep curtain alpha at 0.0");
+      }
+      const auto exitFrame = reentryState.Observe({
+          .UpperBlackout = false,
+          .StageOrModeChanged = false,
+          .PackActive = true,
+          .PendingPackLoads = 0U,
+          .PendingGpuUploads = false,
+          .Upper3dSceneSeen = true,
+      });
+      Require(!exitFrame.HoldBlackCurtain && !exitFrame.DrainBoostActive &&
+                  exitFrame.CurtainAlpha == 0.0F && !reentryState.Holding(),
+              "Edge Case A: already-VRAM-resident room re-entry lifts in 0 hold frames with zero blink");
+      ClearReplacementHashesGpuResident();
+    }
+
+    // Edge Case B: Docked 4.5x (1152x1920 and DRS 768x1280) DirectTargetCopy
+    // bloom layout & 2DMS downsample parameters stay strictly in-bounds at 256x256.
+    {
+      Fast::PicaRawCopy::DirectTargetCopyDisplayTransferPlan dtPlan{};
+      dtPlan.InputWidth = 512U;
+      dtPlan.InputHeight = 400U;
+      dtPlan.OutputWidth = 256U;
+      dtPlan.OutputHeight = 200U;
+      dtPlan.HorizontalShift = 1U;
+      dtPlan.VerticalShift = 1U;
+      dtPlan.Linear = true;
+      dtPlan.FramebufferFormat = 1U; // RGB8 -> opaque alpha
+      const auto dockLayout =
+          Fast::PicaRawCopy::PlanDirectTargetCopyImageLayout(dtPlan, 1152U, 1920U);
+      Require(dockLayout.Enabled &&
+                  dockLayout.ContentImageWidth == 256U && dockLayout.ContentImageHeight == 200U &&
+                  dockLayout.PaddedImageWidth == 256U && dockLayout.PaddedImageHeight == 256U &&
+                  dockLayout.PaddedTextureWidth == 256U && dockLayout.PaddedTextureHeight == 256U,
+              "Edge Case B: docked 4.5x DirectTargetCopy bloom caps at 256x256 PoT with zero VRAM bloat");
+      const auto dockMsaa = BuildPicaDirectCopyMsaaParams(
+          0U, 0U, 1152U, 1920U, dockLayout.ContentImageWidth, dockLayout.ContentImageHeight,
+          /*flipVertically=*/false, /*linear=*/true, /*opaqueAlpha=*/true);
+      Require(std::fabs(dockMsaa.SrcScaleX - 4.5F) < 1e-4F &&
+                  std::fabs(dockMsaa.SrcScaleY - 9.6F) < 1e-4F &&
+                  dockMsaa.ClampMaxX == 1151.0F && dockMsaa.ClampMaxY == 1919.0F &&
+                  dockMsaa.OpaqueAlpha == 1.0F,
+              "Edge Case B: docked 4.5x 2DMS DirectTargetCopy params clamp strictly inside 1152x1920");
+      const auto dockDrsMsaa = BuildPicaDirectCopyMsaaParams(
+          0U, 0U, 768U, 1280U, dockLayout.ContentImageWidth, dockLayout.ContentImageHeight,
+          /*flipVertically=*/false, /*linear=*/true, /*opaqueAlpha=*/true);
+      Require(dockDrsMsaa.ClampMaxX == 767.0F && dockDrsMsaa.ClampMaxY == 1279.0F &&
+                  dockDrsMsaa.ContentH == 200.0F,
+              "Edge Case B: docked DRS 2DMS DirectTargetCopy params clamp strictly inside active DRS extent");
+    }
     std::puts("sm3dl_deko3d_backend_tests: Wave 58A EpochPreUploadEviction + LiveTrickleGate: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");

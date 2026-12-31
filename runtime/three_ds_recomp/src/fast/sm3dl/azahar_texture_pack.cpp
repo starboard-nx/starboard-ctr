@@ -5506,6 +5506,14 @@ class AzaharTexturePackRuntime::Impl {
         return mScenePrewarmReadyRevisionAtomic.load(std::memory_order_acquire);
     }
 
+    bool IsCurrentScenePrewarmHash(uint64_t hash) const noexcept {
+        if (hash == 0U || mScenePrewarmEpochAtomic.load(std::memory_order_acquire) == 0U) {
+            return false;
+        }
+        std::scoped_lock lock(mMutex);
+        return mCurrentScenePrewarmHashSet.contains(hash);
+    }
+
     void SetHashAliases(std::span<const AzaharTextureHashAlias> aliases) {
         std::vector<AzaharTextureHashAlias> sorted(aliases.begin(), aliases.end());
         std::stable_sort(sorted.begin(), sorted.end(),
@@ -9376,6 +9384,10 @@ uint64_t AzaharTexturePackRuntime::CurrentScenePrewarmEpoch() const noexcept {
 
 uint64_t AzaharTexturePackRuntime::CurrentScenePrewarmReadyRevision() const noexcept {
     return mImpl->CurrentScenePrewarmReadyRevision();
+}
+
+bool AzaharTexturePackRuntime::IsCurrentScenePrewarmHash(uint64_t hash) const noexcept {
+    return mImpl->IsCurrentScenePrewarmHash(hash);
 }
 
 uint64_t AzaharTexturePackRuntime::ResolveHashAlias(uint64_t hash) const noexcept {

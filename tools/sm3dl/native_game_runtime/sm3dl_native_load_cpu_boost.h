@@ -13,6 +13,7 @@
 // at the first refresh without one, and off after 30 seconds whatever
 // happens (a thread that never stops must not leave the GPU slowed down).
 
+#include <cstddef>
 #include <cstdint>
 
 namespace Sm3dlNativeGame {

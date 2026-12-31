@@ -7105,11 +7105,14 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         if (!bypassStripQueue && HasPendingStripUploadSourceId(replacement.SourceId)) {
             continue;
         }
-        if (includeScenePrewarm) {
-            if (IsReplacementHashGpuResident(replacement.NativeHash)) {
-                continue;
-            }
-        } else if (mPreUploadAttemptedSourceIds.contains(replacement.SourceId)) {
+        const bool isCurrentSceneHash =
+            includeScenePrewarm && currentSceneEpoch != 0U &&
+            packRuntime.IsCurrentScenePrewarmHash(replacement.NativeHash);
+        if (ShouldSkipAttemptedPreUpload(isCurrentSceneHash,
+                                         mPreUploadAttemptedSourceIds.contains(replacement.SourceId))) {
+            continue;
+        }
+        if (includeScenePrewarm && IsReplacementHashGpuResident(replacement.NativeHash)) {
             continue;
         }
         if (ctActiveTransform && !replacement.ColorTransformApplied) {
@@ -7121,7 +7124,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         const uint32_t srcBlockBytes = replacement.BlockBytes();
         const uint64_t srcBaseBytes = replacement.ExpectedLevelBytes(replacement.Width, replacement.Height);
         if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes == 0U || srcBaseBytes > UINT32_MAX) {
-            if (!includeScenePrewarm) {
+            if (!isCurrentSceneHash) {
                 mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
             }
             continue;
@@ -7154,7 +7157,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         };
         uint32_t stagingBytes = planPreUploadMips(levels);
         if (stagingBytes == 0U) {
-            if (!includeScenePrewarm) {
+            if (!isCurrentSceneHash) {
                 mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
             }
             continue;
@@ -7177,14 +7180,13 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             }
         }
         if (stagingBytes == 0U || stagingBytes > kMaxSinglePreUploadBytes) {
-            if (!includeScenePrewarm) {
+            if (!isCurrentSceneHash) {
                 mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
             }
             continue;
         }
         const bool entryFromScenePrewarm =
-            includeScenePrewarm && currentSceneEpoch != 0U &&
-            !packRuntime.IsBootPrewarmHash(replacement.NativeHash);
+            isCurrentSceneHash && !packRuntime.IsBootPrewarmHash(replacement.NativeHash);
         const uint64_t entrySceneEpoch = entryFromScenePrewarm ? currentSceneEpoch : 0U;
         if (!bypassStripQueue && !mStripStagingFailed &&
             ShouldUsePicaStripReplacementUpload(replacement.Width, replacement.Height, stagingBytes,
@@ -7201,7 +7203,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
                                           /*isBootPreUpload=*/true, entryFromScenePrewarm,
                                           entrySceneEpoch)) {
                 ++stripEnqueuedCount;
-                if (!includeScenePrewarm) {
+                if (!isCurrentSceneHash) {
                     mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
                 }
             } else if (includeScenePrewarm) {
@@ -7211,7 +7213,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             continue;
         }
         if (stagingBytes > maxDirectBytes) {
-            if (!includeScenePrewarm) {
+            if (!isCurrentSceneHash) {
                 mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
             }
             continue;
@@ -7224,7 +7226,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             deferredRemaining = true;
             break;
         }
-        if (!includeScenePrewarm) {
+        if (!isCurrentSceneHash) {
             mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
         }
         Texture texture;

@@ -10303,6 +10303,17 @@ inline constexpr size_t kPicaMaxPendingStripUploads = 8U;
     return fromScenePrewarm && entrySceneEpoch != 0U && entrySceneEpoch != currentSceneEpoch;
 }
 
+// Non-scene boot/UI prewarm entries (e.g. Title / File Select seeds) must only
+// be pre-uploaded once per pack generation (tracked in mPreUploadAttemptedSourceIds)
+// so unused boot seeds that expire after kPreUploadExpireFrames are never
+// re-uploaded during later gameplay door transitions or already-resident room
+// re-entries. Active scene-epoch entries bypass attempted-sourceId filtering so
+// re-entering an evicted room always pre-uploads cleanly.
+[[nodiscard]] constexpr bool ShouldSkipAttemptedPreUpload(
+    bool isCurrentSceneHash, bool alreadyAttemptedSourceId) noexcept {
+    return !isCurrentSceneHash && alreadyAttemptedSourceId;
+}
+
 // Zero-hitch live-gameplay VRAM trickle budgets for off-camera scene-prewarm
 // textures that finish decoding during seamless transitions or after a black
 // curtain lifts. Large textures route through the non-hitching strip queue
