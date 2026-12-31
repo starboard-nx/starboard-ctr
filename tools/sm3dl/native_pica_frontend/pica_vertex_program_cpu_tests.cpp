@@ -4418,6 +4418,35 @@ void TestPhase54BUniformOnlyIfcFolding() {
         Require(pFiniteAfterNan.Kind == Kind::Uniform && pFiniteAfterNan.UniformRow == 8U &&
                     pFiniteAfterNan.GuardCount == 1U && fDep,
                 "NaN-first call must NOT poison subsequent finite guarded PrimaryColor.a resolution");
+
+        // Cause C: GetDecodedProgram content-keyed reuse across > 16 distinct
+        // programs and bumped (ProgramIdentity, SwizzleIdentity) preserves the
+        // exact DecodedProgram slot and its latched CfgAlphaGuardedUnsolvable state.
+        {
+            const auto* beforePtr = &Sm3dlNativeGame::PicaVertexProgramCpuDetail::GetDecodedProgram(
+                unsolv.Code, unsolv.Descriptors, 0x54B9001ULL, 0x54B9001ULL);
+            for (uint32_t filler = 0U; filler < 24U; ++filler) {
+                Shader other;
+                const uint32_t dOther = other.Desc("xyzw");
+                other.Code = {
+                    F1(MOV, O(0), C(filler % 90U), 0, dOther),
+                    F1(MOV, O(1), C((filler + 1U) % 90U), 0, dOther),
+                    F2(END, 0, 0),
+                };
+                (void)Sm3dlNativeGame::PicaVertexProgramCpuDetail::GetDecodedProgram(
+                    other.Code, other.Descriptors, 0x54C0001ULL + filler, 0x54C0001ULL + filler);
+            }
+            const auto* afterPtr = &Sm3dlNativeGame::PicaVertexProgramCpuDetail::GetDecodedProgram(
+                unsolv.Code, unsolv.Descriptors, 0x54B9999ULL, 0x54B9999ULL);
+            Require(afterPtr == beforePtr,
+                    "Cause C: identity bump after 24 distinct programs must reuse exact DecodedProgram slot");
+            fDep = true;
+            const auto stillLatched = Sm3dlNativeGame::ClassifyPicaPrimaryColorAlphaProvenance(
+                unsolv.Code, unsolv.Descriptors, 0U, 0xFFFFU, false, true, 1U, 3U,
+                0x54B9999ULL, 0x54B9999ULL, nullptr, nullptr, nullptr, &fu, &fDep, &usedBools);
+            Require(stillLatched.Kind == Kind::Unknown && stillLatched.GuardCount == 0U && !fDep,
+                    "Cause C: identity-refreshed DecodedProgram must preserve latched CfgAlphaGuardedUnsolvable");
+        }
     }
 }
 

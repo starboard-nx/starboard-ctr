@@ -292,6 +292,24 @@ struct StaticPrecompileExtractOptions {
     std::function<void(size_t done, size_t total, const char* stageLabel)> ProgressCallback{};
 };
 
+struct SwitchOnConsolePrecompilePolicy {
+    bool EnableFastVertexMul = false;
+    bool EnablePositionOnlyVertexSlicing = false;
+    int FastVertexMulConfigOverride = -1;
+    int PositionOnlySliceConfigOverride = -1;
+};
+
+// Populates StaticPrecompileExtractOptions for on-console foreground and
+// background shader cache rebuilds so they match offline shader packs
+// (extra_fragment_states.txt, extra_vertex_bool_masks.txt, FastVertexMul, and
+// SlicePositionOnly).
+void PopulateOnConsolePrecompileExtractOptions(
+    const std::filesystem::path& cacheDir,
+    bool sawExtraFragmentStates,
+    bool sawExtraVertexBoolMasks,
+    const SwitchOnConsolePrecompilePolicy& policy,
+    StaticPrecompileExtractOptions& outOpts);
+
 // Scans the user's legally dumped romfs.bin (or extracted romfs folder) and
 // code.bin to collect the static set of PICA vertex and fragment GLSL 4.3
 // stages (deduplicated by Fast::Deko3d::ShaderTextKey). Runs identically on
@@ -567,6 +585,9 @@ struct BackgroundShaderUpgradeConfig {
     std::filesystem::path RomfsPath;
     std::filesystem::path CodeBinPath;
     std::filesystem::path ExtraFragmentStatesPath;
+    std::filesystem::path ExtraVertexBoolMasksPath;
+    bool FastVertexMul = false;
+    bool SlicePositionOnly = false;
     std::string UamIdentity;
     uint64_t RomfsSize = 0U;
     uint64_t CodeSize = 0U;

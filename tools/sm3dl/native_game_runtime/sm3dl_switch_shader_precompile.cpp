@@ -28,6 +28,7 @@
 #include <unordered_set>
 
 #if defined(__SWITCH__)
+#include "starboard_title_hooks.h"
 #include "starboard_title_identity.h"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -4486,6 +4487,32 @@ bool WriteTextFileAtomic(const std::filesystem::path& path, std::string_view tex
 
 } // namespace
 
+void PopulateOnConsolePrecompileExtractOptions(
+    const std::filesystem::path& cacheDir,
+    bool sawExtraFragmentStates,
+    bool sawExtraVertexBoolMasks,
+    const SwitchOnConsolePrecompilePolicy& policy,
+    StaticPrecompileExtractOptions& outOpts) {
+    if (sawExtraFragmentStates) {
+        outOpts.ExtraFragmentStatesPath = cacheDir / "extra_fragment_states.txt";
+    } else {
+        outOpts.ExtraFragmentStatesPath.clear();
+    }
+    if (sawExtraVertexBoolMasks) {
+        outOpts.ExtraVertexBoolMasksPath = cacheDir / "extra_vertex_bool_masks.txt";
+    } else {
+        outOpts.ExtraVertexBoolMasksPath.clear();
+    }
+    outOpts.FastVertexMul =
+        (policy.FastVertexMulConfigOverride >= 0)
+            ? (policy.FastVertexMulConfigOverride != 0)
+            : policy.EnableFastVertexMul;
+    outOpts.SlicePositionOnly =
+        (policy.PositionOnlySliceConfigOverride >= 0)
+            ? (policy.PositionOnlySliceConfigOverride != 0)
+            : policy.EnablePositionOnlyVertexSlicing;
+}
+
 bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDir,
                                        const std::filesystem::path& romfsPath,
                                        const std::filesystem::path& codeBinPath) {
@@ -4529,9 +4556,37 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         }
         return FastMathV8Override::Auto;
     };
+    const auto readSwitchTriStateFlag = [&](const char* name) -> int {
+        if (!SwitchBootConfigFilePresent(name)) {
+            return -1;
+        }
+        std::ifstream file(switchRootDir / "config" / name);
+        if (!file.is_open()) {
+            return -1;
+        }
+        std::string line;
+        if (!std::getline(file, line)) {
+            return 1;
+        }
+        for (const char ch : line) {
+            if (ch == '0' || ch == 'f' || ch == 'F' || ch == 'n' || ch == 'N') {
+                return 0;
+            }
+            if (ch == '1' || ch == 't' || ch == 'T' || ch == 'y' || ch == 'Y') {
+                return 1;
+            }
+        }
+        return 1;
+    };
 
     const bool fastMath = readSwitchFlagDefaultOn("shader_fast");
     const FastMathV8Override v8Override = readFastMathV8Override();
+    const auto& titleHooks = StarboardCtr::GetTitleHooks();
+    SwitchOnConsolePrecompilePolicy precompilePolicy{};
+    precompilePolicy.EnableFastVertexMul = titleHooks.EnableFastVertexMul;
+    precompilePolicy.EnablePositionOnlyVertexSlicing = titleHooks.EnablePositionOnlyVertexSlicing;
+    precompilePolicy.FastVertexMulConfigOverride = readSwitchTriStateFlag("vs_fast_mul");
+    precompilePolicy.PositionOnlySliceConfigOverride = readSwitchTriStateFlag("vs_pos_slice");
     const std::filesystem::path cacheDir = switchRootDir / "shadercache";
     const char* packFileName = fastMath ? "deko3d-fast.pack" : "deko3d.pack";
     const char* stampFileName = fastMath ? "precompile-fast.stamp" : "precompile-exact.stamp";
@@ -4557,6 +4612,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     bool sawV8BgPart = false;
     bool sawV8BgStamp = false;
     bool sawExtraStates = false;
+    bool sawExtraVertexBoolMasks = false;
     if (DIR* dir = ::opendir(cacheDir.c_str())) {
         while (const dirent* ent = ::readdir(dir)) {
             const char* name = ent->d_name;
@@ -4568,6 +4624,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             else if (std::strcmp(name, v8BgPartFileName) == 0) sawV8BgPart = true;
             else if (std::strcmp(name, v8BgStampFileName) == 0) sawV8BgStamp = true;
             else if (std::strcmp(name, "extra_fragment_states.txt") == 0) sawExtraStates = true;
+            else if (std::strcmp(name, "extra_vertex_bool_masks.txt") == 0) sawExtraVertexBoolMasks = true;
         }
         ::closedir(dir);
     }
@@ -4677,9 +4734,13 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                 bgConfig.CacheDir = cacheDir;
                 bgConfig.RomfsPath = romfsPath;
                 bgConfig.CodeBinPath = codeBinPath;
-                if (sawExtraStates) {
-                    bgConfig.ExtraFragmentStatesPath = extraStatesPath;
-                }
+                StaticPrecompileExtractOptions bgExtractOpts{};
+                PopulateOnConsolePrecompileExtractOptions(
+                    cacheDir, sawExtraStates, sawExtraVertexBoolMasks, precompilePolicy, bgExtractOpts);
+                bgConfig.ExtraFragmentStatesPath = std::move(bgExtractOpts.ExtraFragmentStatesPath);
+                bgConfig.ExtraVertexBoolMasksPath = std::move(bgExtractOpts.ExtraVertexBoolMasksPath);
+                bgConfig.FastVertexMul = bgExtractOpts.FastVertexMul;
+                bgConfig.SlicePositionOnly = bgExtractOpts.SlicePositionOnly;
                 bgConfig.UamIdentity = uamIdentity;
                 bgConfig.RomfsSize = romfsSize;
                 bgConfig.CodeSize = codeSize;
@@ -4753,8 +4814,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         struct ScanCtx {
             const std::filesystem::path* RomfsPath = nullptr;
             const std::filesystem::path* CodeBinPath = nullptr;
-            const std::filesystem::path* ExtraStatesPath = nullptr;
+            const std::filesystem::path* CacheDir = nullptr;
             bool SawExtraStates = false;
+            bool SawExtraVertexBoolMasks = false;
+            SwitchOnConsolePrecompilePolicy PrecompilePolicy{};
             const char* PhasePrefix = "Updating shaders";
             std::vector<StaticPrecompileShaderJob>* Jobs = nullptr;
             StaticPrecompileExtractionStats* Stats = nullptr;
@@ -4764,14 +4827,13 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             bool* Ok = nullptr;
         };
         ScanCtx scanCtx{
-            &romfsPath, &codeBinPath, &extraStatesPath, sawExtraStates, scanPhasePrefix,
-            &jobs, &extractStats, &extractError, &scanCancel, &scanDone, &extractOk};
+            &romfsPath, &codeBinPath, &cacheDir, sawExtraStates, sawExtraVertexBoolMasks, precompilePolicy,
+            scanPhasePrefix, &jobs, &extractStats, &extractError, &scanCancel, &scanDone, &extractOk};
         auto scanEntry = [](void* arg) {
             auto* s = static_cast<ScanCtx*>(arg);
             StaticPrecompileExtractOptions extractOpts{};
-            if (s->SawExtraStates) {
-                extractOpts.ExtraFragmentStatesPath = *s->ExtraStatesPath;
-            }
+            PopulateOnConsolePrecompileExtractOptions(
+                *s->CacheDir, s->SawExtraStates, s->SawExtraVertexBoolMasks, s->PrecompilePolicy, extractOpts);
             extractOpts.CancelRequested = s->Cancel;
             extractOpts.ProgressCallback = [prefix = s->PhasePrefix](size_t done, size_t total,
                                                                      const char* stageLabel) {
@@ -5667,6 +5729,9 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
     StaticPrecompileExtractOptions extractOpts{};
     extractOpts.FastMathDialect = Sm3dlPicaFastMathDialect::ForceFastV11;
     extractOpts.ExtraFragmentStatesPath = mConfig.ExtraFragmentStatesPath;
+    extractOpts.ExtraVertexBoolMasksPath = mConfig.ExtraVertexBoolMasksPath;
+    extractOpts.FastVertexMul = mConfig.FastVertexMul;
+    extractOpts.SlicePositionOnly = mConfig.SlicePositionOnly;
     extractOpts.SingleThreaded = true;
     extractOpts.CancelRequested = &mCancel;
     size_t scanYieldTicks = 0U;

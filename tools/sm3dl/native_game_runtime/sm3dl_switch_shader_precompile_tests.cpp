@@ -2735,6 +2735,118 @@ void RunSyntheticTests() {
         Require(opt54BStats.UniqueVertexJobs > baseStats.UniqueVertexJobs &&
                     sawInvariantFull && sawInvariantPos,
                 "Phase 54B: opt-in FastVertexMul+SlicePositionOnly must emit paired invariant gl_Position jobs");
+
+        // On-console precompile option wiring: matches offline shader pack flags
+        // (extra_fragment_states.txt, extra_vertex_bool_masks.txt, title hooks,
+        // and config/vs_fast_mul / config/vs_pos_slice overrides) in both
+        // foreground PopulateOnConsolePrecompileExtractOptions and BackgroundShaderPackUpgrader.
+        {
+            const std::filesystem::path fakeCacheDir = tmpDir / "on_console_cache";
+            Sm3dlNativeGame::StaticPrecompileExtractOptions opts{};
+            Sm3dlNativeGame::SwitchOnConsolePrecompilePolicy defaultPolicy{};
+            Sm3dlNativeGame::PopulateOnConsolePrecompileExtractOptions(
+                fakeCacheDir, false, false, defaultPolicy, opts);
+            Require(opts.ExtraFragmentStatesPath.empty() &&
+                        opts.ExtraVertexBoolMasksPath.empty() &&
+                        !opts.FastVertexMul && !opts.SlicePositionOnly,
+                    "On-console policy default must leave extra paths empty and Phase 54B vertex opts off");
+
+            Sm3dlNativeGame::SwitchOnConsolePrecompilePolicy optInPolicy{};
+            optInPolicy.EnableFastVertexMul = true;
+            optInPolicy.EnablePositionOnlyVertexSlicing = true;
+            Sm3dlNativeGame::PopulateOnConsolePrecompileExtractOptions(
+                fakeCacheDir, true, true, optInPolicy, opts);
+            Require(opts.ExtraFragmentStatesPath == fakeCacheDir / "extra_fragment_states.txt" &&
+                        opts.ExtraVertexBoolMasksPath == fakeCacheDir / "extra_vertex_bool_masks.txt" &&
+                        opts.FastVertexMul && opts.SlicePositionOnly,
+                    "On-console policy must wire extra_fragment_states, extra_vertex_bool_masks, and title hooks");
+
+            Sm3dlNativeGame::SwitchOnConsolePrecompilePolicy overridePolicy = optInPolicy;
+            overridePolicy.FastVertexMulConfigOverride = 0;
+            overridePolicy.PositionOnlySliceConfigOverride = 0;
+            Sm3dlNativeGame::PopulateOnConsolePrecompileExtractOptions(
+                fakeCacheDir, false, true, overridePolicy, opts);
+            Require(opts.ExtraFragmentStatesPath.empty() &&
+                        opts.ExtraVertexBoolMasksPath == fakeCacheDir / "extra_vertex_bool_masks.txt" &&
+                        !opts.FastVertexMul && !opts.SlicePositionOnly,
+                    "On-console policy config=0 overrides must override title hooks cleanly");
+
+            overridePolicy.EnableFastVertexMul = false;
+            overridePolicy.EnablePositionOnlyVertexSlicing = false;
+            overridePolicy.FastVertexMulConfigOverride = 1;
+            overridePolicy.PositionOnlySliceConfigOverride = 1;
+            Sm3dlNativeGame::PopulateOnConsolePrecompileExtractOptions(
+                fakeCacheDir, false, false, overridePolicy, opts);
+            Require(opts.FastVertexMul && opts.SlicePositionOnly,
+                    "On-console policy config=1 overrides must enable Phase 54B vertex opts cleanly");
+
+            // End-to-end BackgroundShaderPackUpgrader parity: verify it propagates
+            // ExtraVertexBoolMasksPath + FastVertexMul + SlicePositionOnly to extraction.
+            const std::filesystem::path bgParityDir = tmpDir / "bg_parity_cache";
+            std::filesystem::create_directories(bgParityDir, ec);
+            {
+                std::vector<Sm3dlNativeGame::CompiledShaderBlob> seed{
+                    {Fast::Deko3d::ShaderStage::Fragment, 0x54B00001ULL, MakeSyntheticDksh(0U, 0x11U)},
+                };
+                size_t wrote = 0U;
+                std::string packErr;
+                Require(Sm3dlNativeGame::WriteDeko3dShaderPack(
+                            bgParityDir / "deko3d-fast.pack", std::move(seed), &wrote, &packErr),
+                        packErr.c_str());
+                std::ofstream sf(bgParityDir / "precompile-fast.stamp", std::ios::binary | std::ios::trunc);
+                sf << Sm3dlNativeGame::BuildShaderPrecompileStamp("test-uam-54b", true, 123U, 456U, 6U);
+            }
+            std::atomic<size_t> bgVertexJobsCompiled{0U};
+            std::atomic<size_t> bgInvariantVertexJobs{0U};
+            {
+                Sm3dlNativeGame::BackgroundShaderPackUpgrader upgrader;
+                Sm3dlNativeGame::BackgroundShaderUpgradeConfig cfg{};
+                cfg.CacheDir = bgParityDir;
+                cfg.RomfsPath = maskRomDir;
+                cfg.CodeBinPath = maskCodePath;
+                cfg.ExtraVertexBoolMasksPath = maskFilePath;
+                cfg.FastVertexMul = true;
+                cfg.SlicePositionOnly = true;
+                cfg.UamIdentity = "test-uam-54b";
+                cfg.RomfsSize = 123U;
+                cfg.CodeSize = 456U;
+                cfg.ExistingRecipeVersion = 6U;
+                cfg.RespectLiveUamBusy = false;
+                cfg.Pacing.BootGraceSeconds = 0.0;
+                cfg.Pacing.MaxSteadyFrameMs = 20.0;
+                cfg.Pacing.BusyBackoffMs = 1U;
+                cfg.Pacing.InterCompilePauseMs = 0U;
+                cfg.Pacing.ScanBatchPauseMs = 0U;
+                cfg.Pacing.PackReadChunkPauseMs = 0U;
+                cfg.Pacing.SteadyFramesRequired = 1U;
+                cfg.CompileStage = [&](Fast::Deko3d::ShaderStage stage, std::string_view glsl,
+                                       std::vector<uint8_t>& outDksh, bool& outBusy) -> bool {
+                    outBusy = false;
+                    if (stage == Fast::Deko3d::ShaderStage::Vertex) {
+                        const size_t n = bgVertexJobsCompiled.fetch_add(1U, std::memory_order_relaxed) + 1U;
+                        if (glsl.find("invariant gl_Position;") != std::string_view::npos) {
+                            bgInvariantVertexJobs.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                        outDksh = MakeSyntheticDksh(0U, static_cast<uint8_t>(0x30U + (n & 0x3FU)));
+                    } else {
+                        outDksh = MakeSyntheticDksh(0U, 0x22U);
+                    }
+                    return true;
+                };
+                Require(upgrader.Start(std::move(cfg)), "Phase 54B bg upgrader Start failed");
+                for (int i = 0; i < 400 && !upgrader.IsDone(); ++i) {
+                    upgrader.NotifyFrameTiming(16.0, false, false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                const auto bgStats = upgrader.SnapshotStats();
+                upgrader.Shutdown();
+                Require(bgStats.Completed && bgStats.SwappedToV8,
+                        "Phase 54B bg upgrader must complete and swap cleanly");
+                Require(bgVertexJobsCompiled.load() > opt54BStats.UniqueVertexJobs &&
+                            bgInvariantVertexJobs.load() >= 2U,
+                        "Phase 54B bg upgrader must compile extra_vertex_bool_masks + invariant FastVertexMul/SlicePositionOnly jobs");
+            }
+        }
     }
 
     std::filesystem::remove_all(tmpDir, ec);

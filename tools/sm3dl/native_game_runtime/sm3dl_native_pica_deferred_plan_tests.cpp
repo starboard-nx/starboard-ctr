@@ -1901,6 +1901,7 @@ void TestWave37PrimaryAlphaCacheClearQuadAndEarlyConstWProbe() {
         sub.Packet.Registers[0x04FU] = 1U;
         sub.Packet.Registers[0x050U] = 0x03020100U;
         sub.Packet.Registers[0x051U] = 0x0B0A0908U; // o1 = primary color RGBA
+        sub.Packet.Registers[0x104U] = 0x00008061U; // Dynamic alpha test (GreaterThan, ref 0x80)
         sub.Packet.Registers[0x2BDU] = 0x3U;
         const uint32_t kIdSwiz = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
         const auto encMov = [](uint32_t dst, uint32_t src) {
@@ -2135,6 +2136,7 @@ void TestWave38GuardedPrimaryAlphaCache() {
     sub.Packet.Registers[0x04FU] = 1U;
     sub.Packet.Registers[0x050U] = 0x03020100U;
     sub.Packet.Registers[0x051U] = 0x0B0A0908U; // o1 = PrimaryColor (a = semantic 11)
+    sub.Packet.Registers[0x104U] = 0x00008061U; // Dynamic alpha test (GreaterThan, ref 0x80)
     sub.Packet.Registers[0x2BDU] = 0x3U;
 
     const auto makeDesc = [](uint32_t mask, uint32_t s1, uint32_t s2) {
@@ -2493,6 +2495,7 @@ void TestPhase54BPrimaryAlphaCacheUnsolvableAndUsedBoolMask() {
     sub.Packet.Registers[0x04FU] = 1U;
     sub.Packet.Registers[0x050U] = 0x03020100U;
     sub.Packet.Registers[0x051U] = 0x0B0A0908U;
+    sub.Packet.Registers[0x104U] = 0x00008061U; // Dynamic alpha test (GreaterThan, ref 0x80)
     sub.Packet.Registers[0x2BDU] = 0x3U;
     sub.Packet.VertexShader.Swizzles[0] = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
     sub.Packet.VertexShader.SwizzleWordCount = 1U;
@@ -2531,11 +2534,169 @@ void TestPhase54BPrimaryAlphaCacheUnsolvableAndUsedBoolMask() {
                 "Phase 54B: unsolvable guarded shader must consistently return Unknown");
     }
     Require(cache.VertexStructuralStates.size() == 1U, "expected single structural entry");
-    const auto& vsEntry = cache.VertexStructuralStates.begin()->second;
-    Require(vsEntry.PrimaryAlphaUsedBoolMask == 0x0001U,
-            "Phase 54B: PrimaryAlphaUsedBoolMask must isolate only b0 (ignoring fluctuating b1..b15)");
-    Require(!vsEntry.PrimaryAlphaEverSolved && vsEntry.PrimaryAlphaUnknownMisses <= 16U,
-            "Phase 54B: unsolvable guarded shader must stop missing PrimaryAlphaCache (<= 16 misses across 64 draws)");
+    Require(cache.PrimaryAlphaStates.size() == 1U, "expected single content-keyed primary alpha entry");
+    const auto& alphaEntry = cache.PrimaryAlphaStates.begin()->second;
+    Require(alphaEntry.UsedBoolMask == 0x0001U,
+            "Phase 54B: PrimaryAlphaState UsedBoolMask must isolate only b0 (ignoring fluctuating b1..b15)");
+    Require(!alphaEntry.EverSolved && alphaEntry.UnknownMisses <= 4U,
+            "Phase 54B: unsolvable guarded shader must stop missing PrimaryAlphaStates (<= 4 misses across 64 draws)");
+}
+
+void TestPhase54CPrimaryAlphaGatingAndReloadPersistence() {
+    auto encF1 = [](uint32_t op, uint32_t dst, uint32_t s1, uint32_t s2, uint32_t desc) -> uint32_t {
+        return (op << 26U) | ((dst & 0x1FU) << 21U) | ((s1 & 0x7FU) << 12U) |
+               ((s2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    auto encCmp = [](uint32_t s1, uint32_t s2, uint32_t opX, uint32_t opY, uint32_t desc) -> uint32_t {
+        return (0x2EU << 26U) | ((opX & 7U) << 24U) | ((opY & 7U) << 21U) |
+               ((s1 & 0x7FU) << 12U) | ((s2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    auto encIfc = [](uint32_t dstPc, uint32_t num, uint32_t op, bool rx, bool ry) -> uint32_t {
+        return (0x28U << 26U) | ((rx ? 1U : 0U) << 25U) | ((ry ? 1U : 0U) << 24U) |
+               ((op & 3U) << 22U) | ((dstPc & 0xFFFU) << 10U) | (num & 0xFFU);
+    };
+
+    using Kind = Fast::Renderer3ds::PicaPrimaryColorAlphaKind;
+    std::string err;
+
+    // 1. Cause A: non-dynamic alpha test (disabled, Never, Always) must skip
+    //    PrimaryColor.a classification in O(1) without populating PrimaryAlphaStates.
+    {
+        Sm3dlPicaDrawSubmission sub = MakeSubmission(771U, 0U, 0x18000000U, false);
+        sub.State.ShaderInterface.OutputMask = 0x3U;
+        sub.Packet.Registers[0x04FU] = 1U;
+        sub.Packet.Registers[0x050U] = 0x03020100U;
+        sub.Packet.Registers[0x051U] = 0x0B0A0908U;
+        sub.Packet.Registers[0x2BDU] = 0x3U;
+        sub.Packet.VertexShader.Swizzles[0] = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        sub.Packet.VertexShader.SwizzleWordCount = 1U;
+        sub.Packet.VertexShader.Program[0] = encF1(0x13U, 0U, 0U, 0U, 0U);       // MOV o0, v0
+        sub.Packet.VertexShader.Program[1] = encF1(0x13U, 1U, 0x20U + 4U, 0U, 0U); // MOV o1, c4
+        sub.Packet.VertexShader.Program[2] = 0x22U << 26U;                         // END
+        sub.Packet.VertexShader.ProgramWordCount = 3U;
+
+        Sm3dlPicaVulkanShaderSourceCache cache;
+        cache.MinimalPlan = true;
+        cache.SkipTemporalProgram = true;
+
+        for (const uint32_t reg104 : {0x00000000U, 0x00008001U, 0x00008011U}) {
+            sub.Packet.Registers[0x104U] = reg104;
+            Sm3dlPicaVulkanDrawPlan plan;
+            Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+            Require(plan.VertexShader.PrimaryColorAlphaProvenance.Kind == Kind::Unknown,
+                    "Cause A: non-dynamic alpha test must skip PrimaryColor.a provenance");
+            Require(cache.PrimaryAlphaStates.empty(),
+                    "Cause A: non-dynamic alpha test must not populate PrimaryAlphaStates");
+        }
+
+        // Enabling a dynamic alpha test (func >= 2) immediately classifies provenance.
+        sub.Packet.Registers[0x104U] = 0x00008061U;
+        Sm3dlPicaVulkanDrawPlan dynPlan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(sub, dynPlan, &err, &cache), err);
+        Require(dynPlan.VertexShader.PrimaryColorAlphaProvenance.Kind == Kind::Uniform &&
+                    dynPlan.VertexShader.PrimaryColorAlphaProvenance.UniformRow == 4U &&
+                    cache.PrimaryAlphaStates.size() == 1U,
+                "Cause A: dynamic alpha test must classify PrimaryColor.a provenance cleanly");
+    }
+
+    // 2. Cause B: repeated PICA vertex shader code-RAM reloads (mutation-identity
+    //    bumps + unrelated unreachable tail writes) must reuse the content-keyed
+    //    PrimaryAlphaStates entry across both solvable and unsolvable shaders,
+    //    never resetting UnknownMisses, and remain copy/move safe under ASan.
+    {
+        Sm3dlPicaDrawSubmission solvSub = MakeSubmission(772U, 0U, 0x18000000U, false);
+        solvSub.State.ShaderInterface.OutputMask = 0x3U;
+        solvSub.Packet.Registers[0x04FU] = 1U;
+        solvSub.Packet.Registers[0x050U] = 0x03020100U;
+        solvSub.Packet.Registers[0x051U] = 0x0B0A0908U;
+        solvSub.Packet.Registers[0x104U] = 0x00008061U;
+        solvSub.Packet.Registers[0x2BDU] = 0x3U;
+        solvSub.Packet.VertexShader.Swizzles[0] = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        solvSub.Packet.VertexShader.SwizzleWordCount = 1U;
+        solvSub.Packet.VertexShader.Program[0] = encF1(0x13U, 0U, 0U, 0U, 0U);
+        solvSub.Packet.VertexShader.Program[1] = encF1(0x13U, 1U, 0x20U + 9U, 0U, 0U);
+        solvSub.Packet.VertexShader.Program[2] = 0x22U << 26U;
+        solvSub.Packet.VertexShader.Program[3] = 0x21U << 26U; // unreachable tail slot
+        solvSub.Packet.VertexShader.ProgramWordCount = 4U;
+
+        Sm3dlPicaVulkanShaderSourceCache cache;
+        cache.MinimalPlan = true;
+        cache.SkipTemporalProgram = true;
+        for (uint32_t reload = 0U; reload < 20U; ++reload) {
+            // Mutate unreachable trailing word to bump Program MutationIdentity
+            // (mirrors uploading an unrelated effect shader into PICA code RAM).
+            solvSub.Packet.VertexShader.Program[3] = (0x21U << 26U) | (reload + 1U);
+            solvSub.Packet.VertexShader.Swizzles[1] = reload + 1U;
+            solvSub.Packet.VertexShader.SwizzleWordCount = 2U;
+            Sm3dlPicaVulkanDrawPlan plan;
+            Require(BuildSm3dlPicaVulkanDrawPlan(solvSub, plan, &err, &cache), err);
+            Require(plan.VertexShader.PrimaryColorAlphaProvenance.Kind == Kind::Uniform &&
+                        plan.VertexShader.PrimaryColorAlphaProvenance.UniformRow == 9U,
+                    "Cause B: solvable shader must serve cached provenance across reloads");
+        }
+        Require(cache.VertexStructuralStates.size() == 20U &&
+                    cache.PrimaryAlphaStates.size() == 1U,
+                "Cause B: 20 VS code-RAM reloads must reuse 1 content-keyed PrimaryAlphaStates entry");
+
+        // Unsolvable guarded shader across 20 reloads with changing float uniform:
+        // UnknownMisses must persist across reloads and stay capped at <= 4 total.
+        Sm3dlPicaDrawSubmission unsolvSub = MakeSubmission(773U, 0U, 0x18000000U, false);
+        unsolvSub.State.ShaderInterface.OutputMask = 0x3U;
+        unsolvSub.Packet.Registers[0x04FU] = 1U;
+        unsolvSub.Packet.Registers[0x050U] = 0x03020100U;
+        unsolvSub.Packet.Registers[0x051U] = 0x0B0A0908U;
+        unsolvSub.Packet.Registers[0x104U] = 0x00008061U;
+        unsolvSub.Packet.Registers[0x2BDU] = 0x3U;
+        unsolvSub.Packet.VertexShader.Swizzles[0] = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        unsolvSub.Packet.VertexShader.SwizzleWordCount = 1U;
+        unsolvSub.Packet.VertexShader.Program[0] = encF1(0x13U, 0U, 0U, 0U, 0U);
+        unsolvSub.Packet.VertexShader.Program[1] = encF1(0x13U, 0x12U, 0x20U + 93U, 0U, 0U);
+        unsolvSub.Packet.VertexShader.Program[2] = encCmp(0x20U + 10U, 0x12U, 0U, 0U, 0U);
+        unsolvSub.Packet.VertexShader.Program[3] = encIfc(6U, 2U, 2U, true, false);
+        unsolvSub.Packet.VertexShader.Program[4] = encF1(0x0EU, 0x10U, 0U, 0U, 0U);
+        unsolvSub.Packet.VertexShader.Program[5] = encF1(0x13U, 1U, 0x10U, 0U, 0U);
+        unsolvSub.Packet.VertexShader.Program[6] = encF1(0x0FU, 0x10U, 0U, 0U, 0U);
+        unsolvSub.Packet.VertexShader.Program[7] = encF1(0x13U, 1U, 0x10U, 0U, 0U);
+        unsolvSub.Packet.VertexShader.Program[8] = 0x22U << 26U;
+        unsolvSub.Packet.VertexShader.Program[9] = 0x21U << 26U; // unreachable tail slot
+        unsolvSub.Packet.VertexShader.ProgramWordCount = 10U;
+        unsolvSub.Packet.VertexShader.FloatUniforms[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+
+        Sm3dlPicaVulkanShaderSourceCache unsolvCache;
+        unsolvCache.MinimalPlan = true;
+        unsolvCache.SkipTemporalProgram = true;
+        for (uint32_t reload = 0U; reload < 20U; ++reload) {
+            unsolvSub.Packet.VertexShader.Program[9] = (0x21U << 26U) | (reload + 1U);
+            unsolvSub.Packet.VertexShader.FloatUniforms[10] = {static_cast<float>(reload), 0.0F, 0.0F, 0.0F};
+            Sm3dlPicaVulkanDrawPlan plan;
+            Require(BuildSm3dlPicaVulkanDrawPlan(unsolvSub, plan, &err, &unsolvCache), err);
+            Require(plan.VertexShader.PrimaryColorAlphaProvenance.Kind == Kind::Unknown,
+                    "Cause B: unsolvable shader must return Unknown across reloads");
+        }
+        Require(unsolvCache.VertexStructuralStates.size() == 20U &&
+                    unsolvCache.PrimaryAlphaStates.size() == 1U,
+                "Cause B: 20 unsolvable VS reloads must share 1 PrimaryAlphaStates entry");
+        const auto& unsolvEntry = unsolvCache.PrimaryAlphaStates.begin()->second;
+        Require(!unsolvEntry.EverSolved && unsolvEntry.UnknownMisses <= 4U,
+                "Cause B: unsolvable shader must latch at <= 4 misses across all 20 reloads");
+
+        // Copy/move lifecycle safety with populated PrimaryAlphaStates +
+        // bound PrimaryAlphaState pointers (source destroyed before copy used).
+        std::unique_ptr<Sm3dlPicaVulkanShaderSourceCache> copyOwner;
+        {
+            Sm3dlPicaVulkanShaderSourceCache src = cache;
+            copyOwner = std::make_unique<Sm3dlPicaVulkanShaderSourceCache>(src);
+            Sm3dlPicaVulkanShaderSourceCache assigned;
+            assigned = *copyOwner;
+            *copyOwner = std::move(assigned);
+        }
+        Sm3dlPicaVulkanDrawPlan postCopyPlan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(solvSub, postCopyPlan, &err, copyOwner.get()), err);
+        Require(postCopyPlan.VertexShader.PrimaryColorAlphaProvenance.Kind == Kind::Uniform &&
+                    postCopyPlan.VertexShader.PrimaryColorAlphaProvenance.UniformRow == 9U &&
+                    copyOwner->PrimaryAlphaStates.size() == 1U,
+                "Cause B: copied/moved cache must re-bind PrimaryAlphaState safely after source destruction");
+    }
 }
 
 int main() {
@@ -2559,6 +2720,7 @@ int main() {
     TestWave40OutOfLineShaderSourceCacheLifecycle();
     TestWave47CutoutPrepassWarmPackSources();
     TestPhase54BPrimaryAlphaCacheUnsolvableAndUsedBoolMask();
+    TestPhase54CPrimaryAlphaGatingAndReloadPersistence();
     std::cout << "sm3dl_native_pica_deferred_plan_tests: ok\n";
     return 0;
 }

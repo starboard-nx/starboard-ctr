@@ -3217,17 +3217,17 @@ void TestEarlySubmitAlignedAndAdaptive() {
       Require(FeedAdaptive(spike, kWindow, 320U, 100U, 12000U, 1220U) == Event::RollbackBarrier,
               "adaptive: a barrier spike rolls back even when idle and busy improved");
     }
-    // 2 -> 1: idle did not drop by max(0.25 ms, a quarter of the baseline).
+    // 2 -> 1: idle did not drop by clamp(baseline / 4, 0.20 ms, 0.50 ms).
     {
       EarlySubmitAdaptiveController same = RaisedAdaptiveController();
       Require(FeedAdaptive(same, kWindow, 320U, 2900U, 13000U, 20U) == Event::RollbackIdle && same.MaxParts() == 1U,
               "adaptive: idle that stays at 2.9 ms rolls back");
       EarlySubmitAdaptiveController small = RaisedAdaptiveController();
-      Require(FeedAdaptive(small, kWindow, 320U, 2176U, 13000U, 20U) == Event::RollbackIdle,
-              "adaptive: 2.9 -> 2.176 ms is less than a quarter");
-      EarlySubmitAdaptiveController quarter = RaisedAdaptiveController();
-      Require(FeedAdaptive(quarter, kWindow, 320U, 2175U, 13000U, 20U) == Event::Confirmed,
-              "adaptive: 2.9 -> 2.175 ms is a quarter");
+      Require(FeedAdaptive(small, kWindow, 320U, 2401U, 13000U, 20U) == Event::RollbackIdle,
+              "adaptive: 2.9 -> 2.401 ms is below the 0.50 ms idle gain cap");
+      EarlySubmitAdaptiveController capped = RaisedAdaptiveController();
+      Require(FeedAdaptive(capped, kWindow, 320U, 2400U, 13000U, 20U) == Event::Confirmed,
+              "adaptive: 2.9 -> 2.400 ms meets the 0.50 ms idle gain cap");
       EarlySubmitAdaptiveController low = RaisedAdaptiveController(1000U);
       Require(FeedAdaptive(low, kWindow, 320U, 751U, 13000U, 20U) == Event::RollbackIdle,
               "adaptive: from 1.0 ms the drop must be 0.25 ms");
@@ -19353,6 +19353,68 @@ int main() {
     checkRealDksh(kScanoutBloomDownMsaaFragmentDksh, sizeof(kScanoutBloomDownMsaaFragmentDksh),
                   3584U, 28U, 1U, "Phase 54B: hoisted kScanoutBloomDownMsaaFragmentDksh slimmed budget");
     std::puts("sm3dl_deko3d_backend_tests: Phase 54B bloomadapt VS hoist + FastMul/PosSlice dialect: ok");
+  }
+  // Phase 54C: EarlySubmitAdaptiveController FallbackUnaligned baseline & capped idle gain.
+  {
+    using namespace Fast::Deko3d;
+    const uint32_t kW = kEarlySubmitAdaptiveWindowFrames;
+    const uint32_t kS = kEarlySubmitAdaptiveSettleFrames;
+    auto feedN = [](EarlySubmitAdaptiveController& c, uint32_t n, uint32_t draws, uint64_t idleUs,
+                    uint64_t busyUs, uint64_t barUs, bool alignedMiss = false) {
+      EarlySubmitAdaptiveEvent last = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < n; ++i) {
+        const auto ev = c.Observe({draws, idleUs * 1000ULL, busyUs * 1000ULL, barUs * 1000ULL, alignedMiss});
+        if (ev != EarlySubmitAdaptiveEvent::None) {
+          last = ev;
+        }
+      }
+      return last;
+    };
+
+    // 1. Warmup raise (8.80 ms) -> aligned-miss FallbackUnaligned (2.08 ms idle, 12.24 ms busy)
+    //    -> unaligned probe cuts to 1.81 ms idle / 12.11 ms busy (-0.40 ms net GPU win) -> Confirmed!
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedN(c, kW, 180U, 8800U, 13000U, 20U, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Phase 54C trace 1 setup: warmup raise at 8.80 ms idle");
+      (void)feedN(c, kS, 180U, 2080U, 12240U, 20U, true);
+      Require(feedN(c, kW, 180U, 2080U, 12240U, 20U, true) == EarlySubmitAdaptiveEvent::FallbackUnaligned &&
+                  c.Baseline().IdleNs == 2'080'000ULL,
+              "Phase 54C trace 1 setup: FallbackUnaligned refreshes warmup baseline to 2.08 ms");
+      (void)feedN(c, kS, 180U, 1810U, 12110U, 20U, false);
+      EarlySubmitAdaptiveController neg = c;
+      Require(feedN(c, kW, 180U, 1810U, 12110U, 20U, false) == EarlySubmitAdaptiveEvent::Confirmed &&
+                  c.MaxParts() == 2U && c.Rollbacks() == 0U,
+              "Phase 54C trace 1: -0.40 ms net GPU win after warmup FallbackUnaligned must confirm");
+      // Negative: tiny -0.13 ms idle drop with flat busy (< 0.25 ms total win) must still roll back.
+      Require(feedN(neg, kW, 180U, 1950U, 12240U, 20U, false) == EarlySubmitAdaptiveEvent::RollbackIdle &&
+                  neg.MaxParts() == 1U,
+              "Phase 54C trace 1 negative: insufficient gain (< 0.25 ms total, < 25% idle) still rolls back");
+    }
+
+    // 2. Steady 1-part raise (3.11 ms <= 5 ms) -> aligned-miss FallbackUnaligned with worse idle (3.13 ms)
+    //    must NOT overwrite the valid 3.11 ms 1-part baseline, and capped 0.50 ms needGain confirms
+    //    a genuine -0.52 ms idle drop (3.11 -> 2.59 ms)!
+    {
+      static_assert(kEarlySubmitAdaptiveMaxIdleGainNs == 500'000ULL);
+      EarlySubmitAdaptiveController c;
+      Require(feedN(c, kW, 180U, 3110U, 12400U, 20U, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Phase 54C trace 2 setup: steady raise at 3.11 ms idle");
+      (void)feedN(c, kS, 180U, 3130U, 12420U, 20U, true);
+      Require(feedN(c, kW, 180U, 3130U, 12420U, 20U, true) == EarlySubmitAdaptiveEvent::FallbackUnaligned &&
+                  c.Baseline().IdleNs == 3'110'000ULL && c.Baseline().BusyNs == 12'400'000ULL,
+              "Phase 54C trace 2: FallbackUnaligned must preserve steady <=5ms 1-part baseline against worse window");
+      (void)feedN(c, kS, 180U, 2590U, 12400U, 20U, false);
+      EarlySubmitAdaptiveController neg = c;
+      Require(feedN(c, kW, 180U, 2590U, 12400U, 20U, false) == EarlySubmitAdaptiveEvent::Confirmed &&
+                  c.MaxParts() == 2U && c.Rollbacks() == 0U,
+              "Phase 54C trace 2: -0.52 ms idle drop (>= 0.50 ms cap) must confirm cleanly");
+      // Negative: -0.31 ms idle drop (< 0.50 ms cap) with flat busy must still roll back.
+      Require(feedN(neg, kW, 180U, 2800U, 12400U, 20U, false) == EarlySubmitAdaptiveEvent::RollbackIdle &&
+                  neg.MaxParts() == 1U,
+              "Phase 54C trace 2 negative: idle drop below 0.50 ms cap with flat busy still rolls back");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Phase 54C EarlySubmit FallbackUnaligned baseline + 0.50 ms gain cap: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

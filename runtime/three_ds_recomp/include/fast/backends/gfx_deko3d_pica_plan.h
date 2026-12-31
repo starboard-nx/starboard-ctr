@@ -3562,6 +3562,7 @@ constexpr uint64_t kEarlySubmitAdaptiveBarrierSlackNs = 250'000U;
 constexpr uint64_t kEarlySubmitAdaptiveUnalignedBarrierCapNs = 600'000U;
 constexpr uint64_t kEarlySubmitAdaptiveBusySlackNs = 500'000U;
 constexpr uint64_t kEarlySubmitAdaptiveMinIdleGainNs = 200'000U;
+constexpr uint64_t kEarlySubmitAdaptiveMaxIdleGainNs = 500'000U;
 constexpr uint64_t kEarlySubmitAdaptiveMinTotalGainNs = 250'000U;
 constexpr uint64_t kEarlySubmitAdaptiveWarmupBaselineIdleNs = 5'000'000U;
 constexpr uint32_t kEarlySubmitAdaptiveHoldoffBaseFrames = 300U;
@@ -3677,28 +3678,28 @@ class EarlySubmitAdaptiveController {
         // If single-render-target scenes never expose a drained mid-pass
         // boundary (>= 50% aligned misses) and GPU idle remains >= 0.50 ms,
         // probe unaligned part 2 against the true 1-part baseline under the
-        // exact same barrier/idle/busy rollback guards. When some frames in
-        // the aligned probe DID split (alignedMisses < window), preserve the
-        // steady-state 1-part baseline so partial 2-part savings do not shrink
-        // mBaseline.IdleNs; warmup-polluted baselines (> 5 ms) still refresh,
-        // flagging mBaselineFromPartialSplit when the replacement window had
-        // partial/confirmed 2-part splits so subsequent unaligned wins are not
-        // falsely rolled back against an understated baseline.
+        // exact same barrier/idle/busy rollback guards. Preserve a valid
+        // steady-state 1-part baseline (<= 5 ms idle) whenever partial aligned
+        // splits occurred OR the aligned-miss window had equal/worse idle; when
+        // replacing a warmup-polluted (> 5 ms) or prior baseline with the
+        // aligned-2-part window, flag mBaselineFromPartialSplit so genuine net
+        // GPU wins in the unaligned probe are not falsely rolled back.
         if (!mUnalignedFallback && alignedMisses * 2U >= kEarlySubmitAdaptiveWindowFrames &&
             means.IdleNs >= kEarlySubmitAdaptiveRaiseIdleNs) {
             const bool preserveTrueOnePartBaseline =
-                alignedMisses < kEarlySubmitAdaptiveWindowFrames &&
-                mBaseline.IdleNs <= kEarlySubmitAdaptiveWarmupBaselineIdleNs;
+                mBaseline.IdleNs <= kEarlySubmitAdaptiveWarmupBaselineIdleNs &&
+                (alignedMisses < kEarlySubmitAdaptiveWindowFrames ||
+                 means.IdleNs >= mBaseline.IdleNs);
             if (preserveTrueOnePartBaseline) {
-                mBaseline.IdleNs = std::max(mBaseline.IdleNs, means.IdleNs);
-                mBaseline.BusyNs = std::max(mBaseline.BusyNs, means.BusyNs);
-                mBaseline.BarrierNs = std::min(mBaseline.BarrierNs, means.BarrierNs);
+                if (alignedMisses < kEarlySubmitAdaptiveWindowFrames) {
+                    mBaseline.IdleNs = std::max(mBaseline.IdleNs, means.IdleNs);
+                    mBaseline.BusyNs = std::max(mBaseline.BusyNs, means.BusyNs);
+                    mBaseline.BarrierNs = std::min(mBaseline.BarrierNs, means.BarrierNs);
+                }
                 mBaselineFromPartialSplit = false;
             } else {
-                const bool hadPriorOrPartialSplits =
-                    mPassedWindows > 0U || alignedMisses < kEarlySubmitAdaptiveWindowFrames;
                 mBaseline = means;
-                mBaselineFromPartialSplit = hadPriorOrPartialSplits;
+                mBaselineFromPartialSplit = true;
             }
             mReference = means;
             mUnalignedFallback = true;
@@ -3707,7 +3708,8 @@ class EarlySubmitAdaptiveController {
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             return EarlySubmitAdaptiveEvent::FallbackUnaligned;
         }
-        const uint64_t needGain = std::max(kEarlySubmitAdaptiveMinIdleGainNs, mBaseline.IdleNs / 4U);
+        const uint64_t needGain = std::clamp(
+            mBaseline.IdleNs / 4U, kEarlySubmitAdaptiveMinIdleGainNs, kEarlySubmitAdaptiveMaxIdleGainNs);
         const uint64_t baselineTotalNs = mBaseline.IdleNs + mBaseline.BusyNs;
         const uint64_t windowTotalNs = means.IdleNs + means.BusyNs;
         // After a DRS or dock resolution change, re-reference busy & barrier

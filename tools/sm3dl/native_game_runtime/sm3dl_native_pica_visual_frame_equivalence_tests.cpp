@@ -2450,17 +2450,29 @@ void TestWarmShaderStateMapPlanLookup() {
         }
     }
 
-    // Wave 31B: End-to-end BuildSm3dlPicaVulkanDrawPlan PrimaryColor.a provenance
-    // (Unmapped on base, InputTimesUniform when semantic 11 mapped + MUL o1, c7, v0).
+    // Wave 31B + Cause A: End-to-end BuildSm3dlPicaVulkanDrawPlan PrimaryColor.a provenance
+    // (skipped when alpha test is off; Unmapped on base with dynamic alpha test;
+    //  InputTimesUniform when semantic 11 mapped + MUL o1, c7, v0 + dynamic alpha test).
     {
         Require(coldPlan.VertexShader.PrimaryColorAlphaProvenance.Kind ==
+                    Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown,
+                "Cause A: base plan with alpha test disabled must skip PrimaryColor.a provenance");
+        Sm3dlPicaDrawSubmission unmappedSub = base;
+        unmappedSub.Packet.Registers[0x104U] = 0x00008061U; // Dynamic alpha test (GreaterThan, ref 0x80)
+        Sm3dlPicaVulkanShaderSourceCache unmappedCache;
+        unmappedCache.MinimalPlan = true;
+        unmappedCache.SkipTemporalProgram = true;
+        Sm3dlPicaVulkanDrawPlan unmappedPlan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(unmappedSub, unmappedPlan, &err, &unmappedCache), err);
+        Require(unmappedPlan.VertexShader.PrimaryColorAlphaProvenance.Kind ==
                     Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unmapped,
-                "Wave 31B: base plan with unmapped semantic 11 must report Unmapped provenance");
+                "Wave 31B: dynamic alpha-test plan with unmapped semantic 11 must report Unmapped provenance");
         Sm3dlPicaDrawSubmission mulSub = base;
         mulSub.State.ShaderInterface.OutputMask = 0x3U;
         mulSub.Packet.Registers[0x04FU] = 1U;
         mulSub.Packet.Registers[0x050U] = 0x03020100U;
         mulSub.Packet.Registers[0x051U] = 0x0B0A0908U; // o1 = primary color RGBA (semantic 8..11)
+        mulSub.Packet.Registers[0x104U] = 0x00008061U; // Dynamic alpha test (GreaterThan, ref 0x80)
         mulSub.Packet.Registers[0x2BDU] = 0x3U;
         // MOV o0, v0; MUL o1, c7, v0; END with identity xyzw swizzle descriptor
         mulSub.Packet.VertexShader.Swizzles[0] =

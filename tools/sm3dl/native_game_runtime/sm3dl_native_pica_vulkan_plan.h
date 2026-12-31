@@ -1088,6 +1088,84 @@ struct Sm3dlPicaVulkanVertexStructuralStateKeyHash {
     }
 };
 
+struct Sm3dlPicaVulkanPrimaryAlphaKey {
+    uint64_t VertexShaderStateKey = 0U;
+    uint16_t VertexMainOffset = 0U;
+    uint8_t Semantic11Packed = 0U;
+    uint8_t Padding = 0U;
+
+    bool operator==(const Sm3dlPicaVulkanPrimaryAlphaKey&) const noexcept = default;
+};
+
+struct Sm3dlPicaVulkanPrimaryAlphaKeyHash {
+    size_t operator()(const Sm3dlPicaVulkanPrimaryAlphaKey& k) const noexcept {
+        uint64_t h =
+            k.VertexShaderStateKey ^
+            (static_cast<uint64_t>(k.VertexMainOffset) * 0x9e3779b97f4a7c15ULL) ^
+            (static_cast<uint64_t>(k.Semantic11Packed) * 0xbf58476d1ce4e5b9ULL);
+        h ^= h >> 30U;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27U;
+        h *= 0x94d049bb133111ebULL;
+        return static_cast<size_t>(h ^ (h >> 31U));
+    }
+};
+
+struct Sm3dlPicaVulkanPrimaryAlphaState {
+    struct CacheEntry {
+        uint16_t BoolMask = 0U;
+        std::array<std::array<uint8_t, 4>, 4> IntUniforms{};
+        bool FloatDependent = false;
+        Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance Provenance{};
+    };
+    static constexpr uint8_t kCacheCapacity = 64U;
+    bool Cached = false;
+    bool BoolDependent = false;
+    bool LoopIntDependent = false;
+    bool FloatGuarded = false;
+    bool EverSolved = false;
+    uint16_t UsedBoolMask = 0xFFFFU;
+    uint16_t UnknownMisses = 0U;
+    uint8_t CacheCount = 0U;
+    uint8_t CacheNext = 0U;
+    uint8_t LastSlot = 0U;
+    std::array<CacheEntry, kCacheCapacity> Cache{};
+};
+
+// Non-copying pointer to a content-keyed PrimaryAlphaStates entry owned by the
+// enclosing Sm3dlPicaVulkanShaderSourceCache. Resets to nullptr on copy so
+// copied caches lazily re-bind into their own PrimaryAlphaStates map, while
+// move transfers preserve node addresses in O(1).
+struct Sm3dlPicaNonCopyingPrimaryAlphaRef {
+    Sm3dlPicaVulkanPrimaryAlphaState* Ptr = nullptr;
+
+    Sm3dlPicaNonCopyingPrimaryAlphaRef() noexcept = default;
+    explicit Sm3dlPicaNonCopyingPrimaryAlphaRef(
+        Sm3dlPicaVulkanPrimaryAlphaState* ptr) noexcept
+        : Ptr(ptr) {}
+    Sm3dlPicaNonCopyingPrimaryAlphaRef(
+        const Sm3dlPicaNonCopyingPrimaryAlphaRef&) noexcept
+        : Ptr(nullptr) {}
+    Sm3dlPicaNonCopyingPrimaryAlphaRef& operator=(
+        const Sm3dlPicaNonCopyingPrimaryAlphaRef&) noexcept {
+        Ptr = nullptr;
+        return *this;
+    }
+    Sm3dlPicaNonCopyingPrimaryAlphaRef(
+        Sm3dlPicaNonCopyingPrimaryAlphaRef&& other) noexcept
+        : Ptr(other.Ptr) {
+        other.Ptr = nullptr;
+    }
+    Sm3dlPicaNonCopyingPrimaryAlphaRef& operator=(
+        Sm3dlPicaNonCopyingPrimaryAlphaRef&& other) noexcept {
+        if (this != &other) {
+            Ptr = other.Ptr;
+            other.Ptr = nullptr;
+        }
+        return *this;
+    }
+};
+
 struct Sm3dlPicaVulkanCachedVertexStructuralState {
     uint64_t ShaderStateKey = 0;
     uint64_t CanonicalProgramId = 0;
@@ -1114,24 +1192,7 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
     bool Semantic11Present = false;
     uint8_t Semantic11Reg = 0U;
     uint8_t Semantic11Comp = 0U;
-    struct PrimaryAlphaCacheEntry {
-        uint16_t BoolMask = 0U;
-        std::array<std::array<uint8_t, 4>, 4> IntUniforms{};
-        bool FloatDependent = false;
-        Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance Provenance{};
-    };
-    static constexpr uint8_t kPrimaryAlphaCacheCapacity = 64U;
-    bool PrimaryAlphaCached = false;
-    bool PrimaryAlphaBoolDependent = false;
-    bool PrimaryAlphaLoopIntDependent = false;
-    bool PrimaryAlphaFloatGuarded = false;
-    bool PrimaryAlphaEverSolved = false;
-    uint16_t PrimaryAlphaUsedBoolMask = 0xFFFFU;
-    uint16_t PrimaryAlphaUnknownMisses = 0U;
-    uint8_t PrimaryAlphaCacheCount = 0U;
-    uint8_t PrimaryAlphaCacheNext = 0U;
-    uint8_t PrimaryAlphaLastSlot = 0U;
-    std::array<PrimaryAlphaCacheEntry, kPrimaryAlphaCacheCapacity> PrimaryAlphaCache{};
+    Sm3dlPicaNonCopyingPrimaryAlphaRef PrimaryAlphaState;
     std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> Blueprint;
 };
 
@@ -1460,6 +1521,12 @@ struct Sm3dlPicaVulkanShaderSourceCache {
     // function collides.
     VertexStructuralMap VertexStructuralStates;
     FragmentStructuralMap FragmentStructuralStates;
+    // Content-keyed PrimaryColor.a provenance state surviving vertex program
+    // RAM reloads (mutation-identity bumps and unreachable code-RAM writes).
+    std::unordered_map<Sm3dlPicaVulkanPrimaryAlphaKey,
+                       Sm3dlPicaVulkanPrimaryAlphaState,
+                       Sm3dlPicaVulkanPrimaryAlphaKeyHash>
+        PrimaryAlphaStates;
     Sm3dlPicaNonCopyingBox<L1Tables> L1;
     // Fixed (default attribute) bindings by content hash. The defaults barely
     // change, so a warm build shares these bytes instead of allocating them:

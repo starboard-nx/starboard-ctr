@@ -2745,7 +2745,7 @@ inline void BuildOutputSlice(const DecodedProgram& prog, const FlatVariant& vari
 }
 
 struct DecodedProgramCache {
-    static constexpr size_t kCacheSize = 16U;
+    static constexpr size_t kCacheSize = 64U;
     std::array<DecodedProgram, kCacheSize> Entries{};
     size_t Mru = 0U;
     size_t NextSlot = 0U;
@@ -2788,7 +2788,7 @@ struct DecodedProgramCache {
 
     const auto matches = [&](const DecodedProgram& entry) noexcept {
         return entry.CodeWords.size() == code.size() && entry.SwizzleWords.size() == swizzles.size() &&
-               std::memcmp(entry.CodeWords.data(), code.data(), codeBytes) == 0 &&
+               (codeBytes == 0U || std::memcmp(entry.CodeWords.data(), code.data(), codeBytes) == 0) &&
                (swzBytes == 0U || std::memcmp(entry.SwizzleWords.data(), swizzles.data(), swzBytes) == 0);
     };
     const uint64_t storedProgId = hasIdentity ? programIdentity : 0U;
@@ -2802,10 +2802,13 @@ struct DecodedProgramCache {
         return cache[mru];
     }
 
-    const uint64_t quickKey = (static_cast<uint64_t>(code.size()) << 32U) ^
-                              (static_cast<uint64_t>(swizzles.size()) << 48U) ^
-                              code.front() ^ (static_cast<uint64_t>(code.back()) << 16U) ^
-                              (swizzles.empty() ? 0ULL : (static_cast<uint64_t>(swizzles.front()) << 7U));
+    const uint64_t quickKey =
+        (static_cast<uint64_t>(code.size()) << 32U) ^
+        (static_cast<uint64_t>(swizzles.size()) << 48U) ^
+        (code.empty() ? 0ULL
+                      : (static_cast<uint64_t>(code.front()) ^
+                         (static_cast<uint64_t>(code.back()) << 16U))) ^
+        (swizzles.empty() ? 0ULL : (static_cast<uint64_t>(swizzles.front()) << 7U));
     for (size_t i = 0; i < kCacheSize; ++i) {
         if (i == mru) continue;
         if (cache[i].QuickKey == quickKey && matches(cache[i])) {
@@ -2818,8 +2821,11 @@ struct DecodedProgramCache {
         }
     }
 
-    const size_t slot = nextSlot;
-    nextSlot = (nextSlot + 1U) % kCacheSize;
+    size_t slot = nextSlot;
+    if (slot == mru && !cache[slot].CodeWords.empty()) {
+        slot = (slot + 1U) % kCacheSize;
+    }
+    nextSlot = (slot + 1U) % kCacheSize;
     DecodeProgramInto(code, swizzles, quickKey, storedProgId, storedSwzId, cache[slot]);
     mru = slot;
     return cache[slot];
