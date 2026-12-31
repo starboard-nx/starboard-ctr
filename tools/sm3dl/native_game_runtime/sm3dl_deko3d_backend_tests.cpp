@@ -3238,16 +3238,21 @@ void TestEarlySubmitAlignedAndAdaptive() {
       Require(FeedAdaptive(worse, kWindow, 320U, 4000U, 13000U, 20U) == Event::RollbackIdle,
               "adaptive: idle that grew rolls back");
     }
-    // 2 -> 1: busy rose by more than max(0.50 ms, half of the idle saved).
+    // 2 -> 1: busy rose past max(0.50 ms, half of idle saved) WITHOUT a >= 0.25 ms net total win.
     {
-      // Saved 2.7 ms: 1.35 ms of slack.
+      // Saved 2.7 ms: +1.351 ms busy still saves 1.349 ms net total GPU time -> Confirmed under Wave 55 net-win guard.
       EarlySubmitAdaptiveController pass = RaisedAdaptiveController();
       Require(FeedAdaptive(pass, kWindow, 320U, 200U, 14350U, 20U) == Event::Confirmed,
               "adaptive: busy +1.35 ms against 2.7 ms of idle saved is still a net win");
+      EarlySubmitAdaptiveController netWinPass = RaisedAdaptiveController();
+      Require(FeedAdaptive(netWinPass, kWindow, 320U, 200U, 14351U, 20U) == Event::Confirmed &&
+                  netWinPass.MaxParts() == 2U,
+              "adaptive: busy +1.351 ms against 2.7 ms of idle saved keeps >= 0.25 ms net total GPU win");
+      // Busy +2.50 ms against 2.7 ms idle saved leaves only 0.20 ms < 0.25 ms net total win -> RollbackBusy.
       EarlySubmitAdaptiveController fail = RaisedAdaptiveController();
-      Require(FeedAdaptive(fail, kWindow, 320U, 200U, 14351U, 20U) == Event::RollbackBusy && fail.MaxParts() == 1U &&
+      Require(FeedAdaptive(fail, kWindow, 320U, 200U, 15500U, 20U) == Event::RollbackBusy && fail.MaxParts() == 1U &&
                   fail.HoldoffFrames() == kEarlySubmitAdaptiveHoldoffBaseFrames,
-              "adaptive: busy +1.351 ms rolls back");
+              "adaptive: busy +2.50 ms erasing the 0.25 ms net total win rolls back");
       // Saved 0.3 ms: the 0.50 ms floor.
       EarlySubmitAdaptiveController floorPass = RaisedAdaptiveController(1000U);
       Require(FeedAdaptive(floorPass, kWindow, 320U, 700U, 13500U, 20U) == Event::Confirmed,
@@ -16371,8 +16376,8 @@ int main() {
     using Fast::Deko3d::kEarlySubmitPrepassMinShadedDraws;
     using Fast::Deko3d::ShouldSubmitEarlyScenePart;
 
-    Require(kEarlySubmitPrepassMinShadedDraws == 12U,
-            "Wave 32D: prepass Part-1 floor is 12 shaded draws");
+    Require(kEarlySubmitPrepassMinShadedDraws == 4U,
+            "Wave 32D/55: prepass Part-1 floor is 4 shaded draws");
     // Depth-only draws NEVER count toward steady-state early submit and NEVER trigger a kick.
     Require(!EarlySubmitCountsDrawInSteadyState(/*depthOnly=*/true) &&
                 EarlySubmitCountsDrawInSteadyState(/*depthOnly=*/false),
@@ -16383,18 +16388,18 @@ int main() {
                 AdjustEarlySubmitPart1ForPrepass(0U, 50U) == 0U,
             "Wave 32D: zero prepass draws (or disabled perPart=0) keeps threshold unchanged");
 
-    // Positive prepass draws lower Part-1 shaded threshold to max(12, perPart - prepass/2).
+    // Positive prepass draws lower Part-1 shaded threshold to max(4, perPart - prepass/2).
     Require(AdjustEarlySubmitPart1ForPrepass(40U, 20U) == 30U &&
                 AdjustEarlySubmitPart1ForPrepass(40U, 40U) == 20U &&
-                AdjustEarlySubmitPart1ForPrepass(40U, 56U) == 12U &&
-                AdjustEarlySubmitPart1ForPrepass(40U, 57U) == 12U &&
-                AdjustEarlySubmitPart1ForPrepass(40U, 200U) == 12U,
-            "Wave 32D: prepass draws lower Part-1 threshold cleanly and clamp at 12");
+                AdjustEarlySubmitPart1ForPrepass(40U, 72U) == 4U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 73U) == 4U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 200U) == 4U,
+            "Wave 32D/55: prepass draws lower Part-1 threshold cleanly and clamp at 4");
 
-    // Explicit small perPart (< 12) is never inflated above perPart.
-    Require(AdjustEarlySubmitPart1ForPrepass(8U, 40U) == 8U &&
-                AdjustEarlySubmitPart1ForPrepass(12U, 40U) == 12U,
-            "Wave 32D: small explicit perPart (< 12) is preserved");
+    // Explicit small perPart (< 4) is never inflated above perPart.
+    Require(AdjustEarlySubmitPart1ForPrepass(3U, 40U) == 3U &&
+                AdjustEarlySubmitPart1ForPrepass(4U, 40U) == 4U,
+            "Wave 32D/55: small explicit perPart (< 4) is preserved");
 
     // End-to-end check with ShouldSubmitEarlyScenePart after 40 prepass draws (40 -> 20 shaded draws).
     const uint32_t effPart1 = AdjustEarlySubmitPart1ForPrepass(40U, 40U);
@@ -18634,20 +18639,32 @@ int main() {
     // 45B2 (Bug B2): net total GPU (idle + busy) win keeps 2-part when idle drops >= 0.20 ms and busy drops too,
     //                while negative cases (< 0.20 ms idle drop or unchanged busy below 25% drop) still roll back.
     {
+      // Under 120 draws (still heavy >= 96 draws), 2-part stays Kept without promoting to 3 parts.
       EarlySubmitAdaptiveController c;
-      Require(feedN(c, kW, 172U, 1530U, 14190U, 10U, false) == EarlySubmitAdaptiveEvent::Raised,
+      Require(feedN(c, kW, 108U, 1530U, 14190U, 10U, false) == EarlySubmitAdaptiveEvent::Raised,
               "Wave 45B2 setup: animated arena raises at 1.53 ms idle");
-      (void)feedN(c, kS, 172U, 530U, 11900U, 10U, false);
-      Require(feedN(c, kW, 172U, 530U, 11900U, 10U, false) == EarlySubmitAdaptiveEvent::Confirmed,
+      (void)feedN(c, kS, 108U, 530U, 11900U, 10U, false);
+      Require(feedN(c, kW, 108U, 530U, 11900U, 10U, false) == EarlySubmitAdaptiveEvent::Confirmed,
               "Wave 45B2 setup: confirms 2 parts at 0.53 ms idle");
       // Idle shifts to 1.29 ms (-0.24 ms vs 1.53) while busy drops to 11.36 ms (-3.07 ms total GPU win).
-      Require(feedN(c, kW, 172U, 1290U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::Kept &&
+      Require(feedN(c, kW, 108U, 1290U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::Kept &&
                   c.MaxParts() == 2U,
               "Wave 45B2: net total GPU win (-3.07 ms) with >= 0.20 ms idle drop stays kept");
 
+      // At >= 120 draws and >= 0.75 ms sustained idle, the same net total GPU win passes 2-part and promotes 2 -> 3.
+      EarlySubmitAdaptiveController heavy;
+      Require(feedN(heavy, kW, 172U, 1530U, 14190U, 10U, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 45B2 heavy setup: animated arena raises at 1.53 ms idle");
+      (void)feedN(heavy, kS, 172U, 530U, 11900U, 10U, false);
+      Require(feedN(heavy, kW, 172U, 530U, 11900U, 10U, false) == EarlySubmitAdaptiveEvent::Confirmed,
+              "Wave 45B2 heavy setup: confirms 2 parts at 0.53 ms idle");
+      Require(feedN(heavy, kW, 172U, 1290U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::RaisedThirdPart &&
+                  heavy.MaxParts() == 3U,
+              "Wave 45B2 heavy: net total GPU win at 172 draws / 1.29 ms idle passes 2-part and raises to 3 parts");
+
       // Negative 1: idle drop < 0.20 ms (1.53 -> 1.35 ms = 0.18 ms) rolls back even if busy dropped.
       EarlySubmitAdaptiveController tinyIdle = c;
-      Require(feedN(tinyIdle, kW, 172U, 1350U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
+      Require(feedN(tinyIdle, kW, 108U, 1350U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
               "Wave 45B2 negative: idle drop below 0.20 ms floor still triggers RollbackIdle");
 
       // Negative 2: idle drop < 25% with busy NOT improved rolls back cleanly.
@@ -19415,6 +19432,232 @@ int main() {
               "Phase 54C trace 2 negative: idle drop below 0.50 ms cap with flat busy still rolls back");
     }
     std::puts("sm3dl_deko3d_backend_tests: Phase 54C EarlySubmit FallbackUnaligned baseline + 0.50 ms gain cap: ok");
+  }
+  // Wave 55: EarlySubmit prepass sync, mProbe net-win guard, partial-split steady guard,
+  //          adaptive 3-part Auto mode (2 -> 3 & safe 3 -> 2 rollback), Part-1 alpha-zero-drop
+  //          exclusion, and DepthOnly -> shaded UBO & geometry reuse caches.
+  {
+    using namespace Fast::Deko3d;
+    const uint32_t kW = kEarlySubmitAdaptiveWindowFrames;
+    const uint32_t kS = kEarlySubmitAdaptiveSettleFrames;
+    auto feedPrepass = [](EarlySubmitAdaptiveController& c, uint32_t n, uint32_t draws, uint64_t idleUs,
+                          uint64_t busyUs, uint64_t barrierUs, bool alignedMissed, bool hadPrepass) {
+      EarlySubmitAdaptiveEvent last = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < n; ++i) {
+        const auto ev = c.Observe(
+            {draws, idleUs * 1000ULL, busyUs * 1000ULL, barrierUs * 1000ULL, alignedMissed, hadPrepass});
+        if (ev != EarlySubmitAdaptiveEvent::None) {
+          last = ev;
+        }
+      }
+      return last;
+    };
+
+    // 55-1a: Automatic prepass flip (0 -> 1 and 1 -> 0) re-references busy/barrier cleanly
+    //        with zero false rollbacks and guards against double-notify on the same frame as DRS.
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedPrepass(c, kW, 180U, 2100U, 11800U, 20U, false, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 55-1a: raise to 2 parts under prepass=0");
+      (void)feedPrepass(c, kS, 180U, 300U, 11800U, 20U, false, false);
+      Require(feedPrepass(c, kW, 180U, 300U, 11800U, 20U, false, false) == EarlySubmitAdaptiveEvent::Confirmed,
+              "Wave 55-1a: confirm 2 parts under prepass=0");
+      // Mid-window prepass flip 0 -> 1 with +0.90 ms busy & +0.40 ms barrier shift during trial:
+      (void)feedPrepass(c, 8U, 180U, 300U, 11800U, 20U, false, false);
+      Require(c.Observe({180U, 300'000ULL, 12'700'000ULL, 420'000ULL, false, true}) ==
+                      EarlySubmitAdaptiveEvent::None &&
+                  c.ReReferencePending(),
+              "Wave 55-1a: HadPrepass 0->1 flip arms re-reference and settles");
+      Require(feedPrepass(c, kS - 1U, 180U, 300U, 12700U, 420U, false, true) == EarlySubmitAdaptiveEvent::None,
+              "Wave 55-1a: remaining settle frames after prepass flip");
+      Require(feedPrepass(c, kW, 180U, 300U, 12700U, 420U, false, true) == EarlySubmitAdaptiveEvent::Kept &&
+                  !c.ReReferencePending() && c.MaxParts() == 2U && c.Rollbacks() == 0U,
+              "Wave 55-1a: first full window after prepass 0->1 re-references cleanly as Kept");
+      // Simultaneous DRS + prepass 1->0 flip on the same frame must not double-reset settle:
+      c.NoteRenderScaleChanged();
+      Require(c.Observe({180U, 300'000ULL, 11'500'000ULL, 20'000ULL, false, false}) ==
+                  EarlySubmitAdaptiveEvent::None,
+              "Wave 55-1a: simultaneous DRS + prepass flip settles once without double-notify");
+      Require(feedPrepass(c, kS - 1U + kW, 180U, 300U, 11500U, 20U, false, false) ==
+                      EarlySubmitAdaptiveEvent::Kept &&
+                  c.MaxParts() == 2U && c.Rollbacks() == 0U,
+              "Wave 55-1a: completes exactly after kS + kW frames with zero rollbacks");
+    }
+
+    // 55-1b: mProbe net-win guard (SCT f168: idle 2.10->1.17, busy 9.81->10.38 = -0.36 ms net win).
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedPrepass(c, kW, 140U, 2100U, 9810U, 20U, false, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 55-1b: raise at 2.10 ms idle / 9.81 ms busy");
+      (void)feedPrepass(c, kS, 140U, 1170U, 10380U, 20U, false, false);
+      EarlySubmitAdaptiveController neg = c;
+      Require(feedPrepass(c, kW, 140U, 1170U, 10380U, 20U, false, false) == EarlySubmitAdaptiveEvent::Confirmed &&
+                  c.MaxParts() == 2U && c.Rollbacks() == 0U,
+              "Wave 55-1b: mProbe -0.36 ms net total GPU win confirms despite +0.57 ms busy rise");
+      // Negative: +0.75 ms busy rise leaving only 0.18 ms < 0.25 ms net total win still rolls back.
+      Require(feedPrepass(neg, kW, 140U, 1170U, 10560U, 20U, false, false) ==
+                      EarlySubmitAdaptiveEvent::RollbackBusy &&
+                  neg.MaxParts() == 1U,
+              "Wave 55-1b negative: mProbe busy rise erasing 0.25 ms net win triggers RollbackBusy");
+    }
+
+    // 55-1c: Partial-split steady guard (heavy outdoor prepass scene: warmup -> FallbackUnaligned partial baseline
+    //        1.90/12.07=13.97 -> confirmed -> steady window 2.39/11.44=13.83 <= 13.97 must NOT rollback!).
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedPrepass(c, kW, 155U, 7200U, 12500U, 20U, false, true) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 55-1c: warmup raise");
+      (void)feedPrepass(c, kS, 155U, 1900U, 12070U, 20U, true, true);
+      Require(feedPrepass(c, kW, 155U, 1900U, 12070U, 20U, true, true) ==
+                  EarlySubmitAdaptiveEvent::FallbackUnaligned,
+              "Wave 55-1c: FallbackUnaligned captures 1.90/12.07 partial-split baseline");
+      (void)feedPrepass(c, kS, 155U, 1300U, 12100U, 20U, false, true);
+      Require(feedPrepass(c, kW, 155U, 1300U, 12100U, 20U, false, true) == EarlySubmitAdaptiveEvent::Confirmed,
+              "Wave 55-1c: unaligned 2-part confirmed");
+      // Steady window has idle 2.39 > partial baseline 1.90, yet total 13.83 <= 13.97 (and idle >= 0.75 ms -> 2->3!):
+      const auto ev = feedPrepass(c, kW, 155U, 2390U, 11440U, 20U, false, true);
+      Require(!IsEarlySubmitAdaptiveRollback(ev) && c.MaxParts() >= 2U && c.Rollbacks() == 0U,
+              "Wave 55-1c: partial-split steady window <= baselineTotalNs never rolls back");
+    }
+
+    // 55-1d: Adaptive 3-part Auto mode (2 -> 3 raise, 3-part schedule, confirm, and safe 3 -> 2 rollback).
+    {
+      const EarlySubmitPartsPolicy autoPol = ParseEarlySubmitPartsPolicy(true, "40 auto");
+      const EarlySubmitPartsPolicy fixedPol = ParseEarlySubmitPartsPolicy(true, "40 2");
+      const EarlySubmitPartsPolicy alignedPol = ParseEarlySubmitPartsPolicy(true, "40 aligned");
+      Require(PlanEarlySubmitFrameParts(autoPol, 3U, true) == (EarlySubmitFrameParts{3U, false, true}) &&
+                  PlanEarlySubmitFrameParts(autoPol, 3U, false) == (EarlySubmitFrameParts{3U, false, true}) &&
+                  PlanEarlySubmitFrameParts(fixedPol, 3U, true) == (EarlySubmitFrameParts{2U, false, false}) &&
+                  PlanEarlySubmitFrameParts(alignedPol, 3U, true) == (EarlySubmitFrameParts{1U, true, false}),
+              "Wave 55-1d: only Auto mode enters 3-part post-draw schedule; Fixed and Aligned stay untouched");
+      Require(EarlySubmitPartAllowed(2U, 0U, 64U, true, false, 3U) &&
+                  !EarlySubmitPartAllowed(3U, 0U, 64U, true, false, 3U) &&
+                  !EarlySubmitPartAllowed(2U, 0U, 64U, true, false, 2U),
+              "Wave 55-1d: EarlySubmitPartAllowed honors steadyMaxParts up to 3");
+      // 3-part draw placement on 155-draw prepass frame (Part 1 at 4) and 194-draw outdoor frame (Part 1 at 40):
+      const auto simThree = [](uint32_t part1, uint32_t draws) {
+        std::vector<uint32_t> parts;
+        uint32_t since = 0U;
+        for (uint32_t d = 1U; d <= draws; ++d) {
+          ++since;
+          const uint32_t eff = parts.empty() ? part1 : 40U;
+          if (ShouldSubmitEarlyScenePart(eff, d, since, static_cast<uint32_t>(parts.size()), draws, false, 3U, true)) {
+            parts.push_back(d);
+            since = 0U;
+          }
+        }
+        return parts;
+      };
+      const auto stParts = simThree(4U, 155U);
+      const auto tfParts = simThree(40U, 194U);
+      Require(stParts == (std::vector<uint32_t>{4U, 54U, 104U}),
+              "Wave 55-1d: 155-draw prepass 3-part splits evenly at 4, 54, 104 (tail 51)");
+      Require(tfParts == (std::vector<uint32_t>{40U, 91U, 142U}),
+              "Wave 55-1d: 194-draw outdoor 3-part splits evenly at 40, 91, 142 (tail 52)");
+      // Confirm 2 parts with remaining 1.40 ms idle -> next window raises 2 -> 3!
+      EarlySubmitAdaptiveController c;
+      Require(feedPrepass(c, kW, 160U, 2800U, 12000U, 20U, false, true) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 55-1d: 1 -> 2 raise");
+      (void)feedPrepass(c, kS, 160U, 1400U, 12000U, 20U, false, true);
+      Require(feedPrepass(c, kW, 160U, 1400U, 12000U, 20U, false, true) == EarlySubmitAdaptiveEvent::Confirmed &&
+                  c.MaxParts() == 2U,
+              "Wave 55-1d: 2 parts confirmed first before probing 3 parts");
+      Require(feedPrepass(c, kW, 160U, 1400U, 12000U, 20U, false, true) ==
+                      EarlySubmitAdaptiveEvent::RaisedThirdPart &&
+                  c.MaxParts() == 3U && c.Probing(),
+              "Wave 55-1d: confirmed 2-part with >= 0.75 ms idle raises 2 -> 3");
+      (void)feedPrepass(c, kS, 160U, 300U, 12100U, 20U, false, true);
+      EarlySubmitAdaptiveController rbIdle = c;
+      EarlySubmitAdaptiveController rbBusy = c;
+      EarlySubmitAdaptiveController rbBar = c;
+      Require(feedPrepass(c, kW, 160U, 300U, 12100U, 20U, false, true) == EarlySubmitAdaptiveEvent::Confirmed &&
+                  c.MaxParts() == 3U && !c.Probing() && c.Rollbacks() == 0U,
+              "Wave 55-1d: 3-part idle drop 1.40 -> 0.30 ms confirms at 3 parts");
+      Require(feedPrepass(rbIdle, kW, 160U, 1300U, 12000U, 20U, false, true) ==
+                      EarlySubmitAdaptiveEvent::RollbackThirdPartIdle &&
+                  rbIdle.MaxParts() == 2U && !rbIdle.Probing() &&
+                  rbIdle.ThirdPartHoldoffFrames() == kEarlySubmitAdaptiveHoldoffBaseFrames,
+              "Wave 55-1d: 3-part idle miss rolls back 3 -> 2 (never straight to 1)");
+      Require(feedPrepass(rbBusy, kW, 160U, 1000U, 13500U, 20U, false, true) ==
+                      EarlySubmitAdaptiveEvent::RollbackThirdPartBusy &&
+                  rbBusy.MaxParts() == 2U && !rbBusy.Probing(),
+              "Wave 55-1d: 3-part busy regression rolls back 3 -> 2 (never straight to 1)");
+      Require(feedPrepass(rbBar, kW, 160U, 1000U, 12400U, 1200U, false, true) ==
+                      EarlySubmitAdaptiveEvent::RollbackThirdPartBarrier &&
+                  rbBar.MaxParts() == 2U && !rbBar.Probing(),
+              "Wave 55-1d: 3-part barrier regression rolls back 3 -> 2 (never straight to 1)");
+      Require(IsEarlySubmitAdaptiveRollback(EarlySubmitAdaptiveEvent::RollbackThirdPartBarrier) &&
+                  IsEarlySubmitAdaptiveRollback(EarlySubmitAdaptiveEvent::RollbackThirdPartIdle) &&
+                  IsEarlySubmitAdaptiveRollback(EarlySubmitAdaptiveEvent::RollbackThirdPartBusy),
+              "Wave 55-1d: 3->2 rollback events classify as rollbacks");
+    }
+
+    // 55-1e: Part 1 excludes alpha-zero-drop draws while keeping non-dropped shaded draws.
+    Require(EarlySubmitCountsDrawForPart1(false, false) &&
+                !EarlySubmitCountsDrawForPart1(true, false) &&
+                !EarlySubmitCountsDrawForPart1(false, true) &&
+                !EarlySubmitCountsDrawForPart1(true, true),
+            "Wave 55-1e: alpha-zero-drop and depth-only draws do not consume Part 1 budget");
+
+    // 55-3b: PicaShadedVertexUsedBytesCache & PicaDepthPrepassGeoReuseCache exact-identity tests.
+    {
+      PicaShadedVertexUsedBytesCache uboCache;
+      Require(uboCache.ExpandForDepthPrepass(0xABCDULL, 256U) == 256U,
+              "Wave 55-3b: cold shaded UBO cache preserves prepass UsedBytes");
+      uboCache.Remember(0xABCDULL, 1616U);
+      Require(uboCache.ExpandForDepthPrepass(0xABCDULL, 256U) == 1616U &&
+                  uboCache.ExpandForDepthPrepass(0xABCDULL, 1700U) == 1700U &&
+                  uboCache.ExpandForDepthPrepass(0x1234ULL, 256U) == 256U,
+              "Wave 55-3b: shaded UBO cache expands prepass prefix to matching shaded shader only");
+      uboCache.Remember(0xABCDULL, static_cast<size_t>(-1));
+      Require(uboCache.ExpandForDepthPrepass(0xABCDULL, 256U) == static_cast<size_t>(-1),
+              "Wave 55-3b: kAll shaded UBO propagates cleanly");
+
+      PicaDepthPrepassGeoReuseCache geoCache;
+      std::array<uint8_t, 64> vb0{};
+      std::array<uint8_t, 64> vbOther{};
+      std::array<uint8_t, 24> ib0{};
+      std::array<uint8_t, 24> ibOther{};
+      Fast::Renderer3ds::PicaVertexBindingView bind0{};
+      bind0.Binding = 0U;
+      bind0.ByteStride = 16U;
+      bind0.PerInstance = false;
+      bind0.Bytes = vb0;
+      std::array<Fast::Renderer3ds::PicaVertexBindingView, 1> binds{{bind0}};
+      std::array<Fast::Renderer3ds::PicaVertexAttributeView, 1> attrs{{
+          {0U, 0U, Fast::Renderer3ds::PicaVertexFormat::Float, 3U, 0U},
+      }};
+      PicaDepthPrepassGeoReuseCache::PreparedGeo prep{};
+      Require(PlanPicaVertices(binds, attrs, prep.Vertices), "Wave 55-3b: valid test layout");
+      prep.VertexStream = 0x10000ULL;
+      prep.IndexStream = 0x20000ULL;
+      prep.IndexBytes = 24U;
+      prep.IndexIs16Bit = true;
+      const int dummyCachedTag = 7;
+      prep.CachedGeometry = &dummyCachedTag;
+      geoCache.Remember(10U, 1U, true, 0x555ULL, 42U, binds, attrs, true, true, ib0, prep);
+      const auto* hit = geoCache.Find(10U, 1U, true, 0x555ULL, 42U, binds, attrs, true, true, ib0);
+      Require(hit != nullptr && hit->VertexStream == 0x10000ULL && hit->IndexStream == 0x20000ULL &&
+                  hit->CachedGeometry == &dummyCachedTag,
+              "Wave 55-3b: exact same-frame match reuses prepared DepthOnly geometry");
+      // Every mismatch MUST reject cleanly:
+      Require(geoCache.Find(11U, 1U, true, 0x555ULL, 42U, binds, attrs, true, true, ib0) == nullptr &&
+                  geoCache.Find(10U, 2U, true, 0x555ULL, 42U, binds, attrs, true, true, ib0) == nullptr &&
+                  geoCache.Find(10U, 1U, false, 0x555ULL, 42U, binds, attrs, true, true, ib0) == nullptr &&
+                  geoCache.Find(10U, 1U, true, 0x556ULL, 42U, binds, attrs, true, true, ib0) == nullptr &&
+                  geoCache.Find(10U, 1U, true, 0x555ULL, 43U, binds, attrs, true, true, ib0) == nullptr &&
+                  geoCache.Find(10U, 1U, true, 0x555ULL, 42U, binds, attrs, true, false, ib0) == nullptr &&
+                  geoCache.Find(10U, 1U, true, 0x555ULL, 42U, binds, attrs, true, true, ibOther) == nullptr,
+              "Wave 55-3b: frame/epoch/cache/id/version/index mismatch strictly rejects");
+      auto bindsDiffPtr = binds;
+      bindsDiffPtr[0].Bytes = vbOther;
+      auto attrsDiffOff = attrs;
+      attrsDiffOff[0].ByteOffset = 4U;
+      Require(geoCache.Find(10U, 1U, true, 0x555ULL, 42U, bindsDiffPtr, attrs, true, true, ib0) == nullptr &&
+                  geoCache.Find(10U, 1U, true, 0x555ULL, 42U, binds, attrsDiffOff, true, true, ib0) == nullptr,
+              "Wave 55-3b: binding pointer or attribute offset mismatch strictly rejects");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 55 EarlySubmit + 3-part Auto + DepthOnly reuse: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

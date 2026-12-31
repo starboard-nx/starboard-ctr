@@ -10557,6 +10557,144 @@ int main() {
                     Check(std::fabs(midU - 0.50F) < 0.01F,
                           "Wave 37 negative: c30 leaking into else-arm o1 or CMP must NOT unwrap");
                 }
+
+                // (3) Wave 55: constant-uniform CMP+IFC mode-switched shader with MOVA in inactive else arm,
+                //     pulsing unread constant vertex color v2, mode flip safety, and active-MOVA UV matrix.
+                {
+                    auto makeModeSwitchMovaProg = [&]() {
+                        auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                        auto words = std::make_shared<std::vector<uint32_t>>();
+                        // PC 0: MOV r12, c93
+                        words->push_back(encodeF1(0x13U, 0x10U + 12U, 0x20U + 93U, 0U, 0U));
+                        // PC 1: CMP c89, r12, EQ, EQ
+                        words->push_back(encodeCmp(0x20U + 89U, 0x10U + 12U, 0U, 0U, 0U));
+                        // PC 2: IFC condX -> else=6, num=2 (end=8)
+                        words->push_back(encodeIfc(/*dest=*/6U, /*num=*/2U));
+                        // PC 3..5 (zero-MOVA active branch): o0 = v0, o1 = v2, o2 = c30 + v1
+                        words->push_back(encodeF1(0x13U, 0U, 0U, 0U, 0U));
+                        words->push_back(encodeF1(0x13U, 1U, 2U, 0U, 0U));
+                        words->push_back(encodeF1(0x00U, 2U, 0x20U + 30U, 1U, 0U));
+                        // PC 6..7 (MOVA else branch): MOVA a0, v0; ADD o0, c20[a0.x], v0
+                        words->push_back(encodeF1(0x12U, 0U, 0U, 0U, 0U));
+                        words->push_back(encodeF1(0x00U, 0U, 0x20U + 20U, 0U, 0U) | (1U << 19U));
+                        // PC 8: END
+                        words->push_back(0x22U << 26U);
+                        prog->ProgramWords = std::move(words);
+                        prog->SwizzleWords = std::make_shared<const std::vector<uint32_t>>(
+                            std::initializer_list<uint32_t>{kIdentitySwiz});
+                        prog->MainOffset = 0U;
+                        prog->OutputSemantics.fill({0xFFU, 0xFFU});
+                        prog->OutputSemantics[0] = {0U, 0U};
+                        prog->OutputSemantics[1] = {0U, 1U};
+                        prog->OutputSemantics[2] = {0U, 2U};
+                        prog->OutputSemantics[3] = {0U, 3U};
+                        prog->OutputSemantics[8] = {1U, 0U};
+                        prog->OutputSemantics[9] = {1U, 1U};
+                        prog->OutputSemantics[10] = {1U, 2U};
+                        prog->OutputSemantics[11] = {1U, 3U};
+                        prog->OutputSemantics[12] = {2U, 0U};
+                        prog->OutputSemantics[13] = {2U, 1U};
+                        return prog;
+                    };
+
+                    auto makeModeDraw = [&](const std::shared_ptr<const Sm3dlPicaTemporalVertexProgram>& prog,
+                                            uint64_t subId, uint64_t vkey, float modeVal, float scrollU,
+                                            float colorPulse) {
+                        auto plan = makeBranchedTexDraw(prog, subId, vkey, scrollU);
+                        plan.VertexShader.Uniforms.Floats[89] = {modeVal, 0.0F, 0.0F, 0.0F};
+                        plan.VertexShader.Uniforms.Floats[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+                        // Constant attribute v2 via PerInstance binding (unread by texcoord slice o2): varies across draws/frames.
+                        Sm3dlPicaVulkanVertexBinding constVb;
+                        constVb.Binding = 1U;
+                        constVb.ByteStride = 16U;
+                        constVb.InputRate = Sm3dlPicaVertexInputRate::PerInstance;
+                        const std::array<float, 4> pulseVec{colorPulse, colorPulse, colorPulse, 1.0F};
+                        auto constBytes = std::make_shared<std::vector<uint8_t>>(16U, 0U);
+                        std::memcpy(constBytes->data(), pulseVec.data(), 16U);
+                        constVb.SharedBytes = std::move(constBytes);
+                        plan.VertexBindings.push_back(std::move(constVb));
+                        plan.VertexAttributes.push_back({2U, 1U, Sm3dlPicaVertexFormat::Float, 4U, 0U});
+                        return plan;
+                    };
+
+                    auto prog = makeModeSwitchMovaProg();
+                    // 3A: Cold + warm with varying unread v2 color must fold zero-MOVA branch and unwrap 0.95->0.05 to 1.00.
+                    for (int pass = 0; pass < 3; ++pass) {
+                        Sm3dlPicaVisualFrame f0, f1;
+                        f0.Sequence = static_cast<uint64_t>(950U + pass * 2);
+                        f1.Sequence = f0.Sequence + 1U;
+                        const float pulseA = 0.2F + 0.15F * static_cast<float>(pass);
+                        const float pulseB = 0.3F + 0.15F * static_cast<float>(pass);
+                        f0.Draws.push_back(makeModeDraw(prog, 1U, 0x55B42001ULL, 0.0F, 0.95F, pulseA));
+                        f1.Draws.push_back(makeModeDraw(prog, 2U, 0x55B42001ULL, 0.0F, 0.05F, pulseB));
+                        Sm3dlPicaPreparedVisualTransition tr;
+                        Sm3dlPicaVisualFrameViewSample mid;
+                        Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                  mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                              "Wave 55 3A: mode-switched zero-MOVA draw samples");
+                        const float midU = mid.Draws[0].VertexUniforms->Floats[30][0];
+                        Check(std::fabs(midU - 1.00F) < 0.01F,
+                              "Wave 55 3A: mode-switched zero-MOVA c30 unwraps 0.95->0.05 cleanly with pulsing v2");
+                    }
+
+                    // 3B: Mode flip between f0 (mode 0) and f1 (mode 1) must not use folded unwrap -> stays safe.
+                    {
+                        Sm3dlPicaVisualFrame f0, f1;
+                        f0.Sequence = 970U;
+                        f1.Sequence = 971U;
+                        f0.Draws.push_back(makeModeDraw(prog, 1U, 0x55B42002ULL, 0.0F, 0.95F, 0.5F));
+                        f1.Draws.push_back(makeModeDraw(prog, 2U, 0x55B42002ULL, 1.0F, 0.05F, 0.5F));
+                        Sm3dlPicaPreparedVisualTransition tr;
+                        Sm3dlPicaVisualFrameViewSample mid;
+                        Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                  mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                              "Wave 55 3B: mode-flip draw samples without crash");
+                        const float midU = mid.Draws[0].VertexUniforms->Floats[30][0];
+                        Check(std::fabs(midU - 0.50F) < 0.01F,
+                              "Wave 55 3B: mode flip between frames rejects folded unwrap and stays linear");
+                    }
+
+                    // 3C: Active MOVA for position + straight-line non-wrapping UV rotation matrix -> negative fast-hit safe.
+                    {
+                        auto movaRotProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                        auto words = std::make_shared<std::vector<uint32_t>>();
+                        words->push_back(encodeF1(0x12U, 0U, 0U, 0U, 0U)); // MOVA a0, v0
+                        words->push_back(encodeF1(0x00U, 0U, 0x20U + 20U, 0U, 0U) | (1U << 19U)); // ADD o0, c20[a0.x], v0
+                        words->push_back(encodeF1(0x01U, 2U, 0x20U + 30U, 1U, 0U)); // DP3 o2, c30, v1
+                        words->push_back(0x22U << 26U); // END
+                        movaRotProg->ProgramWords = std::move(words);
+                        movaRotProg->SwizzleWords = std::make_shared<const std::vector<uint32_t>>(
+                            std::initializer_list<uint32_t>{kIdentitySwiz});
+                        movaRotProg->MainOffset = 0U;
+                        movaRotProg->OutputSemantics.fill({0xFFU, 0xFFU});
+                        movaRotProg->OutputSemantics[0] = {0U, 0U};
+                        movaRotProg->OutputSemantics[1] = {0U, 1U};
+                        movaRotProg->OutputSemantics[2] = {0U, 2U};
+                        movaRotProg->OutputSemantics[3] = {0U, 3U};
+                        movaRotProg->OutputSemantics[12] = {2U, 0U};
+                        movaRotProg->OutputSemantics[13] = {2U, 1U};
+
+                        for (int pass = 0; pass < 2; ++pass) {
+                            Sm3dlPicaVisualFrame f0, f1;
+                            f0.Sequence = static_cast<uint64_t>(980U + pass * 2);
+                            f1.Sequence = f0.Sequence + 1U;
+                            auto d0 = makeBranchedTexDraw(movaRotProg, 1U, 0x55B42003ULL, 1.0F);
+                            d0.VertexShader.Uniforms.Floats[30] = {1.0F, 0.0F, 0.0F, 0.0F};
+                            auto d1 = makeBranchedTexDraw(movaRotProg, 2U, 0x55B42003ULL, 0.0F);
+                            d1.VertexShader.Uniforms.Floats[30] = {0.0F, 1.0F, 0.0F, 0.0F};
+                            f0.Draws.push_back(std::move(d0));
+                            f1.Draws.push_back(std::move(d1));
+                            Sm3dlPicaPreparedVisualTransition tr;
+                            Sm3dlPicaVisualFrameViewSample mid;
+                            Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                      mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                                  "Wave 55 3C: active-MOVA rotating UV matrix samples cleanly (cold+warm)");
+                            const auto& midC30 = mid.Draws[0].VertexUniforms->Floats[30];
+                            Check(std::fabs(midC30[0] - 0.5F) < 0.01F && std::fabs(midC30[1] - 0.5F) < 0.01F,
+                                  "Wave 55 3C: active-MOVA rotating UV matrix stays linear (0.5, 0.5)");
+                        }
+                    }
+                }
             }
         }
 

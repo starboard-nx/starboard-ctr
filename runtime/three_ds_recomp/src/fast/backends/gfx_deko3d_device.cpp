@@ -1650,6 +1650,7 @@ void Device::BeginFrame() {
     slot.MarkCount = 0;
     slot.PartSubmits = 0;
     slot.SceneDraws = 0;
+    slot.SceneHadPrepass = false;
     slot.AlignedPartMissed = false;
     slot.TailStamped = false;
     slot.TailFenceArmed = false;
@@ -1725,17 +1726,17 @@ void Device::Submit() {
     }
 }
 
-bool Device::SubmitScenePart(GpuMark ended, bool commandPressureHigh) {
+bool Device::SubmitScenePart(GpuMark ended, bool commandPressureHigh, uint32_t steadyMaxParts) {
     if (mDevice == nullptr || !mFrameOpen || mWindowSlot >= 0) {
         return false; // after the acquire the rest goes with EndFrame
     }
     FrameSlot& slot = mSlots[mSlot];
-    // Not past the parts a frame may have (kEarlySubmitMaxPartsPerFrame in
-    // steady state, or kEarlySubmitSafetyMaxPartsPerFrame under cold-burst
-    // command pressure), and not when the two marks would not fit (the GPU's
-    // wait would be booked as GPU work).
+    // Not past the parts a frame may have (steadyMaxParts in steady state,
+    // or kEarlySubmitSafetyMaxPartsPerFrame under cold-burst command pressure),
+    // and not when the two marks would not fit (the GPU's wait would be booked
+    // as GPU work).
     if (!EarlySubmitPartAllowed(slot.PartSubmits, slot.MarkCount, kMaxGpuMarks, mTimestamps != nullptr,
-                                commandPressureHigh)) {
+                                commandPressureHigh, steadyMaxParts)) {
         return false;
     }
     ++slot.PartSubmits;
@@ -2512,6 +2513,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     mEarlySubmitSample.BusyNs = actualBusyNs;
     mEarlySubmitSample.BarrierNs = GpuTicksToNs(parts.Ticks[static_cast<uint32_t>(GpuMark::Barrier)]);
     mEarlySubmitSample.AlignedPartMissed = slot.AlignedPartMissed;
+    mEarlySubmitSample.HadPrepass = slot.SceneHadPrepass;
     mEarlySubmitSampleReady = true;
     // scene_ms counts from the frame's own top (a wait behind the previous
     // frame included, as before), without the waits between parts.

@@ -359,7 +359,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         bool noColorShader = false, bool repaintsPassedScene = false,
                         uint64_t targetNamespace = 0U,
                         Deko3d::PicaAlphaTestEvaluation alphaEval = {},
-                        PicaCutoutStages cutoutStages = PicaCutoutStages{nullptr, nullptr});
+                        PicaCutoutStages cutoutStages = PicaCutoutStages{nullptr, nullptr},
+                        bool* alphaZeroDropOut = nullptr);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
     // Clean-room analytical SMAA 1x: runs Pass 1 (edge) + Pass 2 (2-texel linear
     // weights), plus Pass 3 (blend into FxaaAlt + swap) only when !fuseWithPost.
@@ -712,6 +713,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         for (auto& slot : mProgramL1) {
             slot.Valid = false;
         }
+        mShadedVertexUsedBytes.Reset();
     }
     struct PlainNoSideEffectFragL1 {
         bool Valid = false;
@@ -769,12 +771,14 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint32_t mDrawsThisFrame = 0;           // total recorded draws of frame mPartFrame (command-pressure safety)
     uint32_t mDrawsPreviousFrame = 0;       // previous frame total draws
     uint32_t mShadedDrawsSincePart = 0;     // non-DepthOnly draws since last part (steady-state early submit)
+    uint32_t mPart1DrawsSincePart = 0;      // non-DepthOnly, non-alpha-zero-drop draws for Part 1 kickoff
     uint32_t mShadedDrawsThisFrame = 0;     // non-DepthOnly draws of frame mPartFrame
     uint32_t mShadedDrawsPreviousFrame = 0; // previous frame non-DepthOnly draws
     uint32_t mPrepassDrawsThisFrame = 0;    // DepthOnly prepass draws of frame mPartFrame
     uint64_t mPartFrame = ~uint64_t{0};
+    Deko3d::PicaShadedVertexUsedBytesCache mShadedVertexUsedBytes{};
     void BeginScenePartFrame();
-    void MaybeSubmitScenePart(bool depthOnly);
+    void MaybeSubmitScenePart(bool depthOnly, bool alphaZeroDrop = false);
     void MaybeSubmitAlignedScenePart(bool depthOnly);
     // config/trace_lighting_frames: zero-overhead when absent (0U). When set,
     // logs compact per-frame lighting lines to deko3d.txt for lit primary-target

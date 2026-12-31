@@ -301,6 +301,7 @@ class PicaResources {
         mLastVertexUniforms.ClearExternalPointers();
         mLastFragmentUniforms.ClearExternalPointers();
         ++mVertexPtrEpoch;
+        ++mDepthPrepassGeoEpoch;
     }
 
     // Everything a draw reads, recorded into the frame (uploads included).
@@ -1185,6 +1186,8 @@ class PicaResources {
     static constexpr size_t kVertexPtrFastSlots = 512U;
     uint64_t mVertexPtrEpoch = 1U;
     std::array<VertexPtrFastEntry, kVertexPtrFastSlots> mVertexPtrFast{};
+    uint64_t mDepthPrepassGeoEpoch = 1U;
+    PicaDepthPrepassGeoReuseCache mDepthPrepassGeoReuse{};
     PicaResourceStats mStats{};
 };
 

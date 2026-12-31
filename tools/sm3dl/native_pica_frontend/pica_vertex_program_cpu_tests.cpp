@@ -3924,6 +3924,65 @@ void TestWave37StaticCfgTaint() {
         Require(TryGetStaticPicaCfgTaint(makeInput(sBackJmp, bools, ints, 0x3701007ULL)) == nullptr,
                 "Wave 37 negative: backward JMPC must reject static CFG taint");
     }
+
+    // 6. Wave 55: TryGetStaticPicaFoldedTaint folds constant-uniform mode switches
+    //    (e.g. CMP c89.w == 0 -> IFC to zero-MOVA branch, ELSE MOVA branch) into
+    //    static zero-MOVA taint with CondUniformReads & CondSnapshot, while rejecting
+    //    when the active branch executes MOVA or when otherFloatUniforms disagrees.
+    {
+        Shader sMode;
+        const uint32_t dAll = sMode.Desc("xyzw");
+        // PC 0: MOV r12, c93
+        // PC 1: CMP c89, r12 (EQ, EQ)
+        // PC 2: IFC condX -> else=5, end=7 (if c89.x == c93.x: straight-line zero-MOVA path)
+        //   PC 3: ADD o0, c4, v0
+        //   PC 4: ADD o2, c30, v2
+        // ELSE (PC 5..6): MOVA path
+        //   PC 5: MOVA a0, v0
+        //   PC 6: ADD o0, c20[a0.x], v0
+        // PC 7: END
+        sMode.Code = {
+            F1(MOV, R(12), C(93), 0, dAll),
+            Cmp(C(89), R(12), EQ, EQ, dAll),
+            F2(IFC, /*dest=*/5U, /*num=*/2U, CondX, true, false),
+            F1(ADD, O(0), C(4), V(0), dAll),
+            F1(ADD, O(2), C(30), V(2), dAll),
+            F1(MOVA, 0, V(0), 0, dAll),
+            F1(ADD, O(0), C(20), V(0), dAll, A0X),
+            F2(END, 0, 0),
+        };
+        std::array<std::array<float, 4>, 96> fMode0{};
+        fMode0[89] = {0.0F, 0.0F, 0.0F, 0.0F};
+        fMode0[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+        std::array<std::array<float, 4>, 96> fMode1 = fMode0;
+        fMode1[89][0] = 1.0F;
+
+        auto in0 = makeInput(sMode, bools, ints, 0x5501001ULL);
+        in0.FloatUniforms = &fMode0;
+        // Unfolded CFG taint sees the reachable MOVA in the else arm and returns nullptr:
+        Require(TryGetStaticPicaCfgTaint(in0) == nullptr,
+                "Wave 55: unfolded CFG taint conservatively rejects shader with MOVA in alternate mode branch");
+        // Folded taint with matching before/after c89==0 folds to the zero-MOVA branch:
+        const auto folded0 = TryGetStaticPicaFoldedTaint(in0, &fMode0);
+        Require(folded0.Taint != nullptr && !folded0.OtherUniformMismatch && folded0.CondSnapshotCount == 2U,
+                "Wave 55: TryGetStaticPicaFoldedTaint succeeds on active zero-MOVA mode branch");
+        Require(((folded0.CondUniformReads[1] >> (89U - 64U)) & 1ULL) != 0ULL &&
+                    ((folded0.CondUniformReads[1] >> (93U - 64U)) & 1ULL) != 0ULL,
+                "Wave 55: CondUniformReads records both rows feeding the folded CMP+IFC");
+        Require(((folded0.Taint->Outputs[2][0][0] >> 30U) & 1ULL) != 0ULL &&
+                    ((folded0.Taint->Outputs[0][0][0] >> 4U) & 1ULL) != 0ULL,
+                "Wave 55: folded static taint computes exact output row masks");
+        // Mismatched otherFloatUniforms (mode changed between frames) must reject with OtherUniformMismatch:
+        const auto mismatch = TryGetStaticPicaFoldedTaint(in0, &fMode1);
+        Require(mismatch.Taint == nullptr && mismatch.OtherUniformMismatch,
+                "Wave 55: TryGetStaticPicaFoldedTaint rejects when prior frame disagrees on CondSnapshot");
+        // Active MOVA branch (c89.x == 1.0 != c93.x) must still return nullptr:
+        auto in1 = makeInput(sMode, bools, ints, 0x5501001ULL);
+        in1.FloatUniforms = &fMode1;
+        const auto folded1 = TryGetStaticPicaFoldedTaint(in1, &fMode1);
+        Require(folded1.Taint == nullptr && !folded1.OtherUniformMismatch,
+                "Wave 55: TryGetStaticPicaFoldedTaint rejects when active folded branch executes MOVA");
+    }
 }
 
 void TestWave38UniformGuardedAlphaProvenance() {

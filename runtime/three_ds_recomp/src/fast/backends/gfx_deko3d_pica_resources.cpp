@@ -819,6 +819,8 @@ void PicaResources::ClearGeometryCache(bool keepWarmSlab) noexcept {
         }
     }
     InvalidateGeometryL1();
+    ++mDepthPrepassGeoEpoch;
+    mDepthPrepassGeoReuse.Reset();
     mGeometryGpu.clear();
     mSharedVertexGpu.clear();
     mRetiredGeometry.clear();
@@ -2739,6 +2741,7 @@ void PicaResources::Evict() {
             for (const uint64_t evictedId : mGeometryRegistry.TakeEvictedIdentities()) {
                 if (const auto it = mGeometryGpu.find(evictedId); it != mGeometryGpu.end()) {
                     InvalidateGeometryL1Entry(evictedId);
+                    ++mDepthPrepassGeoEpoch;
                     RetireGeometryEntry(it->second);
                     mGeometryGpu.erase(it);
                 }
@@ -8227,6 +8230,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
     for (const uint64_t evictedId : mGeometryRegistry.TakeEvictedIdentities()) {
         if (const auto it = mGeometryGpu.find(evictedId); it != mGeometryGpu.end()) {
             InvalidateGeometryL1Entry(evictedId);
+            ++mDepthPrepassGeoEpoch;
             RetireGeometryEntry(it->second);
             mGeometryGpu.erase(it);
         }
@@ -8263,6 +8267,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
     std::optional<GeometryGpuEntry> previousEntry;
     if (gpuIt != mGeometryGpu.end()) {
         InvalidateGeometryL1Entry(draw.GeometryIdentity);
+        ++mDepthPrepassGeoEpoch;
         previousEntry = std::move(gpuIt->second);
         mGeometryGpu.erase(gpuIt);
     }
@@ -8516,7 +8521,32 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
     out.FragmentUniforms = DK_GPU_ADDR_INVALID;
     out.FragmentUniformBytes = 0U;
 
-    const bool fastGeometryHit = geometryCacheEnabled && TryPrepareCachedGeometryFast(draw, out);
+    const uint64_t geoId = draw.GeometryIdentityAvailable ? draw.GeometryIdentity : 0U;
+    const uint64_t geoVer = draw.GeometryIdentityAvailable ? draw.GeometryContentVersion : 0U;
+    bool prepassGeoReused = false;
+    if (!draw.DepthOnly && draw.VertexUniformBytesFrameStable) {
+        if (const auto* reused = mDepthPrepassGeoReuse.Find(
+                mFrame, mDepthPrepassGeoEpoch, geometryCacheEnabled, geoId, geoVer,
+                draw.VertexBindings, draw.VertexAttributes, draw.Indexed,
+                draw.IndicesAre16Bit, draw.IndexBytes);
+            reused != nullptr) {
+            out.CachedGeometry = static_cast<const PicaCachedGeometry*>(reused->CachedGeometry);
+            if (out.CachedGeometry == nullptr) {
+                out.Vertices = reused->Vertices;
+            }
+            out.VertexStream = reused->VertexStream;
+            out.IndexStream = reused->IndexStream;
+            out.IndexBytes = reused->IndexBytes;
+            out.IndexIs16Bit = reused->IndexIs16Bit;
+            if (out.CachedGeometry != nullptr) {
+                ++mStats.GeometryPersistentDraws;
+            } else {
+                ++mStats.GeometryStreamingDraws;
+            }
+            prepassGeoReused = true;
+        }
+    }
+    const bool fastGeometryHit = prepassGeoReused || (geometryCacheEnabled && TryPrepareCachedGeometryFast(draw, out));
     if (!fastGeometryHit && !PlanPicaVertices(draw.VertexBindings, draw.VertexAttributes, out.Vertices)) {
         return fail(out.Vertices.Error);
     }
@@ -8667,6 +8697,20 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             mStats.IndexBytes += out.IndexBytes;
             mStats.GeometryStreamingUploadBytes += out.IndexBytes;
         }
+    }
+    if (draw.DepthOnly && draw.VertexUniformBytesFrameStable) {
+        PicaDepthPrepassGeoReuseCache::PreparedGeo prepared{};
+        if (out.CachedGeometry == nullptr) {
+            prepared.Vertices = out.Vertices;
+        }
+        prepared.VertexStream = out.VertexStream;
+        prepared.IndexStream = out.IndexStream;
+        prepared.IndexBytes = out.IndexBytes;
+        prepared.IndexIs16Bit = out.IndexIs16Bit;
+        prepared.CachedGeometry = out.CachedGeometry;
+        mDepthPrepassGeoReuse.Remember(mFrame, mDepthPrepassGeoEpoch, geometryCacheEnabled, geoId, geoVer,
+                                       draw.VertexBindings, draw.VertexAttributes, draw.Indexed,
+                                       draw.IndicesAre16Bit, draw.IndexBytes, prepared);
     }
 
     // Uniform blocks: trim to the prefix each shader stage actually reads

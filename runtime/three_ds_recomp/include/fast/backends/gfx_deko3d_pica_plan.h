@@ -3048,6 +3048,7 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 }
 
 constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 2U;
+constexpr uint32_t kEarlySubmitAutoMaxPartsPerFrame = 3U;
 constexpr uint32_t kEarlySubmitDefaultMaxPartsPerFrame = 1U;
 
 // The optional second token of the same line (separated by whitespace or ',')
@@ -3144,6 +3145,8 @@ constexpr uint32_t kEarlySubmitSecondPartBalancedPreviousDraws = 96U;
 constexpr uint32_t kEarlySubmitSecondPartBalancedMinFrameDraws = 72U;
 constexpr uint32_t kEarlySubmitSecondPartBalancedMinStrideDraws = 32U;
 constexpr uint32_t kEarlySubmitSecondPartBalancedMinTailDraws = 24U;
+constexpr uint32_t kEarlySubmitThirdPartMinStrideDraws = 28U;
+constexpr uint32_t kEarlySubmitThirdPartMinTailDraws = 24U;
 constexpr uint32_t kEarlySubmitSecondPartMinStrideDraws = 80U;      // legacy draws since the last flush
 constexpr uint32_t kEarlySubmitSecondPartMinTailDraws = 32U;        // legacy predicted draws left after part 2
 constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
@@ -3182,7 +3185,7 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
 
 // Minimum shaded draws before Part 1 kickoff after a depth prepass has already
 // accumulated substantial GPU command-list work.
-constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
+constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 4U;
 
 // Credits recorded depth-only prepass draws toward Part 1's wakeup threshold so
 // GM20B starts executing the prepass + leading shaded draws earlier instead of
@@ -3266,16 +3269,78 @@ constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
     return !IsEarlySubmitSecondPartTailShort(drawsThisFrame, previousFrameDraws, balancedFloor);
 }
 
+// Plans Part 2 or Part 3 in adaptive 3-part Auto mode:
+// - Part 2 (partsSubmitted == 1): splits remaining draws into thirds
+//   (last + max(28, (prev - last) / 3)), falling back to 2-part midpoint if
+//   the predicted remaining frame cannot support both Part 2 and Part 3.
+// - Part 3 (partsSubmitted == 2): splits remaining draws in half
+//   (last + max(28, (prev - last) / 2)) while leaving >= 24 draws for EndFrame.
+[[nodiscard]] constexpr uint32_t PlanEarlySubmitThirdModePartDraw(
+    uint32_t lastPartDraw, uint32_t previousFrameDraws, uint32_t partsSubmittedThisFrame) noexcept {
+    const uint32_t divisor = (partsSubmittedThisFrame <= 1U) ? 3U : 2U;
+    uint64_t stride = kEarlySubmitThirdPartMinStrideDraws;
+    if (previousFrameDraws > lastPartDraw) {
+        stride = std::max<uint64_t>(stride, (previousFrameDraws - lastPartDraw) / divisor);
+    }
+    const uint64_t at = static_cast<uint64_t>(lastPartDraw) + stride;
+    return static_cast<uint32_t>(std::min<uint64_t>(at, ~uint32_t{0}));
+}
+
+[[nodiscard]] constexpr bool ShouldSubmitThirdModeScenePart(
+    uint32_t drawsThisFrame, uint32_t drawsSincePart, uint32_t partsSubmittedThisFrame,
+    uint32_t previousFrameDraws) noexcept {
+    if (drawsSincePart == 0U || drawsSincePart > drawsThisFrame) {
+        return false;
+    }
+    const uint32_t lastPartDraw = drawsThisFrame - drawsSincePart;
+    if (partsSubmittedThisFrame == 1U) {
+        // Require enough remaining predicted draws for Part 2 + Part 3 + tail
+        // when previousFrameDraws is known; otherwise fall back cleanly to the
+        // balanced 2-part schedule so medium frames never split into tiny slices.
+        if (previousFrameDraws > 0U &&
+            static_cast<uint64_t>(lastPartDraw) + kEarlySubmitThirdPartMinStrideDraws * 2U +
+                    kEarlySubmitThirdPartMinTailDraws >
+                previousFrameDraws) {
+            return ShouldSubmitSecondScenePart(drawsThisFrame, drawsSincePart, previousFrameDraws, true);
+        }
+        if (drawsSincePart < kEarlySubmitThirdPartMinStrideDraws) {
+            return false;
+        }
+        if (drawsThisFrame < PlanEarlySubmitThirdModePartDraw(lastPartDraw, previousFrameDraws, 1U)) {
+            return false;
+        }
+        if (previousFrameDraws > 0U &&
+            static_cast<uint64_t>(drawsThisFrame) + kEarlySubmitThirdPartMinStrideDraws +
+                    kEarlySubmitThirdPartMinTailDraws >
+                previousFrameDraws &&
+            drawsThisFrame < previousFrameDraws + kEarlySubmitThirdPartMinTailDraws) {
+            return false;
+        }
+        return true;
+    }
+    if (partsSubmittedThisFrame == 2U) {
+        if (drawsSincePart < kEarlySubmitThirdPartMinStrideDraws) {
+            return false;
+        }
+        if (drawsThisFrame < PlanEarlySubmitThirdModePartDraw(lastPartDraw, previousFrameDraws, 2U)) {
+            return false;
+        }
+        return !IsEarlySubmitSecondPartTailShort(drawsThisFrame, previousFrameDraws, true);
+    }
+    return false;
+}
+
 // Decides whether to submit the current partial scene to the GPU (the schedule
-// above). Steady state: part 1 at `perPart` (~64) draws to wake the GPU
+// above). Steady state: part 1 at `perPart` (~40) draws to wake the GPU
 // promptly, skipped when a similarly sized previous frame ended within
 // `perPart / 2` draws so short frames go in one final flush; then, on heavy
-// frames only, part 2 (ShouldSubmitSecondScenePart), up to
-// min(maxParts, kEarlySubmitMaxPartsPerFrame) parts. When `commandPressureHigh`
-// is true (>= 3 open command chunks, > 75% command slice used, or perPart == 0
-// with >= 256 draws), allows emergency safety flushes up to
-// kEarlySubmitSafetyMaxPartsPerFrame. Never true with no draw since the last
-// flush, so no part is ever empty.
+// frames only, part 2 (and part 3 in Auto 3-part mode), up to
+// min(maxParts, kEarlySubmitMaxPartsPerFrame) in Fixed mode or
+// min(maxParts, kEarlySubmitAutoMaxPartsPerFrame) when balancedSecondPart is true.
+// When `commandPressureHigh` is true (>= 3 open command chunks, > 75% command
+// slice used, or perPart == 0 with >= 256 draws), allows emergency safety flushes
+// up to kEarlySubmitSafetyMaxPartsPerFrame. Never true with no draw since the
+// last flush, so no part is ever empty.
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(
     uint32_t perPart, uint32_t drawsThisFrame, uint32_t drawsSincePart, uint32_t partsSubmittedThisFrame,
     uint32_t previousFrameDraws, bool commandPressureHigh = false,
@@ -3288,10 +3353,17 @@ constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
         return drawsSincePart >= kEarlySubmitDisabledEmergencyDraws &&
                partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame;
     }
-    if (partsSubmittedThisFrame >= std::min(maxParts, kEarlySubmitMaxPartsPerFrame)) {
+    const uint32_t capLimit =
+        balancedSecondPart ? kEarlySubmitAutoMaxPartsPerFrame : kEarlySubmitMaxPartsPerFrame;
+    const uint32_t effectiveCap = std::min(maxParts, capLimit);
+    if (partsSubmittedThisFrame >= effectiveCap) {
         return false;
     }
     if (partsSubmittedThisFrame != 0U) {
+        if (balancedSecondPart && effectiveCap >= kEarlySubmitAutoMaxPartsPerFrame) {
+            return ShouldSubmitThirdModeScenePart(drawsThisFrame, drawsSincePart, partsSubmittedThisFrame,
+                                                  previousFrameDraws);
+        }
         return ShouldSubmitSecondScenePart(drawsThisFrame, drawsSincePart, previousFrameDraws, balancedSecondPart);
     }
     if (drawsSincePart < perPart) {
@@ -3408,6 +3480,13 @@ struct EarlySubmitPartsPolicy {
     return !depthOnly;
 }
 
+// Excludes both depth-only prepass copies and alpha-zero-drop draws from
+// consuming Part 1's initial kickoff draw budget so Part 1 does not flush early
+// on discarded transparent particle quads before substantial opaque work is recorded.
+[[nodiscard]] constexpr bool EarlySubmitCountsDrawForPart1(bool depthOnly, bool alphaZeroDrop) noexcept {
+    return !depthOnly && !alphaZeroDrop;
+}
+
 // Wave D2b: the aligned part 2 is asked at the START of a draw and flushes only
 // the draws recorded before it, so the kind of the draw that follows does not
 // change what the part holds. A depth-only prepass segment is emitted right
@@ -3442,6 +3521,9 @@ struct EarlySubmitFrameParts {
             return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U, false};
         case EarlySubmitPartsMode::Auto:
         default:
+            if (policy.FixedParts != 0U && adaptiveMaxParts >= kEarlySubmitAutoMaxPartsPerFrame) {
+                return {kEarlySubmitAutoMaxPartsPerFrame, false, true};
+            }
             if (policy.FixedParts != 0U && adaptiveMaxParts >= 2U && unalignedFallback) {
                 return {kEarlySubmitMaxPartsPerFrame, false, true};
             }
@@ -3517,6 +3599,7 @@ struct EarlySubmitGpuSample {
     uint64_t BusyNs = 0;
     uint64_t BarrierNs = 0;
     bool AlignedPartMissed = false;
+    bool HadPrepass = false;
 };
 
 // The adaptive cap of Auto: 1 part (the kickoff) or 2 (kickoff + aligned part
@@ -3552,6 +3635,8 @@ constexpr uint32_t kEarlySubmitAdaptiveSettleFrames = 4U;
 constexpr uint32_t kEarlySubmitAdaptiveMinFrameDraws =
     kEarlySubmitSecondPartBalancedMinFrameDraws + kEarlySubmitSecondPartBalancedMinTailDraws;
 constexpr uint64_t kEarlySubmitAdaptiveRaiseIdleNs = 500'000U;
+constexpr uint64_t kEarlySubmitAdaptiveRaiseThirdPartIdleNs = 750'000U;
+constexpr uint32_t kEarlySubmitAdaptiveThirdPartMinFrameDraws = 120U;
 constexpr uint64_t kEarlySubmitAdaptiveMaxSampleBusyNs = 33'333'333U;
 constexpr uint64_t kEarlySubmitAdaptiveBarrierSlackNs = 250'000U;
 // Unaligned mid-scene splits incur one extra flush/sync barrier (~0.25-0.35 ms)
@@ -3572,31 +3657,42 @@ constexpr uint32_t kEarlySubmitAdaptiveLightResetFrames = 120U;
 
 enum class EarlySubmitAdaptiveEvent : uint8_t {
     None = 0,
-    Raised = 1,            // 1 -> 2
-    Confirmed = 2,         // the probe window passed
-    Kept = 3,              // a later window passed
-    RollbackBarrier = 4,   // 2 -> 1
-    RollbackIdle = 5,      // 2 -> 1
-    RollbackBusy = 6,      // 2 -> 1
-    LightReset = 7,        // 2 -> 1 without a holdoff
-    FallbackUnaligned = 8, // aligned part 2 missed >= 50% of window while idle >= 1 ms -> probe unaligned part 2
+    Raised = 1,                  // 1 -> 2
+    Confirmed = 2,               // the probe window passed
+    Kept = 3,                    // a later window passed
+    RollbackBarrier = 4,         // 2 -> 1
+    RollbackIdle = 5,            // 2 -> 1
+    RollbackBusy = 6,            // 2 -> 1
+    LightReset = 7,              // 2/3 -> 1 without a holdoff
+    FallbackUnaligned = 8,       // aligned part 2 missed >= 50% of window while idle >= 0.5 ms -> probe unaligned part 2
+    RaisedThirdPart = 9,         // 2 -> 3 (Auto only, when 2-part confirmed still has >= 0.75 ms idle)
+    RollbackThirdPartBarrier = 10, // 3 -> 2
+    RollbackThirdPartIdle = 11,    // 3 -> 2
+    RollbackThirdPartBusy = 12,    // 3 -> 2
 };
 
 [[nodiscard]] constexpr bool IsEarlySubmitAdaptiveRollback(EarlySubmitAdaptiveEvent event) noexcept {
     return event == EarlySubmitAdaptiveEvent::RollbackBarrier || event == EarlySubmitAdaptiveEvent::RollbackIdle ||
-           event == EarlySubmitAdaptiveEvent::RollbackBusy;
+           event == EarlySubmitAdaptiveEvent::RollbackBusy ||
+           event == EarlySubmitAdaptiveEvent::RollbackThirdPartBarrier ||
+           event == EarlySubmitAdaptiveEvent::RollbackThirdPartIdle ||
+           event == EarlySubmitAdaptiveEvent::RollbackThirdPartBusy;
 }
 
 [[nodiscard]] constexpr const char* EarlySubmitAdaptiveEventName(EarlySubmitAdaptiveEvent event) noexcept {
     switch (event) {
         case EarlySubmitAdaptiveEvent::Raised: return "raised to 2 parts";
-        case EarlySubmitAdaptiveEvent::Confirmed: return "2 parts confirmed";
-        case EarlySubmitAdaptiveEvent::Kept: return "2 parts kept";
+        case EarlySubmitAdaptiveEvent::Confirmed: return "parts confirmed";
+        case EarlySubmitAdaptiveEvent::Kept: return "parts kept";
         case EarlySubmitAdaptiveEvent::RollbackBarrier: return "back to 1 part: barrier time rose";
         case EarlySubmitAdaptiveEvent::RollbackIdle: return "back to 1 part: idle time did not drop";
         case EarlySubmitAdaptiveEvent::RollbackBusy: return "back to 1 part: busy time rose";
         case EarlySubmitAdaptiveEvent::LightReset: return "back to 1 part: light scene";
         case EarlySubmitAdaptiveEvent::FallbackUnaligned: return "falling back to unaligned 2 parts";
+        case EarlySubmitAdaptiveEvent::RaisedThirdPart: return "raised to 3 parts";
+        case EarlySubmitAdaptiveEvent::RollbackThirdPartBarrier: return "back to 2 parts: barrier time rose";
+        case EarlySubmitAdaptiveEvent::RollbackThirdPartIdle: return "back to 2 parts: idle time did not drop";
+        case EarlySubmitAdaptiveEvent::RollbackThirdPartBusy: return "back to 2 parts: busy time rose";
         case EarlySubmitAdaptiveEvent::None:
         default: return "none";
     }
@@ -3613,8 +3709,19 @@ class EarlySubmitAdaptiveController {
 
     // One finished frame, in the order the frames were recorded.
     constexpr EarlySubmitAdaptiveEvent Observe(const EarlySubmitGpuSample& sample) noexcept {
+        const bool modeChangedBeforeObserve = std::exchange(mModeChangedSinceObserve, false);
+        const bool prepassFlipped = mHaveSamplePrepass && (sample.HadPrepass != mLastSamplePrepass);
+        mHaveSamplePrepass = true;
+        mLastSamplePrepass = sample.HadPrepass;
+        if (prepassFlipped && !modeChangedBeforeObserve) {
+            NotePipelineModeChanged();
+            mModeChangedSinceObserve = false;
+        }
         if (mHoldoffFrames != 0U) {
             --mHoldoffFrames;
+        }
+        if (mThirdPartHoldoffFrames != 0U) {
+            --mThirdPartHoldoffFrames;
         }
         if (mSettleFrames != 0U) {
             --mSettleFrames;
@@ -3643,11 +3750,18 @@ class EarlySubmitAdaptiveController {
         mSum.IdleNs += sample.IdleNs;
         mSum.BusyNs += sample.BusyNs;
         mSum.BarrierNs += sample.BarrierNs;
+        mWindowDrawsSum += sample.Draws;
         if (sample.IdleNs >= kEarlySubmitAdaptiveRaiseIdleNs) {
             ++mWindowIdleFrames;
         }
+        if (sample.IdleNs >= kEarlySubmitAdaptiveRaiseThirdPartIdleNs) {
+            ++mWindowThirdPartIdleFrames;
+        }
         if (sample.AlignedPartMissed) {
             ++mWindowAlignedMisses;
+        }
+        if (sample.HadPrepass) {
+            ++mWindowPrepassFrames;
         }
         if (++mWindowFrames < kEarlySubmitAdaptiveWindowFrames) {
             return EarlySubmitAdaptiveEvent::None;
@@ -3655,8 +3769,11 @@ class EarlySubmitAdaptiveController {
         const Means means{mSum.IdleNs / kEarlySubmitAdaptiveWindowFrames,
                           mSum.BusyNs / kEarlySubmitAdaptiveWindowFrames,
                           mSum.BarrierNs / kEarlySubmitAdaptiveWindowFrames};
+        const uint32_t meanDraws = static_cast<uint32_t>(mWindowDrawsSum / kEarlySubmitAdaptiveWindowFrames);
         const uint32_t idleFrames = mWindowIdleFrames;
+        const uint32_t thirdPartIdleFrames = mWindowThirdPartIdleFrames;
         const uint32_t alignedMisses = mWindowAlignedMisses;
+        const uint32_t prepassFrames = mWindowPrepassFrames;
         ClearWindow();
         mLastWindow = means;
         if (mMaxParts < 2U) {
@@ -3674,6 +3791,57 @@ class EarlySubmitAdaptiveController {
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             ++mRaises;
             return EarlySubmitAdaptiveEvent::Raised;
+        }
+        if (mMaxParts >= kEarlySubmitAutoMaxPartsPerFrame) {
+            if (mReReferenceNextWindow) {
+                mReReferenceNextWindow = false;
+                mReference.BusyNs = means.BusyNs;
+                mReference.BarrierNs = means.BarrierNs;
+                mThirdPartBaseline.BusyNs = means.BusyNs;
+                mThirdPartBaseline.BarrierNs = means.BarrierNs;
+                mTwoPartBaseline.BusyNs = means.BusyNs;
+                mTwoPartBaseline.BarrierNs = means.BarrierNs;
+                mTwoPartReference.BusyNs = means.BusyNs;
+                mTwoPartReference.BarrierNs = means.BarrierNs;
+                return EarlySubmitAdaptiveEvent::Kept;
+            }
+            const uint64_t needGain3 = std::clamp(
+                mThirdPartBaseline.IdleNs / 4U, kEarlySubmitAdaptiveMinIdleGainNs, kEarlySubmitAdaptiveMaxIdleGainNs);
+            const uint64_t baseTotal3 = mThirdPartBaseline.IdleNs + mThirdPartBaseline.BusyNs;
+            const uint64_t winTotal3 = means.IdleNs + means.BusyNs;
+            const uint64_t idleGain3 =
+                (mThirdPartBaseline.IdleNs > means.IdleNs) ? (mThirdPartBaseline.IdleNs - means.IdleNs) : 0U;
+            const bool netWin3 = (winTotal3 + kEarlySubmitAdaptiveMinTotalGainNs <= baseTotal3);
+            const bool idleOk3 =
+                (means.IdleNs + needGain3 <= mThirdPartBaseline.IdleNs) || netWin3 ||
+                (!mProbe && winTotal3 <= baseTotal3);
+            const uint64_t gain3 = idleOk3 ? idleGain3 : 0U;
+            uint64_t barrierSlack3 = kEarlySubmitAdaptiveBarrierSlackNs;
+            if (idleOk3) {
+                const uint64_t proportionalCap =
+                    std::min(kEarlySubmitAdaptiveUnalignedBarrierCapNs, gain3 / 2U);
+                if (proportionalCap > barrierSlack3) {
+                    barrierSlack3 = proportionalCap;
+                }
+            }
+            if (means.BarrierNs > mReference.BarrierNs + barrierSlack3 && !netWin3) {
+                return RollBackToTwoParts(EarlySubmitAdaptiveEvent::RollbackThirdPartBarrier);
+            }
+            if (!idleOk3) {
+                return RollBackToTwoParts(EarlySubmitAdaptiveEvent::RollbackThirdPartIdle);
+            }
+            const uint64_t busyRef3 = std::max(mReference.BusyNs, mThirdPartBaseline.BusyNs);
+            if (means.BusyNs > busyRef3 + std::max(kEarlySubmitAdaptiveBusySlackNs, gain3 / 2U) && !netWin3) {
+                return RollBackToTwoParts(EarlySubmitAdaptiveEvent::RollbackThirdPartBusy);
+            }
+            mReference.BusyNs = means.BusyNs;
+            mReference.BarrierNs = means.BarrierNs;
+            if (++mThirdPartPassedWindows >= kEarlySubmitAdaptiveStableWindows) {
+                mThirdPartPassedWindows = kEarlySubmitAdaptiveStableWindows;
+                mThirdPartHoldoffLevel = 0U;
+            }
+            const bool probe = std::exchange(mProbe, false);
+            return probe ? EarlySubmitAdaptiveEvent::Confirmed : EarlySubmitAdaptiveEvent::Kept;
         }
         // If single-render-target scenes never expose a drained mid-pass
         // boundary (>= 50% aligned misses) and GPU idle remains >= 0.50 ms,
@@ -3704,6 +3872,7 @@ class EarlySubmitAdaptiveController {
             mReference = means;
             mUnalignedFallback = true;
             mProbe = true;
+            mReReferenceNextWindow = false;
             mPassedWindows = 0U;
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             return EarlySubmitAdaptiveEvent::FallbackUnaligned;
@@ -3712,10 +3881,10 @@ class EarlySubmitAdaptiveController {
             mBaseline.IdleNs / 4U, kEarlySubmitAdaptiveMinIdleGainNs, kEarlySubmitAdaptiveMaxIdleGainNs);
         const uint64_t baselineTotalNs = mBaseline.IdleNs + mBaseline.BusyNs;
         const uint64_t windowTotalNs = means.IdleNs + means.BusyNs;
-        // After a DRS or dock resolution change, re-reference busy & barrier
-        // on the first full window at the new scale instead of rolling back
-        // across resolution steps. (mBaseline.IdleNs stays preserved so 2-part
-        // idle savings remain measured against the 1-part baseline.)
+        // After a DRS, dock, or prepass mode change, re-reference busy & barrier
+        // on the first full window at the new pipeline mode instead of rolling
+        // back across mode transitions. (mBaseline.IdleNs stays preserved so
+        // 2-part idle savings remain measured against the 1-part baseline.)
         if (mReReferenceNextWindow) {
             mReReferenceNextWindow = false;
             mReference.BusyNs = means.BusyNs;
@@ -3734,22 +3903,23 @@ class EarlySubmitAdaptiveController {
         // Note: BusyNs (GpuSceneSplit::Busy() + tail) already includes BarrierNs,
         // so windowTotalNs and baselineTotalNs represent exact total GPU time
         // without double-counting barriers.
-        const bool netSteadyTotalWin =
-            !mProbe &&
+        const bool netAnyTotalWin =
             (windowTotalNs + kEarlySubmitAdaptiveMinTotalGainNs <= baselineTotalNs);
+        const bool netSteadyTotalWin = !mProbe && netAnyTotalWin;
         // When FallbackUnaligned had to replace a warmup-spike (> 5 ms)
         // baseline using a window that already included aligned 2-part splits,
-        // mBaseline.IdleNs understates true 1-part idle (e.g. 0.50-0.84 ms).
+        // mBaseline.IdleNs understates true 1-part idle (e.g. 0.50-1.90 ms).
         // Accept genuine relative drops (>= 25% without the 0.20 ms floor),
         // already-low idle (<= 0.40 ms), net total GPU wins (>= 0.25 ms), or
-        // steady-state windows that remain strictly below that partial baseline.
+        // steady-state windows whose total GPU time remains <= baselineTotalNs.
         const bool partialSplitIdleOk =
             mBaselineFromPartialSplit &&
-            means.IdleNs <= mBaseline.IdleNs &&
-            (means.IdleNs * 4U <= mBaseline.IdleNs * 3U ||
-             means.IdleNs <= 400'000ULL ||
-             (windowTotalNs + kEarlySubmitAdaptiveMinTotalGainNs <= baselineTotalNs) ||
-             (!mProbe && means.IdleNs < mBaseline.IdleNs));
+            ((!mProbe && windowTotalNs <= baselineTotalNs) ||
+             (means.IdleNs <= mBaseline.IdleNs &&
+              (means.IdleNs * 4U <= mBaseline.IdleNs * 3U ||
+               means.IdleNs <= 400'000ULL ||
+               netAnyTotalWin ||
+               (!mProbe && means.IdleNs < mBaseline.IdleNs))));
         const bool idleDroppedEnough = idleDroppedQuarter || netGpuTotalWin || partialSplitIdleOk;
         const uint64_t gain = idleDroppedEnough ? idleGain : 0U;
         uint64_t barrierSlack = kEarlySubmitAdaptiveBarrierSlackNs;
@@ -3769,11 +3939,11 @@ class EarlySubmitAdaptiveController {
         // Guard busy regression against max(mReference.BusyNs, mBaseline.BusyNs)
         // so transient light windows never ratchet the reference below the true
         // 1-part baseline and trigger false rollbacks while still faster than 1 part.
-        // Once confirmed (!mProbe), never roll back a window whose net total GPU
-        // time (busy + idle) remains at least 0.25 ms faster than the 1-part baseline.
+        // Never roll back a window (probe or steady) whose net total GPU time
+        // (busy + idle) remains at least 0.25 ms faster than the 1-part baseline.
         const uint64_t busyRef = std::max(mReference.BusyNs, mBaseline.BusyNs);
         if (means.BusyNs > busyRef + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U) &&
-            !netSteadyTotalWin) {
+            !netAnyTotalWin) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBusy);
         }
         mReference.BusyNs = means.BusyNs;
@@ -3783,6 +3953,24 @@ class EarlySubmitAdaptiveController {
             mHoldoffLevel = 0U;
         }
         const bool probe = std::exchange(mProbe, false);
+        if (!probe && mThirdPartHoldoffFrames == 0U &&
+            means.IdleNs >= kEarlySubmitAdaptiveRaiseThirdPartIdleNs &&
+            thirdPartIdleFrames * 2U >= kEarlySubmitAdaptiveWindowFrames &&
+            (meanDraws >= kEarlySubmitAdaptiveThirdPartMinFrameDraws ||
+             prepassFrames * 2U >= kEarlySubmitAdaptiveWindowFrames)) {
+            mTwoPartBaseline = mBaseline;
+            mTwoPartReference = mReference;
+            mTwoPartUnalignedFallback = mUnalignedFallback;
+            mTwoPartBaselineFromPartialSplit = mBaselineFromPartialSplit;
+            mThirdPartBaseline = means;
+            mReference = means;
+            mMaxParts = kEarlySubmitAutoMaxPartsPerFrame;
+            mProbe = true;
+            mThirdPartPassedWindows = 0U;
+            mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
+            ++mRaises;
+            return EarlySubmitAdaptiveEvent::RaisedThirdPart;
+        }
         return probe ? EarlySubmitAdaptiveEvent::Confirmed : EarlySubmitAdaptiveEvent::Kept;
     }
 
@@ -3791,11 +3979,26 @@ class EarlySubmitAdaptiveController {
     // busy & barrier on the first full window at the new resolution scale.
     constexpr void NoteRenderScaleChanged() noexcept {
         ClearWindow();
+        mModeChangedSinceObserve = true;
         if (mMaxParts >= 2U) {
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             if (!mProbe) {
                 mReReferenceNextWindow = true;
             }
+        }
+    }
+
+    // Called when a pipeline mode (such as DepthPrepass 0 <-> 1) flips: discard
+    // the mixed partial window, settle for kEarlySubmitAdaptiveSettleFrames, and
+    // re-reference busy & barrier on the first full window at the new mode
+    // (including during a probe window so prepass trials never cause false
+    // busy/barrier rollbacks).
+    constexpr void NotePipelineModeChanged() noexcept {
+        ClearWindow();
+        mModeChangedSinceObserve = true;
+        if (mMaxParts >= 2U) {
+            mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
+            mReReferenceNextWindow = true;
         }
     }
 
@@ -3805,6 +4008,7 @@ class EarlySubmitAdaptiveController {
     [[nodiscard]] constexpr bool ReReferencePending() const noexcept { return mReReferenceNextWindow; }
     [[nodiscard]] constexpr uint32_t HoldoffFrames() const noexcept { return mHoldoffFrames; }
     [[nodiscard]] constexpr uint32_t HoldoffLevel() const noexcept { return mHoldoffLevel; }
+    [[nodiscard]] constexpr uint32_t ThirdPartHoldoffFrames() const noexcept { return mThirdPartHoldoffFrames; }
     [[nodiscard]] constexpr uint32_t Raises() const noexcept { return mRaises; }
     [[nodiscard]] constexpr uint32_t Rollbacks() const noexcept { return mRollbacks; }
     [[nodiscard]] constexpr const Means& Baseline() const noexcept { return mBaseline; }
@@ -3814,9 +4018,12 @@ class EarlySubmitAdaptiveController {
   private:
     constexpr void ClearWindow() noexcept {
         mSum = {};
+        mWindowDrawsSum = 0U;
         mWindowFrames = 0U;
         mWindowIdleFrames = 0U;
+        mWindowThirdPartIdleFrames = 0U;
         mWindowAlignedMisses = 0U;
+        mWindowPrepassFrames = 0U;
     }
     constexpr void DropToOnePart() noexcept {
         mMaxParts = 1U;
@@ -3825,6 +4032,7 @@ class EarlySubmitAdaptiveController {
         mProbe = false;
         mReReferenceNextWindow = false;
         mPassedWindows = 0U;
+        mThirdPartPassedWindows = 0U;
         mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
     }
     constexpr EarlySubmitAdaptiveEvent RollBack(EarlySubmitAdaptiveEvent reason) noexcept {
@@ -3834,26 +4042,55 @@ class EarlySubmitAdaptiveController {
         ++mRollbacks;
         return reason;
     }
+    constexpr EarlySubmitAdaptiveEvent RollBackToTwoParts(EarlySubmitAdaptiveEvent reason) noexcept {
+        mMaxParts = 2U;
+        mBaseline = mTwoPartBaseline;
+        mReference = mTwoPartReference;
+        mUnalignedFallback = mTwoPartUnalignedFallback;
+        mBaselineFromPartialSplit = mTwoPartBaselineFromPartialSplit;
+        mProbe = false;
+        mReReferenceNextWindow = false;
+        mThirdPartPassedWindows = 0U;
+        mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
+        mThirdPartHoldoffFrames = kEarlySubmitAdaptiveHoldoffBaseFrames << mThirdPartHoldoffLevel;
+        mThirdPartHoldoffLevel = std::min(mThirdPartHoldoffLevel + 1U, kEarlySubmitAdaptiveHoldoffMaxShift);
+        ++mRollbacks;
+        return reason;
+    }
 
     uint32_t mMaxParts = kEarlySubmitDefaultMaxPartsPerFrame;
     bool mUnalignedFallback = false;
     bool mBaselineFromPartialSplit = false;
     bool mProbe = false;
     bool mReReferenceNextWindow = false;
+    bool mHaveSamplePrepass = false;
+    bool mLastSamplePrepass = false;
+    bool mModeChangedSinceObserve = false;
+    bool mTwoPartUnalignedFallback = false;
+    bool mTwoPartBaselineFromPartialSplit = false;
     uint32_t mWindowFrames = 0;
     uint32_t mWindowIdleFrames = 0;
+    uint32_t mWindowThirdPartIdleFrames = 0;
     uint32_t mWindowAlignedMisses = 0;
+    uint32_t mWindowPrepassFrames = 0;
+    uint64_t mWindowDrawsSum = 0;
     uint32_t mSettleFrames = 0;
     uint32_t mLightRun = 0;
     uint32_t mHoldoffFrames = 0;
     uint32_t mHoldoffLevel = 0;
     uint32_t mPassedWindows = 0;
+    uint32_t mThirdPartHoldoffFrames = 0;
+    uint32_t mThirdPartHoldoffLevel = 0;
+    uint32_t mThirdPartPassedWindows = 0;
     uint32_t mRaises = 0;
     uint32_t mRollbacks = 0;
     Means mSum{};
     Means mBaseline{};
     Means mReference{};
     Means mLastWindow{};
+    Means mTwoPartBaseline{};
+    Means mTwoPartReference{};
+    Means mThirdPartBaseline{};
 };
 
 // A GPU timestamp inside a frame's scene: taken when the work recorded
@@ -3912,12 +4149,229 @@ struct GpuSceneSplit {
 }
 [[nodiscard]] constexpr bool EarlySubmitPartAllowed(uint32_t partsThisFrame, uint32_t marksUsed,
                                                     uint32_t marksMax, bool timestamps,
-                                                    bool commandPressureHigh = false) noexcept {
+                                                    bool commandPressureHigh = false,
+                                                    uint32_t steadyMaxParts = kEarlySubmitMaxPartsPerFrame) noexcept {
+    const uint32_t clampedSteady = std::min(steadyMaxParts, kEarlySubmitAutoMaxPartsPerFrame);
     const uint32_t maxParts =
-        commandPressureHigh ? kEarlySubmitSafetyMaxPartsPerFrame : kEarlySubmitMaxPartsPerFrame;
+        commandPressureHigh ? kEarlySubmitSafetyMaxPartsPerFrame : clampedSteady;
     return partsThisFrame < maxParts &&
            (!timestamps || EarlySubmitMarksFit(marksUsed, marksMax));
 }
+
+// Tracks the largest shaded VertexUsedBytes observed per VertexShaderKey so
+// paired DepthOnly prepass draws with frame-stable uniform pointers upload the
+// full shaded prefix once, letting the subsequent shaded draw hit the O(1)
+// vertex-uniform fast cache with zero duplicate ring allocation or memcpy.
+class PicaShadedVertexUsedBytesCache {
+  public:
+    static constexpr size_t kSlots = 64U;
+
+    constexpr void Remember(uint64_t vertexShaderKey, size_t usedBytes) noexcept {
+        if (vertexShaderKey == 0U) {
+            return;
+        }
+        auto& slot = mSlots[SlotOf(vertexShaderKey)];
+        if (slot.Key == vertexShaderKey) {
+            if (usedBytes == static_cast<size_t>(-1) ||
+                (slot.UsedBytes != static_cast<size_t>(-1) && usedBytes > slot.UsedBytes)) {
+                slot.UsedBytes = usedBytes;
+            }
+            return;
+        }
+        slot.Key = vertexShaderKey;
+        slot.UsedBytes = usedBytes;
+    }
+
+    [[nodiscard]] constexpr size_t ExpandForDepthPrepass(uint64_t vertexShaderKey,
+                                                         size_t prepassUsedBytes) const noexcept {
+        if (vertexShaderKey == 0U || prepassUsedBytes == static_cast<size_t>(-1)) {
+            return prepassUsedBytes;
+        }
+        const auto& slot = mSlots[SlotOf(vertexShaderKey)];
+        if (slot.Key != vertexShaderKey) {
+            return prepassUsedBytes;
+        }
+        if (slot.UsedBytes == static_cast<size_t>(-1)) {
+            return slot.UsedBytes;
+        }
+        return std::max(prepassUsedBytes, slot.UsedBytes);
+    }
+
+    constexpr void Reset() noexcept { mSlots = {}; }
+
+  private:
+    struct Entry {
+        uint64_t Key = 0U;
+        size_t UsedBytes = 0U;
+    };
+    [[nodiscard]] static constexpr size_t SlotOf(uint64_t key) noexcept {
+        return static_cast<size_t>((key ^ (key >> 17U) ^ (key >> 33U)) & (kSlots - 1U));
+    }
+    std::array<Entry, kSlots> mSlots{};
+};
+
+// Same-frame exact-identity reuse cache from DepthOnly prepass draws to their
+// paired shaded draws. Stores prepared PicaVertexPlan + GPU vertex/index stream
+// addresses + CachedGeometry handle; a shaded draw reuses the entry ONLY when
+// frame, epoch, geometry-cache mode, every binding (slot, rate, stride, pointer,
+// size), every attribute (location, binding, format, count, offset), and index
+// span match verbatim.
+class PicaDepthPrepassGeoReuseCache {
+  public:
+    static constexpr size_t kSlots = 128U;
+
+    struct BindingId {
+        const uint8_t* Data = nullptr;
+        uint32_t Size = 0U;
+        uint16_t ByteStride = 0U;
+        uint8_t Binding = 0U;
+        bool PerInstance = false;
+    };
+    struct AttributeId {
+        uint16_t ByteOffset = 0U;
+        uint8_t Location = 0U;
+        uint8_t Binding = 0U;
+        uint8_t Format = 0U;
+        uint8_t ComponentCount = 0U;
+    };
+    struct PreparedGeo {
+        PicaVertexPlan Vertices{};
+        uint64_t VertexStream = ~uint64_t{0};
+        uint64_t IndexStream = ~uint64_t{0};
+        uint32_t IndexBytes = 0U;
+        bool IndexIs16Bit = false;
+        const void* CachedGeometry = nullptr;
+    };
+
+    void Remember(uint64_t frame, uint64_t epoch, bool geometryCacheEnabled,
+                  uint64_t geometryIdentity, uint64_t geometryContentVersion,
+                  std::span<const Renderer3ds::PicaVertexBindingView> bindings,
+                  std::span<const Renderer3ds::PicaVertexAttributeView> attributes,
+                  bool indexed, bool indicesAre16Bit, std::span<const uint8_t> indexBytes,
+                  const PreparedGeo& prepared) noexcept {
+        if (bindings.empty() || bindings.size() > kPicaVertexAttributeCount ||
+            attributes.size() > kPicaVertexAttributeCount) {
+            return;
+        }
+        auto& slot = mSlots[SlotOf(bindings, attributes, indexed, indexBytes)];
+        slot.Frame = frame;
+        slot.Epoch = epoch;
+        slot.GeometryIdentity = geometryIdentity;
+        slot.GeometryContentVersion = geometryContentVersion;
+        slot.GeometryCacheEnabled = geometryCacheEnabled;
+        slot.Indexed = indexed;
+        slot.IndicesAre16Bit = indicesAre16Bit;
+        slot.IndexData = indexed ? indexBytes.data() : nullptr;
+        slot.IndexSize = indexed ? static_cast<uint32_t>(indexBytes.size()) : 0U;
+        slot.BindingCount = static_cast<uint8_t>(bindings.size());
+        for (size_t i = 0U; i < bindings.size(); ++i) {
+            slot.Bindings[i] = {
+                bindings[i].Bytes.data(),
+                static_cast<uint32_t>(bindings[i].Bytes.size()),
+                bindings[i].ByteStride,
+                bindings[i].Binding,
+                bindings[i].PerInstance,
+            };
+        }
+        slot.AttributeCount = static_cast<uint8_t>(attributes.size());
+        for (size_t i = 0U; i < attributes.size(); ++i) {
+            slot.Attributes[i] = {
+                attributes[i].ByteOffset,
+                attributes[i].Location,
+                attributes[i].Binding,
+                static_cast<uint8_t>(attributes[i].Format),
+                attributes[i].ComponentCount,
+            };
+        }
+        slot.Prepared = prepared;
+    }
+
+    [[nodiscard]] const PreparedGeo* Find(
+        uint64_t frame, uint64_t epoch, bool geometryCacheEnabled,
+        uint64_t geometryIdentity, uint64_t geometryContentVersion,
+        std::span<const Renderer3ds::PicaVertexBindingView> bindings,
+        std::span<const Renderer3ds::PicaVertexAttributeView> attributes,
+        bool indexed, bool indicesAre16Bit, std::span<const uint8_t> indexBytes) const noexcept {
+        if (bindings.empty() || bindings.size() > kPicaVertexAttributeCount ||
+            attributes.size() > kPicaVertexAttributeCount) {
+            return nullptr;
+        }
+        const auto& slot = mSlots[SlotOf(bindings, attributes, indexed, indexBytes)];
+        if (slot.Frame != frame || slot.Epoch != epoch ||
+            slot.GeometryCacheEnabled != geometryCacheEnabled ||
+            slot.GeometryIdentity != geometryIdentity ||
+            slot.GeometryContentVersion != geometryContentVersion ||
+            slot.Indexed != indexed || slot.IndicesAre16Bit != indicesAre16Bit ||
+            slot.BindingCount != bindings.size() || slot.AttributeCount != attributes.size()) {
+            return nullptr;
+        }
+        if (indexed &&
+            (slot.IndexData != indexBytes.data() || slot.IndexSize != indexBytes.size())) {
+            return nullptr;
+        }
+        for (size_t i = 0U; i < bindings.size(); ++i) {
+            const auto& id = slot.Bindings[i];
+            if (id.Data != bindings[i].Bytes.data() || id.Size != bindings[i].Bytes.size() ||
+                id.ByteStride != bindings[i].ByteStride || id.Binding != bindings[i].Binding ||
+                id.PerInstance != bindings[i].PerInstance) {
+                return nullptr;
+            }
+        }
+        for (size_t i = 0U; i < attributes.size(); ++i) {
+            const auto& id = slot.Attributes[i];
+            if (id.ByteOffset != attributes[i].ByteOffset || id.Location != attributes[i].Location ||
+                id.Binding != attributes[i].Binding ||
+                id.Format != static_cast<uint8_t>(attributes[i].Format) ||
+                id.ComponentCount != attributes[i].ComponentCount) {
+                return nullptr;
+            }
+        }
+        return &slot.Prepared;
+    }
+
+    void Reset() noexcept {
+        for (auto& slot : mSlots) {
+            slot.Frame = ~uint64_t{0};
+        }
+    }
+
+  private:
+    struct Entry {
+        uint64_t Frame = ~uint64_t{0};
+        uint64_t Epoch = 0U;
+        uint64_t GeometryIdentity = 0U;
+        uint64_t GeometryContentVersion = 0U;
+        const uint8_t* IndexData = nullptr;
+        uint32_t IndexSize = 0U;
+        uint8_t BindingCount = 0U;
+        uint8_t AttributeCount = 0U;
+        bool GeometryCacheEnabled = false;
+        bool Indexed = false;
+        bool IndicesAre16Bit = false;
+        std::array<BindingId, kPicaVertexAttributeCount> Bindings{};
+        std::array<AttributeId, kPicaVertexAttributeCount> Attributes{};
+        PreparedGeo Prepared{};
+    };
+
+    [[nodiscard]] static size_t SlotOf(
+        std::span<const Renderer3ds::PicaVertexBindingView> bindings,
+        std::span<const Renderer3ds::PicaVertexAttributeView> attributes,
+        bool indexed, std::span<const uint8_t> indexBytes) noexcept {
+        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bindings[0].Bytes.data()));
+        h ^= static_cast<uint64_t>(bindings[0].Bytes.size()) * 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<uint64_t>(bindings.size() | (attributes.size() << 8U)) * 0xbf58476d1ce4e5b9ULL;
+        if (indexed) {
+            h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(indexBytes.data())) * 0x94d049bb133111ebULL;
+            h ^= static_cast<uint64_t>(indexBytes.size());
+        }
+        h ^= h >> 30U;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27U;
+        return static_cast<size_t>(h & (kSlots - 1U));
+    }
+
+    std::array<Entry, kSlots> mSlots{};
+};
 
 // Per-frame multi-slot uniform deduplication cache. Keeps 64-byte slot
 // metadata (including head, offset-80 probe, mid, and tail words) separate from

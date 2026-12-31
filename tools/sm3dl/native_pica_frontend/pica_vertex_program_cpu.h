@@ -6654,6 +6654,66 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
     return variant.CfgTaint.get();
 }
 
+struct PicaFoldedStaticTaintResult {
+    const PicaVertexProgramCpuTaint* Taint = nullptr;
+    std::array<uint64_t, 2> CondUniformReads{};
+    std::array<PicaVertexProgramCpuDetail::CondUniformSnap, 8> CondSnapshot{};
+    uint8_t CondSnapshotCount = 0U;
+    bool UsesLoopInts = false;
+    bool OtherUniformMismatch = false;
+};
+
+// Like TryGetStaticPicaCfgTaint, but when dynamic branches (CMP+IFC/JMPC/CALLC)
+// prevented static flattening, retries GetFlatVariant with input.FloatUniforms
+// (UniformCondTracker) so constant-uniform mode switches fold into a straight-line
+// zero-MOVA variant. Succeeds only when the folded condition snapshot has <= 8 rows
+// and (if otherFloatUniforms is supplied) matches otherFloatUniforms verbatim.
+// Callers MUST union CondUniformReads into Discrete / non-isolated rows and verify
+// CondSnapshot before reusing cached taint on subsequent uniform blocks.
+[[nodiscard]] inline PicaFoldedStaticTaintResult TryGetStaticPicaFoldedTaint(
+    const PicaVertexProgramCpuInput& input,
+    const std::array<std::array<float, 4>, 96>* otherFloatUniforms = nullptr) {
+    PicaFoldedStaticTaintResult result{};
+    if (const auto* cfg = TryGetStaticPicaCfgTaint(input, &result.UsesLoopInts); cfg != nullptr) {
+        result.Taint = cfg;
+        return result;
+    }
+    if (input.BooleanUniforms == nullptr || input.FloatUniforms == nullptr || input.Program.empty()) {
+        return result;
+    }
+    auto& prog = PicaVertexProgramCpuDetail::GetDecodedProgram(
+        input.Program, input.Swizzles, input.ProgramIdentity, input.SwizzleIdentity);
+    const uint16_t boolMask =
+        prog.HasBranches ? PicaVertexProgramCpuDetail::PackBooleanUniformMask(*input.BooleanUniforms) : uint16_t{0U};
+    auto& variant = PicaVertexProgramCpuDetail::GetFlatVariant(
+        prog, input.EntryPoint, boolMask, input.IntegerUniforms, input.FloatUniforms);
+    if (!variant.StraightLine || variant.HasMova) {
+        return result;
+    }
+    if (variant.UsesFoldedFloatConds) {
+        if (variant.CondUniformSnapshot.size() > result.CondSnapshot.size()) {
+            return result;
+        }
+        if (otherFloatUniforms != nullptr &&
+            !PicaVertexProgramCpuDetail::MatchesCondUniformSnapshot(
+                variant.CondUniformSnapshot, *otherFloatUniforms)) {
+            result.OtherUniformMismatch = true;
+            return result;
+        }
+        result.CondUniformReads = variant.CondUniformReads;
+        result.CondSnapshotCount = static_cast<uint8_t>(variant.CondUniformSnapshot.size());
+        for (size_t i = 0U; i < variant.CondUniformSnapshot.size(); ++i) {
+            result.CondSnapshot[i] = variant.CondUniformSnapshot[i];
+        }
+    }
+    if (!variant.StaticTaintReady) [[unlikely]] {
+        PicaVertexProgramCpuDetail::BuildStaticTaint(variant);
+    }
+    result.Taint = variant.StaticTaint.get();
+    result.UsesLoopInts = variant.ExecutedLoop;
+    return result;
+}
+
 // Decodes the vertex output register and component mapped to semantic 11
 // (pica_primary_color.a) from GPUREG_VSH_OUTMAP_MASK (0x2BD) and
 // GPUREG_SH_OUTMAP_O0..O6 (0x050..0x056), matching DecodeOutputSemantics.

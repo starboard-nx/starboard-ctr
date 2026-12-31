@@ -1253,23 +1253,31 @@ void GfxRenderingAPIDeko3d::BeginScenePartFrame() {
     mShadedDrawsPreviousFrame = mShadedDrawsThisFrame;
     mShadedDrawsThisFrame = 0U;
     mShadedDrawsSincePart = 0U;
+    mPart1DrawsSincePart = 0U;
     mPrepassDrawsThisFrame = 0U;
     mPartsSubmittedThisFrame = 0U;
     mAlignedPartSettled = false;
 }
 
-void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
+void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly, bool alphaZeroDrop) {
     BeginScenePartFrame();
     ++mDrawsThisFrame;
     ++mDrawsSincePart;
     const bool countSteady = Deko3d::EarlySubmitCountsDrawInSteadyState(depthOnly);
+    const bool countPart1 = Deko3d::EarlySubmitCountsDrawForPart1(depthOnly, alphaZeroDrop);
     if (countSteady) {
         ++mShadedDrawsThisFrame;
         ++mShadedDrawsSincePart;
+        if (countPart1) {
+            ++mPart1DrawsSincePart;
+        }
     } else {
         ++mPrepassDrawsThisFrame;
     }
     mDevice.NoteSceneDraws(mShadedDrawsThisFrame); // adaptive cap matches steady-state part 2 draws
+    if (mPrepassDrawsThisFrame != 0U) {
+        mDevice.NoteScenePrepass(true);
+    }
     if (mDevice.SyncCheck()) {
         return; // the sync check submits after every operation itself
     }
@@ -1282,12 +1290,18 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
     if (!commandPressureHigh && !countSteady) {
         return; // never kick off mid-prepass on a depth-only draw
     }
+    if (!commandPressureHigh && mPartsSubmittedThisFrame == 0U && !countPart1) {
+        return; // alpha-zero-drop draws do not consume Part 1's initial kickoff budget
+    }
     const uint32_t effectivePerPart =
         (!commandPressureHigh && mPartsSubmittedThisFrame == 0U)
             ? Deko3d::AdjustEarlySubmitPart1ForPrepass(perPart, mPrepassDrawsThisFrame)
             : perPart;
     const uint32_t evalDraws = commandPressureHigh ? mDrawsThisFrame : mShadedDrawsThisFrame;
-    const uint32_t evalSince = commandPressureHigh ? mDrawsSincePart : mShadedDrawsSincePart;
+    const uint32_t evalSince =
+        commandPressureHigh
+            ? mDrawsSincePart
+            : (mPartsSubmittedThisFrame == 0U ? mPart1DrawsSincePart : mShadedDrawsSincePart);
     const uint32_t evalPrev = commandPressureHigh ? mDrawsPreviousFrame : mShadedDrawsPreviousFrame;
     if (!Deko3d::ShouldSubmitEarlyScenePart(effectivePerPart, evalDraws, evalSince, mPartsSubmittedThisFrame, evalPrev,
                                             commandPressureHigh, mFrameEarlySubmitParts.PostDrawMaxParts,
@@ -1295,10 +1309,13 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
         return;
     }
     // The run of draws goes on after the part: its kind is kept.
+    const uint32_t steadyMaxParts =
+        std::max(Deko3d::kEarlySubmitMaxPartsPerFrame, mFrameEarlySubmitParts.PostDrawMaxParts);
     if (mDevice.SubmitScenePart(mDrawRunStencil ? Deko3d::Device::GpuMark::Stencil : Deko3d::Device::GpuMark::Draws,
-                                commandPressureHigh)) {
+                                commandPressureHigh, steadyMaxParts)) {
         mDrawsSincePart = 0U;
         mShadedDrawsSincePart = 0U;
+        mPart1DrawsSincePart = 0U;
         ++mPartsSubmittedThisFrame;
     }
 }
@@ -1340,6 +1357,7 @@ void GfxRenderingAPIDeko3d::MaybeSubmitAlignedScenePart(bool depthOnly) {
                                 /*commandPressureHigh=*/false)) {
         mDrawsSincePart = 0U;
         mShadedDrawsSincePart = 0U;
+        mPart1DrawsSincePart = 0U;
         ++mPartsSubmittedThisFrame;
         mAlignedPartSettled = true;
         mDevice.NoteAlignedScenePart(true);
@@ -2387,8 +2405,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     const bool compactFragmentUbo =
         !noColorShader &&
         (program.FragmentStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U;
+    if (!draw.DepthOnly) {
+        mShadedVertexUsedBytes.Remember(draw.VertexShaderKey, program.VertexUsedBytes);
+    }
+    const size_t prepareVertexUsedBytes =
+        (draw.DepthOnly && draw.VertexUniformBytesFrameStable)
+            ? mShadedVertexUsedBytes.ExpandForDepthPrepass(draw.VertexShaderKey, program.VertexUsedBytes)
+            : program.VertexUsedBytes;
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
-                            mGeometryCacheEnabled, program.VertexUsedBytes, fragmentUsedBytes, needFxaaClass,
+                            mGeometryCacheEnabled, prepareVertexUsedBytes, fragmentUsedBytes, needFxaaClass,
                             &is2dUi, noColorShader, useFloatLut, compactFragmentUbo,
                             hasCopiedTextures ? &copiedTextureOpaque : nullptr)) {
         if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
@@ -2646,16 +2671,17 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             ResolvePicaCutoutStages(draw, program, cutoutStages);
         }
     }
+    bool drawAlphaZeroDrop = false;
     if (RecordPicaDraw(draw, program, merger, *target, depth, anyCopyReference, copySourceUnprocessed3d,
                        needFxaaClass, is2dUi, noColorShader, repaintScene, colorKey.Namespace, alphaEval,
-                       cutoutStages)) {
+                       cutoutStages, &drawAlphaZeroDrop)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
     if (syncCheck && mDevice.TakeSyncFailure()) [[unlikely]] {
         LogFailedPicaDraw(draw, mDrawResources, *target, mShaders.Stats().Loaded - shadersLoadedBefore);
     }
-    MaybeSubmitScenePart(draw.DepthOnly);
+    MaybeSubmitScenePart(draw.DepthOnly, drawAlphaZeroDrop);
     return true;
 }
 
@@ -2693,7 +2719,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                            bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
                                            bool noColorShader, bool repaintsPassedScene, uint64_t targetNamespace,
                                            Deko3d::PicaAlphaTestEvaluation alphaEval,
-                                           PicaCutoutStages cutoutStages) {
+                                           PicaCutoutStages cutoutStages, bool* alphaZeroDropOut) {
     // Compute viewport and scissor up front so zero-area draws return before
     // mutating bound GPU state.
     const bool shaderWritesFragDepth =
@@ -3421,6 +3447,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     // here while keeping hardware Early-Z enabled.
     const bool alphaZeroDrop = mFrameAlphaZeroDropActive && merger.BlendEnable && merger.AlphaZeroKeepsDestination &&
                                !draw.DepthWriteEnabled && !draw.Stencil.Enabled && draw.FragmentOperationMode == 0U;
+    if (alphaZeroDropOut != nullptr) {
+        *alphaZeroDropOut = alphaZeroDrop;
+    }
     if (alphaZeroDrop) {
         ++mCounters.PicaDrawsAlphaZeroDrop;
         mCounters.PicaDrawsAlphaZeroDropVertices += draw.VertexCount;

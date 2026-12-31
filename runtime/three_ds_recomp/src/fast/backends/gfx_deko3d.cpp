@@ -207,6 +207,7 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         for (auto& slot : mProgramL1) {
             slot.Valid = false;
         }
+        mShadedVertexUsedBytes.Reset();
         for (auto& entry : mWideViewportCache) {
             entry.Valid = false;
         }

@@ -288,13 +288,19 @@ class Device {
     // kEarlySubmitMaxPartsPerFrame (or kEarlySubmitSafetyMaxPartsPerFrame when
     // commandPressureHigh is true) parts of the frame, or when the marks
     // would not fit.
-    bool SubmitScenePart(GpuMark ended, bool commandPressureHigh = false);
+    bool SubmitScenePart(GpuMark ended, bool commandPressureHigh = false,
+                         uint32_t steadyMaxParts = kEarlySubmitMaxPartsPerFrame);
 
     // Track 3 Wave D2a (the adaptive cap of config/deko3d_early_submit
     // "auto"): the recorded draws of the open frame, kept with its slot, and
     // the GPU times of the frame BeginFrame collected last (true once per
     // collected frame that had the scene split).
     void NoteSceneDraws(uint32_t draws) noexcept { mSlots[mSlot].SceneDraws = draws; }
+    void NoteScenePrepass(bool hadPrepass) noexcept {
+        if (hadPrepass) {
+            mSlots[mSlot].SceneHadPrepass = true;
+        }
+    }
     [[nodiscard]] bool TakeEarlySubmitSample(EarlySubmitGpuSample& sample) noexcept {
         if (!mEarlySubmitSampleReady) {
             return false;
@@ -358,6 +364,7 @@ class Device {
         uint32_t MarkCount = 0;
         uint32_t PartSubmits = 0; // SubmitScenePart calls of the frame
         uint32_t SceneDraws = 0;  // recorded shaded draws of the frame (NoteSceneDraws)
+        bool SceneHadPrepass = false; // any DepthOnly prepass draw recorded in this frame
         bool AlignedPartMissed = false; // aligned part 2 expired without a drained boundary
         bool TailStamped = false; // SubmitTail wrote the frame's last timestamp
         FrameTag Tag; // Deko3dTagFrame of the frame

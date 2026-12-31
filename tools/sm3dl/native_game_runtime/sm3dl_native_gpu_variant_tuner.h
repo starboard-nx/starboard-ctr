@@ -466,12 +466,12 @@ class GpuVariantTuner {
 };
 
 // Builds the shipping dock-aware auto depth-prepass tuner config:
-//   - Handheld: EnterMs = 12.5 ms, MinGain = 0.04 (4% win = >= 0.5 ms at 12.5 ms)
-//   - Docked:   EnterMs = 11.0 ms, MinGain = 0.04 (4% win required, higher fill share)
+//   - Handheld: EnterMs = 10.5 ms, MinGain = 0.04 (4% win = >= 0.42 ms at 10.5 ms)
+//   - Docked:   EnterMs = 9.5 ms,  MinGain = 0.04 (4% win required, higher fill share)
 [[nodiscard]] inline GpuVariantTuner::Config MakeDepthPrepassTunerConfig(
     bool docked, bool startWithB = false) noexcept {
     GpuVariantTuner::Config cfg;
-    cfg.EnterMs = docked ? 11.0 : 12.5;
+    cfg.EnterMs = docked ? 9.5 : 10.5;
     cfg.MinGain = 0.04;
     cfg.TrialPictures = 12U;
     cfg.TrialAbortRegressFraction = 0.12;

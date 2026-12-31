@@ -419,11 +419,11 @@ void TestDepthPrepassDockAwareTuner() {
   const auto handheldCfg = MakeDepthPrepassTunerConfig(false);
   const auto dockedCfg = MakeDepthPrepassTunerConfig(true);
   const auto dockedStartB = MakeDepthPrepassTunerConfig(true, true);
-  CHECK(handheldCfg.EnterMs == 12.5 && handheldCfg.MinGain == 0.04 &&
+  CHECK(handheldCfg.EnterMs == 10.5 && handheldCfg.MinGain == 0.04 &&
         !handheldCfg.StartWithB);
-  CHECK(dockedCfg.EnterMs == 11.0 && dockedCfg.MinGain == 0.04 &&
+  CHECK(dockedCfg.EnterMs == 9.5 && dockedCfg.MinGain == 0.04 &&
         !dockedCfg.StartWithB);
-  CHECK(dockedStartB.EnterMs == 11.0 && dockedStartB.MinGain == 0.04 &&
+  CHECK(dockedStartB.EnterMs == 9.5 && dockedStartB.MinGain == 0.04 &&
         dockedStartB.StartWithB);
 
   const auto runWithLag = [](GpuVariantTuner &tuner, double msA, double msB,
@@ -439,13 +439,13 @@ void TestDepthPrepassDockAwareTuner() {
     }
   };
 
-  // Docked enters Trial at 11.5 ms (below handheld 12.5 ms) and picks B on a
-  // 4.8% gain (11.5 -> 10.95 ms), while handheld remains Idle.
+  // Docked enters Trial at 10.0 ms (below handheld 10.5 ms) and picks B on a
+  // 5.0% gain (10.0 -> 9.50 ms), while handheld remains Idle.
   {
     GpuVariantTuner hh(handheldCfg);
     GpuVariantTuner dk(dockedCfg);
-    runWithLag(hh, 11.5, 10.95, 120);
-    runWithLag(dk, 11.5, 10.95, 120);
+    runWithLag(hh, 10.0, 9.50, 120);
+    runWithLag(dk, 10.0, 9.50, 120);
     CHECK(hh.CurrentState() == GpuVariantTuner::State::Idle &&
           hh.Trials() == 0U);
     CHECK(dk.CurrentState() == GpuVariantTuner::State::Hold && dk.ChosenB() &&
@@ -484,9 +484,9 @@ void TestDepthPrepassDockAwareTuner() {
           !tuner.ChosenB());
     tuner.NotifyDockModeChange(dockedCfg);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle &&
-          !tuner.ChosenB() && tuner.ActiveConfig().EnterMs == 11.0 &&
+          !tuner.ChosenB() && tuner.ActiveConfig().EnterMs == 9.5 &&
           tuner.ActiveConfig().MinGain == 0.04);
-    runWithLag(tuner, 11.8, 11.1, 80);
+    runWithLag(tuner, 10.2, 9.6, 80);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
           tuner.ChosenB());
 
