@@ -3658,7 +3658,10 @@ bool NativeA32WindowSession::RunFrame() {
                 singleScreenComposerStorage->UpperCurtainActive())) ||
               (widescreenFilterStorage.has_value() &&
                widescreenFilterStorage->UpperOpaqueFullscreenFadeActive());
-          const bool hasPendingLoads = packRuntime.HasPendingLoads();
+          const uint32_t pendingActiveLoadsPrePresent =
+              packRuntime.PendingDemandLoadsCount() +
+              packRuntime.PendingScenePrewarmLoadsCount();
+          const bool hasPendingLoads = pendingActiveLoadsPrePresent > 0U;
           const bool hasPendingUploads =
               Fast::Deko3d::HasPendingReplacementUploads();
           const auto readiness = curtainHdReadiness.Observe({
@@ -3687,7 +3690,7 @@ bool NativeA32WindowSession::RunFrame() {
           // readiness budget before GPU uploads arrive); save the pre-present
           // catch-up wait for the final 1-2 textures or non-holding blackouts.
           const bool allowPrePresentLoadWait =
-              !curtainHoldActive || packRuntime.PendingLoadsCount() <= 2U;
+              !curtainHoldActive || pendingActiveLoadsPrePresent <= 2U;
           if (readiness.Active && opaqueBlackoutNow && hasPendingLoads &&
               allowPrePresentLoadWait) {
             const uint64_t remainingUs =
@@ -4218,7 +4221,11 @@ bool NativeA32WindowSession::RunFrame() {
             ? transitionCheatsPost.PendingScenePrewarmJobs()
             : 0U;
     const uint32_t pendingPackLoadsPreDrain =
-        packActiveForCurtain ? (packRuntime.PendingLoadsCount() + pendingTitlePrewarmJobsPre) : 0U;
+        packActiveForCurtain
+            ? (packRuntime.PendingDemandLoadsCount() +
+               packRuntime.PendingScenePrewarmLoadsCount() +
+               pendingTitlePrewarmJobsPre)
+            : 0U;
     // On the single frame exiting a qualified opaque blackout (or while
     // confirming final GPU upload completion on an active hold), pre-enable
     // transition curtain drain boost before draining the render stream so
@@ -4243,7 +4250,9 @@ bool NativeA32WindowSession::RunFrame() {
         .LoadingPhase = loadingPhaseForCurtain,
         .PackActive = packActiveForCurtain,
         .PendingPackLoads = packActiveForCurtain
-                                ? (packRuntime.PendingLoadsCount() + pendingTitlePrewarmJobsPost)
+                                ? (packRuntime.PendingDemandLoadsCount() +
+                                   packRuntime.PendingScenePrewarmLoadsCount() +
+                                   pendingTitlePrewarmJobsPost)
                                 : 0U,
         .PendingGpuUploads = packActiveForCurtain &&
                              Fast::Deko3d::HasPendingReplacementUploads(),

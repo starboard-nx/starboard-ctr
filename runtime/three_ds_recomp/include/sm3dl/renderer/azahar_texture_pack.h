@@ -790,15 +790,23 @@ class AzaharTexturePackRuntime final {
         std::vector<std::shared_ptr<const AzaharTextureReplacement>>& out,
         size_t maxCount = 64U) const;
     // Collects up to `maxCount` already-decoded replacements in
-    // `expectedGeneration` across both boot-prewarm entries (prioritized first)
-    // and any other cached decoded replacements (e.g. title scene prewarmers or
-    // on-demand background decodes), excluding entries awaiting native
-    // alpha-glyph patching or alpha-RGB repair, so GPU backends can pre-upload
-    // them during opaque blackouts and transition curtain drains.
+    // `expectedGeneration` prioritized strictly as:
+    //   1) active destination scene-prewarm hashes (current epoch),
+    //   2) built-in boot-prewarm seeds,
+    //   3) persisted boot-prewarm manifest entries
+    // (falling back to the full cache only when all three lists are empty),
+    // excluding entries awaiting native alpha-glyph patching or alpha-RGB
+    // repair, so GPU backends pre-upload active scene textures during blackouts
+    // without wasting VRAM or curtain frames on stale scenes.
     void CollectReadyPrewarmReplacements(
         uint64_t expectedGeneration,
         std::vector<std::shared_ptr<const AzaharTextureReplacement>>& out,
         size_t maxCount = 128U) const;
+    // Advances the active scene-prewarm epoch, clears the previous scene's
+    // prewarm hash set, and immediately prunes any unstarted queued
+    // scene-prewarm decode jobs from older epochs without cancelling live
+    // demand loads. Returns the new monotonically increasing epoch (> 0).
+    [[nodiscard]] uint64_t AdvanceScenePrewarmEpoch() noexcept;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);
@@ -820,6 +828,15 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] AzaharTextureResolveResult
     ResolveByHashOrQueue(uint64_t packHash, uint16_t nativeWidth, uint16_t nativeHeight,
                          uint8_t nativeFormat, bool prioritizeFront = false, bool allowTexCache = true);
+    // Epoch-tagged scene-prewarm decode enqueue by precomputed pack hash.
+    // Drops stale requests when `sceneEpoch == 0` or `sceneEpoch` does not
+    // match the current epoch returned by AdvanceScenePrewarmEpoch(). Tracks
+    // queued/in-flight jobs separately under PendingScenePrewarmLoadsCount()
+    // (never inflating PendingDemandLoadsCount()) and records matched hashes
+    // for CollectReadyPrewarmReplacements().
+    [[nodiscard]] AzaharTextureResolveResult
+    PrewarmSceneTextureByHash(uint64_t packHash, uint16_t nativeWidth, uint16_t nativeHeight,
+                              uint8_t nativeFormat, uint64_t sceneEpoch, bool allowTexCache = true);
     [[nodiscard]] AzaharTextureResolveResult
     PollQueued(uint64_t nativeHash, uint32_t syncWaitMs = 0U) const;
     // Waits briefly for the initial pack index scan to finish during non-gameplay
@@ -862,6 +879,7 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] bool HasPendingDemandLoads() const noexcept;
     [[nodiscard]] uint32_t PendingLoadsCount() const noexcept;
     [[nodiscard]] uint32_t PendingDemandLoadsCount() const noexcept;
+    [[nodiscard]] uint32_t PendingScenePrewarmLoadsCount() const noexcept;
     [[nodiscard]] size_t ProactivePrewarmLoadedCount() const noexcept;
     [[nodiscard]] uint64_t ProactivePrewarmResidentBytes() const noexcept;
     [[nodiscard]] uint64_t BackgroundPrewarmResidentBytes() const noexcept;
@@ -1110,6 +1128,24 @@ class AzaharTwoTierPriorityQueue {
                 return;
             }
         }
+    }
+
+    template <typename Pred, typename OnErased>
+    void EraseIf(Pred&& pred, OnErased&& onErased) {
+        auto pruneDeque = [&](std::deque<T>& q) {
+            for (auto it = q.begin(); it != q.end();) {
+                if (pred(*it)) {
+                    T item = std::move(*it);
+                    it = q.erase(it);
+                    onErased(item);
+                } else {
+                    ++it;
+                }
+            }
+        };
+        pruneDeque(mPriority);
+        pruneDeque(mNormal);
+        pruneDeque(mBackground);
     }
 
     template <typename Fn>

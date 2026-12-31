@@ -4215,26 +4215,35 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyBootPrewarmReplacementsReturnsPre
     EXPECT_TRUE(ready.empty());
 }
 
-TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsIncludesScenePrewarmAndPrioritizesBootSeeds) {
+TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsPrioritizesActiveSceneAndExcludesStaleEntries) {
     using namespace Sm3dl::Renderer;
     const auto loadDir = Root / "load_scene_preupload";
     std::filesystem::create_directories(loadDir);
     WriteTextFile(loadDir / "pack.json", R"({"name":"ScenePreuploadTest","use_new_hash":true})");
 
     const std::vector<uint8_t> nativeBoot(16U * 16U * 4U, 0x12U);
+    const std::vector<uint8_t> nativeOldScene(16U * 16U * 4U, 0x23U);
     const std::vector<uint8_t> nativeSceneA(16U * 16U * 4U, 0x34U);
     const std::vector<uint8_t> nativeSceneB(16U * 16U * 4U, 0x56U);
+    const std::vector<uint8_t> nativeUnrelated(16U * 16U * 4U, 0x78U);
     const uint64_t hashBoot = AzaharCityHash64(nativeBoot);
+    const uint64_t hashOldScene = AzaharCityHash64(nativeOldScene);
     const uint64_t hashSceneA = AzaharCityHash64(nativeSceneA);
     const uint64_t hashSceneB = AzaharCityHash64(nativeSceneB);
+    const uint64_t hashUnrelated = AzaharCityHash64(nativeUnrelated);
     const std::vector<uint8_t> rgbaBoot(32U * 32U * 4U, 0xA1U);
+    const std::vector<uint8_t> rgbaOldScene(32U * 32U * 4U, 0xA9U);
     const std::vector<uint8_t> rgbaSceneA(32U * 32U * 4U, 0xB2U);
     const std::vector<uint8_t> rgbaSceneB(32U * 32U * 4U, 0xC3U);
+    const std::vector<uint8_t> rgbaUnrelated(32U * 32U * 4U, 0xD4U);
     WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashBoot, 0U, 0U), 32U, 32U, rgbaBoot);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashOldScene, 0U, 0U), 32U, 32U, rgbaOldScene);
     WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashSceneA, 0U, 0U), 32U, 32U, rgbaSceneA);
     WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashSceneB, 0U, 0U), 32U, 32U, rgbaSceneB);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashUnrelated, 0U, 0U), 32U, 32U, rgbaUnrelated);
 
-    // Case 1: Boot seed + scene-prewarm entries queued via ResolveByHashOrQueue.
+    // Case 1: Active scene epoch hashes come FIRST, followed by boot seeds;
+    // expired-epoch and unrelated cached entries are excluded.
     {
         AzaharTexturePackRuntime rt;
         const std::array<AzaharBootPrewarmSeed, 1> seeds{{
@@ -4248,8 +4257,23 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsIncludesSceneP
             .LoadDirectory = loadDir,
         });
         rt.WaitForPendingLoads();
-        (void)rt.ResolveByHashOrQueue(hashSceneA, 16U, 16U, 0U, true);
-        (void)rt.ResolveByHashOrQueue(hashSceneB, 16U, 16U, 0U, true);
+
+        const uint64_t epoch1 = rt.AdvanceScenePrewarmEpoch();
+        ASSERT_GT(epoch1, 0U);
+        (void)rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, epoch1);
+        (void)rt.ResolveByHashOrQueue(hashUnrelated, 16U, 16U, 0U, true);
+        rt.WaitForPendingLoads();
+
+        const uint64_t epoch2 = rt.AdvanceScenePrewarmEpoch();
+        ASSERT_GT(epoch2, epoch1);
+        // Stale epoch and epoch=0 are dropped cleanly without polluting the current scene set.
+        const auto staleZero = rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, 0U);
+        const auto staleOld = rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, epoch1);
+        EXPECT_EQ(staleZero.State, AzaharTextureResolveState::Missing);
+        EXPECT_EQ(staleOld.State, AzaharTextureResolveState::Missing);
+
+        (void)rt.PrewarmSceneTextureByHash(hashSceneA, 16U, 16U, 0U, epoch2);
+        (void)rt.PrewarmSceneTextureByHash(hashSceneB, 16U, 16U, 0U, epoch2);
         rt.WaitForPendingLoads();
 
         const uint64_t gen = rt.PackGeneration();
@@ -4257,26 +4281,31 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsIncludesSceneP
         std::vector<std::shared_ptr<const AzaharTextureReplacement>> ready;
         rt.CollectReadyPrewarmReplacements(gen, ready, 128U);
         ASSERT_EQ(ready.size(), 3U);
-        EXPECT_EQ(ready[0]->NativeHash, hashBoot);
-        std::unordered_set<uint64_t> hashes;
-        for (const auto& entry : ready) {
-            ASSERT_NE(entry, nullptr);
-            EXPECT_NE(entry->SourceId, 0U);
-            hashes.insert(entry->NativeHash);
-        }
-        EXPECT_TRUE(hashes.contains(hashBoot));
-        EXPECT_TRUE(hashes.contains(hashSceneA));
-        EXPECT_TRUE(hashes.contains(hashSceneB));
+        EXPECT_EQ(ready[0]->NativeHash, hashSceneA);
+        EXPECT_EQ(ready[1]->NativeHash, hashSceneB);
+        EXPECT_EQ(ready[2]->NativeHash, hashBoot);
 
-        // Respects maxCount and rejects wrong generation.
+        // Respects maxCount (keeps active scene first) and rejects wrong generation.
         rt.CollectReadyPrewarmReplacements(gen, ready, 2U);
-        EXPECT_EQ(ready.size(), 2U);
-        EXPECT_EQ(ready[0]->NativeHash, hashBoot);
+        ASSERT_EQ(ready.size(), 2U);
+        EXPECT_EQ(ready[0]->NativeHash, hashSceneA);
+        EXPECT_EQ(ready[1]->NativeHash, hashSceneB);
         rt.CollectReadyPrewarmReplacements(gen + 42U, ready, 128U);
         EXPECT_TRUE(ready.empty());
+
+        // Re-requesting an already-cached texture in a new epoch returns Ready immediately
+        // and records it into the active epoch list for VRAM pre-upload.
+        const uint64_t epoch3 = rt.AdvanceScenePrewarmEpoch();
+        const auto cachedHit = rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, epoch3);
+        EXPECT_EQ(cachedHit.State, AzaharTextureResolveState::Ready);
+        EXPECT_EQ(rt.PendingScenePrewarmLoadsCount(), 0U);
+        rt.CollectReadyPrewarmReplacements(gen, ready, 128U);
+        ASSERT_EQ(ready.size(), 2U);
+        EXPECT_EQ(ready[0]->NativeHash, hashOldScene);
+        EXPECT_EQ(ready[1]->NativeHash, hashBoot);
     }
 
-    // Case 2: Zero boot seeds configured -- still collects ResolveByHashOrQueue scene prewarms!
+    // Case 2: Zero boot seeds and zero active scene hashes -- falls back to cache scan.
     {
         AzaharTexturePackRuntime rt;
         rt.Configure({
@@ -4295,6 +4324,98 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsIncludesSceneP
         ASSERT_EQ(ready.size(), 1U);
         EXPECT_EQ(ready[0]->NativeHash, hashSceneA);
     }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, ScenePrewarmEpochCancellationAndDemandPromotionAccounting) {
+    using namespace Sm3dl::Renderer;
+    const auto loadDir = Root / "load_scene_epoch_cancel";
+    std::filesystem::create_directories(loadDir);
+    WriteTextFile(loadDir / "pack.json", R"({"name":"SceneEpochCancelTest","use_new_hash":true})");
+
+    // Create 20 moderately sized PNGs (512x512) so queuing 16 old-scene jobs keeps
+    // unstarted jobs in mLoadJobs long enough to verify pruning and live demand promotion.
+    std::vector<uint64_t> oldHashes;
+    std::vector<uint64_t> newHashes;
+    std::vector<uint8_t> rgba(512U * 512U * 4U, 0U);
+    for (uint32_t i = 0U; i < 20U; ++i) {
+        std::vector<uint8_t> native(16U * 16U * 4U, static_cast<uint8_t>(0x10U + i));
+        const uint64_t hash = AzaharCityHash64(native);
+        for (size_t b = 0U; b < rgba.size(); b += 4U) {
+            const uint8_t v = static_cast<uint8_t>((b * 31U + i * 17U) & 0xFFU);
+            rgba[b + 0U] = v;
+            rgba[b + 1U] = static_cast<uint8_t>(v ^ 0x5AU);
+            rgba[b + 2U] = static_cast<uint8_t>(v + i);
+            rgba[b + 3U] = 0xFFU;
+        }
+        WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hash, 0U, 0U), 512U, 512U, rgba);
+        if (i < 16U) {
+            oldHashes.push_back(hash);
+        } else {
+            newHashes.push_back(hash);
+        }
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    rt.WaitForPendingLoads();
+
+    const uint64_t epoch1 = rt.AdvanceScenePrewarmEpoch();
+    ASSERT_GT(epoch1, 0U);
+    for (const uint64_t h : oldHashes) {
+        (void)rt.PrewarmSceneTextureByHash(h, 16U, 16U, 0U, epoch1);
+    }
+    // Scene prewarm must NOT inflate PendingDemandLoadsCount.
+    EXPECT_EQ(rt.PendingDemandLoadsCount(), 0U);
+    const uint32_t scenePendingBeforePromote = rt.PendingScenePrewarmLoadsCount();
+    EXPECT_GT(scenePendingBeforePromote, 0U);
+
+    // Promote the tail old-scene job to live demand via ResolveByHashOrQueue.
+    const uint64_t promotedHash = oldHashes.back();
+    (void)rt.ResolveByHashOrQueue(promotedHash, 16U, 16U, 0U, true);
+    EXPECT_LE(rt.PendingDemandLoadsCount() + rt.PendingScenePrewarmLoadsCount(), 16U);
+
+    // Advance epoch immediately: unstarted old-scene jobs are pruned and active
+    // PendingScenePrewarmLoadsCount drops to 0 without cancelling promotedHash.
+    const uint64_t epoch2 = rt.AdvanceScenePrewarmEpoch();
+    ASSERT_GT(epoch2, epoch1);
+    EXPECT_EQ(rt.PendingScenePrewarmLoadsCount(), 0U);
+
+    // Stale epoch requests after advance are ignored cleanly.
+    EXPECT_EQ(rt.PrewarmSceneTextureByHash(oldHashes[0], 16U, 16U, 0U, epoch1).State,
+              AzaharTextureResolveState::Missing);
+    EXPECT_EQ(rt.PendingScenePrewarmLoadsCount(), 0U);
+
+    // Enqueue destination scene textures under epoch2 and drain to idle.
+    for (const uint64_t h : newHashes) {
+        (void)rt.PrewarmSceneTextureByHash(h, 16U, 16U, 0U, epoch2);
+    }
+    rt.WaitForPendingLoads();
+
+    EXPECT_EQ(rt.PendingLoadsCount(), 0U);
+    EXPECT_EQ(rt.PendingDemandLoadsCount(), 0U);
+    EXPECT_EQ(rt.PendingScenePrewarmLoadsCount(), 0U);
+    EXPECT_EQ(rt.PollQueued(promotedHash).State, AzaharTextureResolveState::Ready);
+
+    // All 4 destination scene textures must be ready and collected cleanly.
+    std::vector<std::shared_ptr<const AzaharTextureReplacement>> ready;
+    rt.CollectReadyPrewarmReplacements(rt.PackGeneration(), ready, 128U);
+    ASSERT_EQ(ready.size(), newHashes.size());
+    for (size_t i = 0U; i < newHashes.size(); ++i) {
+        EXPECT_EQ(ready[i]->NativeHash, newHashes[i]);
+    }
+    // Verify at least one stale unstarted old-scene job was actually pruned before decoding.
+    size_t skippedCount = 0U;
+    for (size_t i = 0U; i + 1U < oldHashes.size(); ++i) {
+        if (rt.PollQueued(oldHashes[i]).State == AzaharTextureResolveState::Missing) {
+            ++skippedCount;
+        }
+    }
+    EXPECT_GT(skippedCount, 0U);
 }
 
 TEST_F(Sm3dlAzaharTexturePackTest, BoundedWaitForPendingLoadsDrainsCleanlyAndNeverHangs) {
