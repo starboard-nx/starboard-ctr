@@ -2418,6 +2418,12 @@ int main() {
                         textNames[4] == "MessageFont14.bcfnt" &&
                         textNames[5] == "@largest-font",
                     "cjk: message font candidate chain handles AsiaCommon and regional fallbacks");
+            Require(ShouldReuseTitleFontAsTextFont(true, false, "@largest-font", "@largest-font") &&
+                        !ShouldReuseTitleFontAsTextFont(true, true, "@largest-font", "@largest-font") &&
+                        !ShouldReuseTitleFontAsTextFont(true, false, "TitleFont.bcfnt", "MessageFont.bcfnt") &&
+                        !ShouldReuseTitleFontAsTextFont(false, false, "@largest-font", "@largest-font") &&
+                        !ShouldReuseTitleFontAsTextFont(true, false, "", ""),
+                    "cjk: identical Title/Text font names reuse loaded Title font for Text when no separate Text font was parsed");
 
             // Archive prioritization brings the active CJK region's Font.szs ahead of others.
             const auto zhHansArchives = PrioritizeGameFontArchiveCandidatesForLanguage(expanded, "zh-Hans");

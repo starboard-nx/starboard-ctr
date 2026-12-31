@@ -2842,7 +2842,9 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     if (!looseRomFsFonts && !archive.empty() && archive != titleId.GameFontArchive) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font archive %s\n", archive.c_str());
     }
-    if (!text.has_value()) {
+    const bool reuseTitleAsText =
+        ShouldReuseTitleFontAsTextFont(title.has_value(), text.has_value(), titleFontName, textFontName);
+    if (!text.has_value() && !reuseTitleAsText) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s (keeping title + system body fonts)\n",
                      textFontName.c_str(), error.c_str());
     }
@@ -2875,6 +2877,14 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
         fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr,
                                  textFontName.empty() ? "GameTextFont" : textFontName.c_str(),
                                  pending, fallbackRanges);
+    } else if (reuseTitleAsText) {
+        if (small.has_value()) {
+            fonts.Text = AddGameFont(*title, &*small,
+                                     textFontName.empty() ? "GameTextFont" : textFontName.c_str(),
+                                     pending, fallbackRanges);
+        } else {
+            fonts.Text = fonts.Title;
+        }
     }
     AddSystemBodyFonts(fonts);
     if (!io.Fonts->Build()) {
@@ -2903,7 +2913,7 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     }
     std::fprintf(stderr, "SM3DL_SETTINGS_MENU fonts title=%zu text=%zu glyphs body=%s, atlas %dx%d\n",
                  title.has_value() ? title->Glyphs.size() : 0U,
-                 text.has_value() ? text->Glyphs.size() : 0U,
+                 text.has_value() ? text->Glyphs.size() : (reuseTitleAsText ? title->Glyphs.size() : 0U),
                  fonts.Body != nullptr ? "system" : "game", atlasWidth, atlasHeight);
 }
 

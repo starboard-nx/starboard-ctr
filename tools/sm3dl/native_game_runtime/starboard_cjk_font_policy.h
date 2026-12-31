@@ -1885,6 +1885,18 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
     return out;
 }
 
+// True when a title configures identical Title and Text font names and no
+// separate text font was loaded, so the runtime should alias fonts.Text to
+// fonts.Title instead of leaving fonts.Text null (falling back to monospace).
+[[nodiscard]] constexpr bool ShouldReuseTitleFontAsTextFont(
+    bool hasTitleFont,
+    bool hasTextFont,
+    std::string_view titleFontName,
+    std::string_view textFontName) noexcept {
+    return hasTitleFont && !hasTextFont && !titleFontName.empty() &&
+           textFontName == titleFontName;
+}
+
 // Builds fallback loose RomFS .bcfnt paths when regional releases insert a
 // region tag (Kr / Tw / Cn) or change the point size before ".bcfnt" (e.g.
 // Font/TitleFont32.bcfnt -> Font/TitleFontKr32.bcfnt, Font/TitleFontTw32.bcfnt,
