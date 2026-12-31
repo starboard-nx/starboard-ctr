@@ -113,17 +113,16 @@ struct CoopPortInput {
 }
 
 // True when a joined, connected co-op port is triggering the reserve-item
-// action (D-pad Up, or Select/Minus on a single sideways Joy-Con), including
-// 200 Hz latched taps.
+// action (D-pad Up on upright controllers, or stick click on a single sideways
+// Joy-Con which sets ReserveItemTriggered / D-pad Up), including 200 Hz latched
+// taps.
 [[nodiscard]] constexpr bool CoopPortTriggersReserveItem(const CoopPortInput& cp) noexcept {
     if (!cp.Joined || !cp.Connected) {
         return false;
     }
-    constexpr uint32_t kHidSelectBit = 1U << 2U;
     constexpr uint32_t kHidDpadUpBit = 1U << 6U;
     const uint32_t buttons = cp.GuestButtons | cp.TapLatchedButtons;
-    return cp.ReserveItemTriggered || ((buttons & kHidDpadUpBit) != 0U) ||
-           (cp.Sideways && (buttons & kHidSelectBit) != 0U);
+    return cp.ReserveItemTriggered || ((buttons & kHidDpadUpBit) != 0U);
 }
 
 namespace detail {

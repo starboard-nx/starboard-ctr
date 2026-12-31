@@ -3305,32 +3305,40 @@ int main(int argc, char** argv) {
                         MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 9U, false) == gb(GB::RightTrigger),
                     "Uncrossed Switch Npad shoulder mapping must map L/R and ZL/ZR 1:1 by label");
             // 6b. Switch single sideways Joy-Con (JoyLeft / JoyRight) button & stick rotation
-            //     for lock-free 200 Hz Horizon Npad FIFO co-op input.
-            Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 15U, SwitchNpadStyleKind::JoyLeft) == gb(GB::A) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 12U, SwitchNpadStyleKind::JoyLeft) == gb(GB::B) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 14U, SwitchNpadStyleKind::JoyLeft) == gb(GB::X) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 13U, SwitchNpadStyleKind::JoyLeft) == gb(GB::Y) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 24U, SwitchNpadStyleKind::JoyLeft) == gb(GB::LeftShoulder) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 25U, SwitchNpadStyleKind::JoyLeft) == gb(GB::RightShoulder) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 11U, SwitchNpadStyleKind::JoyLeft) == gb(GB::Back) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 4U, SwitchNpadStyleKind::JoyLeft) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
-                    "Switch JoyLeft sideways button rotation mismatch");
-            Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 2U, SwitchNpadStyleKind::JoyRight) == gb(GB::A) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 0U, SwitchNpadStyleKind::JoyRight) == gb(GB::B) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 3U, SwitchNpadStyleKind::JoyRight) == gb(GB::X) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 1U, SwitchNpadStyleKind::JoyRight) == gb(GB::Y) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 26U, SwitchNpadStyleKind::JoyRight) == gb(GB::LeftShoulder) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 27U, SwitchNpadStyleKind::JoyRight) == gb(GB::RightShoulder) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 10U, SwitchNpadStyleKind::JoyRight) == gb(GB::Start) &&
-                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 5U, SwitchNpadStyleKind::JoyRight) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
-                    "Switch JoyRight sideways button rotation mismatch");
-            const auto leftStickRot = MapSwitchNpadStyleSticks(10000, 20000, 0, 0, SwitchNpadStyleKind::JoyLeft, false);
-            const auto rightStickRot = MapSwitchNpadStyleSticks(0, 0, 10000, 20000, SwitchNpadStyleKind::JoyRight, false);
-            const auto leftStickHoriz = MapSwitchNpadStyleSticks(10000, 20000, 0, 0, SwitchNpadStyleKind::JoyLeft, true);
-            Require(leftStickRot.LeftX == -20000 && leftStickRot.LeftY == 10000 &&
-                        rightStickRot.LeftX == 20000 && rightStickRot.LeftY == -10000 &&
-                        leftStickHoriz.LeftX == 10000 && leftStickHoriz.LeftY == 20000,
-                    "Switch sideways Joy-Con stick rotation mismatch");
+            //     for lock-free 200 Hz Horizon Npad FIFO P1 & co-op input. Horizon's
+            //     HidNpadJoyHoldType_Horizontal never rotates raw hidGetNpadStatesJoyLeft/Right
+            //     bits or analog sticks, so both false and true must apply full sideways rotation.
+            for (const bool horiz : {false, true}) {
+                Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 15U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::A) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 12U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::B) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 14U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::X) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 13U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::Y) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 24U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::LeftShoulder) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 25U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::RightShoulder) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 11U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::Start) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 4U, SwitchNpadStyleKind::JoyLeft, false, horiz) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
+                        "Switch JoyLeft sideways button rotation mismatch");
+                Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 2U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::A) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 0U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::B) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 3U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::X) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 1U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::Y) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 26U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::LeftShoulder) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 27U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::RightShoulder) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 10U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::Start) &&
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 5U, SwitchNpadStyleKind::JoyRight, false, horiz) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
+                        "Switch JoyRight sideways button rotation mismatch");
+                const auto leftStickRot = MapSwitchNpadStyleSticks(10000, 20000, 0, 0, SwitchNpadStyleKind::JoyLeft, horiz);
+                const auto rightStickRot = MapSwitchNpadStyleSticks(0, 0, 10000, 20000, SwitchNpadStyleKind::JoyRight, horiz);
+                Require(leftStickRot.LeftX == -20000 && leftStickRot.LeftY == 10000 &&
+                            rightStickRot.LeftX == 20000 && rightStickRot.LeftY == -10000,
+                        "Switch sideways Joy-Con stick rotation mismatch");
+            }
+            // 6c. GamepadMaskToRawSdlButtons round-trip (buttons 0..14 + triggers 15/16 -> 30/31).
+            Require(GamepadMaskToRawSdlButtons(gb(GB::A) | gb(GB::LeftShoulder) | gb(GB::Start)) ==
+                        (gb(GB::A) | gb(GB::LeftShoulder) | gb(GB::Start)) &&
+                        GamepadMaskToRawSdlButtons(gb(GB::LeftTrigger) | gb(GB::RightTrigger)) ==
+                            ((uint32_t{1U} << 30U) | (uint32_t{1U} << 31U)),
+                    "GamepadMaskToRawSdlButtons trigger bit layout mismatch");
         }
 
         // 7. ReconcileLateCrouchJumpBuffer: late mid-refresh crouch+jump edges

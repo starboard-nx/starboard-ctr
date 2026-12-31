@@ -482,9 +482,10 @@ struct SwitchNpadActivityTracker {
   template <typename NpadState>
   bool ObserveStates(const NpadState *states, size_t count,
                      u32 connectedMask) noexcept {
-    // Low 16 bits are physical buttons (A..Down); bits 16+ are virtual stick
-    // direction flags that would fire continuously on minor stick drift.
-    constexpr u64 kRealButtonsMask = 0x0000FFFFULL;
+    // Low 16 bits are physical buttons (A..Down), bits 24..27 are single
+    // Joy-Con SL/SR rail buttons; bits 16..23 are virtual stick direction flags
+    // that would fire continuously on minor stick drift.
+    constexpr u64 kRealButtonsMask = 0x0F00FFFFULL;
     constexpr s32 kStickDeltaThreshold = 4000;
     if (count == 0U || (states[0].attributes & connectedMask) == 0U) {
       Reset();
@@ -619,31 +620,35 @@ struct SwitchNpadFifoReader {
   }
 
   template <typename NpadState>
-  static SwitchNpadDirectSticks ExtractUprightSticks(
-      const NpadState *states, size_t count, u32 connectedMask) noexcept {
+  static SwitchNpadDirectSticks ExtractStyleSticks(
+      const NpadState *states, size_t count, u32 connectedMask,
+      Sm3dlNativeGame::SwitchNpadStyleKind style) noexcept {
     if (count == 0U || (states[0].attributes & connectedMask) == 0U) {
       return {};
     }
-    const auto clampAxis = [](s32 v) noexcept -> int16_t {
-      return static_cast<int16_t>(std::clamp<s32>(v, -32767, 32767));
-    };
+    const auto mapped = Sm3dlNativeGame::MapSwitchNpadStyleSticks(
+        states[0].analog_stick_l.x, states[0].analog_stick_l.y,
+        states[0].analog_stick_r.x, states[0].analog_stick_r.y, style);
     SwitchNpadDirectSticks out{};
     out.Valid = true;
-    out.LeftX = clampAxis(states[0].analog_stick_l.x);
-    out.LeftY = clampAxis(states[0].analog_stick_l.y);
-    out.RightX = clampAxis(states[0].analog_stick_r.x);
-    out.RightY = clampAxis(states[0].analog_stick_r.y);
+    out.LeftX = mapped.LeftX;
+    out.LeftY = mapped.LeftY;
+    out.RightX = mapped.RightX;
+    out.RightY = mapped.RightY;
     return out;
   }
 
   template <typename NpadState>
   static Sm3dlNativeGame::FifoEdgeExtractResult ExtractStates(
       const NpadState *states, size_t count, u32 connectedMask,
+      Sm3dlNativeGame::SwitchNpadStyleKind style,
       Sm3dlNativeGame::FifoEdgeCursor &cursor) noexcept {
     if (count == 0U || (states[0].attributes & connectedMask) == 0U) {
       cursor.Reset();
       return {};
     }
+    const bool crossed =
+        Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders();
     std::array<Sm3dlNativeGame::FifoButtonSample, 16> samples{};
     size_t validCount = 0U;
     const size_t n = std::min(count, samples.size());
@@ -653,9 +658,8 @@ struct SwitchNpadFifoReader {
       }
       samples[validCount++] = {
           states[i].sampling_number,
-          Sm3dlNativeGame::MapSwitchNpadButtonsToGamepadMask(
-              states[i].buttons,
-              Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders()),
+          Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(
+              states[i].buttons, style, crossed),
       };
     }
     if (validCount == 0U) {
@@ -679,8 +683,10 @@ struct SwitchNpadFifoReader {
     if ((hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) != 0U) {
       std::array<HidNpadHandheldState, 16> hh{};
       const size_t n = hidGetNpadStatesHandheld(HidNpadIdType_Handheld, hh.data(), hh.size());
-      hhRes = ExtractStates(hh.data(), n, kConnectedMask, HandheldCursor);
-      hhSticks = ExtractUprightSticks(hh.data(), n, kConnectedMask);
+      hhRes = ExtractStates(hh.data(), n, kConnectedMask,
+                            Sm3dlNativeGame::SwitchNpadStyleKind::Handheld, HandheldCursor);
+      hhSticks = ExtractStyleSticks(hh.data(), n, kConnectedMask,
+                                    Sm3dlNativeGame::SwitchNpadStyleKind::Handheld);
     } else {
       HandheldCursor.Reset();
     }
@@ -705,22 +711,31 @@ struct SwitchNpadFifoReader {
     if (no1Kind == HidNpadStyleTag_NpadFullKey) {
       std::array<HidNpadFullKeyState, 16> fk{};
       const size_t n = hidGetNpadStatesFullKey(HidNpadIdType_No1, fk.data(), fk.size());
-      no1Res = ExtractStates(fk.data(), n, kConnectedMask, No1Cursor);
-      no1Sticks = ExtractUprightSticks(fk.data(), n, kConnectedMask);
+      no1Res = ExtractStates(fk.data(), n, kConnectedMask,
+                             Sm3dlNativeGame::SwitchNpadStyleKind::FullKey, No1Cursor);
+      no1Sticks = ExtractStyleSticks(fk.data(), n, kConnectedMask,
+                                     Sm3dlNativeGame::SwitchNpadStyleKind::FullKey);
     } else if (no1Kind == HidNpadStyleTag_NpadJoyDual) {
       std::array<HidNpadJoyDualState, 16> jd{};
       const size_t n = hidGetNpadStatesJoyDual(HidNpadIdType_No1, jd.data(), jd.size());
-      no1Res = ExtractStates(jd.data(), n, kJoyDualConnectedMask, No1Cursor);
-      no1Sticks = ExtractUprightSticks(jd.data(), n, kJoyDualConnectedMask);
+      no1Res = ExtractStates(jd.data(), n, kJoyDualConnectedMask,
+                             Sm3dlNativeGame::SwitchNpadStyleKind::JoyDual, No1Cursor);
+      no1Sticks = ExtractStyleSticks(jd.data(), n, kJoyDualConnectedMask,
+                                     Sm3dlNativeGame::SwitchNpadStyleKind::JoyDual);
     } else if (no1Kind == HidNpadStyleTag_NpadJoyLeft) {
       std::array<HidNpadJoyLeftState, 16> jl{};
       const size_t n = hidGetNpadStatesJoyLeft(HidNpadIdType_No1, jl.data(), jl.size());
-      no1Res = ExtractStates(jl.data(), n, kConnectedMask, No1Cursor);
-      // Single sideways Joy-Con uses rotated stick mapping in SDL2; keep Valid = false.
+      no1Res = ExtractStates(jl.data(), n, kConnectedMask,
+                             Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft, No1Cursor);
+      no1Sticks = ExtractStyleSticks(jl.data(), n, kConnectedMask,
+                                     Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft);
     } else if (no1Kind == HidNpadStyleTag_NpadJoyRight) {
       std::array<HidNpadJoyRightState, 16> jr{};
       const size_t n = hidGetNpadStatesJoyRight(HidNpadIdType_No1, jr.data(), jr.size());
-      no1Res = ExtractStates(jr.data(), n, kConnectedMask, No1Cursor);
+      no1Res = ExtractStates(jr.data(), n, kConnectedMask,
+                             Sm3dlNativeGame::SwitchNpadStyleKind::JoyRight, No1Cursor);
+      no1Sticks = ExtractStyleSticks(jr.data(), n, kConnectedMask,
+                                     Sm3dlNativeGame::SwitchNpadStyleKind::JoyRight);
     }
 
     SwitchNpadFifoSample out{};
@@ -803,18 +818,31 @@ struct SwitchNpadFifoReader {
     if ((hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) != 0U) {
       HidNpadHandheldState hh{};
       const size_t n = hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &hh, 1U);
-      hhSticks = ExtractUprightSticks(&hh, n, kConnectedMask);
+      hhSticks = ExtractStyleSticks(&hh, n, kConnectedMask,
+                                    Sm3dlNativeGame::SwitchNpadStyleKind::Handheld);
     }
     SwitchNpadDirectSticks no1Sticks{};
     const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
     if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
       HidNpadFullKeyState fk{};
       const size_t n = hidGetNpadStatesFullKey(HidNpadIdType_No1, &fk, 1U);
-      no1Sticks = ExtractUprightSticks(&fk, n, kConnectedMask);
+      no1Sticks = ExtractStyleSticks(&fk, n, kConnectedMask,
+                                     Sm3dlNativeGame::SwitchNpadStyleKind::FullKey);
     } else if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U) {
       HidNpadJoyDualState jd{};
       const size_t n = hidGetNpadStatesJoyDual(HidNpadIdType_No1, &jd, 1U);
-      no1Sticks = ExtractUprightSticks(&jd, n, kJoyDualConnectedMask);
+      no1Sticks = ExtractStyleSticks(&jd, n, kJoyDualConnectedMask,
+                                     Sm3dlNativeGame::SwitchNpadStyleKind::JoyDual);
+    } else if ((no1Style & HidNpadStyleTag_NpadJoyLeft) != 0U) {
+      HidNpadJoyLeftState jl{};
+      const size_t n = hidGetNpadStatesJoyLeft(HidNpadIdType_No1, &jl, 1U);
+      no1Sticks = ExtractStyleSticks(&jl, n, kConnectedMask,
+                                     Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft);
+    } else if ((no1Style & HidNpadStyleTag_NpadJoyRight) != 0U) {
+      HidNpadJoyRightState jr{};
+      const size_t n = hidGetNpadStatesJoyRight(HidNpadIdType_No1, &jr, 1U);
+      no1Sticks = ExtractStyleSticks(&jr, n, kConnectedMask,
+                                     Sm3dlNativeGame::SwitchNpadStyleKind::JoyRight);
     }
     SwitchNpadDirectSticks out{};
     if (no1Sticks.Valid && !hhSticks.Valid) {
@@ -1304,10 +1332,11 @@ struct SwitchCoopNpadSlotReader {
   const auto bitHeld = [mask](int bit) noexcept {
     return (mask & (uint32_t{1U} << static_cast<unsigned>(bit))) != 0U;
   };
+  const bool isSideways = Sm3dlNativeGame::IsSwitchNpadSidewaysStyle(style);
   using B = Sm3dlNativeGame::ControllerTapLatch;
   out.L3 = bitHeld(SDL_CONTROLLER_BUTTON_LEFTSTICK);
   out.R3 = bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
-  out.Up = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_UP);
+  out.Up = !isSideways && bitHeld(SDL_CONTROLLER_BUTTON_DPAD_UP);
   out.Down = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
   out.Left = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
   out.Right = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
@@ -1315,7 +1344,7 @@ struct SwitchCoopNpadSlotReader {
   out.B = bitHeld(SDL_CONTROLLER_BUTTON_B);
   out.X = bitHeld(SDL_CONTROLLER_BUTTON_X);
   out.Y = bitHeld(SDL_CONTROLLER_BUTTON_Y);
-  if (crossShoulders) {
+  if (crossShoulders && !isSideways) {
     out.L = bitHeld(B::kLeftTrigger);
     out.R = bitHeld(B::kRightTrigger);
     out.ZL = bitHeld(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
@@ -2104,10 +2133,11 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       32767 * std::clamp(config.TriggerDeadZonePercent, 0, 95) / 100);
   // Read all SDL controller buttons and stick axes once per poll instead of
   // re-entering SDL's joystick lock across menu, bindings, sample, and dev pad.
-  const bool padAttached =
+  bool padAttached =
       selectedPad != nullptr && SDL_GameControllerGetAttached(selectedPad) == SDL_TRUE;
   uint32_t rawPadButtons = 0U;
   int16_t rawLeftX = 0, rawLeftY = 0, rawRightX = 0, rawRightY = 0;
+  bool p1SidewaysJoyCon = false;
   if (padAttached) {
     for (int i = 0; i < SDL_CONTROLLER_BUTTON_MAX && i < 32; ++i) {
       if (SDL_GameControllerGetButton(selectedPad, static_cast<SDL_GameControllerButton>(i)) != 0) {
@@ -2125,6 +2155,70 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     rawRightX = SDL_GameControllerGetAxis(selectedPad, SDL_CONTROLLER_AXIS_RIGHTX);
     rawRightY = SDL_GameControllerGetAxis(selectedPad, SDL_CONTROLLER_AXIS_RIGHTY);
   }
+#if defined(__SWITCH__)
+  // devkitPro SDL2 skips analog axes on single sideways Joy-Cons and maps the
+  // stick to D-pad buttons, SL/SR to b8/b9 (ZL/ZR when shoulders are not
+  // crossed), stick click to Start, and Right (+) to Back. Bypass SDL2
+  // completely when Player 1's active Npad slot is a single sideways Joy-Con
+  // and read Horizon's Npad state directly with exact sideways rotation.
+  {
+    const uint32_t p1Slot =
+        (selectedInstanceId >= 0 && selectedInstanceId <= 7)
+            ? static_cast<uint32_t>(selectedInstanceId)
+            : 0U;
+    bool handheldConnected = false;
+    if (p1Slot == 0U &&
+        (hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) != 0U) {
+      HidNpadHandheldState hh{};
+      constexpr u32 kHhConn = static_cast<u32>(HidNpadAttribute_IsConnected);
+      handheldConnected =
+          hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &hh, 1U) > 0U &&
+          (hh.attributes & kHhConn) != 0U;
+    }
+    if (!handheldConnected) {
+      const auto p1NpadId = static_cast<HidNpadIdType>(HidNpadIdType_No1 + p1Slot);
+      const auto p1Style = DetectSwitchNpadStyleKind(p1NpadId);
+      if (Sm3dlNativeGame::IsSwitchNpadSidewaysStyle(p1Style)) {
+        constexpr u32 kConnectedMask = static_cast<u32>(HidNpadAttribute_IsConnected);
+        bool conn = false;
+        u64 rawBtns = 0U;
+        s32 lx = 0, ly = 0, rx = 0, ry = 0;
+        if (p1Style == Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft) {
+          HidNpadJoyLeftState jl{};
+          conn = hidGetNpadStatesJoyLeft(p1NpadId, &jl, 1U) > 0U &&
+                 (jl.attributes & kConnectedMask) != 0U;
+          rawBtns = jl.buttons;
+          lx = jl.analog_stick_l.x;
+          ly = jl.analog_stick_l.y;
+        } else {
+          HidNpadJoyRightState jr{};
+          conn = hidGetNpadStatesJoyRight(p1NpadId, &jr, 1U) > 0U &&
+                 (jr.attributes & kConnectedMask) != 0U;
+          rawBtns = jr.buttons;
+          rx = jr.analog_stick_r.x;
+          ry = jr.analog_stick_r.y;
+        }
+        if (conn) {
+          const bool crossShoulders =
+              Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders();
+          const uint32_t gbMask = Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(
+              rawBtns, p1Style, crossShoulders);
+          const auto sticks = Sm3dlNativeGame::MapSwitchNpadStyleSticks(
+              lx, ly, rx, ry, p1Style);
+          rawPadButtons = Sm3dlNativeGame::GamepadMaskToRawSdlButtons(gbMask);
+          rawLeftX = sticks.LeftX;
+          // SDL_CONTROLLER_AXIS_LEFTY is -up (+down); Horizon sticks are +up (-down).
+          rawLeftY = static_cast<int16_t>(
+              std::clamp(-static_cast<int32_t>(sticks.LeftY), -32767, 32767));
+          rawRightX = 0;
+          rawRightY = 0;
+          padAttached = true;
+          p1SidewaysJoyCon = true;
+        }
+      }
+    }
+  }
+#endif
   // In-game settings menu (sm3dl_native_settings_menu_runtime.h): both
   // stick buttons held for half a second open and close it (F3 on the
   // desktop). It takes the place of the upstream debug-menu toggle, which
@@ -2140,7 +2234,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       };
       menuButtons.L3 = held(SDL_CONTROLLER_BUTTON_LEFTSTICK);
       menuButtons.R3 = held(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
-      menuButtons.Up = held(SDL_CONTROLLER_BUTTON_DPAD_UP);
+      menuButtons.Up = !p1SidewaysJoyCon && held(SDL_CONTROLLER_BUTTON_DPAD_UP);
       menuButtons.Down = held(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
       menuButtons.Left = held(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
       menuButtons.Right = held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
@@ -2154,7 +2248,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
 #else
       constexpr bool crossShoulders = false;
 #endif
-      if (crossShoulders) {
+      if (crossShoulders && !p1SidewaysJoyCon) {
         // ConnectedPhysicalDeviceManager crosses Switch shoulders in SDL2
         // (ZL/ZR -> Left/RightShoulder, L/R -> Left/RightTrigger) when the
         // title mirrors ZL/ZR onto L/R. Translate back to physical Switch
@@ -2253,7 +2347,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
 #else
     constexpr bool crossShoulders = false;
 #endif
-    if (crossShoulders) {
+    if (crossShoulders && !p1SidewaysJoyCon) {
       if (menuButtons.L) {
         shortcutPadMask |= uint32_t{1U} << 30;
         shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
@@ -2298,7 +2392,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
 #else
     constexpr bool crossShoulders = false;
 #endif
-    if (crossShoulders) {
+    if (crossShoulders && !p1SidewaysJoyCon) {
       shortcutPadMask |= (uint32_t{1U} << 30) | (uint32_t{1U} << 31);
       shortcutTapMask |=
           (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger) |
@@ -2429,7 +2523,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   }
 #endif
   uint32_t tapMask = 0U;
-  if (ControllerTapLatchEnabled()) {
+  if (ControllerTapLatchEnabled() && !p1SidewaysJoyCon) {
     static std::once_flag tapWatchInstalled;
     std::call_once(tapWatchInstalled, [] { SDL_AddEventWatch(&ObserveControllerTapEvent, nullptr); });
     auto &taps = ControllerTaps();

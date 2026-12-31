@@ -302,12 +302,18 @@ struct SwitchNpadMappedStick {
 // Maps Switch libnx HidNpadButton bits for upright (Handheld/FullKey/JoyDual)
 // and single sideways Joy-Con (JoyLeft/JoyRight) styles into the 17-bit
 // GamepadButton mask (0..16). Single sideways Joy-Cons map SL/SR to L/R
-// shoulders and stick click (StickL/StickR) to LeftStick | DpadUp (reserve item).
+// shoulders, their sole menu button (Minus on JoyLeft, Plus on JoyRight) to
+// Start (Pause), and stick click (StickL/StickR) to LeftStick | DpadUp
+// (reserve item). Note: Horizon's HidNpadJoyHoldType_Horizontal only sets the
+// system pairing UI orientation; hidGetNpadStatesJoyLeft/Right always deliver
+// raw unrotated hardware bits and raw vertical stick axes, so sideways
+// rotation is always applied unconditionally.
 [[nodiscard]] constexpr uint32_t MapSwitchNpadStyleButtonsToGamepadMask(
     uint64_t npadButtons,
     SwitchNpadStyleKind style,
     bool crossShoulders = true,
     bool horizonHorizontalHold = false) noexcept {
+    (void)horizonHorizontalHold;
     if (style == SwitchNpadStyleKind::None) {
         return 0U;
     }
@@ -315,12 +321,7 @@ struct SwitchNpadMappedStick {
         return MapSwitchNpadButtonsToGamepadMask(npadButtons, crossShoulders);
     }
     uint32_t mask = 0U;
-    if (horizonHorizontalHold) {
-        if ((npadButtons & (uint64_t{1U} << 0U)) != 0U) mask |= (uint32_t{1U} << 0U);   // A
-        if ((npadButtons & (uint64_t{1U} << 1U)) != 0U) mask |= (uint32_t{1U} << 1U);   // B
-        if ((npadButtons & (uint64_t{1U} << 2U)) != 0U) mask |= (uint32_t{1U} << 2U);   // X
-        if ((npadButtons & (uint64_t{1U} << 3U)) != 0U) mask |= (uint32_t{1U} << 3U);   // Y
-    } else if (style == SwitchNpadStyleKind::JoyLeft) {
+    if (style == SwitchNpadStyleKind::JoyLeft) {
         // Quarter-turn counter-clockwise (rail on top):
         // Down -> A (right), Left -> B (bottom), Right -> X (top), Up -> Y (left).
         if ((npadButtons & (uint64_t{1U} << 15U)) != 0U) mask |= (uint32_t{1U} << 0U);  // Down -> A
@@ -344,12 +345,12 @@ struct SwitchNpadMappedStick {
     if (sl) mask |= (uint32_t{1U} << 9U);   // LeftShoulder
     if (sr) mask |= (uint32_t{1U} << 10U);  // RightShoulder
     if (style == SwitchNpadStyleKind::JoyLeft) {
-        if ((npadButtons & (uint64_t{1U} << 11U)) != 0U) mask |= (uint32_t{1U} << 4U);  // Minus -> Back
+        if ((npadButtons & (uint64_t{1U} << 11U)) != 0U) mask |= (uint32_t{1U} << 6U);  // Minus -> Start (Pause)
         if ((npadButtons & (uint64_t{1U} << 4U)) != 0U) {
             mask |= (uint32_t{1U} << 7U) | (uint32_t{1U} << 11U);  // StickL -> LeftStick + DpadUp (reserve)
         }
     } else {
-        if ((npadButtons & (uint64_t{1U} << 10U)) != 0U) mask |= (uint32_t{1U} << 6U);  // Plus -> Start
+        if ((npadButtons & (uint64_t{1U} << 10U)) != 0U) mask |= (uint32_t{1U} << 6U);  // Plus -> Start (Pause)
         if ((npadButtons & (uint64_t{1U} << 5U)) != 0U) {
             mask |= (uint32_t{1U} << 7U) | (uint32_t{1U} << 11U);  // StickR -> LeftStick + DpadUp (reserve)
         }
@@ -361,24 +362,33 @@ struct SwitchNpadMappedStick {
     int32_t lx, int32_t ly, int32_t rx, int32_t ry,
     SwitchNpadStyleKind style,
     bool horizonHorizontalHold = false) noexcept {
+    (void)horizonHorizontalHold;
     const auto clampAxis = [](int32_t v) noexcept -> int16_t {
         if (v < -32767) return -32767;
         if (v > 32767) return 32767;
         return static_cast<int16_t>(v);
     };
     if (style == SwitchNpadStyleKind::JoyLeft) {
-        if (horizonHorizontalHold) {
-            return {clampAxis(lx), clampAxis(ly), 0, 0};
-        }
         return {clampAxis(-ly), clampAxis(lx), 0, 0};
     }
     if (style == SwitchNpadStyleKind::JoyRight) {
-        if (horizonHorizontalHold) {
-            return {clampAxis(rx), clampAxis(ry), 0, 0};
-        }
         return {clampAxis(ry), clampAxis(-rx), 0, 0};
     }
     return {clampAxis(lx), clampAxis(ly), clampAxis(rx), clampAxis(ry)};
+}
+
+// Converts the 17-bit GamepadButton mask (bits 0..14 standard buttons, bit 15 =
+// LeftTrigger, bit 16 = RightTrigger) into PollNativeA32Input's rawPadButtons
+// layout (bits 0..14 buttons, bit 30 = LeftTrigger, bit 31 = RightTrigger).
+[[nodiscard]] constexpr uint32_t GamepadMaskToRawSdlButtons(uint32_t gamepadMask) noexcept {
+    uint32_t raw = gamepadMask & 0x7FFFU;
+    if ((gamepadMask & (uint32_t{1U} << 15U)) != 0U) {
+        raw |= (uint32_t{1U} << 30U);
+    }
+    if ((gamepadMask & (uint32_t{1U} << 16U)) != 0U) {
+        raw |= (uint32_t{1U} << 31U);
+    }
+    return raw;
 }
 
 // Game-thread-only runtime state bridging window_input.cpp and window_frame.cpp.

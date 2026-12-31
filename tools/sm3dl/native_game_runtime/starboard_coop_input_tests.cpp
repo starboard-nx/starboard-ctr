@@ -276,17 +276,24 @@ void TestPauseAndReserveItemParity() {
     PublishCoopPort(1U, upright);
     CHECK(!AnyJoinedCoopPortTriggersPause());
 
-    // Single sideways Joy-Con: Select (Left '-') and Start (Right '+') trigger pause,
-    // and Select / DpadUp trigger reserve item cleanly.
+    // Single sideways Joy-Con: Start (Left '-' / Right '+') triggers pause
+    // without dropping a reserve item; stick click (DpadUp / ReserveItemTriggered)
+    // drops the reserve item without pausing.
     CoopPortInput sideways{};
     sideways.Joined = true;
     sideways.Connected = true;
     sideways.Sideways = true;
-    sideways.TapLatchedButtons = kSelect;
+    sideways.TapLatchedButtons = kStart;
     CHECK(CoopPortTriggersPause(sideways));
-    CHECK(CoopPortTriggersReserveItem(sideways));
+    CHECK(!CoopPortTriggersReserveItem(sideways));
     PublishCoopPort(1U, sideways);
     CHECK(AnyJoinedCoopPortTriggersPause());
+
+    sideways.TapLatchedButtons = kDpadUp;
+    CHECK(!CoopPortTriggersPause(sideways));
+    CHECK(CoopPortTriggersReserveItem(sideways));
+    PublishCoopPort(1U, sideways);
+    CHECK(!AnyJoinedCoopPortTriggersPause());
 
     // Disconnected or unjoined port never triggers pause or reserve item.
     sideways.Connected = false;
