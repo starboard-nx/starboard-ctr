@@ -1692,6 +1692,384 @@ void TestWarmWorkerColdBootDeferralAllowsUrgentReads() {
             "background warm did not dispatch promptly after clearing deferral");
 }
 
+void TestBootRomFsWarmPlannerIncludesLazyMemoryBaseRanges() {
+    TempDirGuard tmp("boot_warm_lazy_base");
+    const auto hotA = MakePattern(64U * 1024U, 0x11U);
+    const auto staticOrig = MakePattern(4096U, 0x22U);
+    const auto staticNew = MakePattern(4096U, 0xA2U);
+    const auto lazyTile0 = MakePattern(48U * 1024U, 0x33U);
+    const auto lazyTile1 = MakePattern(48U * 1024U, 0x44U);
+
+    SyntheticRomFsBuilder builder;
+    builder.AddFile("Core/hot_a.bin", hotA);
+    builder.AddFile("Patch/static_override.bin", staticOrig);
+    builder.AddFile("World/tile0.bin", lazyTile0);
+    builder.AddFile("World/tile1.bin", lazyTile1);
+
+    const auto romfsPath = tmp.Path / "boot_warm_lazy.romfs";
+    WriteBytes(romfsPath, builder.Build(/*wrapIvfc=*/true));
+
+    auto sharedBlockCache = std::make_shared<Sm3dlNativeGame::CtrRomFsBlockCache>(romfsPath);
+    auto runtimeBacking = Sm3dlNativeGame::WrapCtrRomFsBackingFile(sharedBlockCache);
+    Require(runtimeBacking != nullptr, "WrapCtrRomFsBackingFile returned null");
+
+    Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
+    opts.BaseRomFsPath = romfsPath;
+    opts.RuntimeBaseRomFsFile = runtimeBacking;
+    opts.BuildVirtualFiles = [&staticNew](
+                                 const StarboardCtr::TitleRomFsReader& reader,
+                                 std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles) {
+        StarboardCtr::TitleVirtualRomFsFile sf{};
+        sf.Path = "/Patch/static_override.bin";
+        sf.VirtualSize = staticNew.size();
+        sf.StaticData = staticNew;
+        outFiles.push_back(std::move(sf));
+
+        for (std::string_view p : {"/World/tile0.bin", "/World/tile1.bin"}) {
+            uint64_t off = 0U;
+            uint64_t sz = 0U;
+            Require(reader.LocateFile(reader.Context, p, &off, &sz),
+                    "LocateFile for lazy tile in BuildVirtualFiles");
+            StarboardCtr::TitleVirtualRomFsFile lf{};
+            lf.Path = std::string(p);
+            // Distinct virtual size (> base size) verifies PlanBootWarmRanges
+            // exposes the base file size rather than synthesized virtual size.
+            lf.VirtualSize = sz + 128U;
+            lf.LazyGenerator = [off, sz](const StarboardCtr::TitleRomFsReadRangeFn& readRange,
+                                         std::vector<uint8_t>& outBytes) -> bool {
+                std::vector<uint8_t> base(static_cast<size_t>(sz));
+                if (!readRange(off, base)) return false;
+                outBytes.resize(static_cast<size_t>(sz + 128U), 0x7EU);
+                std::memcpy(outBytes.data(), base.data(), base.size());
+                outBytes[0] ^= 0x5AU;
+                return true;
+            };
+            outFiles.push_back(std::move(lf));
+        }
+
+        // Purely virtual lazy file with no underlying base file must NOT emit a warm range.
+        StarboardCtr::TitleVirtualRomFsFile vfOnly{};
+        vfOnly.Path = "/World/virtual_only.bin";
+        vfOnly.VirtualSize = 2048U;
+        vfOnly.LazyGenerator = [](const StarboardCtr::TitleRomFsReadRangeFn&,
+                                  std::vector<uint8_t>& outBytes) -> bool {
+            outBytes.assign(2048U, 0x99U);
+            return true;
+        };
+        outFiles.push_back(std::move(vfOnly));
+    };
+    opts.PlanBootWarmRanges = [](const StarboardCtr::TitleRomFsReader& reader,
+                                 std::vector<StarboardCtr::TitleRomFsWarmRange>& outRanges,
+                                 uint64_t* outSyncPrefixBytes) {
+        if (outSyncPrefixBytes != nullptr) {
+            *outSyncPrefixBytes = 0U;
+        }
+        for (std::string_view p : {"/Core/hot_a.bin", "/Patch/static_override.bin",
+                                   "/World/tile0.bin", "/World/tile1.bin",
+                                   "/World/virtual_only.bin"}) {
+            uint64_t absOff = 0U;
+            uint64_t sz = 0U;
+            if (reader.LocateFile(reader.Context, p, &absOff, &sz) && sz > 0U) {
+                outRanges.push_back(StarboardCtr::TitleRomFsWarmRange{absOff, sz});
+            }
+        }
+    };
+
+    std::string err;
+    const auto discovered = Sm3dlNativeGame::DiscoverAndBuildCtrMods(opts, &err);
+    Require(err.empty() && discovered.RomFs != nullptr,
+            "DiscoverAndBuildCtrMods with LazyMemory + PlanBootWarmRanges failed");
+    Require(discovered.BootWarmRanges.size() == 3U &&
+                discovered.BootWarmRanges[0].Size == hotA.size() &&
+                discovered.BootWarmRanges[1].Size == lazyTile0.size() &&
+                discovered.BootWarmRanges[2].Size == lazyTile1.size(),
+            "PlanBootWarmRanges must include LazyMemory shadowed base ranges and omit MemoryBuffer/virtual-only files");
+
+    std::vector<Sm3dlNativeGame::CtrRomFsWarmRange> workerRanges;
+    for (const auto& r : discovered.BootWarmRanges) {
+        workerRanges.push_back(Sm3dlNativeGame::CtrRomFsWarmRange{r.AbsoluteOffset, r.Size});
+    }
+    {
+        Sm3dlNativeGame::CtrRomFsWarmWorker worker;
+        worker.SubmitBackgroundWarmRanges(sharedBlockCache, workerRanges, /*maxCachedBlocksCap=*/32U);
+        worker.DrainAll();
+    }
+    const uint64_t diskReadsAfterWarm = sharedBlockCache->StreamReadCallCount();
+    Require(diskReadsAfterWarm > 0U, "warm worker populated shared block cache for lazy backing files");
+
+    Level3RomFsVerifier verifier(*discovered.RomFs);
+    const auto gotTile0 = verifier.ReadVerified("World/tile0.bin");
+    const auto gotTile1 = verifier.ReadVerified("World/tile1.bin");
+    const auto gotStatic = verifier.ReadVerified("Patch/static_override.bin");
+    const auto gotVirtualOnly = verifier.ReadVerified("World/virtual_only.bin");
+    Require(gotTile0.has_value() && gotTile0->size() == lazyTile0.size() + 128U &&
+                (*gotTile0)[0] == static_cast<uint8_t>(lazyTile0[0] ^ 0x5AU),
+            "Lazy tile 0 synthesized correctly from warmed base cache");
+    Require(gotTile1.has_value() && gotTile1->size() == lazyTile1.size() + 128U &&
+                (*gotTile1)[0] == static_cast<uint8_t>(lazyTile1[0] ^ 0x5AU),
+            "Lazy tile 1 synthesized correctly from warmed base cache");
+    Require(gotStatic.has_value() && *gotStatic == staticNew,
+            "Static override bytes intact alongside LazyMemory warm ranges");
+    Require(gotVirtualOnly.has_value() && gotVirtualOnly->size() == 2048U && (*gotVirtualOnly)[0] == 0x99U,
+            "Virtual-only lazy file reads cleanly");
+    Require(sharedBlockCache->StreamReadCallCount() == diskReadsAfterWarm,
+            "LazyMemory generators must read shadowed base bytes from warmed RAM cache with zero extra disk I/O");
+}
+
+void TestLazyVirtualRomFsSpatialNeighborPrefetch() {
+    TempDirGuard tmp("lazy_spatial_neighbors");
+    SyntheticRomFsBuilder builder;
+    // 10 tiles: center (0), 8 direct 1-hop neighbors (1..8), 1 distant 2-hop tile (9).
+    constexpr size_t kTileCount = 10U;
+    std::array<std::string, kTileCount> names;
+    for (size_t i = 0U; i < kTileCount; ++i) {
+        names[i] = "/Grid/tile_" + std::to_string(i) + ".bin";
+        builder.AddFile("Grid/tile_" + std::to_string(i) + ".bin",
+                        MakePattern(4096U, static_cast<uint8_t>(0x10U + i)));
+    }
+    const auto romfsPath = tmp.Path / "grid_neighbors.romfs";
+    WriteBytes(romfsPath, builder.Build(/*wrapIvfc=*/true));
+
+    std::array<std::atomic<int>, kTileCount> genCalls{};
+    for (auto& c : genCalls) c.store(0);
+
+    Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
+    opts.BaseRomFsPath = romfsPath;
+    opts.BuildVirtualFiles = [&names, &genCalls](
+                                 const StarboardCtr::TitleRomFsReader& reader,
+                                 std::vector<StarboardCtr::TitleVirtualRomFsFile>& out) {
+        for (size_t i = 0U; i < kTileCount; ++i) {
+            uint64_t off = 0U;
+            uint64_t sz = 0U;
+            Require(reader.LocateFile(reader.Context, names[i], &off, &sz),
+                    "LocateFile for grid tile");
+            StarboardCtr::TitleVirtualRomFsFile vf{};
+            vf.Path = names[i];
+            vf.VirtualSize = sz;
+            if (i == 0U) {
+                // Include self, duplicate, invalid/missing path, all 8 direct
+                // neighbors, plus a 9th entry to verify dedup and 8-neighbor cap.
+                vf.PrefetchNeighborPaths = {
+                    names[0],
+                    "/Grid/missing_tile.bin",
+                    names[1],
+                    names[2],
+                    names[1], // duplicate
+                    "Grid/tile_3.bin", // without leading slash
+                    names[4],
+                    names[5],
+                    names[6],
+                    names[7],
+                    names[8],
+                    names[9], // 9th unique neighbor -> must be capped off
+                };
+            } else if (i == 1U) {
+                // Neighbor 1 points to 2-hop tile 9; reading tile 0 must NOT
+                // recursively trigger prefetch of tile 9!
+                vf.PrefetchNeighborPaths = {names[0], names[9]};
+            }
+            vf.LazyGenerator = [&genCalls, i, off, sz](
+                                   const StarboardCtr::TitleRomFsReadRangeFn& readRange,
+                                   std::vector<uint8_t>& bytes) -> bool {
+                genCalls[i].fetch_add(1);
+                bytes.resize(static_cast<size_t>(sz));
+                if (!readRange(off, bytes)) return false;
+                bytes[0] ^= static_cast<uint8_t>(0x30U + i);
+                return true;
+            };
+            out.push_back(std::move(vf));
+        }
+    };
+
+    std::string err;
+    auto layered = Sm3dlNativeGame::CtrLayeredRomFs::Build(opts, {}, &err);
+    Require(layered != nullptr && err.empty(), "Build spatial neighbor layered RomFS");
+    Level3RomFsVerifier verifier(*layered);
+
+    // Reading tile 0 twice (simulating multi-chunk reads of the same tile) must
+    // trigger background prefetch of neighbors 1..8 without cancelling them.
+    const auto got0 = verifier.ReadVerified("Grid/tile_0.bin");
+    const auto got0Again = verifier.ReadVerified("Grid/tile_0.bin");
+    Require(got0.has_value() && got0Again.has_value() && *got0 == *got0Again &&
+                genCalls[0].load() == 1,
+            "Repeated reads of center tile hit cache with single synthesis");
+
+    for (int iter = 0; iter < 300; ++iter) {
+        bool allDone = true;
+        for (size_t i = 1U; i <= 8U; ++i) {
+            if (genCalls[i].load() < 1) {
+                allDone = false;
+                break;
+            }
+        }
+        if (allDone) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    for (size_t i = 1U; i <= 8U; ++i) {
+        Require(genCalls[i].load() == 1,
+                "Direct spatial neighbor synthesized exactly once in background");
+    }
+    Require(genCalls[9].load() == 0,
+            "9th capped neighbor and 2-hop transitive tile must not be prefetched from center tile");
+
+    // Reading all 8 prefetched neighbors must hit cache with ZERO duplicate synthesis.
+    for (size_t i = 1U; i <= 8U; ++i) {
+        const auto got = verifier.ReadVerified("Grid/tile_" + std::to_string(i) + ".bin");
+        Require(got.has_value() && got->size() == 4096U &&
+                    (*got)[0] == static_cast<uint8_t>((0x10U + i) ^ (0x30U + i)),
+                "Prefetched spatial neighbor payload matches");
+        Require(genCalls[i].load() == 1,
+                "Demand read of prefetched neighbor hits cache with zero re-synthesis");
+    }
+}
+
+void TestLazyBufferCacheByteCapAnd32SlotLru() {
+    TempDirGuard tmp("lazy_byte_cap_lru");
+    // Part A: Strict byte budget (3 x 4 KiB = 12 KiB) across 6 tiles of 4 KiB each.
+    {
+        SyntheticRomFsBuilder builder;
+        constexpr size_t kCount = 6U;
+        for (size_t i = 0U; i < kCount; ++i) {
+            builder.AddFile("Cap/t" + std::to_string(i) + ".bin",
+                            MakePattern(4096U, static_cast<uint8_t>(0x40U + i)));
+        }
+        const auto romfsPath = tmp.Path / "cap_6.romfs";
+        WriteBytes(romfsPath, builder.Build(/*wrapIvfc=*/true));
+
+        std::array<std::atomic<int>, kCount> genCalls{};
+        for (auto& c : genCalls) c.store(0);
+
+        Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
+        opts.BaseRomFsPath = romfsPath;
+        opts.LazyBufferCacheMaxBytes = 3U * 4096U;
+        opts.BuildVirtualFiles = [&genCalls](
+                                     const StarboardCtr::TitleRomFsReader& reader,
+                                     std::vector<StarboardCtr::TitleVirtualRomFsFile>& out) {
+            for (size_t i = 0U; i < kCount; ++i) {
+                const std::string p = "/Cap/t" + std::to_string(i) + ".bin";
+                uint64_t off = 0U;
+                uint64_t sz = 0U;
+                Require(reader.LocateFile(reader.Context, p, &off, &sz), "LocateFile cap tile");
+                StarboardCtr::TitleVirtualRomFsFile vf{};
+                vf.Path = p;
+                vf.VirtualSize = sz;
+                // Attach 4 neighbors to t0 to verify background prefetch never evicts
+                // the active demand tile or exceeds the byte cap.
+                if (i == 0U) {
+                    vf.PrefetchNeighborPaths = {
+                        "/Cap/t1.bin", "/Cap/t2.bin", "/Cap/t3.bin", "/Cap/t4.bin"
+                    };
+                }
+                vf.LazyGenerator = [&genCalls, i, off, sz](
+                                       const StarboardCtr::TitleRomFsReadRangeFn& readRange,
+                                       std::vector<uint8_t>& bytes) -> bool {
+                    genCalls[i].fetch_add(1);
+                    bytes.resize(static_cast<size_t>(sz));
+                    return readRange(off, bytes);
+                };
+                out.push_back(std::move(vf));
+            }
+        };
+
+        std::string err;
+        auto layered = Sm3dlNativeGame::CtrLayeredRomFs::Build(opts, {}, &err);
+        Require(layered != nullptr && err.empty() &&
+                    layered->LazyBufferCacheMaxBytes() == 3U * 4096U,
+                "Build byte-capped layered RomFS");
+        Level3RomFsVerifier verifier(*layered);
+
+        // Read t0: t0 + at most 2 prefetched neighbors fit in 12 KiB; t0 itself must stay hot.
+        Require(verifier.ReadVerified("Cap/t0.bin").has_value(), "Read cap t0");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        Require(layered->LazyBufferCacheBytes() <= 3U * 4096U &&
+                    layered->LazyBufferCacheEntryCount() <= 3U,
+                "Background prefetch respects strict LazyBufferCacheMaxBytes");
+        Require(verifier.ReadVerified("Cap/t0.bin").has_value() && genCalls[0].load() == 1,
+                "Background prefetch must never evict the active demand tile");
+
+        // Sequentially demand-read t1..t5: only the 3 most recent (t3, t4, t5) remain cached.
+        for (size_t i = 1U; i < kCount; ++i) {
+            Require(verifier.ReadVerified("Cap/t" + std::to_string(i) + ".bin").has_value(),
+                    "Demand read under tight byte cap");
+            Require(layered->LazyBufferCacheBytes() <= 3U * 4096U &&
+                        layered->LazyBufferCacheEntryCount() <= 3U,
+                    "Demand read LRU eviction strictly enforces byte cap");
+        }
+        const int g3 = genCalls[3].load();
+        const int g4 = genCalls[4].load();
+        const int g5 = genCalls[5].load();
+        const int g0 = genCalls[0].load();
+        Require(verifier.ReadVerified("Cap/t3.bin").has_value() &&
+                    verifier.ReadVerified("Cap/t4.bin").has_value() &&
+                    verifier.ReadVerified("Cap/t5.bin").has_value(),
+                "Re-read 3 most recent tiles");
+        Require(genCalls[3].load() == g3 && genCalls[4].load() == g4 && genCalls[5].load() == g5,
+                "3 most recent tiles remained cache-resident under 12 KiB cap");
+        Require(verifier.ReadVerified("Cap/t0.bin").has_value() && genCalls[0].load() == g0 + 1,
+                "Evicted oldest tile re-synthesizes cleanly on subsequent read");
+    }
+
+    // Part B: 32-slot capacity under default 128 MiB cap keeps 32 hot tiles resident.
+    {
+        SyntheticRomFsBuilder builder;
+        constexpr size_t kSlotTestCount = 34U;
+        for (size_t i = 0U; i < kSlotTestCount; ++i) {
+            builder.AddFile("Slots/s" + std::to_string(i) + ".bin",
+                            MakePattern(1024U, static_cast<uint8_t>(i)));
+        }
+        const auto romfsPath = tmp.Path / "slots_34.romfs";
+        WriteBytes(romfsPath, builder.Build(/*wrapIvfc=*/true));
+
+        std::array<std::atomic<int>, kSlotTestCount> genCalls{};
+        for (auto& c : genCalls) c.store(0);
+
+        Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
+        opts.BaseRomFsPath = romfsPath;
+        opts.BuildVirtualFiles = [&genCalls](
+                                     const StarboardCtr::TitleRomFsReader& reader,
+                                     std::vector<StarboardCtr::TitleVirtualRomFsFile>& out) {
+            for (size_t i = 0U; i < kSlotTestCount; ++i) {
+                const std::string p = "/Slots/s" + std::to_string(i) + ".bin";
+                uint64_t off = 0U;
+                uint64_t sz = 0U;
+                Require(reader.LocateFile(reader.Context, p, &off, &sz), "LocateFile slot tile");
+                StarboardCtr::TitleVirtualRomFsFile vf{};
+                vf.Path = p;
+                vf.VirtualSize = sz;
+                vf.LazyGenerator = [&genCalls, i, off, sz](
+                                       const StarboardCtr::TitleRomFsReadRangeFn& readRange,
+                                       std::vector<uint8_t>& bytes) -> bool {
+                    genCalls[i].fetch_add(1);
+                    bytes.resize(static_cast<size_t>(sz));
+                    return readRange(off, bytes);
+                };
+                out.push_back(std::move(vf));
+            }
+        };
+
+        std::string err;
+        auto layered = Sm3dlNativeGame::CtrLayeredRomFs::Build(opts, {}, &err);
+        Require(layered != nullptr && err.empty() &&
+                    layered->LazyBufferCacheMaxBytes() ==
+                        Sm3dlNativeGame::CtrLayeredRomFs::kDefaultLazyBufferCacheMaxBytes,
+                "Build 32-slot default-cap layered RomFS");
+        Level3RomFsVerifier verifier(*layered);
+
+        for (size_t i = 0U; i < kSlotTestCount; ++i) {
+            Require(verifier.ReadVerified("Slots/s" + std::to_string(i) + ".bin").has_value(),
+                    "Read 34 slot test tiles");
+        }
+        Require(layered->LazyBufferCacheEntryCount() == 32U &&
+                    layered->LazyBufferCacheBytes() == 32U * 1024U,
+                "Lazy buffer cache retains 32 hot slots under default 128 MiB byte cap");
+        for (size_t i = 2U; i < kSlotTestCount; ++i) {
+            Require(verifier.ReadVerified("Slots/s" + std::to_string(i) + ".bin").has_value() &&
+                        genCalls[i].load() == 1,
+                    "All 32 most recent tiles remain cache-hit without re-synthesis");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1709,6 +2087,9 @@ int main() {
     TestBootRomFsWarmPlannerAndSharedRuntimeBacking();
     TestWarmWorkerPacedBackgroundPreemptedByUrgentRead();
     TestWarmWorkerColdBootDeferralAllowsUrgentReads();
+    TestBootRomFsWarmPlannerIncludesLazyMemoryBaseRanges();
+    TestLazyVirtualRomFsSpatialNeighborPrefetch();
+    TestLazyBufferCacheByteCapAnd32SlotLru();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);

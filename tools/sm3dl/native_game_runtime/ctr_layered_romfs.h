@@ -57,6 +57,9 @@ struct CtrLayeredRomFsBuildOptions {
                        std::vector<StarboardCtr::TitleRomFsWarmRange>& outRanges,
                        uint64_t* outSyncPrefixBytes)>
         PlanBootWarmRanges;
+    // Optional byte cap for the lazy virtual RomFS buffer LRU cache (0 uses
+    // CtrLayeredRomFs::kDefaultLazyBufferCacheMaxBytes).
+    uint64_t LazyBufferCacheMaxBytes = 0U;
 };
 
 class CtrLayeredRomFs;
@@ -192,6 +195,13 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     size_t PatchedFileCount() const noexcept { return mPatchedFileCount; }
     size_t MetadataSize() const noexcept { return mMetadata.size(); }
     size_t ExtentCount() const noexcept { return mExtents.size(); }
+    uint64_t LazyBufferCacheBytes() const noexcept;
+    uint64_t LazyBufferCacheMaxBytes() const noexcept { return mLazyBufferCacheMaxBytes; }
+    size_t LazyBufferCacheEntryCount() const noexcept;
+
+    static constexpr size_t kLazyBufferCacheSlots = 32U;
+    static constexpr uint64_t kDefaultLazyBufferCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxLazyPrefetchNeighbors = 8U;
 
   private:
     CtrLayeredRomFs() = default;
@@ -199,6 +209,13 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     bool ReadBaseRomFsBytes(uint64_t absoluteOffset, std::span<uint8_t> dst);
     bool ReadHostFileBytes(size_t pathIndex, uint64_t fileOffset,
                            std::span<uint8_t> dst);
+    bool ReadOrCacheLazyBuffer(size_t generatorIndex, uint64_t expectedLength,
+                               uint64_t fileOffset, std::span<uint8_t> dst,
+                               bool copyOut, bool isDemandRead,
+                               bool triggerPrefetch, uint64_t prefetchEpoch = 0U);
+    bool CanAdmitPrefetchLocked(uint64_t incomingBytes, uint64_t prefetchEpoch) const noexcept;
+    void EvictLazyBuffersForLocked(uint64_t incomingBytes, bool isDemandRead,
+                                   uint64_t prefetchEpoch) noexcept;
     bool EnsureLazyBufferCached(size_t generatorIndex, uint64_t expectedLength,
                                 bool triggerPrefetch = true);
     bool ReadLazyMemoryBytes(size_t generatorIndex, uint64_t fileOffset,
@@ -216,15 +233,21 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     struct CachedLazyBuffer {
         size_t GeneratorIndex = static_cast<size_t>(-1);
         uint64_t LastUse = 0;
+        uint64_t PrefetchEpoch = 0;
         std::vector<uint8_t> Data;
     };
-    static constexpr size_t kLazyBufferCacheSlots = 16U;
 
     struct LazyPrefetchMeta {
         uint64_t ExpectedLength = 0U;
         uint32_t Group = 0U;
         uint32_t GroupIndex = 0U;
         uint32_t PositionInGroup = 0U;
+        std::vector<size_t> NeighborGenerators;
+    };
+
+    struct PrefetchWorkItem {
+        size_t GeneratorIndex = 0U;
+        uint64_t Epoch = 0U;
     };
 
     using LazyGeneratorFn = std::function<bool(const StarboardCtr::TitleRomFsReadRangeFn&,
@@ -252,12 +275,17 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     std::array<CachedLazyBuffer, kLazyBufferCacheSlots> mLazyBufferCache{};
     std::vector<uint8_t> mLazyInFlight;
     uint64_t mLazyBufferUseCounter = 0;
+    uint64_t mLazyBufferCacheBytes = 0;
+    uint64_t mLazyBufferCacheMaxBytes = kDefaultLazyBufferCacheMaxBytes;
+    size_t mLastDemandGenerator = static_cast<size_t>(-1);
+    uint64_t mPrefetchEpoch = 0;
+    size_t mLastPrefetchSource = static_cast<size_t>(-1);
     mutable std::mutex mLazyBufferMutex;
     std::condition_variable mLazyBufferCv;
 
     std::mutex mPrefetchMutex;
     std::condition_variable mPrefetchCv;
-    std::deque<size_t> mPrefetchQueue;
+    std::deque<PrefetchWorkItem> mPrefetchQueue;
     bool mPrefetchStop = false;
     bool mPrefetchStarted = false;
     std::thread mPrefetchThread;

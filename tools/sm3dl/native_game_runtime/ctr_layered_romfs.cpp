@@ -452,12 +452,15 @@ struct VirtualFileNode {
     CtrLayeredRomFs::ExtentSource Source = CtrLayeredRomFs::ExtentSource::BaseRomFs;
     uint64_t BaseAbsoluteOffset = 0;
     uint64_t Size = 0;
+    uint64_t BaseFallbackOffset = 0;
+    uint64_t BaseFallbackSize = 0;
     std::filesystem::path HostPath;
     std::vector<uint8_t> MemoryData;
     std::function<bool(const StarboardCtr::TitleRomFsReadRangeFn&, std::vector<uint8_t>&)>
         LazyGenerator;
     uint32_t PrefetchGroup = 0U;
     uint32_t PrefetchOrder = 0U;
+    std::vector<std::string> PrefetchNeighborPaths;
     bool Modified = false;
     bool Patched = false;
 };
@@ -894,6 +897,19 @@ bool SplitVirtualRomFsPath(std::string_view path,
     return !outComponents.empty();
 }
 
+std::optional<std::u16string> NormalizeVirtualRomFsKey(std::string_view path) {
+    std::vector<std::u16string> parts;
+    if (!SplitVirtualRomFsPath(path, parts)) {
+        return std::nullopt;
+    }
+    std::u16string key;
+    for (const auto& part : parts) {
+        key.push_back(u'/');
+        key.append(part);
+    }
+    return key;
+}
+
 void CollectBaseRomFsPaths(const VirtualDirNode& dir, const std::string& prefix,
                            std::string_view filterPrefix,
                            std::vector<std::string>& outPaths) {
@@ -932,6 +948,7 @@ struct FlatDirRecord {
 
 struct FlatFileRecord {
     std::u16string Name;
+    std::u16string FullKey;
     VirtualFileNode* Node = nullptr;
     size_t ParentDirIndex = 0;
     uint32_t TableOffset = 0;
@@ -1492,13 +1509,25 @@ CtrLayeredRomFs::BuildWithWarmPlan(
             return false;
         }
         const auto it = dir->Files.find(parts.back());
-        if (it == dir->Files.end() ||
-            it->second.Source != CtrLayeredRomFs::ExtentSource::BaseRomFs) {
+        if (it == dir->Files.end()) {
             return false;
         }
-        if (outOffset != nullptr) *outOffset = it->second.BaseAbsoluteOffset;
-        if (outSize != nullptr) *outSize = it->second.Size;
-        return true;
+        if (it->second.Source == CtrLayeredRomFs::ExtentSource::BaseRomFs) {
+            if (outOffset != nullptr) *outOffset = it->second.BaseAbsoluteOffset;
+            if (outSize != nullptr) *outSize = it->second.Size;
+            return true;
+        }
+        if (it->second.Source == CtrLayeredRomFs::ExtentSource::LazyMemory &&
+            it->second.BaseFallbackSize > 0U) {
+            // Lazy virtual files synthesize on demand from base RomFS bytes, so
+            // exposing the shadowed base file range lets PlanBootWarmRanges warm
+            // underlying backing blocks into the shared RomFS cache while still
+            // omitting RAM-resident MemoryBuffer files.
+            if (outOffset != nullptr) *outOffset = it->second.BaseFallbackOffset;
+            if (outSize != nullptr) *outSize = it->second.BaseFallbackSize;
+            return true;
+        }
+        return false;
     };
     titleReader.ReadRange = [](void* rawCtx, uint64_t absOffset,
                                std::span<uint8_t> dst) -> bool {
@@ -1531,6 +1560,18 @@ CtrLayeredRomFs::BuildWithWarmPlan(
             const std::u16string& fileName = parts.back();
             dir->Subdirs.erase(fileName);
 
+            uint64_t prevBaseOffset = 0U;
+            uint64_t prevBaseSize = 0U;
+            if (const auto existingIt = dir->Files.find(fileName); existingIt != dir->Files.end()) {
+                if (existingIt->second.Source == ExtentSource::BaseRomFs) {
+                    prevBaseOffset = existingIt->second.BaseAbsoluteOffset;
+                    prevBaseSize = existingIt->second.Size;
+                } else if (existingIt->second.BaseFallbackSize > 0U) {
+                    prevBaseOffset = existingIt->second.BaseFallbackOffset;
+                    prevBaseSize = existingIt->second.BaseFallbackSize;
+                }
+            }
+
             VirtualFileNode fileNode;
             fileNode.Modified = true;
             fileNode.Patched = true;
@@ -1541,9 +1582,12 @@ CtrLayeredRomFs::BuildWithWarmPlan(
             } else {
                 fileNode.Source = ExtentSource::LazyMemory;
                 fileNode.Size = vf.VirtualSize;
+                fileNode.BaseFallbackOffset = prevBaseOffset;
+                fileNode.BaseFallbackSize = prevBaseSize;
                 fileNode.LazyGenerator = std::move(vf.LazyGenerator);
                 fileNode.PrefetchGroup = vf.PrefetchGroup;
                 fileNode.PrefetchOrder = virtualOrder;
+                fileNode.PrefetchNeighborPaths = std::move(vf.PrefetchNeighborPaths);
             }
             hasher.UpdateString("virtual");
             hasher.UpdateString(vf.Path);
@@ -1710,6 +1754,7 @@ CtrLayeredRomFs::BuildWithWarmPlan(
             const size_t fileIndex = flatFiles.size();
             FlatFileRecord fileRec;
             fileRec.Name = fileName;
+            fileRec.FullKey = std::move(fullKey);
             fileRec.Node = &fileNode;
             fileRec.ParentDirIndex = myIndex;
             flatFiles.push_back(std::move(fileRec));
@@ -1844,8 +1889,14 @@ CtrLayeredRomFs::BuildWithWarmPlan(
         instance->mActiveModNames.push_back(mod.Name);
     }
 
+    instance->mLazyBufferCacheMaxBytes =
+        (options.LazyBufferCacheMaxBytes != 0U) ? options.LazyBufferCacheMaxBytes
+                                                : kDefaultLazyBufferCacheMaxBytes;
+
     uint64_t dataCursor = 0U;
     instance->mExtents.reserve(flatFiles.size());
+    std::map<std::u16string, size_t> lazyIndexByKey;
+    std::vector<std::vector<std::string>> rawLazyNeighborPaths;
     for (auto& fileRec : flatFiles) {
         fileRec.DataOffset = dataCursor;
         VirtualFileNode& node = *fileRec.Node;
@@ -1866,12 +1917,20 @@ CtrLayeredRomFs::BuildWithWarmPlan(
                 ext.SourceIndex = instance->mMemoryBuffers.size();
                 instance->mMemoryBuffers.push_back(std::move(node.MemoryData));
                 break;
-            case ExtentSource::LazyMemory:
-                ext.SourceIndex = instance->mLazyGenerators.size();
+            case ExtentSource::LazyMemory: {
+                const size_t genIdx = instance->mLazyGenerators.size();
+                ext.SourceIndex = genIdx;
                 instance->mLazyGenerators.push_back(std::move(node.LazyGenerator));
-                instance->mLazyPrefetchMeta.push_back(
-                    {node.Size, node.PrefetchGroup, 0U, node.PrefetchOrder});
+                LazyPrefetchMeta pfMeta{};
+                pfMeta.ExpectedLength = node.Size;
+                pfMeta.Group = node.PrefetchGroup;
+                pfMeta.GroupIndex = 0U;
+                pfMeta.PositionInGroup = node.PrefetchOrder;
+                instance->mLazyPrefetchMeta.push_back(std::move(pfMeta));
+                lazyIndexByKey.emplace(fileRec.FullKey, genIdx);
+                rawLazyNeighborPaths.push_back(std::move(node.PrefetchNeighborPaths));
                 break;
+            }
             }
             instance->mExtents.push_back(ext);
             dataCursor = AlignUp64(dataCursor + node.Size, 16ULL);
@@ -1879,6 +1938,26 @@ CtrLayeredRomFs::BuildWithWarmPlan(
     }
     instance->mLazyInFlight.assign(instance->mLazyGenerators.size(), 0U);
     if (!instance->mLazyPrefetchMeta.empty()) {
+        for (size_t idx = 0U; idx < rawLazyNeighborPaths.size(); ++idx) {
+            auto& resolved = instance->mLazyPrefetchMeta[idx].NeighborGenerators;
+            for (const std::string& rawPath : rawLazyNeighborPaths[idx]) {
+                if (resolved.size() >= kMaxLazyPrefetchNeighbors) {
+                    break;
+                }
+                const auto normKey = NormalizeVirtualRomFsKey(rawPath);
+                if (!normKey.has_value()) {
+                    continue;
+                }
+                const auto targetIt = lazyIndexByKey.find(*normKey);
+                if (targetIt == lazyIndexByKey.end() || targetIt->second == idx) {
+                    continue;
+                }
+                if (std::find(resolved.begin(), resolved.end(), targetIt->second) != resolved.end()) {
+                    continue;
+                }
+                resolved.push_back(targetIt->second);
+            }
+        }
         std::map<uint32_t, std::vector<std::pair<uint32_t, size_t>>> grouped;
         for (size_t idx = 0U; idx < instance->mLazyPrefetchMeta.size(); ++idx) {
             const uint32_t grp = instance->mLazyPrefetchMeta[idx].Group;
@@ -2068,24 +2147,132 @@ CtrLayeredRomFs::~CtrLayeredRomFs() {
     }
 }
 
+uint64_t CtrLayeredRomFs::LazyBufferCacheBytes() const noexcept {
+    std::lock_guard<std::mutex> lock(mLazyBufferMutex);
+    return mLazyBufferCacheBytes;
+}
+
+size_t CtrLayeredRomFs::LazyBufferCacheEntryCount() const noexcept {
+    std::lock_guard<std::mutex> lock(mLazyBufferMutex);
+    size_t count = 0U;
+    for (const auto& slot : mLazyBufferCache) {
+        if (slot.GeneratorIndex != static_cast<size_t>(-1)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool CtrLayeredRomFs::CanAdmitPrefetchLocked(uint64_t incomingBytes,
+                                             uint64_t prefetchEpoch) const noexcept {
+    if (incomingBytes > mLazyBufferCacheMaxBytes) {
+        return false;
+    }
+    uint64_t protectedBytes = 0U;
+    size_t protectedSlots = 0U;
+    for (const auto& slot : mLazyBufferCache) {
+        if (slot.GeneratorIndex == static_cast<size_t>(-1)) {
+            continue;
+        }
+        const bool isProtected =
+            slot.GeneratorIndex == mLastDemandGenerator ||
+            (prefetchEpoch != 0U && slot.PrefetchEpoch == prefetchEpoch);
+        if (isProtected) {
+            protectedBytes += slot.Data.size();
+            ++protectedSlots;
+        }
+    }
+    if (protectedSlots >= kLazyBufferCacheSlots) {
+        return false;
+    }
+    return protectedBytes + incomingBytes <= mLazyBufferCacheMaxBytes;
+}
+
+void CtrLayeredRomFs::EvictLazyBuffersForLocked(uint64_t incomingBytes,
+                                                bool isDemandRead,
+                                                uint64_t prefetchEpoch) noexcept {
+    const auto pickVictim = [&]() -> CachedLazyBuffer* {
+        CachedLazyBuffer* victim = nullptr;
+        for (auto& slot : mLazyBufferCache) {
+            if (slot.GeneratorIndex == static_cast<size_t>(-1)) {
+                continue;
+            }
+            if (!isDemandRead) {
+                if (slot.GeneratorIndex == mLastDemandGenerator ||
+                    (prefetchEpoch != 0U && slot.PrefetchEpoch == prefetchEpoch)) {
+                    continue;
+                }
+            }
+            if (victim == nullptr || slot.LastUse < victim->LastUse) {
+                victim = &slot;
+            }
+        }
+        return victim;
+    };
+
+    const auto evictSlot = [&](CachedLazyBuffer* victim) {
+        const uint64_t bytes = victim->Data.size();
+        mLazyBufferCacheBytes =
+            (mLazyBufferCacheBytes >= bytes) ? (mLazyBufferCacheBytes - bytes) : 0U;
+        victim->GeneratorIndex = static_cast<size_t>(-1);
+        victim->LastUse = 0U;
+        victim->PrefetchEpoch = 0U;
+        std::vector<uint8_t>().swap(victim->Data);
+    };
+
+    while (mLazyBufferCacheBytes > 0U &&
+           mLazyBufferCacheBytes + incomingBytes > mLazyBufferCacheMaxBytes) {
+        CachedLazyBuffer* victim = pickVictim();
+        if (victim == nullptr) {
+            break;
+        }
+        evictSlot(victim);
+    }
+
+    bool hasEmpty = false;
+    for (const auto& slot : mLazyBufferCache) {
+        if (slot.GeneratorIndex == static_cast<size_t>(-1)) {
+            hasEmpty = true;
+            break;
+        }
+    }
+    if (!hasEmpty) {
+        if (CachedLazyBuffer* victim = pickVictim(); victim != nullptr) {
+            evictSlot(victim);
+        }
+    }
+}
+
 void CtrLayeredRomFs::LazyPrefetchWorkerMain() {
 #if defined(__SWITCH__)
     (void)svcSetThreadCoreMask(threadGetCurHandle(), 2, 0x6U);
     (void)svcSetThreadPriority(threadGetCurHandle(), 0x3B);
 #endif
     for (;;) {
-        size_t genIdx = static_cast<size_t>(-1);
+        PrefetchWorkItem item{};
+        bool hasMore = false;
         {
             std::unique_lock<std::mutex> lock(mPrefetchMutex);
             mPrefetchCv.wait(lock, [this]() { return mPrefetchStop || !mPrefetchQueue.empty(); });
             if (mPrefetchStop) {
                 return;
             }
-            genIdx = mPrefetchQueue.front();
+            item = mPrefetchQueue.front();
             mPrefetchQueue.pop_front();
+            hasMore = !mPrefetchQueue.empty();
         }
-        if (genIdx < mLazyPrefetchMeta.size()) {
-            (void)EnsureLazyBufferCached(genIdx, mLazyPrefetchMeta[genIdx].ExpectedLength, false);
+        if (item.GeneratorIndex < mLazyPrefetchMeta.size()) {
+            (void)ReadOrCacheLazyBuffer(
+                item.GeneratorIndex, mLazyPrefetchMeta[item.GeneratorIndex].ExpectedLength,
+                0U, {}, /*copyOut=*/false, /*isDemandRead=*/false,
+                /*triggerPrefetch=*/false, item.Epoch);
+        }
+        if (hasMore) {
+#if defined(__SWITCH__)
+            svcSleepThread(1000000LL);
+#else
+            std::this_thread::yield();
+#endif
         }
     }
 }
@@ -2095,19 +2282,41 @@ void CtrLayeredRomFs::EnqueueLazyPrefetchFollowers(size_t generatorIndex) {
         return;
     }
     const auto& meta = mLazyPrefetchMeta[generatorIndex];
-    if (meta.Group == 0U || meta.GroupIndex >= mLazyPrefetchGroups.size()) {
-        return;
-    }
-    const auto& group = mLazyPrefetchGroups[meta.GroupIndex];
+    const bool hasExplicitNeighbors = !meta.NeighborGenerators.empty();
     constexpr size_t kLookaheadCount = 6U;
-    std::array<size_t, kLookaheadCount> candidates{};
+    std::array<size_t, kMaxLazyPrefetchNeighbors + kLookaheadCount> candidates{};
     size_t candidateCount = 0U;
-    for (size_t step = 1U; step <= kLookaheadCount; ++step) {
-        const size_t nextPos = static_cast<size_t>(meta.PositionInGroup) + step;
-        if (nextPos >= group.size()) {
+
+    for (const size_t nb : meta.NeighborGenerators) {
+        if (candidateCount >= candidates.size()) {
             break;
         }
-        candidates[candidateCount++] = group[nextPos];
+        if (nb != generatorIndex && nb < mLazyPrefetchMeta.size()) {
+            candidates[candidateCount++] = nb;
+        }
+    }
+    if (meta.Group != 0U && meta.GroupIndex < mLazyPrefetchGroups.size()) {
+        const auto& group = mLazyPrefetchGroups[meta.GroupIndex];
+        for (size_t step = 1U; step <= kLookaheadCount; ++step) {
+            const size_t nextPos = static_cast<size_t>(meta.PositionInGroup) + step;
+            if (nextPos >= group.size() || candidateCount >= candidates.size()) {
+                break;
+            }
+            const size_t seqCand = group[nextPos];
+            if (seqCand == generatorIndex) {
+                continue;
+            }
+            bool dup = false;
+            for (size_t k = 0U; k < candidateCount; ++k) {
+                if (candidates[k] == seqCand) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                candidates[candidateCount++] = seqCand;
+            }
+        }
     }
     if (candidateCount == 0U) {
         return;
@@ -2119,6 +2328,15 @@ void CtrLayeredRomFs::EnqueueLazyPrefetchFollowers(size_t generatorIndex) {
         if (mPrefetchStop) {
             return;
         }
+        uint64_t batchEpoch = 0U;
+        if (hasExplicitNeighbors) {
+            if (mLastPrefetchSource != generatorIndex) {
+                mLastPrefetchSource = generatorIndex;
+                ++mPrefetchEpoch;
+                mPrefetchQueue.clear();
+            }
+            batchEpoch = mPrefetchEpoch;
+        }
         for (size_t i = 0U; i < candidateCount; ++i) {
             const size_t cand = candidates[i];
             if (cand >= mLazyPrefetchMeta.size()) {
@@ -2126,9 +2344,12 @@ void CtrLayeredRomFs::EnqueueLazyPrefetchFollowers(size_t generatorIndex) {
             }
             bool hot = (cand < mLazyInFlight.size() && mLazyInFlight[cand] != 0U);
             if (!hot) {
-                for (const auto& slot : mLazyBufferCache) {
+                for (auto& slot : mLazyBufferCache) {
                     if (slot.GeneratorIndex == cand &&
                         slot.Data.size() == mLazyPrefetchMeta[cand].ExpectedLength) {
+                        if (batchEpoch != 0U) {
+                            slot.PrefetchEpoch = batchEpoch;
+                        }
                         hot = true;
                         break;
                     }
@@ -2137,11 +2358,17 @@ void CtrLayeredRomFs::EnqueueLazyPrefetchFollowers(size_t generatorIndex) {
             if (hot) {
                 continue;
             }
-            if (std::find(mPrefetchQueue.begin(), mPrefetchQueue.end(), cand) !=
-                mPrefetchQueue.end()) {
+            bool queued = false;
+            for (const auto& qItem : mPrefetchQueue) {
+                if (qItem.GeneratorIndex == cand) {
+                    queued = true;
+                    break;
+                }
+            }
+            if (queued) {
                 continue;
             }
-            mPrefetchQueue.push_back(cand);
+            mPrefetchQueue.push_back(PrefetchWorkItem{cand, batchEpoch});
             addedAny = true;
         }
         if (addedAny && !mPrefetchStarted) {
@@ -2154,18 +2381,39 @@ void CtrLayeredRomFs::EnqueueLazyPrefetchFollowers(size_t generatorIndex) {
     }
 }
 
-bool CtrLayeredRomFs::EnsureLazyBufferCached(size_t generatorIndex,
-                                             uint64_t expectedLength,
-                                             bool triggerPrefetch) {
+bool CtrLayeredRomFs::ReadOrCacheLazyBuffer(size_t generatorIndex,
+                                            uint64_t expectedLength,
+                                            uint64_t fileOffset,
+                                            std::span<uint8_t> dst,
+                                            bool copyOut,
+                                            bool isDemandRead,
+                                            bool triggerPrefetch,
+                                            uint64_t prefetchEpoch) {
     if (generatorIndex >= mLazyGenerators.size() || !mLazyGenerators[generatorIndex]) {
+        return false;
+    }
+    if (copyOut && (fileOffset > expectedLength || dst.size() > expectedLength - fileOffset)) {
         return false;
     }
     {
         std::unique_lock<std::mutex> lock(mLazyBufferMutex);
+        if (isDemandRead) {
+            mLastDemandGenerator = generatorIndex;
+        }
         for (;;) {
             for (auto& slot : mLazyBufferCache) {
                 if (slot.GeneratorIndex == generatorIndex && slot.Data.size() == expectedLength) {
-                    slot.LastUse = ++mLazyBufferUseCounter;
+                    if (isDemandRead) {
+                        slot.LastUse = ++mLazyBufferUseCounter;
+                        slot.PrefetchEpoch = 0U;
+                    } else if (prefetchEpoch != 0U && prefetchEpoch > slot.PrefetchEpoch) {
+                        slot.PrefetchEpoch = prefetchEpoch;
+                    }
+                    if (copyOut && !dst.empty()) {
+                        std::memcpy(dst.data(),
+                                    slot.Data.data() + static_cast<size_t>(fileOffset),
+                                    dst.size());
+                    }
                     lock.unlock();
                     if (triggerPrefetch) {
                         EnqueueLazyPrefetchFollowers(generatorIndex);
@@ -2174,10 +2422,21 @@ bool CtrLayeredRomFs::EnsureLazyBufferCached(size_t generatorIndex,
                 }
             }
             if (generatorIndex < mLazyInFlight.size() && mLazyInFlight[generatorIndex] != 0U) {
+                if (!isDemandRead) {
+                    return true;
+                }
                 mLazyBufferCv.wait(lock, [this, generatorIndex]() {
                     return mLazyInFlight[generatorIndex] == 0U;
                 });
                 continue;
+            }
+            if (!isDemandRead) {
+                if (prefetchEpoch != 0U && prefetchEpoch < mPrefetchEpoch) {
+                    return true;
+                }
+                if (!CanAdmitPrefetchLocked(expectedLength, prefetchEpoch)) {
+                    return true;
+                }
             }
             if (generatorIndex < mLazyInFlight.size()) {
                 mLazyInFlight[generatorIndex] = 1U;
@@ -2200,28 +2459,47 @@ bool CtrLayeredRomFs::EnsureLazyBufferCached(size_t generatorIndex,
             mLazyInFlight[generatorIndex] = 0U;
         }
         if (ok) {
+            if (copyOut && !dst.empty()) {
+                std::memcpy(dst.data(),
+                            generated.data() + static_cast<size_t>(fileOffset),
+                            dst.size());
+            }
             bool already = false;
             for (auto& slot : mLazyBufferCache) {
                 if (slot.GeneratorIndex == generatorIndex && slot.Data.size() == expectedLength) {
-                    slot.LastUse = ++mLazyBufferUseCounter;
+                    if (isDemandRead) {
+                        slot.LastUse = ++mLazyBufferUseCounter;
+                        slot.PrefetchEpoch = 0U;
+                    } else if (prefetchEpoch != 0U && prefetchEpoch > slot.PrefetchEpoch) {
+                        slot.PrefetchEpoch = prefetchEpoch;
+                    }
                     already = true;
                     break;
                 }
             }
             if (!already) {
-                CachedLazyBuffer* chosen = nullptr;
-                for (auto& slot : mLazyBufferCache) {
-                    if (slot.GeneratorIndex == static_cast<size_t>(-1)) {
-                        chosen = &slot;
-                        break;
+                const bool stalePrefetch =
+                    !isDemandRead && prefetchEpoch != 0U && prefetchEpoch < mPrefetchEpoch;
+                const bool admit =
+                    isDemandRead ||
+                    (!stalePrefetch && CanAdmitPrefetchLocked(generated.size(), prefetchEpoch));
+                if (admit) {
+                    EvictLazyBuffersForLocked(generated.size(), isDemandRead, prefetchEpoch);
+                    CachedLazyBuffer* chosen = nullptr;
+                    for (auto& slot : mLazyBufferCache) {
+                        if (slot.GeneratorIndex == static_cast<size_t>(-1)) {
+                            chosen = &slot;
+                            break;
+                        }
                     }
-                    if (chosen == nullptr || slot.LastUse < chosen->LastUse) {
-                        chosen = &slot;
+                    if (chosen != nullptr) {
+                        chosen->GeneratorIndex = generatorIndex;
+                        chosen->Data = std::move(generated);
+                        chosen->LastUse = ++mLazyBufferUseCounter;
+                        chosen->PrefetchEpoch = isDemandRead ? 0U : prefetchEpoch;
+                        mLazyBufferCacheBytes += chosen->Data.size();
                     }
                 }
-                chosen->GeneratorIndex = generatorIndex;
-                chosen->Data = std::move(generated);
-                chosen->LastUse = ++mLazyBufferUseCounter;
             }
         }
     }
@@ -2232,27 +2510,23 @@ bool CtrLayeredRomFs::EnsureLazyBufferCached(size_t generatorIndex,
     return ok;
 }
 
+bool CtrLayeredRomFs::EnsureLazyBufferCached(size_t generatorIndex,
+                                             uint64_t expectedLength,
+                                             bool triggerPrefetch) {
+    return ReadOrCacheLazyBuffer(generatorIndex, expectedLength, 0U, {},
+                                 /*copyOut=*/false, /*isDemandRead=*/triggerPrefetch,
+                                 triggerPrefetch, 0U);
+}
+
 bool CtrLayeredRomFs::ReadLazyMemoryBytes(size_t generatorIndex, uint64_t fileOffset,
                                           uint64_t expectedLength,
                                           std::span<uint8_t> dst) {
     if (dst.empty()) {
         return true;
     }
-    if (!EnsureLazyBufferCached(generatorIndex, expectedLength)) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(mLazyBufferMutex);
-    for (auto& slot : mLazyBufferCache) {
-        if (slot.GeneratorIndex == generatorIndex && slot.Data.size() == expectedLength) {
-            slot.LastUse = ++mLazyBufferUseCounter;
-            if (fileOffset + dst.size() > slot.Data.size()) {
-                return false;
-            }
-            std::memcpy(dst.data(), slot.Data.data() + static_cast<size_t>(fileOffset), dst.size());
-            return true;
-        }
-    }
-    return false;
+    return ReadOrCacheLazyBuffer(generatorIndex, expectedLength, fileOffset, dst,
+                                 /*copyOut=*/true, /*isDemandRead=*/true,
+                                 /*triggerPrefetch=*/true, 0U);
 }
 
 bool CtrLayeredRomFs::NeedsAsyncWarm(uint64_t offset, size_t size,

@@ -356,6 +356,8 @@ struct TitleRomFsReader {
 
 using TitleRomFsReadRangeFn = std::function<bool(uint64_t absoluteOffset, std::span<uint8_t> dst)>;
 
+#define STARBOARD_CTR_HAS_VIRTUAL_ROMFS_PREFETCH_NEIGHBORS 1
+
 // Virtual RomFS file synthesized purely from the player's own base RomFS at boot
 // (either eager StaticData or on-demand LazyGenerator with exact VirtualSize).
 struct TitleVirtualRomFsFile {
@@ -368,6 +370,11 @@ struct TitleVirtualRomFsFile {
     // slide-by-slide Prologue art): reading one member warms subsequent
     // members in registration order on a low-priority background worker.
     uint32_t PrefetchGroup = 0U;
+    // Optional explicit virtual paths of adjacent lazy files to warm on the
+    // low-priority background worker when this lazy file is read (resolved at
+    // finalize time, deduplicated, capped per entry). Prioritized ahead of
+    // sequential PrefetchGroup lookahead.
+    std::vector<std::string> PrefetchNeighborPaths;
 };
 
 // Priority-ordered byte range inside the base RomFS image queued for
