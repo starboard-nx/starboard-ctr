@@ -1981,13 +1981,14 @@ struct PicaFillCoverage {
         return {PicaUnorm(b2, 0xFFU), PicaUnorm(b1, 0xFFU), PicaUnorm(b0, 0xFFU), 1.0F};
     }
     const uint16_t packed = static_cast<uint16_t>(b0 | (b1 << 8U));
+    // GPUREG_COLORBUFFER_FORMAT (0x0117 bits 16..18): 2=RGBA5551, 3=RGB565, 4=RGBA4.
     if (format == 2U) {
-        return {PicaUnorm((packed >> 11U) & 0x1FU, 0x1FU), PicaUnorm((packed >> 5U) & 0x3FU, 0x3FU),
-                PicaUnorm(packed & 0x1FU, 0x1FU), 1.0F};
-    }
-    if (format == 3U) {
         return {PicaUnorm((packed >> 11U) & 0x1FU, 0x1FU), PicaUnorm((packed >> 6U) & 0x1FU, 0x1FU),
                 PicaUnorm((packed >> 1U) & 0x1FU, 0x1FU), static_cast<float>(packed & 1U)};
+    }
+    if (format == 3U) {
+        return {PicaUnorm((packed >> 11U) & 0x1FU, 0x1FU), PicaUnorm((packed >> 5U) & 0x3FU, 0x3FU),
+                PicaUnorm(packed & 0x1FU, 0x1FU), 1.0F};
     }
     return {PicaUnorm((packed >> 12U) & 0xFU, 0xFU), PicaUnorm((packed >> 8U) & 0xFU, 0xFU),
             PicaUnorm((packed >> 4U) & 0xFU, 0xFU), PicaUnorm(packed & 0xFU, 0xFU)};

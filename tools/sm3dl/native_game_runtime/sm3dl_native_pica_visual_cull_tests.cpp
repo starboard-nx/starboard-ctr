@@ -169,14 +169,22 @@ std::array<double, 3> DrawnOrigin(const Sm3dlPicaVisualDrawView& view) {
     return {composed[0][3], composed[1][3], composed[2][3]};
 }
 
-// Where a piece must be at alpha between the two steps: the matched draws'
-// rule (rows interpolated component by component).
+// Where a piece must be at alpha between the two steps:
+// - matched draws without PICA bytecode use linear row interpolation;
+// - carried draws under rigid matrix blend (default SM3DL_INTERP_RIGID=1) use
+//   rigid SLERP along the exact interpolated camera yaw (zero chord shrinkage).
 std::array<double, 3> ExpectedOrigin(size_t piece, double yawBefore, double yawAfter, double alpha) {
     const auto before = Multiply(CameraRows(yawBefore), PieceModel(piece));
     const auto after = Multiply(CameraRows(yawAfter), PieceModel(piece));
     std::array<double, 3> out{};
     for (size_t r = 0; r < 3; ++r) out[r] = before[r][3] + (after[r][3] - before[r][3]) * alpha;
     return out;
+}
+
+std::array<double, 3> ExpectedRigidOrigin(size_t piece, double yawBefore, double yawAfter, double alpha) {
+    const double yaw = yawBefore + (yawAfter - yawBefore) * alpha;
+    const auto composed = Multiply(CameraRows(yaw), PieceModel(piece));
+    return {composed[0][3], composed[1][3], composed[2][3]};
 }
 
 struct Defects {
@@ -193,18 +201,22 @@ void Inspect(const Sm3dlPicaVisualFrameViewSample& sample, double yawBefore, dou
              Defects& defects) {
     ++defects.Samples;
     std::set<size_t> drawn;
+    const bool rigidEnabled = Sm3dlPicaVisualRigidMatrixBlendEnabled();
     for (const auto& view : sample.Draws) {
         const size_t piece = view.BasePlan->VertexCount - 100U;
         ++defects.Draws;
         drawn.insert(piece);
-        const bool expected =
-            alpha <= 0.0 ? Visible(piece, yawBefore) : (Visible(piece, yawBefore) || Visible(piece, yawAfter));
+        const bool visBefore = Visible(piece, yawBefore);
+        const bool visAfter = Visible(piece, yawAfter);
+        const bool expected = alpha <= 0.0 ? visBefore : (visBefore || visAfter);
         if (!expected) {
             ++defects.Extra;
             continue;
         }
         const auto at = DrawnOrigin(view);
-        const auto want = ExpectedOrigin(piece, yawBefore, yawAfter, alpha);
+        const bool carriedRigid = alpha > 0.0 && rigidEnabled && (visBefore != visAfter);
+        const auto want = carriedRigid ? ExpectedRigidOrigin(piece, yawBefore, yawAfter, alpha)
+                                       : ExpectedOrigin(piece, yawBefore, yawAfter, alpha);
         double error = 0;
         for (size_t i = 0; i < 3; ++i) error = std::max(error, std::abs(at[i] - want[i]));
         if (error > 1.0e-2) ++defects.Displaced;

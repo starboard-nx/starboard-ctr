@@ -1065,6 +1065,37 @@ void TestFills() {
   Require(coverage.Color && !coverage.Depth, "fill covers the color; no depth (address 0)");
   const auto color = DecodePicaClearColor(fill, 0);
   Require(color[0] == 0x11 / 255.0F && color[3] == 0x44 / 255.0F, "RGBA8 of the fill (byte 3 = R)");
+  {
+    Fast::Renderer3ds::PicaMemoryFillView rgb8Fill = fill;
+    rgb8Fill.Control = 1U | (1U << 8U); // 24 bits
+    rgb8Fill.Value = 0x00123456U;
+    const auto rgb8 = DecodePicaClearColor(rgb8Fill, 1U);
+    Require(rgb8[0] == 0x12 / 255.0F && rgb8[1] == 0x34 / 255.0F &&
+                rgb8[2] == 0x56 / 255.0F && rgb8[3] == 1.0F,
+            "RGB8 (format 1) decodes R/G/B with opaque alpha 1.0");
+  }
+  {
+    // PICA GPUREG_COLORBUFFER_FORMAT (0x0117 bits 16..18): 2=RGBA5551, 3=RGB565, 4=RGBA4.
+    Fast::Renderer3ds::PicaMemoryFillView fill16 = fill;
+    fill16.Control = 1U; // 16 bits
+    // RGBA5551: R=31, G=16, B=8, A=0 -> (31<<11) | (16<<6) | (8<<1) | 0 = 0xFC10
+    fill16.Value = 0x0000FC10U;
+    const auto rgba5551 = DecodePicaClearColor(fill16, 2U);
+    Require(rgba5551[0] == 31.0F / 31.0F && rgba5551[1] == 16.0F / 31.0F &&
+                rgba5551[2] == 8.0F / 31.0F && rgba5551[3] == 0.0F,
+            "RGBA5551 (format 2) decodes 5-5-5-1 with explicit 1-bit alpha");
+    // RGB565: R=31, G=32, B=16 -> (31<<11) | (32<<5) | 16 = 0xFC10 (same bits, different decode!)
+    const auto rgb565 = DecodePicaClearColor(fill16, 3U);
+    Require(rgb565[0] == 31.0F / 31.0F && rgb565[1] == 32.0F / 63.0F &&
+                rgb565[2] == 16.0F / 31.0F && rgb565[3] == 1.0F,
+            "RGB565 (format 3) decodes 5-6-5 with opaque alpha 1.0");
+    // RGBA4: R=15, G=10, B=5, A=3 -> 0xFA53
+    fill16.Value = 0x0000FA53U;
+    const auto rgba4 = DecodePicaClearColor(fill16, 4U);
+    Require(rgba4[0] == 15.0F / 15.0F && rgba4[1] == 10.0F / 15.0F &&
+                rgba4[2] == 5.0F / 15.0F && rgba4[3] == 3.0F / 15.0F,
+            "RGBA4 (format 4) decodes 4-4-4-4");
+  }
   PicaTargetKey shortKey = key;
   shortKey.Height = 401;
   Require(!PicaFillCovers(fill, shortKey).Color, "fill smaller than the target does not clear");
