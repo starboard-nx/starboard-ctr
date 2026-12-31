@@ -7,7 +7,6 @@
 #include "fast/backends/gfx_deko3d_programs.h"
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/pica_ab_cycle.h"
-#include "fast/renderer3ds/pica_gl_uniform_trim.h"
 #include "fast/renderer3ds/pica_shader_translator.h"
 
 #include <algorithm>
