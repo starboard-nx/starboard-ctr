@@ -274,6 +274,76 @@ int main() {
     Require(parsedAsia.has_value() && parsedAsia->Find('A') != nullptr,
             "NARC @largest-font result must parse cleanly");
 
+    // SynthesizeCtrPercentGlyph: matches reference digit ink bounds and outline style.
+    {
+        Sm3dlNativeGame::CtrFont tiny{};
+        tiny.CellHeight = 6U;
+        Require(!Sm3dlNativeGame::SynthesizeCtrPercentGlyph(tiny).has_value(),
+                "SynthesizeCtrPercentGlyph rejects cell heights below 8px");
+
+        Sm3dlNativeGame::CtrFont msgFont{};
+        msgFont.CellHeight = 20U;
+        msgFont.Baseline = 18U;
+        msgFont.Ascent = 16U;
+        Sm3dlNativeGame::CtrFontGlyph zero{};
+        zero.Code = '0';
+        zero.Left = 1;
+        zero.Width = 11U;
+        zero.Height = 20U;
+        zero.Advance = 13U;
+        zero.La.resize(size_t{zero.Width} * zero.Height * 2U, 0U);
+        for (uint32_t y = 3U; y <= 17U; ++y) {
+            for (uint32_t x = 1U; x <= 9U; ++x) {
+                const size_t idx = (size_t{y} * zero.Width + x) * 2U;
+                zero.La[idx] = 255U;
+                zero.La[idx + 1U] = 255U;
+            }
+        }
+        msgFont.Glyphs.push_back(zero);
+
+        const auto pct = Sm3dlNativeGame::SynthesizeCtrPercentGlyph(msgFont);
+        Require(pct.has_value() && pct->Code == '%' && pct->Height == 20U &&
+                    pct->Width >= 10U && pct->Advance == pct->Width + 2U &&
+                    pct->La.size() == size_t{pct->Width} * pct->Height * 2U,
+                "SynthesizeCtrPercentGlyph builds valid LA8 metrics for message font");
+        uint32_t minY = pct->Height;
+        uint32_t maxY = 0U;
+        bool allWhiteLum = true;
+        for (uint32_t y = 0U; y < pct->Height; ++y) {
+            for (uint32_t x = 0U; x < pct->Width; ++x) {
+                const size_t idx = (size_t{y} * pct->Width + x) * 2U;
+                if (pct->La[idx + 1U] >= 64U) {
+                    minY = std::min(minY, y);
+                    maxY = std::max(maxY, y);
+                    if (pct->La[idx] != 255U) allWhiteLum = false;
+                }
+            }
+        }
+        Require(minY >= 2U && minY <= 4U && maxY >= 16U && maxY <= 18U && allWhiteLum,
+                "SynthesizeCtrPercentGlyph aligns vertical ink bounds and luminance with digit '0'");
+
+        // Outlined title-font style preserves both dark outline and white interior fill.
+        Sm3dlNativeGame::CtrFont titleFont = msgFont;
+        for (uint32_t x = 1U; x <= 9U; ++x) {
+            const size_t topIdx = (size_t{3U} * zero.Width + x) * 2U;
+            const size_t botIdx = (size_t{17U} * zero.Width + x) * 2U;
+            titleFont.Glyphs[0].La[topIdx] = 0U;
+            titleFont.Glyphs[0].La[topIdx + 1U] = 255U;
+            titleFont.Glyphs[0].La[botIdx] = 0U;
+            titleFont.Glyphs[0].La[botIdx + 1U] = 255U;
+        }
+        const auto outlinedPct = Sm3dlNativeGame::SynthesizeCtrPercentGlyph(titleFont);
+        Require(outlinedPct.has_value(), "SynthesizeCtrPercentGlyph succeeds on outlined font");
+        bool sawDarkOutline = false;
+        bool sawBrightFill = false;
+        for (size_t i = 0U; i + 1U < outlinedPct->La.size(); i += 2U) {
+            if (outlinedPct->La[i + 1U] >= 128U && outlinedPct->La[i] < 96U) sawDarkOutline = true;
+            if (outlinedPct->La[i + 1U] >= 200U && outlinedPct->La[i] >= 220U) sawBrightFill = true;
+        }
+        Require(sawDarkOutline && sawBrightFill,
+                "SynthesizeCtrPercentGlyph preserves dark outline halo and bright interior for outlined fonts");
+    }
+
     std::puts("ctr_game_font_tests: ok");
     return 0;
 }

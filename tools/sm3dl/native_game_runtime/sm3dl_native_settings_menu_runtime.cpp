@@ -2071,13 +2071,19 @@ CtrFontGlyph Scaled(const CtrFontGlyph& glyph, float scale) {
 ImFont* AddGameFont(const CtrFont& font, const CtrFont* fill, const char* name, std::vector<PendingGlyph>& pending,
                     std::vector<std::vector<ImWchar>>& fallbackRanges) {
     ImGuiIO& io = ImGui::GetIO();
+    const bool hasNativePercent =
+        font.Find('%') != nullptr || (fill != nullptr && fill->CellHeight != 0U && fill->Find('%') != nullptr);
+    const std::optional<CtrFontGlyph> synthPercent =
+        hasNativePercent ? std::nullopt : SynthesizeCtrPercentGlyph(font);
     // Keep space plus any printable ASCII codepoints missing from both the
-    // game font and its fill font (for example '%' in stripped BCFNTs) so
-    // labels never degrade to '?' when the console system font is unavailable.
+    // game font and its fill font so labels never degrade to '?' when the
+    // console system font is unavailable. Missing '%' is synthesized to match
+    // the font's digit ink bounds instead of falling back to tiny ProggyClean.
     std::vector<ImWchar> ranges;
     ranges.push_back(0x20);
     ranges.push_back(0x20);
     for (uint32_t code = 0x21; code < 0x7F; ++code) {
+        if (code == static_cast<uint32_t>('%') && synthPercent.has_value()) continue;
         if (font.Find(code) != nullptr) continue;
         if (fill != nullptr && fill->CellHeight != 0U && fill->Find(code) != nullptr) continue;
         ranges.push_back(static_cast<ImWchar>(code));
@@ -2112,6 +2118,9 @@ ImFont* AddGameFont(const CtrFont& font, const CtrFont* fill, const char* name, 
             if (font.Find(code) != nullptr) continue;
             if (const auto* glyph = fill->Find(code); glyph != nullptr) add(Scaled(*glyph, scale));
         }
+    }
+    if (synthPercent.has_value()) {
+        add(*synthPercent);
     }
     return imFont;
 }

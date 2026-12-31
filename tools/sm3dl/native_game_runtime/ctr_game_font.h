@@ -65,4 +65,10 @@ struct CtrFont {
     const std::filesystem::path& image, uint64_t offset, uint64_t size,
     std::string_view archivePath, std::string_view fontName, std::string* error = nullptr);
 
+// Synthesizes an anti-aliased LA8 '%' glyph matched to the vertical ink bounds,
+// advance, and outline style of reference digits in `font`. Used when a
+// stripped BCFNT lacks '%' so values such as "0%" / "100%" never fall back to
+// a tiny misaligned default bitmap glyph.
+[[nodiscard]] std::optional<CtrFontGlyph> SynthesizeCtrPercentGlyph(const CtrFont& font) noexcept;
+
 } // namespace Sm3dlNativeGame

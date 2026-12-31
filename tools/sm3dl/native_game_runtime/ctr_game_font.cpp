@@ -1,6 +1,7 @@
 #include "ctr_game_font.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 
@@ -513,6 +514,141 @@ std::optional<CtrFont> LoadCtrGameFont(const std::filesystem::path& image, uint6
         return std::nullopt;
     }
     return ParseCtrFont(*file, error);
+}
+
+std::optional<CtrFontGlyph> SynthesizeCtrPercentGlyph(const CtrFont& font) noexcept {
+    if (font.CellHeight < 8U || font.CellHeight > 128U) {
+        return std::nullopt;
+    }
+
+    float inkTop = static_cast<float>(font.CellHeight) * 0.14F;
+    float inkBottom =
+        (font.Baseline > 0U && font.Baseline <= font.CellHeight)
+            ? static_cast<float>(font.Baseline - 1U)
+            : (static_cast<float>(font.CellHeight) * 0.82F);
+    float refAdvance = static_cast<float>(font.CellHeight) * 0.56F;
+    bool hasDarkOutline = false;
+
+    constexpr uint32_t kRefCodes[] = {'0', '8', 'A', 'M', '9', '1'};
+    for (const uint32_t code : kRefCodes) {
+        const CtrFontGlyph* ref = font.Find(code);
+        if (ref == nullptr || ref->Width == 0U || ref->Height == 0U ||
+            ref->La.size() < size_t{ref->Width} * ref->Height * 2U) {
+            continue;
+        }
+        uint32_t minY = ref->Height;
+        uint32_t maxY = 0U;
+        uint32_t darkOutlineCount = 0U;
+        for (uint32_t y = 0U; y < ref->Height; ++y) {
+            for (uint32_t x = 0U; x < ref->Width; ++x) {
+                const size_t idx = (size_t{y} * ref->Width + x) * 2U;
+                const uint8_t lum = ref->La[idx];
+                const uint8_t alpha = ref->La[idx + 1U];
+                if (alpha >= 64U) {
+                    minY = std::min(minY, y);
+                    maxY = std::max(maxY, y);
+                }
+                if (alpha >= 128U && lum < 96U) {
+                    ++darkOutlineCount;
+                }
+            }
+        }
+        if (minY <= maxY) {
+            inkTop = static_cast<float>(minY);
+            inkBottom = static_cast<float>(maxY);
+            if (ref->Advance > 0U) {
+                refAdvance = static_cast<float>(ref->Advance);
+            }
+            hasDarkOutline = darkOutlineCount >= 4U;
+            break;
+        }
+    }
+
+    inkTop = std::clamp(inkTop, 0.0F, static_cast<float>(font.CellHeight - 2U));
+    inkBottom = std::clamp(inkBottom, inkTop + 4.0F, static_cast<float>(font.CellHeight - 1U));
+    const float inkHeight = std::max(5.0F, inkBottom - inkTop + 1.0F);
+    const uint32_t glyphHeight = font.CellHeight;
+    const uint32_t glyphWidth = static_cast<uint32_t>(std::clamp<long>(
+        std::lround(std::max(inkHeight * 0.92F, refAdvance * 1.12F)), 8L,
+        static_cast<long>(std::min<uint32_t>(128U, font.CellHeight * 2U))));
+
+    const float outlinePad = hasDarkOutline ? std::clamp(inkHeight * 0.065F, 0.85F, 2.0F) : 0.0F;
+    const float x0 = 0.65F + outlinePad;
+    const float x1 = static_cast<float>(glyphWidth) - 0.65F - outlinePad;
+    const float y0 = inkTop + outlinePad;
+    const float y1 = (inkBottom + 1.0F) - outlinePad;
+    const float w = std::max(4.0F, x1 - x0);
+    const float h = std::max(4.0F, y1 - y0);
+
+    const float strokeHalf = std::clamp(h * 0.072F, 0.58F, 2.2F);
+    const float ringOut = std::clamp(std::min(w * 0.235F, h * 0.245F), 1.75F, h * 0.28F);
+    const float ringIn = std::max(0.55F, ringOut - strokeHalf * 1.85F);
+    const float r1x = x0 + ringOut;
+    const float r1y = y0 + ringOut;
+    const float r2x = x1 - ringOut;
+    const float r2y = y1 - ringOut;
+
+    const float sx0 = x0 + w * 0.16F;
+    const float sy0 = y1 - h * 0.05F;
+    const float sx1 = x1 - w * 0.16F;
+    const float sy1 = y0 + h * 0.05F;
+    const float sdx = sx1 - sx0;
+    const float sdy = sy1 - sy0;
+    const float sLenSq = std::max(1.0e-5F, sdx * sdx + sdy * sdy);
+
+    const auto signedDistToGlyph = [&](float px, float py) noexcept -> float {
+        const float d1 = std::hypot(px - r1x, py - r1y);
+        const float ring1 = std::max(d1 - ringOut, ringIn - d1);
+        const float d2 = std::hypot(px - r2x, py - r2y);
+        const float ring2 = std::max(d2 - ringOut, ringIn - d2);
+        const float t = std::clamp(((px - sx0) * sdx + (py - sy0) * sdy) / sLenSq, 0.0F, 1.0F);
+        const float slash = std::hypot(px - (sx0 + t * sdx), py - (sy0 + t * sdy)) - strokeHalf;
+        return std::min(slash, std::min(ring1, ring2));
+    };
+
+    CtrFontGlyph glyph{};
+    glyph.Code = static_cast<uint32_t>('%');
+    glyph.Left = 1;
+    glyph.Width = glyphWidth;
+    glyph.Height = glyphHeight;
+    glyph.Advance = glyphWidth + 2U;
+    glyph.La.resize(size_t{glyphWidth} * glyphHeight * 2U, 0U);
+
+    constexpr int kSub = 4;
+    constexpr float kInvSub = 1.0F / static_cast<float>(kSub);
+    constexpr float kInvSamples = 1.0F / static_cast<float>(kSub * kSub);
+    for (uint32_t y = 0U; y < glyphHeight; ++y) {
+        for (uint32_t x = 0U; x < glyphWidth; ++x) {
+            int fillHits = 0;
+            int totalHits = 0;
+            for (int sy = 0; sy < kSub; ++sy) {
+                const float py = static_cast<float>(y) + (static_cast<float>(sy) + 0.5F) * kInvSub;
+                for (int sx = 0; sx < kSub; ++sx) {
+                    const float px = static_cast<float>(x) + (static_cast<float>(sx) + 0.5F) * kInvSub;
+                    const float sd = signedDistToGlyph(px, py);
+                    if (sd <= 0.0F) {
+                        ++fillHits;
+                        ++totalHits;
+                    } else if (hasDarkOutline && sd <= outlinePad) {
+                        ++totalHits;
+                    }
+                }
+            }
+            const size_t out = (size_t{y} * glyphWidth + x) * 2U;
+            if (totalHits == 0) {
+                glyph.La[out] = 255U;
+                glyph.La[out + 1U] = 0U;
+            } else {
+                const float alphaF = static_cast<float>(totalHits) * kInvSamples;
+                const float lumF = hasDarkOutline
+                                       ? (static_cast<float>(fillHits) / static_cast<float>(totalHits))
+                                       : 1.0F;
+                glyph.La[out] = static_cast<uint8_t>(std::clamp(std::lround(lumF * 255.0F), 0L, 255L));
+                glyph.La[out + 1U] = static_cast<uint8_t>(std::clamp(std::lround(alphaF * 255.0F), 0L, 255L));
+            }
+        }
+    }
+    return glyph;
 }
 
 } // namespace Sm3dlNativeGame
