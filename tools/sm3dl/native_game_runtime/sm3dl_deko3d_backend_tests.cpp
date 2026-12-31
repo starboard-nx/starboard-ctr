@@ -20210,7 +20210,134 @@ int main() {
                   dockDrsMsaa.ContentH == 200.0F,
               "Edge Case B: docked DRS 2DMS DirectTargetCopy params clamp strictly inside active DRS extent");
     }
-    std::puts("sm3dl_deko3d_backend_tests: Wave 58A EpochPreUploadEviction + LiveTrickleGate: ok");
+
+    // Wave 59A: Long-session VRAM headroom planning & protected LRU eviction
+    // for curtain and live-trickle scene pre-upload.
+    {
+      constexpr uint64_t kBudget = 1152ULL << 20;
+      constexpr uint64_t kMib = 1ULL << 20;
+
+      // Idle boot pre-upload (includeScenePrewarm=false) never triggers proactive eviction.
+      const auto bootPlan = PlanPreUploadVramHeadroom(
+          1148U * kMib, kBudget, 8U * kMib, /*includeScenePrewarm=*/false, /*bypassStripQueue=*/false);
+      Require(!bootPlan.NeedsEviction,
+              "Wave 59A: idle boot pre-upload must not trigger proactive scene eviction");
+
+      // Below reserve threshold -> no eviction needed.
+      const auto amplePlan = PlanPreUploadVramHeadroom(
+          1100U * kMib, kBudget, 16U * kMib, /*includeScenePrewarm=*/true, /*bypassStripQueue=*/true);
+      Require(!amplePlan.NeedsEviction,
+              "Wave 59A: scene pre-upload with ample headroom skips eviction");
+
+      // Saturated long session (1148 MiB / 1152 MiB) during curtain pre-upload carves 32 MiB cushion.
+      const auto curtainPlan = PlanPreUploadVramHeadroom(
+          1148U * kMib, kBudget, 0U, /*includeScenePrewarm=*/true, /*bypassStripQueue=*/true);
+      Require(curtainPlan.NeedsEviction &&
+                  curtainPlan.TargetBudgetBytes == 1120U * kMib &&
+                  curtainPlan.MinIdleFrames == kPreUploadEvictMinIdleFrames,
+              "Wave 59A: saturated curtain pre-upload plans 32 MiB LRU cushion");
+
+      // Large incoming 16 MiB texture at 1138 MiB also carves down to 1120 MiB.
+      const auto largeCurtainPlan = PlanPreUploadVramHeadroom(
+          1138U * kMib, kBudget, 16U * kMib, /*includeScenePrewarm=*/true, /*bypassStripQueue=*/true);
+      Require(largeCurtainPlan.NeedsEviction &&
+                  largeCurtainPlan.TargetBudgetBytes == 1120U * kMib,
+              "Wave 59A: large incoming 4K texture under curtain carves 32 MiB cushion");
+
+      // Live gameplay trickle carves a conservative 12 MiB cushion (or incoming + 4 MiB).
+      const auto tricklePlan = PlanPreUploadVramHeadroom(
+          1146U * kMib, kBudget, 4U * kMib, /*includeScenePrewarm=*/true, /*bypassStripQueue=*/false);
+      Require(tricklePlan.NeedsEviction &&
+                  tricklePlan.TargetBudgetBytes == 1140U * kMib,
+              "Wave 59A: live trickle carves conservative 12 MiB LRU cushion");
+
+      // Simulate 15+ room long session saturating VRAM -> protected LRU eviction ->
+      // GPU-residency refcount release -> incoming room pre-upload -> room re-entry.
+      ClearReplacementHashesGpuResident();
+      struct MockTex {
+        uint64_t Bytes = 0U;
+        uint64_t LastUsedFrame = 0U;
+        uint64_t PackHash = 0U;
+        uint32_t ImageSlot = 10U;
+      };
+      std::unordered_map<uint64_t, MockTex> liveTextures;
+      constexpr uint64_t kNowFrame = 100000U;
+      constexpr uint64_t kHashRoom1Old = 0x5901ULL;
+      constexpr uint64_t kHashRoom2Old = 0x5902ULL;
+      constexpr uint64_t kHashRoom3Mid = 0x5903ULL;
+      constexpr uint64_t kHashBootUi = 0x5904ULL;
+      constexpr uint64_t kHashDestRoomPartial = 0x5905ULL;
+      constexpr uint64_t kHashRecentActive = 0x5906ULL;
+      constexpr uint64_t kHashSharedDuplicate = 0x5907ULL;
+
+      // Room 1 & 2 oldest idle textures (20 MiB each), Room 3 mid-age (20 MiB),
+      // Boot UI (very old but protected), Destination room partial survivor (very old
+      // but protected via IsCurrentScenePrewarmHash), Recent active (idle 5f < 30f),
+      // plus shared hash held by two entries to verify exact refcount preservation.
+      liveTextures[1U] = {20U * kMib, 1000U, kHashRoom1Old, 11U};
+      liveTextures[2U] = {20U * kMib, 2000U, kHashRoom2Old, 12U};
+      liveTextures[3U] = {20U * kMib, 50000U, kHashRoom3Mid, 13U};
+      liveTextures[4U] = {16U * kMib, 500U, kHashBootUi, 14U};
+      liveTextures[5U] = {16U * kMib, 600U, kHashDestRoomPartial, 15U};
+      liveTextures[6U] = {16U * kMib, kNowFrame - 5U, kHashRecentActive, 16U};
+      liveTextures[7U] = {8U * kMib, 1500U, kHashSharedDuplicate, 17U};
+      liveTextures[8U] = {8U * kMib, kNowFrame - 2U, kHashSharedDuplicate, 18U};
+      for (const auto& [k, t] : liveTextures) {
+        (void)k;
+        NoteReplacementHashGpuResident(t.PackHash);
+      }
+
+      uint64_t totalBytes = 1148U * kMib;
+      std::vector<uint64_t> evictedKeys;
+      const auto isProtected = [&](uint64_t /*key*/, const MockTex& t) noexcept {
+        return t.PackHash == kHashBootUi || t.PackHash == kHashDestRoomPartial;
+      };
+      const uint64_t freed = CollectPreUploadLruEvictions(
+          liveTextures, kNowFrame, totalBytes, curtainPlan.TargetBudgetBytes,
+          curtainPlan.MinIdleFrames, isProtected, evictedKeys);
+      // Must evict in strict oldest-LRU order: key 1 (frame 1000, 20 MiB),
+      // key 7 (frame 1500, 8 MiB -> total 28 MiB -> 1120 MiB exact!).
+      // Key 2 (frame 2000), Boot UI (frame 500), Dest survivor (frame 600),
+      // Recent active (idle 5f), and key 8 (idle 2f) must ALL remain intact!
+      Require(evictedKeys.size() == 2U && evictedKeys[0] == 1U && evictedKeys[1] == 7U &&
+                  freed == 28U * kMib,
+              "Wave 59A: LRU eviction must pick oldest unprotected idle entries in strict age order");
+      for (uint64_t k : evictedKeys) {
+        const auto it = liveTextures.find(k);
+        Require(it != liveTextures.end(), "Wave 59A: evicted key must exist");
+        totalBytes -= std::min(totalBytes, it->second.Bytes);
+        ReleaseReplacementHashGpuResident(it->second.PackHash);
+        liveTextures.erase(it);
+      }
+      Require(totalBytes == 1120U * kMib &&
+                  totalBytes + 16U * kMib + kPreUploadMinHeadroomBytes <= kBudget,
+              "Wave 59A: evicted VRAM meets target budget with room for incoming 16 MiB 4K texture");
+      Require(!IsReplacementHashGpuResident(kHashRoom1Old),
+              "Wave 59A: evicted old-room hash immediately reports non-resident for future re-entry");
+      Require(IsReplacementHashGpuResident(kHashSharedDuplicate),
+              "Wave 59A: shared hash stays GPU-resident while live active duplicate still holds a ref");
+      Require(IsReplacementHashGpuResident(kHashBootUi) &&
+                  IsReplacementHashGpuResident(kHashDestRoomPartial) &&
+                  IsReplacementHashGpuResident(kHashRecentActive) &&
+                  IsReplacementHashGpuResident(kHashRoom2Old),
+              "Wave 59A: protected boot/dest/recent/newer textures remain untouched and GPU-resident");
+
+      // Extreme applet-mode saturation: when ALL remaining textures are active or
+      // protected, eviction frees 0 bytes cleanly with zero infinite loop or crash.
+      std::unordered_map<uint64_t, MockTex> allProtected;
+      allProtected[1U] = {96U * kMib, kNowFrame - 1U, kHashRecentActive, 11U};
+      allProtected[2U] = {92U * kMib, 100U, kHashDestRoomPartial, 12U};
+      const auto appletPlan = PlanPreUploadVramHeadroom(
+          188U * kMib, 192U * kMib, 8U * kMib, /*includeScenePrewarm=*/true, /*bypassStripQueue=*/true);
+      Require(appletPlan.NeedsEviction, "Wave 59A: saturated applet budget requests eviction");
+      const uint64_t appletFreed = CollectPreUploadLruEvictions(
+          allProtected, kNowFrame, 188U * kMib, appletPlan.TargetBudgetBytes,
+          appletPlan.MinIdleFrames, isProtected, evictedKeys);
+      Require(appletFreed == 0U && evictedKeys.empty(),
+              "Wave 59A: all-active/protected VRAM returns 0 evicted cleanly without touching live scene");
+      ClearReplacementHashesGpuResident();
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 58A EpochPreUploadEviction + LiveTrickleGate + Wave 59A LongSessionVramHeadroom: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

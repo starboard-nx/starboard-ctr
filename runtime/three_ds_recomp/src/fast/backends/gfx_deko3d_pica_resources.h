@@ -1151,6 +1151,9 @@ class PicaResources {
     void AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLargeStrips, bool allowBootEntries,
                                     bool boosted = false);
     void PruneStaleScenePreUploadedReplacements(uint64_t currentSceneEpoch) noexcept;
+    uint64_t MakePreUploadVramRoom(const PreUploadVramHeadroomPlan& plan,
+                                   const ::Sm3dl::Renderer::AzaharTexturePackRuntime& packRuntime);
+    bool EvictOldestUnusedBootPreUploadedReplacement() noexcept;
     void ClearPreUploadedReplacements(bool retireForGpu) noexcept;
     std::unordered_map<uint64_t, PreUploadedReplacement> mPreUploadedReplacements;
     std::unordered_set<uint64_t> mPreUploadAttemptedSourceIds;

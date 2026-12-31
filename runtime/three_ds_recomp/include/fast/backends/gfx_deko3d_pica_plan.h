@@ -10314,6 +10314,99 @@ inline constexpr size_t kPicaMaxPendingStripUploads = 8U;
     return !isCurrentSceneHash && alreadyAttemptedSourceId;
 }
 
+// Long-session VRAM headroom policy for scene-prewarm pre-uploads: once a
+// multi-room session fills mTextures near mBudgetBytes, proactively evict the
+// oldest unused LRU textures (idle >= kPreUploadEvictMinIdleFrames, never
+// touching active/in-flight frames, boot/UI seeds, or destination-scene hashes)
+// so curtain and live-trickle pre-uploads keep working across long sessions.
+inline constexpr uint64_t kPreUploadMinHeadroomBytes = 8ULL << 20;
+inline constexpr uint64_t kPreUploadEvictMinIdleFrames = 30U;
+inline constexpr uint64_t kPreUploadCurtainEvictHeadroomBytes = 32ULL << 20;
+inline constexpr uint64_t kPreUploadTrickleEvictHeadroomBytes = 12ULL << 20;
+
+struct PreUploadVramHeadroomPlan {
+    bool NeedsEviction = false;
+    uint64_t TargetBudgetBytes = 0U;
+    uint64_t MinIdleFrames = kPreUploadEvictMinIdleFrames;
+};
+
+[[nodiscard]] constexpr PreUploadVramHeadroomPlan PlanPreUploadVramHeadroom(
+    uint64_t currentTextureBytes, uint64_t budgetBytes, uint64_t incomingBytes,
+    bool includeScenePrewarm, bool bypassStripQueue) noexcept {
+    PreUploadVramHeadroomPlan plan{};
+    if (!includeScenePrewarm || budgetBytes <= kPreUploadMinHeadroomBytes) {
+        return plan;
+    }
+    const uint64_t reserve =
+        (incomingBytes <= std::numeric_limits<uint64_t>::max() - kPreUploadMinHeadroomBytes)
+            ? (incomingBytes + kPreUploadMinHeadroomBytes)
+            : std::numeric_limits<uint64_t>::max();
+    if (reserve < budgetBytes && currentTextureBytes <= budgetBytes - reserve) {
+        return plan;
+    }
+    const uint64_t trickleFloor =
+        (incomingBytes <= std::numeric_limits<uint64_t>::max() - (4ULL << 20))
+            ? (incomingBytes + (4ULL << 20))
+            : std::numeric_limits<uint64_t>::max();
+    const uint64_t desiredCushion =
+        bypassStripQueue
+            ? (reserve > kPreUploadCurtainEvictHeadroomBytes ? reserve : kPreUploadCurtainEvictHeadroomBytes)
+            : (trickleFloor > kPreUploadTrickleEvictHeadroomBytes
+                   ? trickleFloor
+                   : kPreUploadTrickleEvictHeadroomBytes);
+    const uint64_t cappedReserve = reserve < budgetBytes ? reserve : budgetBytes;
+    const uint64_t halfBudget = budgetBytes / 2U;
+    const uint64_t maxCushion = halfBudget > cappedReserve ? halfBudget : cappedReserve;
+    const uint64_t clampedCushion = desiredCushion < maxCushion ? desiredCushion : maxCushion;
+    plan.NeedsEviction = true;
+    plan.TargetBudgetBytes = budgetBytes > clampedCushion ? (budgetBytes - clampedCushion) : 0U;
+    plan.MinIdleFrames = kPreUploadEvictMinIdleFrames;
+    return plan;
+}
+
+// Collects the oldest idle, non-protected entries from `entries` (a map whose
+// values expose `Bytes` and `LastUsedFrame`) until `totalBytes` drops to or
+// below `targetBudgetBytes`. Returns total bytes planned for reclamation.
+template <typename Map, typename ProtectedFn>
+[[nodiscard]] inline uint64_t CollectPreUploadLruEvictions(
+    const Map& entries, uint64_t currentFrame, uint64_t totalBytes,
+    uint64_t targetBudgetBytes, uint64_t minIdleFrames,
+    ProtectedFn&& isProtected, std::vector<typename Map::key_type>& outKeys) {
+    outKeys.clear();
+    if (totalBytes <= targetBudgetBytes) {
+        return 0U;
+    }
+    std::vector<std::pair<uint64_t, const typename Map::value_type*>> candidates;
+    candidates.reserve(entries.size());
+    for (const auto& entry : entries) {
+        const uint64_t lastUsed = entry.second.LastUsedFrame;
+        const uint64_t idleFrames = currentFrame > lastUsed ? (currentFrame - lastUsed) : 0U;
+        if (idleFrames < minIdleFrames || entry.second.Bytes == 0U ||
+            isProtected(entry.first, entry.second)) {
+            continue;
+        }
+        candidates.emplace_back(lastUsed, &entry);
+    }
+    if (candidates.empty()) {
+        return 0U;
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+    uint64_t remaining = totalBytes;
+    uint64_t freed = 0U;
+    for (const auto& [lastUsed, entry] : candidates) {
+        (void)lastUsed;
+        if (remaining <= targetBudgetBytes) {
+            break;
+        }
+        outKeys.push_back(entry->first);
+        const uint64_t dec = std::min(remaining, entry->second.Bytes);
+        remaining -= dec;
+        freed += dec;
+    }
+    return freed;
+}
+
 // Zero-hitch live-gameplay VRAM trickle budgets for off-camera scene-prewarm
 // textures that finish decoding during seamless transitions or after a black
 // curtain lifts. Large textures route through the non-hitching strip queue

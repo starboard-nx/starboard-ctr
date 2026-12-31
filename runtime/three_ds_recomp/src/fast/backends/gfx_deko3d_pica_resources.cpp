@@ -7012,6 +7012,86 @@ void PicaResources::PruneStaleScenePreUploadedReplacements(uint64_t currentScene
     }
 }
 
+uint64_t PicaResources::MakePreUploadVramRoom(
+    const PreUploadVramHeadroomPlan& plan,
+    const ::Sm3dl::Renderer::AzaharTexturePackRuntime& packRuntime) {
+    if (!plan.NeedsEviction || mTextureBytes <= plan.TargetBudgetBytes) {
+        return 0U;
+    }
+    const auto isProtected = [&](const PicaImageKey& /*key*/, const Texture& tex) noexcept -> bool {
+        if (tex.ImageSlot == kFallbackColorImage) {
+            return true;
+        }
+        if (tex.PackHash != 0U &&
+            (packRuntime.IsBootPrewarmHash(tex.PackHash) ||
+             packRuntime.IsCurrentScenePrewarmHash(tex.PackHash))) {
+            return true;
+        }
+        return false;
+    };
+    const uint64_t plannedBytes = CollectPreUploadLruEvictions(
+        mTextures, mFrame, mTextureBytes, plan.TargetBudgetBytes, plan.MinIdleFrames,
+        isProtected, mTextureEvictions);
+    if (mTextureEvictions.empty()) {
+        return 0U;
+    }
+    InvalidateTextureL1();
+    uint64_t freedBytes = 0U;
+    for (const auto& key : mTextureEvictions) {
+        const auto found = mTextures.find(key);
+        if (found == mTextures.end()) {
+            continue;
+        }
+        const uint64_t dec = std::min(mTextureBytes, found->second.Bytes);
+        mTextureBytes -= dec;
+        freedBytes += dec;
+        RetireImage(found->second, std::min(found->second.LastUsedFrame, mFrame));
+        mTextures.erase(found);
+        AccountTextureRetirement(mStats, PicaTextureRetirementReason::BudgetEviction);
+        if (!key.IsReplacement && key.Levels != 0U) {
+            Sm3dl::SharedPicaPredecodeCache().Forget(
+                {key.ContentHash, key.Width, key.Height, key.Format, key.Levels});
+        }
+    }
+    mTextureEvictions.clear();
+    mStats.TextureBytes = mTextureBytes;
+    // Evicted entries have idleFrames >= kPreUploadEvictMinIdleFrames (30) >>
+    // kFramesInFlight (3), so CollectRetiredImages safely returns their slab
+    // memory and descriptor slots immediately on this frame for CreateImage().
+    CollectRetiredImages(mFrame);
+    (void)plannedBytes;
+    return freedBytes;
+}
+
+bool PicaResources::EvictOldestUnusedBootPreUploadedReplacement() noexcept {
+    if (mPreUploadedReplacements.empty()) {
+        return false;
+    }
+    auto oldest = mPreUploadedReplacements.end();
+    for (auto it = mPreUploadedReplacements.begin(); it != mPreUploadedReplacements.end(); ++it) {
+        if (it->second.FromScenePrewarm) {
+            continue;
+        }
+        const uint64_t lastUsed = it->second.Tex.LastUsedFrame;
+        const uint64_t idleFrames = mFrame > lastUsed ? (mFrame - lastUsed) : 0U;
+        if (idleFrames < kPreUploadEvictMinIdleFrames) {
+            continue;
+        }
+        if (oldest == mPreUploadedReplacements.end() || lastUsed < oldest->second.Tex.LastUsedFrame) {
+            oldest = it;
+        }
+    }
+    if (oldest == mPreUploadedReplacements.end()) {
+        return false;
+    }
+    mTextureBytes -= std::min(mTextureBytes, oldest->second.Tex.Bytes);
+    RetireImage(oldest->second.Tex, std::min(oldest->second.Tex.LastUsedFrame, mFrame));
+    mPreUploadedReplacements.erase(oldest);
+    mStats.TextureBytes = mTextureBytes;
+    CollectRetiredImages(mFrame);
+    return true;
+}
+
 void PicaResources::ClearPreUploadedReplacements(bool retireForGpu) noexcept {
     for (auto& [sourceId, entry] : mPreUploadedReplacements) {
         mTextureBytes -= std::min(mTextureBytes, entry.Tex.Bytes);
@@ -7058,8 +7138,18 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
     PruneStaleScenePreUploadedReplacements(currentSceneEpoch);
     constexpr size_t kMaxPreUploadedTextures = 256U;
     constexpr uint64_t kMaxSinglePreUploadBytes = 24ULL << 20;
+    if (includeScenePrewarm) {
+        while (mPreUploadedReplacements.size() >= kMaxPreUploadedTextures &&
+               EvictOldestUnusedBootPreUploadedReplacement()) {
+        }
+        const PreUploadVramHeadroomPlan entryHeadroom = PlanPreUploadVramHeadroom(
+            mTextureBytes, mBudgetBytes, /*incomingBytes=*/0U, includeScenePrewarm, bypassStripQueue);
+        if (entryHeadroom.NeedsEviction) {
+            (void)MakePreUploadVramRoom(entryHeadroom, packRuntime);
+        }
+    }
     if (mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
-        mTextureBytes + (8ULL << 20) >= mBudgetBytes) {
+        mTextureBytes + kPreUploadMinHeadroomBytes > mBudgetBytes) {
         if (isLiveTrickle && sceneReadyRev != 0U) {
             mLastTrickledSceneReadyRev = sceneReadyRev;
         }
@@ -7090,8 +7180,15 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
     bool deferredRemaining = false;
     const uint64_t maxDirectBytes = bypassStripQueue ? kMaxSinglePreUploadBytes : (16ULL << 20);
     for (const auto& replacementPtr : mPreUploadedReplacementScratch) {
-        if (replacementPtr == nullptr || mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
-            mTextureBytes + (8ULL << 20) >= mBudgetBytes) {
+        if (replacementPtr == nullptr) {
+            break;
+        }
+        if (mPreUploadedReplacements.size() >= kMaxPreUploadedTextures) {
+            if (!includeScenePrewarm || !EvictOldestUnusedBootPreUploadedReplacement()) {
+                break;
+            }
+        }
+        if (!includeScenePrewarm && mTextureBytes + kPreUploadMinHeadroomBytes > mBudgetBytes) {
             break;
         }
         const auto& replacement = *replacementPtr;
@@ -7185,6 +7282,21 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             }
             continue;
         }
+        if (includeScenePrewarm) {
+            const PreUploadVramHeadroomPlan itemHeadroom = PlanPreUploadVramHeadroom(
+                mTextureBytes, mBudgetBytes, stagingBytes, includeScenePrewarm, bypassStripQueue);
+            if (itemHeadroom.NeedsEviction) {
+                (void)MakePreUploadVramRoom(itemHeadroom, packRuntime);
+            }
+            if (mTextureBytes + stagingBytes + kPreUploadMinHeadroomBytes > mBudgetBytes) {
+                if (mTextureBytes + kPreUploadMinHeadroomBytes >= mBudgetBytes) {
+                    // No further idle LRU textures remain evictable under the
+                    // live headroom guard; stop cleanly without stalling curtains.
+                    break;
+                }
+                continue;
+            }
+        }
         const bool entryFromScenePrewarm =
             isCurrentSceneHash && !packRuntime.IsBootPrewarmHash(replacement.NativeHash);
         const uint64_t entrySceneEpoch = entryFromScenePrewarm ? currentSceneEpoch : 0U;
@@ -7230,7 +7342,11 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
         }
         Texture texture;
-        if (!CreateImage(texture, dkFormat, replacement.Width, replacement.Height, levels)) {
+        bool imageCreated = CreateImage(texture, dkFormat, replacement.Width, replacement.Height, levels);
+        if (!imageCreated && includeScenePrewarm && ReleaseGpuFreeLargeStaging() != 0U) {
+            imageCreated = CreateImage(texture, dkFormat, replacement.Width, replacement.Height, levels);
+        }
+        if (!imageCreated) {
             deferredRemaining = true;
             break;
         }
