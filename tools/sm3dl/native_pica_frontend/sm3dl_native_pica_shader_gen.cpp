@@ -1990,6 +1990,8 @@ bool GenerateSm3dlPicaVertexShader(
     if (options.BuildTemporalProgram && !options.PositionOnly) {
         temporalProgram = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
         temporalProgram->AffineLayout = DescribeSm3dlAffineUniforms(packet, state);
+        temporalProgram->CmbTextureCoordinates =
+            DescribeSm3dlCmbTextureCoordinates(packet, state);
         {
             // DP4 (opcode 0x02) with source 1 a float uniform of c86..c89
             // (register indices 0x20 + 86 .. 0x20 + 89), in the code reachable

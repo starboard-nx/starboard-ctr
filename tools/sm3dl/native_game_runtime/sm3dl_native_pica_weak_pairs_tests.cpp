@@ -10891,6 +10891,333 @@ int main() {
                                       std::fabs(mf[6][3] - (-20.0F)) < 1e-3F,
                                   "Wave 56-5b: local spinning object keeps exact fixed translation (zero orbit wobble)");
                         }
+
+                        // Wave 56B-1: Scale = 0.01 view-space matrix under !HasModel
+                        // (requireOriginDominance = true) with camera walk dc_view = 5.0
+                        // and 3 deg orbit at |t| = 5000. Without view-space scaling of
+                        // (cB - cA), |dc_obj|^2 = 500^2 = 250000 > |dt|^2 = 262^2,
+                        // falsely rejecting origin dominance and causing ~1.71 units sag.
+                        {
+                            auto makeScaledOrbitView = [](float yawDeg, float scale, float cxView, float cyView,
+                                                          float czView) {
+                                const float r = yawDeg * 3.14159265358979323846F / 180.0F;
+                                const float c = std::cos(r);
+                                const float s = std::sin(r);
+                                const float tx = -(c * cxView - s * czView);
+                                const float ty = -cyView;
+                                const float tz = -(s * cxView + c * czView);
+                                return std::array<std::array<float, 4>, 3>{{
+                                    {scale * c, 0.0F, -scale * s, tx},
+                                    {0.0F, scale, 0.0F, ty},
+                                    {scale * s, 0.0F, scale * c, tz},
+                                }};
+                            };
+                            const float kScale = 0.01F;
+                            const auto sv0 = makeScaledOrbitView(0.0F, kScale, 5000.0F, 100.0F, 0.0F);
+                            const auto sv1 = makeScaledOrbitView(3.0F, kScale, 5005.0F, 100.0F, 0.0F);
+                            const auto svExact = makeScaledOrbitView(1.5F, kScale, 5002.5F, 100.0F, 0.0F);
+                            Sm3dlPicaVisualFrame f0, f1;
+                            f0.Sequence = 996U;
+                            f1.Sequence = 997U;
+                            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f0.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f1.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f0.Draws.push_back(makeViewDraw(1U, camOnlyProg, sv0));
+                            f1.Draws.push_back(makeViewDraw(2U, camOnlyProg, sv1));
+                            Sm3dlPicaPreparedVisualTransition tr;
+                            Sm3dlPicaVisualFrameViewSample mid;
+                            Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                      mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                                  "Wave 56B-1a: 0.01-scaled orbiting view samples cleanly");
+                            const auto& mf = mid.Draws[0].VertexUniforms->Floats;
+                            // Object-space ground vertex at (500250, 10000, -5000) maps to view ~(0, 0, -50).
+                            const float px = 500250.0F, py = 10000.0F, pz = -5000.0F;
+                            const float vx = mf[4][0] * px + mf[4][1] * py + mf[4][2] * pz + mf[4][3];
+                            const float vz = mf[6][0] * px + mf[6][1] * py + mf[6][2] * pz + mf[6][3];
+                            const float ex = svExact[0][0] * px + svExact[0][1] * py + svExact[0][2] * pz + svExact[0][3];
+                            const float ez = svExact[2][0] * px + svExact[2][1] * py + svExact[2][2] * pz + svExact[2][3];
+                            Check(std::fabs(vx - ex) < 1e-2F && std::fabs(vz - ez) < 1e-2F,
+                                  "Wave 56B-1a: 0.01-scaled orbiting view has zero radial sag");
+
+                            // Negative: 0.01-scaled spinning local object at fixed view translation.
+                            const float r1 = 3.0F * 3.14159265358979323846F / 180.0F;
+                            const std::array<std::array<float, 4>, 3> sSpin0{{
+                                {kScale, 0.0F, 0.0F, 5000.0F},
+                                {0.0F, kScale, 0.0F, 0.0F},
+                                {0.0F, 0.0F, kScale, -20.0F},
+                            }};
+                            const std::array<std::array<float, 4>, 3> sSpin1{{
+                                {kScale * std::cos(r1), 0.0F, -kScale * std::sin(r1), 5000.0F},
+                                {0.0F, kScale, 0.0F, 0.0F},
+                                {kScale * std::sin(r1), 0.0F, kScale * std::cos(r1), -20.0F},
+                            }};
+                            Sm3dlPicaVisualFrame fs0, fs1;
+                            fs0.Sequence = 998U;
+                            fs1.Sequence = 999U;
+                            fs0.TopTransfer.InputPhysicalAddress = kTopColor;
+                            fs0.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            fs1.TopTransfer.InputPhysicalAddress = kTopColor;
+                            fs1.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            fs0.Draws.push_back(makeViewDraw(1U, camOnlyProg, sSpin0));
+                            fs1.Draws.push_back(makeViewDraw(2U, camOnlyProg, sSpin1));
+                            Sm3dlPicaPreparedVisualTransition trSpin;
+                            Sm3dlPicaVisualFrameViewSample midSpin;
+                            Check(trSpin.Prepare(fs0, fs1) && trSpin.Sample(fs0, fs1, 0.5F, midSpin) &&
+                                      midSpin.Draws.size() == 1U && midSpin.Draws[0].VertexUniforms.has_value(),
+                                  "Wave 56B-1b: 0.01-scaled spinning local object samples cleanly");
+                            const auto& ms = midSpin.Draws[0].VertexUniforms->Floats;
+                            Check(std::fabs(ms[4][3] - 5000.0F) < 1e-3F &&
+                                      std::fabs(ms[6][3] - (-20.0F)) < 1e-3F,
+                                  "Wave 56B-1b: 0.01-scaled spinning local object keeps exact fixed translation");
+                        }
+
+                        // Wave 56B-2: ApplyRigidUniformMatrixGroups non-NW4C MOVA palette path
+                        // with 0.01-scaled orbiting view-space bone slots (c20..c25) vs fixed
+                        // spinning bone slots.
+                        {
+                            auto encDp4Idx = [](uint32_t dst, uint32_t src1, uint32_t idx, uint32_t src2, uint32_t swz) {
+                                return (0x02U << 26U) | ((dst & 0x1FU) << 21U) | ((idx & 0x3U) << 19U) |
+                                       ((src1 & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U) | (swz & 0x7FU);
+                            };
+                            auto palWords = std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{
+                                encDp4Idx(16U, 32U + 20U, 1U, 0U, 1U),
+                                encDp4Idx(16U, 32U + 21U, 1U, 0U, 2U),
+                                encDp4Idx(16U, 32U + 22U, 1U, 0U, 3U),
+                                encDp4(0U, 32U + 0U, 16U, 1U),
+                                encDp4(0U, 32U + 1U, 16U, 2U),
+                                encDp4(0U, 32U + 2U, 16U, 3U),
+                                encDp4(0U, 32U + 3U, 16U, 4U),
+                                0x22U << 26U,
+                            });
+                            auto palProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                            palProg->ProgramWords = palWords;
+                            palProg->SwizzleWords = camSwz;
+                            palProg->UsesAddressRegister = true;
+                            palProg->OutputSemantics[0] = {0U, 0U};
+                            palProg->OutputSemantics[1] = {0U, 1U};
+                            palProg->OutputSemantics[2] = {0U, 2U};
+                            palProg->OutputSemantics[3] = {0U, 3U};
+                            palProg->UsesWorldProjectionRows = false;
+
+                            auto makeScaledOrbit = [](float yawDeg, float scale, float cxView, float cyView,
+                                                      float czView) {
+                                const float r = yawDeg * 3.14159265358979323846F / 180.0F;
+                                const float c = std::cos(r);
+                                const float s = std::sin(r);
+                                return std::array<std::array<float, 4>, 3>{{
+                                    {scale * c, 0.0F, -scale * s, -(c * cxView - s * czView)},
+                                    {0.0F, scale, 0.0F, -cyView},
+                                    {scale * s, 0.0F, scale * c, -(s * cxView + c * czView)},
+                                }};
+                            };
+                            const float kScale = 0.01F;
+                            const auto b0s0 = makeScaledOrbit(0.0F, kScale, 5000.0F, 100.0F, 0.0F);
+                            const auto b1s0 = makeScaledOrbit(3.0F, kScale, 5005.0F, 100.0F, 0.0F);
+                            const auto bEs0 = makeScaledOrbit(1.5F, kScale, 5002.5F, 100.0F, 0.0F);
+                            const auto b0s1 = makeScaledOrbit(0.0F, kScale, 4800.0F, 120.0F, 30.0F);
+                            const auto b1s1 = makeScaledOrbit(3.0F, kScale, 4805.0F, 120.0F, 30.0F);
+                            const auto bEs1 = makeScaledOrbit(1.5F, kScale, 4802.5F, 120.0F, 30.0F);
+                            const auto identityView = makeScaledOrbit(0.0F, 1.0F, 0.0F, 0.0F, 0.0F);
+
+                            auto makePalDraw = [&](uint64_t subId,
+                                                   const std::array<std::array<float, 4>, 3>& slot0,
+                                                   const std::array<std::array<float, 4>, 3>& slot1) {
+                                auto d = makeViewDraw(subId, palProg, identityView);
+                                d.VertexShader.StateKey = 0x560B2001ULL;
+                                auto& f = d.VertexShader.Uniforms.Floats;
+                                f[20] = slot0[0]; f[21] = slot0[1]; f[22] = slot0[2];
+                                f[23] = slot1[0]; f[24] = slot1[1]; f[25] = slot1[2];
+                                return d;
+                            };
+                            Sm3dlPicaVisualFrame f0, f1;
+                            f0.Sequence = 1000U;
+                            f1.Sequence = 1001U;
+                            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f0.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f1.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f0.Draws.push_back(makePalDraw(1U, b0s0, b0s1));
+                            f1.Draws.push_back(makePalDraw(2U, b1s0, b1s1));
+                            Sm3dlPicaPreparedVisualTransition tr;
+                            Sm3dlPicaVisualFrameViewSample mid;
+                            Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                      mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                                  "Wave 56B-2a: non-NW4C 0.01-scaled orbiting palette samples cleanly");
+                            const auto& mf = mid.Draws[0].VertexUniforms->Floats;
+                            Check(std::fabs(mf[20][3] - bEs0[0][3]) < 1e-2F &&
+                                      std::fabs(mf[22][3] - bEs0[2][3]) < 1e-2F &&
+                                      std::fabs(mf[23][3] - bEs1[0][3]) < 1e-2F &&
+                                      std::fabs(mf[25][3] - bEs1[2][3]) < 1e-2F,
+                                  "Wave 56B-2a: non-NW4C 0.01-scaled orbiting palette bones have zero radial sag");
+
+                            // Negative: fixed-translation 0.01-scaled spinning bones keep exact translation.
+                            const float r1 = 3.0F * 3.14159265358979323846F / 180.0F;
+                            const std::array<std::array<float, 4>, 3> pSpin0{{
+                                {kScale, 0.0F, 0.0F, 5000.0F},
+                                {0.0F, kScale, 0.0F, 0.0F},
+                                {0.0F, 0.0F, kScale, -20.0F},
+                            }};
+                            const std::array<std::array<float, 4>, 3> pSpin1{{
+                                {kScale * std::cos(r1), 0.0F, -kScale * std::sin(r1), 5000.0F},
+                                {0.0F, kScale, 0.0F, 0.0F},
+                                {kScale * std::sin(r1), 0.0F, kScale * std::cos(r1), -20.0F},
+                            }};
+                            Sm3dlPicaVisualFrame fs0, fs1;
+                            fs0.Sequence = 1002U;
+                            fs1.Sequence = 1003U;
+                            fs0.TopTransfer.InputPhysicalAddress = kTopColor;
+                            fs0.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            fs1.TopTransfer.InputPhysicalAddress = kTopColor;
+                            fs1.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            fs0.Draws.push_back(makePalDraw(1U, pSpin0, pSpin0));
+                            fs1.Draws.push_back(makePalDraw(2U, pSpin1, pSpin1));
+                            Sm3dlPicaPreparedVisualTransition trSpin;
+                            Sm3dlPicaVisualFrameViewSample midSpin;
+                            Check(trSpin.Prepare(fs0, fs1) && trSpin.Sample(fs0, fs1, 0.5F, midSpin) &&
+                                      midSpin.Draws.size() == 1U && midSpin.Draws[0].VertexUniforms.has_value(),
+                                  "Wave 56B-2b: 0.01-scaled spinning palette bones sample cleanly");
+                            const auto& ms = midSpin.Draws[0].VertexUniforms->Floats;
+                            Check(std::fabs(ms[20][3] - 5000.0F) < 1e-3F &&
+                                      std::fabs(ms[22][3] - (-20.0F)) < 1e-3F,
+                                  "Wave 56B-2b: 0.01-scaled spinning palette bones keep exact fixed translation");
+                        }
+
+                        // Wave 56B-3: Extended 507-word CMB shader (kSm3dlCmbExtendedAffineLayout):
+                        // v7 bone indices (slots 0..15), c91.w influence count, SE(3) factored
+                        // motion at Scale = 0.01 / |t| = 5000, and DescribeSm3dlTextureTranslations
+                        // (v4/v5/v6 inputs, c92 == 0/2/3/4 and mode == 1 excluded, Repeat unwrap).
+                        {
+                            auto extCmbProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                            extCmbProg->AffineLayout = kSm3dlCmbExtendedAffineLayout;
+                            extCmbProg->CmbTextureCoordinates = {true, true, true};
+                            extCmbProg->UsesAddressRegister = true;
+                            extCmbProg->UsesWorldProjectionRows = false;
+
+                            auto makeScaledOrbit = [](float yawDeg, float scale, float cxView, float cyView,
+                                                      float czView) {
+                                const float r = yawDeg * 3.14159265358979323846F / 180.0F;
+                                const float c = std::cos(r);
+                                const float s = std::sin(r);
+                                return std::array<std::array<float, 4>, 3>{{
+                                    {scale * c, 0.0F, -scale * s, -(c * cxView - s * czView)},
+                                    {0.0F, scale, 0.0F, -cyView},
+                                    {scale * s, 0.0F, scale * c, -(s * cxView + c * czView)},
+                                }};
+                            };
+                            const float kScale = 0.01F;
+                            const auto idView = makeScaledOrbit(0.0F, 1.0F, 0.0F, 0.0F, 0.0F);
+                            const auto m0a = makeScaledOrbit(0.0F, kScale, 5000.0F, 100.0F, 0.0F);
+                            const auto m0b = makeScaledOrbit(3.0F, kScale, 5000.0F, 100.0F, 0.0F);
+                            const auto m0e = makeScaledOrbit(1.5F, kScale, 5000.0F, 100.0F, 0.0F);
+                            const auto m15a = makeScaledOrbit(0.0F, kScale, 4900.0F, 110.0F, 20.0F);
+                            const auto m15b = makeScaledOrbit(3.0F, kScale, 4900.0F, 110.0F, 20.0F);
+                            const auto m15e = makeScaledOrbit(1.5F, kScale, 4900.0F, 110.0F, 20.0F);
+
+                            auto boneBytes = std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{
+                                0U, 7U, 15U, 0U,
+                                15U, 0U, 7U, 0U,
+                                7U, 15U, 0U, 0U,
+                            });
+                            auto makeExtCmbDraw = [&](uint64_t subId, float yawDeg, float scrollU,
+                                                      std::shared_ptr<const std::vector<uint8_t>> bones) {
+                                auto d = makeViewDraw(subId, extCmbProg, idView);
+                                d.VertexShader.StateKey = 0x560B3001ULL;
+                                d.VertexCount = 3U;
+                                d.State.Textures[0].Enabled = true;
+                                d.State.Textures[0].Type = 0U;
+                                d.State.Textures[0].WrapS = 2U; // Repeat
+                                d.State.Textures[0].WrapT = 2U;
+                                Sm3dlPicaVulkanVertexBinding vb{};
+                                vb.Binding = 0U;
+                                vb.ByteStride = 4U;
+                                vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                                vb.SharedBytes = std::move(bones);
+                                vb.SharedByteSize = 12U;
+                                d.VertexBindings.push_back(std::move(vb));
+                                Sm3dlPicaVulkanVertexAttribute attr{};
+                                attr.Location = 7U; // v7 bone indices (extended CMB)
+                                attr.Binding = 0U;
+                                attr.Format = Sm3dlPicaVertexFormat::UnsignedByte;
+                                attr.ComponentCount = 4U;
+                                attr.ByteOffset = 0U;
+                                d.VertexAttributes.push_back(attr);
+                                auto& u = d.VertexShader.Uniforms;
+                                u.BooleanMask = 2U | 4U | 8U | (1U << 6U); // b1 UV, b2 skin, b3 multi, b6 uv0 scale
+                                auto& f = u.Floats;
+                                f[10] = {1.0F, 0.0F, 0.0F, scrollU};
+                                f[11] = {0.0F, 1.0F, 0.0F, 0.0F};
+                                const auto s0 = (yawDeg == 0.0F) ? m0a : m0b;
+                                const auto s15 = (yawDeg == 0.0F) ? m15a : m15b;
+                                f[20] = s0[0]; f[21] = s0[1]; f[22] = s0[2];
+                                f[20 + 7 * 3 + 0] = s0[0]; f[20 + 7 * 3 + 1] = s0[1]; f[20 + 7 * 3 + 2] = s0[2];
+                                f[20 + 15 * 3 + 0] = s15[0]; f[20 + 15 * 3 + 1] = s15[1]; f[20 + 15 * 3 + 2] = s15[2];
+                                f[89] = {0.0F, 0.0F, 0.0F, 0.0F};  // mode 0, uv0 source 0
+                                f[91] = {1.0F, 1.0F, 1.0F, 3.0F};  // c91.w = 3 bone influences
+                                f[92] = {1.0F, 2.0F, 0.0F, 99.0F}; // c92.w ignored for extended CMB
+                                f[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+                                f[94] = {0.0F, 0.0F, 0.5F, 1.0F};
+                                f[95] = {3.0F, 4.0F, 0.0F, 0.0F};
+                                return d;
+                            };
+                            Sm3dlPicaVisualFrame f0, f1;
+                            f0.Sequence = 1004U;
+                            f1.Sequence = 1005U;
+                            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f0.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f1.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f0.Draws.push_back(makeExtCmbDraw(1U, 0.0F, 0.9F, boneBytes));
+                            f1.Draws.push_back(makeExtCmbDraw(2U, 3.0F, 0.1F, boneBytes));
+                            Sm3dlPicaPreparedVisualTransition tr;
+                            Sm3dlPicaVisualFrameViewSample mid;
+                            Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                      mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                                  "Wave 56B-3a: extended 507-word CMB draw samples cleanly via factored SE(3)");
+                            const auto& mf = mid.Draws[0].VertexUniforms->Floats;
+                            Check(std::fabs(mf[20][3] - m0e[0][3]) < 1e-2F &&
+                                      std::fabs(mf[22][3] - m0e[2][3]) < 1e-2F &&
+                                      std::fabs(mf[20 + 15 * 3 + 0][3] - m15e[0][3]) < 1e-2F &&
+                                      std::fabs(mf[20 + 15 * 3 + 2][3] - m15e[2][3]) < 1e-2F,
+                                  "Wave 56B-3a: extended CMB slot 0 and slot 15 have zero radial camera sag");
+                            Check(std::fabs(mf[10][3] - 1.0F) < 1e-3F,
+                                  "Wave 56B-3a: extended CMB periodic Repeat scroll 0.9->0.1 unwraps to 1.0");
+
+                            // Unit-level DescribeSm3dlTextureTranslations checks for extended CMB.
+                            Sm3dlPicaDecodedDrawState texState{};
+                            for (size_t uIdx = 0U; uIdx < 3U; ++uIdx) {
+                                texState.Textures[uIdx].Enabled = true;
+                                texState.Textures[uIdx].Type = 0U;
+                                texState.Textures[uIdx].WrapS = 2U;
+                                texState.Textures[uIdx].WrapT = 2U;
+                            }
+                            const Sm3dlCmbTextureCoordinates allCmb{true, true, true};
+                            auto extFloats = f0.Draws[0].VertexShader.Uniforms.Floats;
+                            extFloats[89] = {1.0F, 2.0F, 0.0F, 0.0F}; // mode 0, selectors {1, 2, 0}
+                            extFloats[92] = {1.0F, 2.0F, 0.0F, 0.0F}; // coord0 UV, coord1 proj(2), coord2 off(0)
+                            const uint32_t allBools = 2U | (1U << 6U) | (1U << 7U) | (1U << 8U);
+                            const auto extModelDesc = DescribeSm3dlTextureTranslations(
+                                allCmb, extFloats, allBools, texState, 0U, /*extendedVariant=*/true);
+                            Check(extModelDesc[0].Available() && extModelDesc[0].UniformRow == 10U &&
+                                      extModelDesc[0].InputRegister == 5U && // 4 + selector(1) = v5
+                                      extModelDesc[1].Available() && extModelDesc[1].UniformRow == 11U &&
+                                      !extModelDesc[2].Available() && !extModelDesc[3].Available() &&
+                                      !extModelDesc[4].Available() && !extModelDesc[5].Available(),
+                                  "Wave 56B-3b: extended CMB model mode maps v4..v6 and excludes c92==0 and c92==2");
+                            extFloats[89][3] = 1.0F; // mode 1 excluded on extended CMB
+                            const auto extMode1Desc = DescribeSm3dlTextureTranslations(
+                                allCmb, extFloats, allBools, texState, 0U, /*extendedVariant=*/true);
+                            Check(!extMode1Desc[0].Available() && !extMode1Desc[2].Available() && !extMode1Desc[4].Available(),
+                                  "Wave 56B-3b: extended CMB mode 1 excludes canonical UV unwrapping");
+                            extFloats[89][3] = 2.0F; // board mode ignores c92
+                            extFloats[92] = {2.0F, 3.0F, 4.0F, 0.0F};
+                            const auto extBoardDesc = DescribeSm3dlTextureTranslations(
+                                allCmb, extFloats, allBools, texState, 0U, /*extendedVariant=*/true);
+                            Check(extBoardDesc[0].Available() && extBoardDesc[0].InputRegister == 5U &&
+                                      extBoardDesc[2].Available() && extBoardDesc[2].InputRegister == 6U &&
+                                      extBoardDesc[4].Available() && extBoardDesc[4].InputRegister == 4U,
+                                  "Wave 56B-3b: extended CMB board mode unwraps all 3 coords using v4..v6");
+                        }
                     }
                 }
             }

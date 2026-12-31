@@ -9023,7 +9023,8 @@ void InterpolateVisualLightBinding(
 // vertices address, or nothing for an address it cannot prove.
 std::optional<uint32_t> CmbPaletteVertexSlots(
     const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanVertexAttribute& left,
-    const Sm3dlPicaVulkanDrawPlan& current, const Sm3dlPicaVulkanVertexAttribute& right, size_t influences) {
+    const Sm3dlPicaVulkanDrawPlan& current, const Sm3dlPicaVulkanVertexAttribute& right,
+    size_t influences, uint32_t maxSlots = 10U) {
     const auto indices = current.ResolvedIndexBytes();
     const size_t indexSize = current.IndicesAre16Bit ? 2 : 1;
     if (current.Indexed && current.VertexCount > indices.size() / indexSize) return {};
@@ -9091,6 +9092,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
             return selected;
         };
 
+        const float maxSlotsF = static_cast<float>(maxSlots);
         switch (from.Format) {
         case Sm3dlPicaVertexFormat::UnsignedByte:
             if (sameStream) {
@@ -9098,7 +9100,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
                     const uint8_t* tp = toBase + v * toStride;
                     for (size_t c = 0; c < influences; ++c) {
                         const uint8_t b = tp[c];
-                        if (b >= 10U) return false;
+                        if (b >= maxSlots) return false;
                         selected |= 1U << b;
                     }
                     return true;
@@ -9109,7 +9111,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
                 const uint8_t* tp = toBase + v * toStride;
                 for (size_t c = 0; c < influences; ++c) {
                     const uint8_t b = tp[c];
-                    if (fp[c] != b || b >= 10U) return false;
+                    if (fp[c] != b || b >= maxSlots) return false;
                     selected |= 1U << b;
                 }
                 return true;
@@ -9120,7 +9122,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
                     const uint8_t* tp = toBase + v * toStride;
                     for (size_t c = 0; c < influences; ++c) {
                         const unsigned b = static_cast<unsigned>(static_cast<int8_t>(tp[c]));
-                        if (b >= 10U) return false;
+                        if (b >= maxSlots) return false;
                         selected |= 1U << b;
                     }
                     return true;
@@ -9132,7 +9134,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
                 for (size_t c = 0; c < influences; ++c) {
                     const int8_t a = static_cast<int8_t>(fp[c]);
                     const int8_t b = static_cast<int8_t>(tp[c]);
-                    if (a != b || static_cast<unsigned>(b) >= 10U) return false;
+                    if (a != b || static_cast<unsigned>(b) >= maxSlots) return false;
                     selected |= 1U << static_cast<unsigned>(b);
                 }
                 return true;
@@ -9144,7 +9146,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
                     for (size_t c = 0; c < influences; ++c) {
                         int16_t b = 0;
                         std::memcpy(&b, tp + c * 2U, 2U);
-                        if (static_cast<unsigned>(b) >= 10U) return false;
+                        if (static_cast<unsigned>(b) >= maxSlots) return false;
                         selected |= 1U << static_cast<unsigned>(b);
                     }
                     return true;
@@ -9157,7 +9159,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
                     int16_t a = 0, b = 0;
                     std::memcpy(&a, fp + c * 2U, 2U);
                     std::memcpy(&b, tp + c * 2U, 2U);
-                    if (a != b || static_cast<unsigned>(b) >= 10U) return false;
+                    if (a != b || static_cast<unsigned>(b) >= maxSlots) return false;
                     selected |= 1U << static_cast<unsigned>(b);
                 }
                 return true;
@@ -9170,7 +9172,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
                     float a = 0.0F, b = 0.0F;
                     std::memcpy(&a, fp + c * 4U, 4U);
                     std::memcpy(&b, tp + c * 4U, 4U);
-                    if (!(b >= 0.0F && b < 10.0F) || a != b) return false;
+                    if (!(b >= 0.0F && b < maxSlotsF) || a != b) return false;
                     const uint32_t u = static_cast<uint32_t>(b);
                     if (static_cast<float>(u) != b) return false;
                     selected |= 1U << u;
@@ -9180,6 +9182,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
         }
     }
 
+    const float maxSlotsF = static_cast<float>(maxSlots);
     for (size_t i = 0; i < vertexCount; ++i) {
         int64_t vertex = static_cast<int64_t>(i);
         if (indexed) {
@@ -9193,7 +9196,7 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
             // Reject fractional, wrapped and out-of-palette addresses instead
             // of approximating PICA's MOVA/wrap semantics with a guessed span.
             if (!from.Read(size_t(vertex), component, a) || !to.Read(size_t(vertex), component, b) ||
-                !(b >= 0.0F && b < 10.0F) || a != b) {
+                !(b >= 0.0F && b < maxSlotsF) || a != b) {
                 return {};
             }
             const uint32_t u = static_cast<uint32_t>(b);
@@ -9218,7 +9221,7 @@ struct CmbSlotsMemo {
 std::array<uint64_t, 9> CmbSlotsLayout(
     const Sm3dlPicaVulkanVertexBinding& prevBinding, const Sm3dlPicaVulkanVertexAttribute& left,
     const Sm3dlPicaVulkanVertexBinding& curBinding, const Sm3dlPicaVulkanVertexAttribute& right,
-    const Sm3dlPicaVulkanDrawPlan& current, size_t influences) noexcept {
+    const Sm3dlPicaVulkanDrawPlan& current, size_t influences, uint32_t maxSlots = 10U) noexcept {
     const auto bindingBits = [](const Sm3dlPicaVulkanVertexBinding& binding) noexcept {
         return (uint64_t(binding.ByteStride) << 8) | uint64_t(binding.InputRate == Sm3dlPicaVertexInputRate::PerInstance);
     };
@@ -9235,7 +9238,8 @@ std::array<uint64_t, 9> CmbSlotsLayout(
             : 0ULL;
     return {bindingBits(prevBinding), bindingBits(curBinding), attributeBits(left), attributeBits(right),
             (uint64_t(current.VertexCount) << 8) | (current.Indexed ? 2U : 0U) | (current.IndicesAre16Bit ? 1U : 0U),
-            (uint64_t(uint32_t(current.BaseVertex)) << 8) | uint64_t(influences),
+            (uint64_t(uint32_t(current.BaseVertex)) << 16) | (uint64_t(maxSlots & 0xFFU) << 8) |
+                uint64_t(influences & 0xFFU),
             sliceBits(prevBinding), sliceBits(curBinding), indexSliceBits};
 }
 
@@ -9366,15 +9370,21 @@ std::optional<uint32_t> CmbPaletteSlots(
     const CmbSlotsContext* context = nullptr) {
     const auto& a = previous.VertexShader.Uniforms;
     const auto& b = current.VertexShader.Uniforms;
+    const bool extended =
+        current.VertexShader.TemporalProgram &&
+        IsSm3dlCmbExtendedAffineLayout(current.VertexShader.TemporalProgram->AffineLayout);
+    const uint32_t maxSlots = extended ? 16U : 10U;
+    const uint8_t boneIndexLocation = extended ? 7U : 6U;
     if (a.BooleanMask != b.BooleanMask || a.Integers != b.Integers) return {};
     for (size_t row : {89U, 92U, 93U, 94U, 95U}) if (a.Floats[row] != b.Floats[row]) return {};
+    if (extended && a.Floats[91][3] != b.Floats[91][3]) return {};
     if (b.Floats[93] != std::array<float,4>{0,1,2,3} ||
         b.Floats[95][0] != 3.0F || b.Floats[95][1] != 4.0F ||
         (b.Floats[89][3] != 0.0F && b.Floats[89][3] != 1.0F)) return {};
-    if (!(b.BooleanMask & 4U)) return 1U; // unskinned CMB: c20..22 only
+    if (!(b.BooleanMask & 4U) || (extended && b.Floats[89][3] == 1.0F)) return 1U; // unskinned CMB: c20..22 only
     size_t influences = 1;
     if (b.BooleanMask & 8U) {
-        const float count = b.Floats[92][3];
+        const float count = extended ? b.Floats[91][3] : b.Floats[92][3];
         if (count != 2.0F && count != 3.0F && count != 4.0F) return {};
         influences = static_cast<size_t>(count);
     }
@@ -9383,23 +9393,24 @@ std::optional<uint32_t> CmbPaletteSlots(
             [=](const auto& attribute) { return attribute.Location == location; });
         return it == plan.VertexAttributes.end() ? nullptr : &*it;
     };
-    const auto* left = findAttribute(previous,6), *right = findAttribute(current,6);
+    const auto* left = findAttribute(previous, boneIndexLocation);
+    const auto* right = findAttribute(current, boneIndexLocation);
     if (!left || !right || left->ComponentCount < influences || right->ComponentCount < influences ||
         !current.VertexCount || previous.VertexCount != current.VertexCount ||
         previous.Indexed != current.Indexed || previous.BaseVertex != current.BaseVertex ||
         previous.IndicesAre16Bit != current.IndicesAre16Bit || !EqualIndexBytes(previous,current)) return {};
     if (context == nullptr || context->Cache == nullptr) {
-        return CmbPaletteVertexSlots(previous, *left, current, *right, influences);
+        return CmbPaletteVertexSlots(previous, *left, current, *right, influences, maxSlots);
     }
     const auto* prevBinding = FindVertexBinding(previous, left->Binding);
     const auto* curBinding = FindVertexBinding(current, right->Binding);
     const bool sharedIndices = !current.Indexed || current.SharedIndexBytes != nullptr;
     if (prevBinding == nullptr || curBinding == nullptr ||
         prevBinding->SharedBytes == nullptr || curBinding->SharedBytes == nullptr || !sharedIndices) {
-        return CmbPaletteVertexSlots(previous, *left, current, *right, influences);
+        return CmbPaletteVertexSlots(previous, *left, current, *right, influences, maxSlots);
     }
     auto& cache = *context->Cache;
-    const auto layout = CmbSlotsLayout(*prevBinding, *left, *curBinding, *right, current, influences);
+    const auto layout = CmbSlotsLayout(*prevBinding, *left, *curBinding, *right, current, influences, maxSlots);
     const auto* prevPtr = prevBinding->SharedBytes.get();
     const auto* curPtr = curBinding->SharedBytes.get();
     const auto* indices = current.Indexed ? current.SharedIndexBytes.get() : nullptr;
@@ -9407,7 +9418,7 @@ std::optional<uint32_t> CmbPaletteSlots(
     if (const auto* hit = cache.Lookup(hash, prevPtr, curPtr, indices, layout)) {
         return hit->Result;
     }
-    const std::optional<uint32_t> result = CmbPaletteVertexSlots(previous, *left, current, *right, influences);
+    const std::optional<uint32_t> result = CmbPaletteVertexSlots(previous, *left, current, *right, influences, maxSlots);
     cache.Insert(CmbSlotsMemo{
         prevBinding->SharedBytes,
         curBinding->SharedBytes,
@@ -9423,7 +9434,7 @@ std::optional<uint32_t> CmbPaletteSlots(
 bool CmbAffineLayouts(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current) {
     const auto& from = previous.VertexShader.TemporalProgram;
     const auto& to = current.VertexShader.TemporalProgram;
-    return from && to && from->AffineLayout == kSm3dlCmbAffineLayout && to->AffineLayout == from->AffineLayout;
+    return from && to && IsSm3dlCmbAffineLayout(from->AffineLayout) && to->AffineLayout == from->AffineLayout;
 }
 
 using VisualUniformFloats = decltype(Sm3dlPicaVertexUniformState{}.Floats);
@@ -11058,10 +11069,25 @@ bool BlendCameraViewDecomposed3x4(
         const double dc0 = cB[0] - cA[0];
         const double dc1 = cB[1] - cA[1];
         const double dc2 = cB[2] - cA[2];
+        double dcViewSq = 0.0;
+        if constexpr (UseColumns) {
+            const double s0 = 0.5 * (std::fabs(double(dA.Scale[0])) + std::fabs(double(dB.Scale[0])));
+            const double s1 = 0.5 * (std::fabs(double(dA.Scale[1])) + std::fabs(double(dB.Scale[1])));
+            const double s2 = 0.5 * (std::fabs(double(dA.Scale[2])) + std::fabs(double(dB.Scale[2])));
+            const double v0 = s0 * dc0;
+            const double v1 = s1 * dc1;
+            const double v2 = s2 * dc2;
+            dcViewSq = v0 * v0 + v1 * v1 + v2 * v2;
+        } else {
+            const double v0 = double(output[0][0]) * dc0 + double(output[0][1]) * dc1 + double(output[0][2]) * dc2;
+            const double v1 = double(output[1][0]) * dc0 + double(output[1][1]) * dc1 + double(output[1][2]) * dc2;
+            const double v2 = double(output[2][0]) * dc0 + double(output[2][1]) * dc1 + double(output[2][2]) * dc2;
+            dcViewSq = v0 * v0 + v1 * v1 + v2 * v2;
+        }
         const double dt0 = double(dB.Translation[0]) - double(dA.Translation[0]);
         const double dt1 = double(dB.Translation[1]) - double(dA.Translation[1]);
         const double dt2 = double(dB.Translation[2]) - double(dA.Translation[2]);
-        if (!(dc0 * dc0 + dc1 * dc1 + dc2 * dc2 < dt0 * dt0 + dt1 * dt1 + dt2 * dt2)) {
+        if (!(dcViewSq < dt0 * dt0 + dt1 * dt1 + dt2 * dt2)) {
             return true;
         }
     }
@@ -11084,6 +11110,97 @@ bool BlendCameraViewDecomposed3x4(
         output[2][3] = t2;
     }
     return true;
+}
+
+// Adjusts an already-SLERPed orthogonal+scale 3x4 output's translation column
+// to remove camera-orbit radial sag when the endpoints satisfy scale-safe
+// world-origin dominance (|M_view * (C_b - C_a)|^2 < |t_b - t_a|^2). Keeps
+// exact linear translation whenever rotation is fixed or local spinning
+// dominates.
+template <bool UseColumns>
+void ApplyOriginInvariantPivotIfDominant(
+    const std::array<float, 4>* before,
+    const std::array<float, 4>* after,
+    float alpha, std::array<float, 4>* output) noexcept {
+    if (Matrix3x3RowsEqual(before, after)) {
+        return;
+    }
+    const double dt0 = double(after[0][3]) - double(before[0][3]);
+    const double dt1 = double(after[1][3]) - double(before[1][3]);
+    const double dt2 = double(after[2][3]) - double(before[2][3]);
+    const double dtSq = dt0 * dt0 + dt1 * dt1 + dt2 * dt2;
+    if (!(dtSq > 0.0)) {
+        return;
+    }
+    double cA[3]{};
+    double cB[3]{};
+    double dcViewSq = 0.0;
+    if constexpr (UseColumns) {
+        double sA2[3]{};
+        double sB2[3]{};
+        for (int j = 0; j < 3; ++j) {
+            const double a0 = double(before[0][j]), a1 = double(before[1][j]), a2 = double(before[2][j]);
+            const double b0 = double(after[0][j]), b1 = double(after[1][j]), b2 = double(after[2][j]);
+            sA2[j] = a0 * a0 + a1 * a1 + a2 * a2;
+            sB2[j] = b0 * b0 + b1 * b1 + b2 * b2;
+            if (!(sA2[j] > 1.0e-12) || !(sB2[j] > 1.0e-12)) {
+                return;
+            }
+            cA[j] = -(a0 * double(before[0][3]) + a1 * double(before[1][3]) + a2 * double(before[2][3])) / sA2[j];
+            cB[j] = -(b0 * double(after[0][3]) + b1 * double(after[1][3]) + b2 * double(after[2][3])) / sB2[j];
+            const double sAvg = 0.5 * (std::sqrt(sA2[j]) + std::sqrt(sB2[j]));
+            const double v = sAvg * (cB[j] - cA[j]);
+            dcViewSq += v * v;
+        }
+    } else {
+        double invSA2[3]{};
+        double invSB2[3]{};
+        for (int i = 0; i < 3; ++i) {
+            const double a0 = double(before[i][0]), a1 = double(before[i][1]), a2 = double(before[i][2]);
+            const double b0 = double(after[i][0]), b1 = double(after[i][1]), b2 = double(after[i][2]);
+            const double sA2 = a0 * a0 + a1 * a1 + a2 * a2;
+            const double sB2 = b0 * b0 + b1 * b1 + b2 * b2;
+            if (!(sA2 > 1.0e-12) || !(sB2 > 1.0e-12)) {
+                return;
+            }
+            invSA2[i] = double(before[i][3]) / sA2;
+            invSB2[i] = double(after[i][3]) / sB2;
+        }
+        for (int j = 0; j < 3; ++j) {
+            cA[j] = -(double(before[0][j]) * invSA2[0] + double(before[1][j]) * invSA2[1] +
+                      double(before[2][j]) * invSA2[2]);
+            cB[j] = -(double(after[0][j]) * invSB2[0] + double(after[1][j]) * invSB2[1] +
+                      double(after[2][j]) * invSB2[2]);
+        }
+        const double dc0 = cB[0] - cA[0];
+        const double dc1 = cB[1] - cA[1];
+        const double dc2 = cB[2] - cA[2];
+        const double v0 = double(output[0][0]) * dc0 + double(output[0][1]) * dc1 + double(output[0][2]) * dc2;
+        const double v1 = double(output[1][0]) * dc0 + double(output[1][1]) * dc1 + double(output[1][2]) * dc2;
+        const double v2 = double(output[2][0]) * dc0 + double(output[2][1]) * dc1 + double(output[2][2]) * dc2;
+        dcViewSq = v0 * v0 + v1 * v1 + v2 * v2;
+    }
+    if (!(dcViewSq < dtSq)) {
+        return;
+    }
+    const double a = double(alpha);
+    const double oneMinusA = 1.0 - a;
+    const double cM[3] = {
+        oneMinusA * cA[0] + a * cB[0],
+        oneMinusA * cA[1] + a * cB[1],
+        oneMinusA * cA[2] + a * cB[2],
+    };
+    const float t0 = static_cast<float>(
+        -(double(output[0][0]) * cM[0] + double(output[0][1]) * cM[1] + double(output[0][2]) * cM[2]));
+    const float t1 = static_cast<float>(
+        -(double(output[1][0]) * cM[0] + double(output[1][1]) * cM[1] + double(output[1][2]) * cM[2]));
+    const float t2 = static_cast<float>(
+        -(double(output[2][0]) * cM[0] + double(output[2][1]) * cM[1] + double(output[2][2]) * cM[2]));
+    if (PlainFloat(t0) && PlainFloat(t1) && PlainFloat(t2)) [[likely]] {
+        output[0][3] = t0;
+        output[1][3] = t1;
+        output[2][3] = t2;
+    }
 }
 
 bool InterpolateCameraViewTransform3x4(
@@ -12587,8 +12704,12 @@ void ApplyRigidUniformMatrixGroups(
             }
             return false;
         }
-        if (InterpolateRigidTransform3x4Cached(&before[start], &after[start], alpha, alphaBits,
-                                               &vertexUniforms.Floats[start])) {
+        const bool blendedDirect =
+            (!nw4cRows && InterpolateCameraViewTransform3x4(&before[start], &after[start], alpha,
+                                                            &vertexUniforms.Floats[start], true)) ||
+            InterpolateRigidTransform3x4Cached(&before[start], &after[start], alpha, alphaBits,
+                                               &vertexUniforms.Floats[start]);
+        if (blendedDirect) {
             markModified3(start);
             markHandled3(start);
             return true;
@@ -13012,6 +13133,10 @@ void ApplyRigidUniformMatrixGroups(
                                 rps.Qa, rps.ScaleA, rps.TransA, rps.Reflected,
                                 rps.Qb, rps.ScaleB, rps.TransB, rps.Reflected,
                                 alpha, rootBlended.data())) {
+                            if (!nw4cRows) {
+                                ApplyOriginInvariantPivotIfDominant<true>(
+                                    &before[chosen.Start], &after[chosen.Start], alpha, rootBlended.data());
+                            }
                             rootStart = chosen.Start;
                             rootRelativeActive = true;
                         }
@@ -13112,31 +13237,49 @@ void ApplyRigidUniformMatrixGroups(
             } else if (cached != nullptr) {
                 switch (cached->Kind) {
                 case PreScanSlotKind::ChangedTightColRigid:
-                    ok = BlendQuatScaleRigid3x4<true>(
-                             cached->Qa, cached->ScaleA, cached->TransA, cached->Reflected,
-                             cached->Qb, cached->ScaleB, cached->TransB, cached->Reflected,
-                             alpha, dstRows.data()) ||
-                         InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
+                    if (BlendQuatScaleRigid3x4<true>(
+                            cached->Qa, cached->ScaleA, cached->TransA, cached->Reflected,
+                            cached->Qb, cached->ScaleB, cached->TransB, cached->Reflected,
+                            alpha, dstRows.data())) {
+                        if (!nw4cRows) {
+                            ApplyOriginInvariantPivotIfDominant<true>(
+                                &before[start], &after[start], alpha, dstRows.data());
+                        }
+                        ok = true;
+                    } else {
+                        ok = InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
+                    }
                     break;
                 case PreScanSlotKind::ChangedRowRigid:
-                    ok = BlendQuatScaleRigid3x4<false>(
-                             cached->Qa, cached->ScaleA, cached->TransA, cached->Reflected,
-                             cached->Qb, cached->ScaleB, cached->TransB, cached->Reflected,
-                             alpha, dstRows.data()) ||
-                         InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
+                    if (BlendQuatScaleRigid3x4<false>(
+                            cached->Qa, cached->ScaleA, cached->TransA, cached->Reflected,
+                            cached->Qb, cached->ScaleB, cached->TransB, cached->Reflected,
+                            alpha, dstRows.data())) {
+                        if (!nw4cRows) {
+                            ApplyOriginInvariantPivotIfDominant<false>(
+                                &before[start], &after[start], alpha, dstRows.data());
+                        }
+                        ok = true;
+                    } else {
+                        ok = InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
+                    }
                     break;
                 case PreScanSlotKind::ChangedPolarOnly:
                     ok = InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
                     break;
                 case PreScanSlotKind::ChangedSlowFallback:
-                    ok = blendBone3x4(&before[start], &after[start], dstRows);
+                    ok = (!nw4cRows && InterpolateCameraViewTransform3x4(
+                                           &before[start], &after[start], alpha, dstRows.data(), true)) ||
+                         blendBone3x4(&before[start], &after[start], dstRows);
                     break;
                 default:
                     ok = false;
                     break;
                 }
             } else {
-                ok = blendBone3x4(&before[start], &after[start], dstRows);
+                ok = (!nw4cRows && InterpolateCameraViewTransform3x4(
+                                       &before[start], &after[start], alpha, dstRows.data(), true)) ||
+                     blendBone3x4(&before[start], &after[start], dstRows);
             }
 
             if (ok) {
@@ -13245,7 +13388,8 @@ void ApplyRigidUniformMatrixGroups(
             rootTag = HashPaletteRootTag(base, alphaBits, referencedSlotMask, &before[hashRow], &after[hashRow]);
 
             const auto matchesEntry = [&](const PaletteMemoEntry& e) noexcept -> bool {
-                if ((e.Flags & 1U) == 0U || e.Base != base || e.AlphaBits != alphaBits ||
+                if ((e.Flags & 1U) == 0U || ((e.Flags & 64U) != 0U) != nw4cRows ||
+                    e.Base != base || e.AlphaBits != alphaBits ||
                     e.ReferencedSlotMask != referencedSlotMask) return false;
                 const bool stoppedEarly = (e.Flags & 8U) != 0U;
                 if (e.TrimmedEnd != trimmedEnd &&
@@ -13397,7 +13541,7 @@ void ApplyRigidUniformMatrixGroups(
                 dst.Flags = static_cast<uint8_t>(
                     1U | (sawAnyValidBone ? 2U : 0U) | (paletteFailed ? 4U : 0U) |
                     (stoppedEarly ? 8U : 0U) | (usedCameraView ? 16U : 0U) |
-                    (referencedSlotMask != 0U ? 32U : 0U));
+                    (referencedSlotMask != 0U ? 32U : 0U) | (nw4cRows ? 64U : 0U));
                 dst.ReferencedSlotMask = referencedSlotMask;
                 dst.CameraViewRow = static_cast<uint8_t>(cameraViewRow);
                 if (referencedSlotMask != 0U) {
@@ -13502,7 +13646,9 @@ void ApplyRigidUniformMatrixGroups(
                         }
                         continue;
                     }
-                    if (InterpolateRigidTransform3x4Cached(&before[s], &after[s], alpha, alphaBits,
+                    if ((!nw4cRows && InterpolateCameraViewTransform3x4(
+                                          &before[s], &after[s], alpha, writes[writeCount].Rows.data(), true)) ||
+                        InterpolateRigidTransform3x4Cached(&before[s], &after[s], alpha, alphaBits,
                                                            writes[writeCount].Rows.data()) ||
                         InterpolatePolarTransform3x4(&before[s], &after[s], alpha, writes[writeCount].Rows)) {
                         writes[writeCount++].Start = s;
@@ -14660,7 +14806,8 @@ void InterpolateVisualVertexUniforms(
                                                 const VisualUniformFloats& floats,
                                                 uint32_t booleans,
                                                 const Sm3dlPicaDecodedDrawState& drawState,
-                                                uint32_t textureControl)
+                                                uint32_t textureControl,
+                                                bool extendedVariant)
                     -> Fast::Renderer3ds::PicaTextureTranslations {
                     uint64_t meta =
                         (proven[0] ? 1ULL : 0ULL) |
@@ -14668,7 +14815,8 @@ void InterpolateVisualVertexUniforms(
                         (proven[2] ? 4ULL : 0ULL) |
                         ((textureControl & (1U << 10U)) != 0U ? 8ULL : 0ULL) |
                         (drawState.ShaderInterface.GeometryShaderEnabled ? 16ULL : 0ULL) |
-                        (drawState.Texture2UsesCoordinate1 ? 32ULL : 0ULL);
+                        (drawState.Texture2UsesCoordinate1 ? 32ULL : 0ULL) |
+                        (extendedVariant ? 64ULL : 0ULL);
                     for (size_t unit = 0U; unit < 3U; ++unit) {
                         const auto& tex = drawState.Textures[unit];
                         const uint64_t bits =
@@ -14705,7 +14853,7 @@ void InterpolateVisualVertexUniforms(
                         return slot.Value;
                     }
                     const auto described = DescribeSm3dlTextureTranslations(
-                        proven, floats, booleans, drawState, textureControl);
+                        proven, floats, booleans, drawState, textureControl, extendedVariant);
                     slot.Valid = true;
                     slot.Key = key;
                     slot.Value = described;
@@ -14714,11 +14862,13 @@ void InterpolateVisualVertexUniforms(
                 const auto previousTranslations = describeCached(
                     previousProgram->CmbTextureCoordinates, before,
                     previous.VertexShader.Uniforms.BooleanMask,
-                    previous.State, previous.FragmentShader.Uniforms.FragmentControl[2]);
+                    previous.State, previous.FragmentShader.Uniforms.FragmentControl[2],
+                    IsSm3dlCmbExtendedAffineLayout(previousProgram->AffineLayout));
                 const auto currentTranslations = describeCached(
                     currentProgram->CmbTextureCoordinates, after,
                     current.VertexShader.Uniforms.BooleanMask,
-                    current.State, current.FragmentShader.Uniforms.FragmentControl[2]);
+                    current.State, current.FragmentShader.Uniforms.FragmentControl[2],
+                    IsSm3dlCmbExtendedAffineLayout(currentProgram->AffineLayout));
                 Fast::Renderer3ds::InterpolatePicaTextureTranslations(
                     before, after, previousTranslations, currentTranslations, alpha, vertexUniforms.Floats);
                 if (outModifiedPages != nullptr) {
@@ -16280,7 +16430,8 @@ void InterpolateVisualVertexUniforms(
                     return;
                 }
                 std::array<std::array<float, 4>, 3> out{};
-                if (InterpolateRigidTransform3x4Cached(&before[firstRow], &after[firstRow], alpha, alphaBits,
+                if (InterpolateCameraViewTransform3x4(&before[firstRow], &after[firstRow], alpha, out.data(), true) ||
+                    InterpolateRigidTransform3x4Cached(&before[firstRow], &after[firstRow], alpha, alphaBits,
                                                        out.data()) ||
                     InterpolatePolarTransform3x4(&before[firstRow], &after[firstRow], alpha, out)) {
                     vertexUniforms.Floats[firstRow + 0U] = out[0];

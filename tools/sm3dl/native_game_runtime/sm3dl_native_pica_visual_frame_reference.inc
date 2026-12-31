@@ -1180,15 +1180,21 @@ std::optional<uint32_t> CmbPaletteSlots(
     const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current) {
     const auto& a = previous.VertexShader.Uniforms;
     const auto& b = current.VertexShader.Uniforms;
+    const bool extended =
+        current.VertexShader.TemporalProgram &&
+        IsSm3dlCmbExtendedAffineLayout(current.VertexShader.TemporalProgram->AffineLayout);
+    const uint32_t maxSlots = extended ? 16U : 10U;
+    const uint8_t boneIndexLocation = extended ? 7U : 6U;
     if (a.BooleanMask != b.BooleanMask || a.Integers != b.Integers) return {};
     for (size_t row : {89U, 92U, 93U, 94U, 95U}) if (a.Floats[row] != b.Floats[row]) return {};
+    if (extended && a.Floats[91][3] != b.Floats[91][3]) return {};
     if (b.Floats[93] != std::array<float,4>{0,1,2,3} ||
         b.Floats[95][0] != 3.0F || b.Floats[95][1] != 4.0F ||
         (b.Floats[89][3] != 0.0F && b.Floats[89][3] != 1.0F)) return {};
-    if (!(b.BooleanMask & 4U)) return 1U; // unskinned CMB: c20..22 only
+    if (!(b.BooleanMask & 4U) || (extended && b.Floats[89][3] == 1.0F)) return 1U; // unskinned CMB: c20..22 only
     size_t influences = 1;
     if (b.BooleanMask & 8U) {
-        const float count = b.Floats[92][3];
+        const float count = extended ? b.Floats[91][3] : b.Floats[92][3];
         if (count != 2.0F && count != 3.0F && count != 4.0F) return {};
         influences = static_cast<size_t>(count);
     }
@@ -1197,7 +1203,8 @@ std::optional<uint32_t> CmbPaletteSlots(
             [=](const auto& attribute) { return attribute.Location == location; });
         return it == plan.VertexAttributes.end() ? nullptr : &*it;
     };
-    const auto* left = findAttribute(previous,6), *right = findAttribute(current,6);
+    const auto* left = findAttribute(previous, boneIndexLocation);
+    const auto* right = findAttribute(current, boneIndexLocation);
     if (!left || !right || left->ComponentCount < influences || right->ComponentCount < influences ||
         !current.VertexCount || previous.VertexCount != current.VertexCount ||
         previous.Indexed != current.Indexed || previous.BaseVertex != current.BaseVertex ||
@@ -1243,7 +1250,7 @@ std::optional<uint32_t> CmbPaletteSlots(
             // Reject fractional, wrapped and out-of-palette addresses instead
             // of approximating PICA's MOVA/wrap semantics with a guessed span.
             if (!from || !to || !std::isfinite(*to) || *from != *to ||
-                *to < 0 || *to >= 10 || std::floor(*to) != *to) return {};
+                *to < 0 || *to >= static_cast<float>(maxSlots) || std::floor(*to) != *to) return {};
             selected |= 1U << static_cast<uint32_t>(*to);
         }
     }
@@ -1253,7 +1260,7 @@ std::optional<uint32_t> CmbPaletteSlots(
 bool CmbAffineLayouts(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current) {
     const auto& from = previous.VertexShader.TemporalProgram;
     const auto& to = current.VertexShader.TemporalProgram;
-    return from && to && from->AffineLayout == kSm3dlCmbAffineLayout && to->AffineLayout == from->AffineLayout;
+    return from && to && IsSm3dlCmbAffineLayout(from->AffineLayout) && to->AffineLayout == from->AffineLayout;
 }
 
 using VisualUniformFloats = decltype(Sm3dlPicaVertexUniformState{}.Floats);
@@ -1439,10 +1446,12 @@ void InterpolateVisualVertexUniforms(
     if (previousProgram && currentProgram) {
         const auto previousTranslations = DescribeSm3dlTextureTranslations(
             previousProgram->CmbTextureCoordinates, before, previous.VertexShader.Uniforms.BooleanMask,
-            previous.State, previous.FragmentShader.Uniforms.FragmentControl[2]);
+            previous.State, previous.FragmentShader.Uniforms.FragmentControl[2],
+            IsSm3dlCmbExtendedAffineLayout(previousProgram->AffineLayout));
         const auto currentTranslations = DescribeSm3dlTextureTranslations(
             currentProgram->CmbTextureCoordinates, after, current.VertexShader.Uniforms.BooleanMask,
-            current.State, current.FragmentShader.Uniforms.FragmentControl[2]);
+            current.State, current.FragmentShader.Uniforms.FragmentControl[2],
+            IsSm3dlCmbExtendedAffineLayout(currentProgram->AffineLayout));
         Fast::Renderer3ds::InterpolatePicaTextureTranslations(
             before, after, previousTranslations, currentTranslations, alpha, vertexUniforms.Floats);
     }

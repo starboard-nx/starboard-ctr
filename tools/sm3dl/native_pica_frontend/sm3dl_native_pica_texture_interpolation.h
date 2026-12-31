@@ -12,7 +12,7 @@ using Sm3dlCmbTextureCoordinates = std::array<bool, 3>;
 inline Sm3dlCmbTextureCoordinates DescribeSm3dlCmbTextureCoordinates(
     const Sm3dlPicaDrawPacket& packet, const Sm3dlPicaDecodedDrawState& state) {
     Sm3dlCmbTextureCoordinates result{};
-    if (DescribeSm3dlAffineUniforms(packet, state) != kSm3dlCmbAffineLayout) return result;
+    if (!IsSm3dlCmbAffineLayout(DescribeSm3dlAffineUniforms(packet, state))) return result;
     // Match the generator's effective semantic map (including last assignment).
     std::array<std::array<uint8_t, 2>, 24> sources;
     for (auto& source : sources) source = {0xffU, 0xffU};
@@ -42,7 +42,8 @@ inline Sm3dlCmbTextureCoordinates DescribeSm3dlCmbTextureCoordinates(
 inline Fast::Renderer3ds::PicaTextureTranslations DescribeSm3dlTextureTranslations(
     const Sm3dlCmbTextureCoordinates& proven,
     std::span<const std::array<float, 4>> floats, uint32_t booleans,
-    const Sm3dlPicaDecodedDrawState& state, uint32_t textureControl) {
+    const Sm3dlPicaDecodedDrawState& state, uint32_t textureControl,
+    bool extendedVariant = false) {
     using namespace Fast::Renderer3ds;
     PicaTextureTranslations result{};
     // Procedural texture evaluation is another consumer of the coordinates;
@@ -63,7 +64,14 @@ inline Fast::Renderer3ds::PicaTextureTranslations DescribeSm3dlTextureTranslatio
         }
     }
     const float mode = floats[89][3];
-    if (mode != 0.0F && mode != 1.0F && mode != 2.0F) return result;
+    if (extendedVariant) {
+        // Extended 507-word CMB: mode 1 writes o2 directly from unscaled v4
+        // without b1/c91/c89.xyz selection; only modes 0 (model) and 2 (board)
+        // invoke the canonical UV resolver.
+        if (mode != 0.0F && mode != 2.0F) return result;
+    } else if (mode != 0.0F && mode != 1.0F && mode != 2.0F) {
+        return result;
+    }
     const bool board = mode == 2.0F;
     constexpr std::array<uint8_t, 3> firstRow{10U, 14U, 17U};
     const auto wrap = [](uint8_t value) {
@@ -76,11 +84,13 @@ inline Fast::Renderer3ds::PicaTextureTranslations DescribeSm3dlTextureTranslatio
         const uint8_t coordinate = unit == 2U && state.Texture2UsesCoordinate1 ? 1U : unit;
         if (coordHasNon2d[coordinate] || !proven[coordinate]) continue;
         // Model branch: mode 3 generates coordinates from normals, mode 4
-        // from inverse-view positions. Board branch ignores c92 entirely and
-        // ALWAYS calls the UV resolver. This is the captured cloud draw.
+        // from inverse-view positions; extended CMB also gates on c92 >= 1 and
+        // maps mode 2 through inverse-view projection (c70..c72). Board branch
+        // ignores c92 entirely and ALWAYS calls the UV resolver.
         if (!board && (floats[95][0] != 3.0F || floats[95][1] != 4.0F ||
-            !std::isfinite(floats[92][coordinate]) || floats[92][coordinate] == 3.0F ||
-            floats[92][coordinate] == 4.0F)) continue;
+            !std::isfinite(floats[92][coordinate]) ||
+            (extendedVariant && (floats[92][coordinate] < 1.0F || floats[92][coordinate] == 2.0F)) ||
+            floats[92][coordinate] == 3.0F || floats[92][coordinate] == 4.0F)) continue;
         const float selector = floats[89][coordinate];
         if (selector != 0.0F && selector != 1.0F && selector != 2.0F) continue;
         const auto source = static_cast<uint8_t>(selector);
@@ -92,7 +102,7 @@ inline Fast::Renderer3ds::PicaTextureTranslations DescribeSm3dlTextureTranslatio
             auto& translation = result[2U * unit + axis];
             translation.UniformRow = row;
             translation.CoordinateSet = coordinate;
-            translation.InputRegister = 3U + source;
+            translation.InputRegister = (extendedVariant ? 4U : 3U) + source;
             translation.Wrap = wrap(axis == 0U ? texture.WrapS : texture.WrapT);
             translation.CoordinateScale = axis == 0U ? 1.0F : -1.0F;
             // UV resolver (CMB words 280..281 / 285..286 / 289..290):
