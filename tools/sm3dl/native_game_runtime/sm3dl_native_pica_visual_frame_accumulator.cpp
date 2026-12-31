@@ -61,6 +61,16 @@ bool ViewSm3dlPicaVisualFrame(
     return !frame.Draws.empty();
 }
 
+bool Sm3dlPicaVisualFrameHasHideableHud(
+    const Sm3dlPicaVisualFrame& frame) noexcept {
+    for (const auto& plan : frame.Draws) {
+        if (plan.HudViewportLinear.Active && plan.HudViewportLinear.Hideable) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ViewSm3dlPicaVisualFrameForHudPreview(
     Sm3dlPicaVisualFrame& frame,
     float hudScale,

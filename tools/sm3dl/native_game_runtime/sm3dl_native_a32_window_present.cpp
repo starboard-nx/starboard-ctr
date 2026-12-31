@@ -1550,7 +1550,19 @@ void NativeA32WindowSession::PresentVisualFrame(
           lastPresentedFrameSequence = latestVisualFrame->Sequence;
           lastPresentedLiveDisplayRev = liveDisplayRev;
           lastPresentedHudScale = liveHudScale;
-          lastPresentedHideHud = liveHideHud;
+          // A newly presented visual frame (or the prior step shown at alpha=0
+          // under exact-step interpolation) may still contain hideable gameplay
+          // HUD draws captured before liveHideHud took effect (e.g. on the
+          // exact host frame a game-pausing overlay opens). Leave
+          // lastPresentedHideHud false in that case so the first paused
+          // live-preview frame strips the HUD via ViewSm3dlPicaVisualFrameForHudPreview.
+          const bool presentedMayHaveHideableHud =
+              Sm3dlNativeGame::Sm3dlPicaVisualFrameHasHideableHud(
+                  *latestVisualFrame) ||
+              (previousVisualFrame != nullptr &&
+               Sm3dlNativeGame::Sm3dlPicaVisualFrameHasHideableHud(
+                   *previousVisualFrame));
+          lastPresentedHideHud = liveHideHud && !presentedMayHaveHideableHud;
           lastPresentedPackGeneration = packRuntime.PackGeneration();
           lastPresentedPackIndexReady = packRuntime.IsIndexReady();
           livePreviewActiveOnCurrentFrame = false;

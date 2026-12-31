@@ -310,6 +310,12 @@ bool ViewSm3dlPicaVisualFrame(
     Sm3dlPicaVisualFrameViewSample& output,
     bool skipCompletedDependencies = false);
 
+// True if any draw in `frame` carries an active, hideable gameplay HUD
+// viewport tag (i.e. draws that `ViewSm3dlPicaVisualFrameForHudPreview` omits
+// when `hideHud` is true).
+[[nodiscard]] bool Sm3dlPicaVisualFrameHasHideableHud(
+    const Sm3dlPicaVisualFrame& frame) noexcept;
+
 // Builds a 1-frame live-preview view sample from `frame`, evaluating every
 // draw's Sm3dlPicaHudViewportLinear override at `hudScale` and omitting
 // Hideable gameplay HUD draws when `hideHud` is true. Any draw whose Scissor

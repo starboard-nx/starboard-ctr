@@ -11230,6 +11230,443 @@ int main() {
         SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
     }
 
+    // Paused-frame HideHud detection (`Sm3dlPicaVisualFrameHasHideableHud`) and
+    // live-preview HUD stripping (`ViewSm3dlPicaVisualFrameForHudPreview`).
+    {
+        Sm3dlPicaVisualFrame frame;
+        frame.Sequence = 90001U;
+        frame.TopTransfer.InputPhysicalAddress = kTopColor;
+        frame.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+
+        Sm3dlPicaVulkanDrawPlan worldDraw{};
+        worldDraw.SubmissionId = 1U;
+        worldDraw.VertexCount = 6U;
+        frame.Draws.push_back(worldDraw);
+        Check(!Sm3dlPicaVisualFrameHasHideableHud(frame),
+              "HideableHud: world-only frame reports false");
+
+        Sm3dlPicaVulkanDrawPlan nonHideableHud{};
+        nonHideableHud.SubmissionId = 2U;
+        nonHideableHud.VertexCount = 6U;
+        nonHideableHud.HudViewportLinear.Active = true;
+        nonHideableHud.HudViewportLinear.Hideable = false;
+        frame.Draws.push_back(nonHideableHud);
+
+        Sm3dlPicaVulkanDrawPlan inactiveHideable{};
+        inactiveHideable.SubmissionId = 3U;
+        inactiveHideable.VertexCount = 6U;
+        inactiveHideable.HudViewportLinear.Active = false;
+        inactiveHideable.HudViewportLinear.Hideable = true;
+        frame.Draws.push_back(inactiveHideable);
+        Check(!Sm3dlPicaVisualFrameHasHideableHud(frame),
+              "HideableHud: non-hideable or inactive HUD tags report false");
+
+        Sm3dlPicaVulkanDrawPlan hideableHud{};
+        hideableHud.SubmissionId = 4U;
+        hideableHud.VertexCount = 6U;
+        hideableHud.HudViewportLinear.Active = true;
+        hideableHud.HudViewportLinear.Hideable = true;
+        frame.Draws.push_back(hideableHud);
+        Check(Sm3dlPicaVisualFrameHasHideableHud(frame),
+              "HideableHud: active hideable HUD draw reports true");
+
+        Sm3dlPicaVisualFrameViewSample previewHidden;
+        std::vector<std::pair<Sm3dlPicaVulkanDrawPlan*, Sm3dlPicaScissorState>> savedScissors;
+        Check(ViewSm3dlPicaVisualFrameForHudPreview(frame, 1.0F, /*hideHud=*/true,
+                                                    previewHidden, savedScissors) &&
+                  previewHidden.Draws.size() == 3U &&
+                  previewHidden.Draws[0].BasePlan->SubmissionId == 1U &&
+                  previewHidden.Draws[1].BasePlan->SubmissionId == 2U &&
+                  previewHidden.Draws[2].BasePlan->SubmissionId == 3U,
+              "HideableHud: live preview with hideHud=true strips active hideable HUD draw");
+
+        Sm3dlPicaVisualFrameViewSample previewVisible;
+        Check(ViewSm3dlPicaVisualFrameForHudPreview(frame, 1.0F, /*hideHud=*/false,
+                                                    previewVisible, savedScissors) &&
+                  previewVisible.Draws.size() == 4U,
+              "HideableHud: live preview with hideHud=false keeps all draws");
+    }
+
+    // Dynamic ring-VBO 3D world projectile/trail matching and 60 FPS position-only
+    // PerVertex interpolation on non-NW4C titles (rotating DataOffset/BaseVertex/
+    // raw IndexBytes, multi-instance bipartite matching, spawn/despawn velocity
+    // safety, bone-attached vs world-space disambiguation, and teleport rejection).
+    {
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+        SetSm3dlPicaVisualWeakPairPolicy(1);
+
+        const auto swizDesc = [](uint32_t mask) noexcept -> uint32_t {
+            return (mask & 0xFU) | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        };
+        const auto encDp4 = [](uint32_t dest, uint32_t cRow, uint32_t src2, uint32_t swizIdx) noexcept -> uint32_t {
+            return (0x02U << 26U) | ((dest & 0x1FU) << 21U) |
+                   (((32U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U) | (swizIdx & 0x7FU);
+        };
+        const auto encMov = [](uint32_t dest, uint32_t src1, uint32_t swizIdx) noexcept -> uint32_t {
+            return (0x13U << 26U) | ((dest & 0x1FU) << 21U) |
+                   ((src1 & 0x7FU) << 12U) | (swizIdx & 0x7FU);
+        };
+        constexpr uint32_t kOpEnd = 0x22U;
+        // Swizzle table: 0=xyzw, 1=x, 2=y, 3=z, 4=w
+        auto swiz = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swizDesc(0xFU), swizDesc(0x8U), swizDesc(0x4U), swizDesc(0x2U), swizDesc(0x1U),
+        });
+        // Shader: bone0 (c19..c21) * v0 -> r16; model (c8..c10) * r16 -> r17;
+        // view (c4..c6) * r17 -> r18; proj (c0..c3) * r18 -> o0; END.
+        // c11 holds {0, 0, 0, 1} for homogeneous w=1 between 3x4 stages.
+        auto words = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            encDp4(16U, 19U, 0U, 1U),
+            encDp4(16U, 20U, 0U, 2U),
+            encDp4(16U, 21U, 0U, 3U),
+            encMov(16U, 32U + 11U, 4U),
+            encDp4(17U, 8U, 16U, 1U),
+            encDp4(17U, 9U, 16U, 2U),
+            encDp4(17U, 10U, 16U, 3U),
+            encMov(17U, 32U + 11U, 4U),
+            encDp4(18U, 4U, 17U, 1U),
+            encDp4(18U, 5U, 17U, 2U),
+            encDp4(18U, 6U, 17U, 3U),
+            encMov(18U, 32U + 11U, 4U),
+            encDp4(0U, 0U, 18U, 1U),
+            encDp4(0U, 1U, 18U, 2U),
+            encDp4(0U, 2U, 18U, 3U),
+            encDp4(0U, 3U, 18U, 4U),
+            kOpEnd << 26U,
+        });
+        auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        prog->UsesWorldProjectionRows = false;
+        prog->UsesAddressRegister = true;
+        prog->ProgramWords = words;
+        prog->SwizzleWords = swiz;
+        prog->OutputSemantics[0] = {0U, 0U};
+        prog->OutputSemantics[1] = {0U, 1U};
+        prog->OutputSemantics[2] = {0U, 2U};
+        prog->OutputSemantics[3] = {0U, 3U};
+
+        auto makeDynamicBolt = [&](uint64_t subId,
+                                   uint32_t vboAddr,
+                                   int32_t baseVertex,
+                                   float centerX,
+                                   float centerY,
+                                   float uvU,
+                                   float camX,
+                                   float boneTx = 0.0F,
+                                   float boneTy = 0.0F,
+                                   bool localQuad = false) {
+            Sm3dlPicaVulkanDrawPlan d{};
+            d.SubmissionId = subId;
+            d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            d.Composition.Layer = Sm3dlPicaCompositionLayer::TransparentWorld;
+            d.VertexShader.StateKey = 0xD1AA0001ULL;
+            d.FragmentShader.StateKey = 0xD1AA0002ULL;
+            d.VertexShader.TemporalProgram = prog;
+            d.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            d.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            d.State.Framebuffer.Width = 240U;
+            d.State.Framebuffer.Height = 400U;
+            d.State.Viewport.HalfWidth = 120.0F;
+            d.State.Viewport.HalfHeight = 200.0F;
+            d.State.Viewport.DepthRange = 1.0F;
+            d.State.OutputMerger.Blend.Enabled = true;
+            d.State.OutputMerger.Depth.TestEnabled = true;
+            d.State.VertexInput.AttributeCount = 2U;
+            d.Indexed = true;
+            d.IndicesAre16Bit = true;
+            d.BaseVertex = baseVertex;
+            d.VertexCount = 6U;
+
+            // Normalized indices [0, 1, 2, 2, 1, 3] shifted by -baseVertex.
+            const std::array<uint16_t, 6> normIdx{0U, 1U, 2U, 2U, 1U, 3U};
+            d.IndexBytes.resize(normIdx.size() * 2U);
+            for (size_t i = 0U; i < normIdx.size(); ++i) {
+                const uint16_t raw = static_cast<uint16_t>(
+                    static_cast<int32_t>(normIdx[i]) - baseVertex);
+                std::memcpy(d.IndexBytes.data() + i * 2U, &raw, 2U);
+            }
+
+            // Interleaved binding 0: float3 position (loc 0) + float2 uv (loc 1) = 20 bytes.
+            const float qx = localQuad ? 0.0F : centerX;
+            const float qy = localQuad ? 0.0F : centerY;
+            const std::array<std::array<float, 5>, 4> verts{{
+                {qx - 10.0F, qy - 5.0F, 0.0F, uvU, 0.0F},
+                {qx + 10.0F, qy - 5.0F, 0.0F, uvU + 0.25F, 0.0F},
+                {qx - 10.0F, qy + 5.0F, 0.0F, uvU, 0.5F},
+                {qx + 10.0F, qy + 5.0F, 0.0F, uvU + 0.25F, 0.5F},
+            }};
+            Sm3dlPicaVulkanVertexBinding vb0{};
+            vb0.Binding = 0U;
+            vb0.ByteStride = 20U;
+            vb0.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            vb0.SourcePhysicalAddress = vboAddr;
+            vb0.Bytes.resize(verts.size() * 20U);
+            for (size_t v = 0U; v < verts.size(); ++v) {
+                std::memcpy(vb0.Bytes.data() + v * 20U, verts[v].data(), 20U);
+            }
+            d.VertexBindings.push_back(std::move(vb0));
+
+            Sm3dlPicaVulkanVertexAttribute posAttr{};
+            posAttr.Location = 0U;
+            posAttr.Binding = 0U;
+            posAttr.Format = Sm3dlPicaVertexFormat::Float;
+            posAttr.ComponentCount = 3U;
+            posAttr.ByteOffset = 0U;
+            d.VertexAttributes.push_back(posAttr);
+
+            Sm3dlPicaVulkanVertexAttribute uvAttr{};
+            uvAttr.Location = 1U;
+            uvAttr.Binding = 0U;
+            uvAttr.Format = Sm3dlPicaVertexFormat::Float;
+            uvAttr.ComponentCount = 2U;
+            uvAttr.ByteOffset = 12U;
+            d.VertexAttributes.push_back(uvAttr);
+
+            auto& f = d.VertexShader.Uniforms.Floats;
+            // Perspective projection (camera looks down -Z, object at z=-200 => clipW=200).
+            // ndcX = 2.0 * viewX / 200 = viewX / 100, so +20 world units = +0.20 NDC.
+            f[0] = {2.0F, 0.0F, 0.0F, 0.0F};
+            f[1] = {0.0F, 2.0F, 0.0F, 0.0F};
+            f[2] = {0.0F, 0.0F, -1.01F, -2.0F};
+            f[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+            // View matrix (c4..c6).
+            f[4] = {1.0F, 0.0F, 0.0F, -camX};
+            f[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[6] = {0.0F, 0.0F, 1.0F, -200.0F};
+            // Model matrix (c8..c10): identity.
+            f[8] = {1.0F, 0.0F, 0.0F, 0.0F};
+            f[9] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[10] = {0.0F, 0.0F, 1.0F, 0.0F};
+            // Homogeneous w=1 constant.
+            f[11] = {0.0F, 0.0F, 0.0F, 1.0F};
+            // Bone 0 (c19..c21): identity for world-space bolt, or translation for attached effect.
+            f[19] = {1.0F, 0.0F, 0.0F, boneTx};
+            f[20] = {0.0F, 1.0F, 0.0F, boneTy};
+            f[21] = {0.0F, 0.0F, 1.0F, 0.0F};
+
+            Sm3dlPicaVulkanTextureBinding tex{};
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 64U;
+            tex.State.Height = 64U;
+            tex.State.PhysicalAddress = 0x1A000000U;
+            d.Textures.push_back(tex);
+            return d;
+        };
+
+        auto readVertFloat = [](const Sm3dlPicaVulkanVertexBinding& vb, size_t vIdx, size_t byteOff) noexcept -> float {
+            const auto bytes = vb.ResolvedBytes();
+            float out = 0.0F;
+            std::memcpy(&out, bytes.data() + vIdx * vb.ByteStride + byteOff, sizeof(float));
+            return out;
+        };
+
+        // Case (a): Rotating ring VBO + BaseVertex shift (-20 -> 0) + camera pan + flipbook UV change.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 91000U;
+            f1.Sequence = 91001U;
+            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+            f0.Draws.push_back(makeDynamicBolt(1U, 0x18100000U, -20, 0.0F, 0.0F, 0.0F, 0.0F));
+            f1.Draws.push_back(makeDynamicBolt(2U, 0x18104000U, 0, 20.0F, 0.0F, 0.5F, 4.0F));
+
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualFrameViewSample midView;
+            uint8_t kind = 255U;
+            Check(tr.Prepare(f0, f1) &&
+                      tr.PreviousIndexOf(0U, &kind) == 0 && kind == 2U &&
+                      tr.Sample(f0, f1, 0.5F, midView) &&
+                      midView.Draws.size() == 1U &&
+                      midView.Draws[0].HasVertexBindingOverrides &&
+                      midView.Draws[0].VertexUniforms.has_value(),
+                  "DynamicWorld (a): rotating ring-VBO bolt promotes to verified StructuralOrdinal with PerVertex override");
+            if (midView.Draws.size() == 1U && midView.Draws[0].HasVertexBindingOverrides) {
+                const auto& vb = midView.Draws[0].VertexBindings[0];
+                // Vertex 0 X moved -10 -> +10, midpoint must be 0.0; UV U changed 0.0 -> 0.5, must stay 0.5!
+                const float midX0 = readVertFloat(vb, 0U, 0U);
+                const float midU0 = readVertFloat(vb, 0U, 12U);
+                Check(Near(midX0, 0.0F, 1e-3F) && Near(midU0, 0.5F, 1e-4F),
+                      "DynamicWorld (a): view path interpolates Location 0 position to midpoint while keeping flipbook UV intact");
+            }
+            if (midView.Draws.size() == 1U && midView.Draws[0].VertexUniforms.has_value()) {
+                Check(Near(midView.Draws[0].VertexUniforms->Floats[4][3], -2.0F, 1e-2F),
+                      "DynamicWorld (a): view path blends camera c4.w smoothly alongside vertex position");
+            }
+
+            // Also verify copy path (`AnalyzeAndSampleSm3dlPicaVisualFrame`) matches view path.
+            Sm3dlPicaVisualTransitionStats copyStats{};
+            Sm3dlPicaVisualFrameSample midCopy;
+            Check(AnalyzeAndSampleSm3dlPicaVisualFrame(f0, f1, 0.5F, copyStats, midCopy) &&
+                      midCopy.Draws.size() == 1U &&
+                      midCopy.InterpolatedPerVertexDraws == 1U,
+                  "DynamicWorld (a): copy path interpolates PerVertex on rotating ring-VBO bolt");
+            if (midCopy.Draws.size() == 1U) {
+                const float copyX0 = readVertFloat(midCopy.Draws[0].VertexBindings[0], 0U, 0U);
+                const float copyU0 = readVertFloat(midCopy.Draws[0].VertexBindings[0], 0U, 12U);
+                Check(Near(copyX0, 0.0F, 1e-3F) && Near(copyU0, 0.5F, 1e-4F),
+                      "DynamicWorld (a): copy path interpolates Location 0 to midpoint while preserving UV");
+            }
+        }
+
+        // Case (b): Multi-bolt rapid fire (2->2 swapped, 2->3 spawn, 3->2 despawn + origin respawn safety).
+        {
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualFrame f0, f1, f2, f3;
+            f0.Sequence = 91100U;
+            f1.Sequence = 91101U;
+            f2.Sequence = 91102U;
+            f3.Sequence = 91103U;
+            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+            f2.TopTransfer.InputPhysicalAddress = kTopColor;
+            f3.TopTransfer.InputPhysicalAddress = kTopColor;
+
+            // Step 0 -> 1: Two bolts [x=0, x=20] advance +18 -> [x=38, x=18] in SWAPPED order!
+            f0.Draws.push_back(makeDynamicBolt(1U, 0x18200000U, -10, 0.0F, 0.0F, 0.0F, 0.0F));
+            f0.Draws.push_back(makeDynamicBolt(2U, 0x18200100U, -14, 20.0F, 0.0F, 0.0F, 0.0F));
+            f1.Draws.push_back(makeDynamicBolt(11U, 0x18201000U, 0, 38.0F, 0.0F, 0.0F, 0.0F));
+            f1.Draws.push_back(makeDynamicBolt(12U, 0x18201100U, -4, 18.0F, 0.0F, 0.0F, 0.0F));
+
+            uint8_t k0 = 255U, k1 = 255U;
+            Check(tr.Prepare(f0, f1) &&
+                      tr.PreviousIndexOf(0U, &k0) == 1 && k0 == 2U &&
+                      tr.PreviousIndexOf(1U, &k1) == 0 && k1 == 2U,
+                  "DynamicWorld (b1): min-cost bipartite unswaps 2->2 bolts cleanly on cold start");
+
+            // Step 1 -> 2: Continuing bolts move [38->56, 18->36] + NEW bolt spawns at x=0!
+            f2.Draws.push_back(makeDynamicBolt(21U, 0x18202000U, -2, 0.0F, 0.0F, 0.0F, 0.0F));
+            f2.Draws.push_back(makeDynamicBolt(22U, 0x18202100U, -6, 36.0F, 0.0F, 0.0F, 0.0F));
+            f2.Draws.push_back(makeDynamicBolt(23U, 0x18202200U, -10, 56.0F, 0.0F, 0.0F, 0.0F));
+            uint8_t kSpawn = 255U, kCont1 = 255U, kCont2 = 255U;
+            Check(tr.Prepare(f1, f2) &&
+                      tr.PreviousIndexOf(0U, &kSpawn) == -1 &&
+                      tr.PreviousIndexOf(1U, &kCont1) == 1 && kCont1 == 2U &&
+                      tr.PreviousIndexOf(2U, &kCont2) == 0 && kCont2 == 2U,
+                  "DynamicWorld (b2): 2->3 spawn pairs both moving bolts and leaves newly spawned bolt unmatched");
+
+            // Step 2 -> 3: Leading bolt at x=56 (v=+0.18 NDC) DESPAWNS; bolt at x=36 (v=+0.18 NDC)
+            // advances to x=54; bolt at x=0 advances to x=18; plus a brand-new bolt spawns at x=22
+            // (rawDist from x=56 is 0.34 <= 0.55 NDC, so ONLY velocity-reversal rejects x=56 -> x=22!).
+            f3.Draws.push_back(makeDynamicBolt(31U, 0x18203000U, -1, 54.0F, 0.0F, 0.0F, 0.0F));
+            f3.Draws.push_back(makeDynamicBolt(32U, 0x18203100U, -5, 18.0F, 0.0F, 0.0F, 0.0F));
+            f3.Draws.push_back(makeDynamicBolt(33U, 0x18203200U, -9, 22.0F, 0.0F, 0.0F, 0.0F));
+            uint8_t k30 = 255U, k31 = 255U, k32 = 255U;
+            Check(tr.Prepare(f2, f3) &&
+                      tr.PreviousIndexOf(0U, &k30) == 1 && k30 == 2U &&
+                      tr.PreviousIndexOf(1U, &k31) == 0 && k31 == 2U &&
+                      k32 != 2U,
+                  "DynamicWorld (b3): despawned fast bolt never cross-pairs backward within 0.55 NDC onto new bolt");
+
+            // Step (b4): Dead-stop rejection: a single fast-moving bolt (x=0 -> x=18, v=+0.18 NDC)
+            // despawns and a replacement draw appears at the exact same spot x=18 (dx=0,
+            // predErr=0.18 > max(0.12, 0.75*0.18)=0.135) -> must NOT pair!
+            Sm3dlPicaPreparedVisualTransition trStop;
+            Sm3dlPicaVisualFrame s0, s1, s2;
+            s0.Sequence = 91150U;
+            s1.Sequence = 91151U;
+            s2.Sequence = 91152U;
+            s0.TopTransfer.InputPhysicalAddress = kTopColor;
+            s1.TopTransfer.InputPhysicalAddress = kTopColor;
+            s2.TopTransfer.InputPhysicalAddress = kTopColor;
+            s0.Draws.push_back(makeDynamicBolt(51U, 0x18205000U, -10, 0.0F, 0.0F, 0.0F, 0.0F));
+            s1.Draws.push_back(makeDynamicBolt(52U, 0x18206000U, -6, 18.0F, 0.0F, 0.0F, 0.0F));
+            s2.Draws.push_back(makeDynamicBolt(53U, 0x18207000U, -2, 18.0F, 0.0F, 0.0F, 0.0F));
+            uint8_t kStop1 = 255U, kStop2 = 255U;
+            Check(trStop.Prepare(s0, s1) &&
+                      trStop.PreviousIndexOf(0U, &kStop1) == 0 && kStop1 == 2U &&
+                      trStop.Prepare(s1, s2) &&
+                      (trStop.PreviousIndexOf(0U, &kStop2) == -1 || kStop2 != 2U),
+                  "DynamicWorld (b4): fast-moving bolt velocity rejects dead-stop replacement at same spot");
+        }
+
+        // Case (c): Bone-0 local-space effect vs world-space bolt sharing shader/texture/verts.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 91200U;
+            f1.Sequence = 91201U;
+            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+            // Frame 0: [0]=world bolt at x=20 (boneTx=0), [1]=bone-0 cannon flash at boneTx=12 (local quad).
+            f0.Draws.push_back(makeDynamicBolt(1U, 0x18300000U, -8, 20.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, false));
+            f0.Draws.push_back(makeDynamicBolt(2U, 0x18300100U, -12, 0.0F, 0.0F, 0.0F, 0.0F, 12.0F, 0.0F, true));
+            // Frame 1 (swapped!): [0]=bone-0 cannon flash at boneTx=14, [1]=world bolt at x=36.
+            f1.Draws.push_back(makeDynamicBolt(11U, 0x18301000U, 0, 0.0F, 0.0F, 0.0F, 0.0F, 14.0F, 0.0F, true));
+            f1.Draws.push_back(makeDynamicBolt(12U, 0x18301100U, -4, 36.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, false));
+
+            Sm3dlPicaPreparedVisualTransition trSwap;
+            uint8_t kBone = 255U, kWorld = 255U;
+            Check(trSwap.Prepare(f0, f1) &&
+                      trSwap.PreviousIndexOf(0U, &kBone) == 1 && kBone == 2U &&
+                      trSwap.PreviousIndexOf(1U, &kWorld) == 0 && kWorld == 2U,
+                  "DynamicWorld (c1): swapped bone-0 local effect and world-space bolt disambiguate cleanly");
+
+            // Single mismatched pair: prev has ONLY bone-0 local effect at boneTx=60,
+            // cur has ONLY world-space bolt at x=60 (same screen spot, incompatible spaces -> midpoint lands at 30+30?
+            // Put boneTx=60 + local quad (0) vs boneTx=0 + world quad (60): midpoint is boneTx=30 + vert=30 = 60...
+            // wait, when bone0 is pure translation those add! Use rotated bone0 (180 deg flip + boneTx=60)
+            // vs world-space identity bone so midpoint matrix collapses to singular zero!).
+            Sm3dlPicaVisualFrame m0, m1;
+            m0.Sequence = 91210U;
+            m1.Sequence = 91211U;
+            m0.TopTransfer.InputPhysicalAddress = kTopColor;
+            m1.TopTransfer.InputPhysicalAddress = kTopColor;
+            auto dBoneFlip = makeDynamicBolt(1U, 0x18302000U, -8, 0.0F, 0.0F, 0.0F, 0.0F, 20.0F, 0.0F, true);
+            dBoneFlip.VertexShader.Uniforms.Floats[19] = {-1.0F, 0.0F, 0.0F, 20.0F};
+            dBoneFlip.VertexShader.Uniforms.Floats[20] = {0.0F, -1.0F, 0.0F, 0.0F};
+            m0.Draws.push_back(std::move(dBoneFlip));
+            m1.Draws.push_back(makeDynamicBolt(2U, 0x18303000U, 0, 22.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, false));
+            Sm3dlPicaPreparedVisualTransition trBad;
+            uint8_t kBad = 255U;
+            Check(trBad.Prepare(m0, m1) &&
+                      (trBad.PreviousIndexOf(0U, &kBad) == -1 || kBad == 3U),
+                  "DynamicWorld (c2): midpoint verification rejects inverted/incompatible bone-vs-world cross-pair");
+        }
+
+        // Case (d): Far teleport (> 0.55 NDC) is rejected (zero smearing/ghosting).
+        {
+            Sm3dlPicaVisualFrame t0, t1;
+            t0.Sequence = 91300U;
+            t1.Sequence = 91301U;
+            t0.TopTransfer.InputPhysicalAddress = kTopColor;
+            t1.TopTransfer.InputPhysicalAddress = kTopColor;
+            // x=-60 -> x=+60 => +1.20 NDC > 0.55 NDC cap!
+            t0.Draws.push_back(makeDynamicBolt(1U, 0x18400000U, -8, -60.0F, 0.0F, 0.0F, 0.0F));
+            t1.Draws.push_back(makeDynamicBolt(2U, 0x18401000U, 0, 60.0F, 0.0F, 0.0F, 0.0F));
+            Sm3dlPicaPreparedVisualTransition trTel;
+            Sm3dlPicaVisualFrameViewSample midTel;
+            uint8_t kTel = 255U;
+            Check(trTel.Prepare(t0, t1) &&
+                      (trTel.PreviousIndexOf(0U, &kTel) == -1 || kTel == 3U) &&
+                      trTel.Sample(t0, t1, 0.5F, midTel) &&
+                      midTel.Draws.size() == 1U &&
+                      !midTel.Draws[0].HasVertexBindingOverrides,
+                  "DynamicWorld (d): >0.55 NDC teleport is rejected with zero PerVertex ghosting");
+        }
+
+        // Case (e): NW4C mode does NOT run non-NW4C dynamic-world vertex matcher.
+        {
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+            Sm3dlPicaVisualFrame n0, n1;
+            n0.Sequence = 91400U;
+            n1.Sequence = 91401U;
+            n0.TopTransfer.InputPhysicalAddress = kTopColor;
+            n1.TopTransfer.InputPhysicalAddress = kTopColor;
+            n0.Draws.push_back(makeDynamicBolt(1U, 0x18500000U, -20, 0.0F, 0.0F, 0.0F, 0.0F));
+            n1.Draws.push_back(makeDynamicBolt(2U, 0x18504000U, 0, 20.0F, 0.0F, 0.5F, 4.0F));
+            Sm3dlPicaPreparedVisualTransition trNw4c;
+            Sm3dlPicaVisualFrameViewSample midNw4c;
+            uint8_t kNw4c = 255U;
+            Check(trNw4c.Prepare(n0, n1) &&
+                      (trNw4c.PreviousIndexOf(0U, &kNw4c) == -1 || kNw4c == 3U) &&
+                      trNw4c.Sample(n0, n1, 0.5F, midNw4c) &&
+                      midNw4c.Draws.size() == 1U &&
+                      !midNw4c.Draws[0].HasVertexBindingOverrides,
+                  "DynamicWorld (e): NW4C mode keeps dynamic-world matcher disabled");
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+        }
+
+        SetSm3dlPicaVisualWeakPairPolicy(-1);
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

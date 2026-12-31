@@ -1978,7 +1978,8 @@ bool InterpolatableVertexValuesDiffer(
     const Sm3dlPicaVulkanDrawPlan& current,
     Sm3dlPicaVertexInputRate inputRate,
     bool allowUnsignedByteColor = false,
-    uint32_t knownDiffBindingMask = 0xFFFFFFFFU) {
+    uint32_t knownDiffBindingMask = 0xFFFFFFFFU,
+    bool positionOnly = false) {
     uint32_t diffBindingMask = knownDiffBindingMask;
     if (diffBindingMask == 0xFFFFFFFFU) {
         diffBindingMask = 0U;
@@ -2007,6 +2008,9 @@ bool InterpolatableVertexValuesDiffer(
         return false;
     }
     for (const auto& attribute : current.VertexAttributes) {
+        if (positionOnly && attribute.Location != 0U) {
+            continue;
+        }
         if (attribute.Binding < 16U &&
             (diffBindingMask & (uint32_t{1U} << attribute.Binding)) == 0U) {
             continue;
@@ -2055,9 +2059,13 @@ bool InterpolateVertexValues(
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
     Sm3dlPicaVertexInputRate inputRate,
     std::span<Sm3dlPicaVulkanVertexBinding> outputBindings,
-    bool allowUnsignedByteColor = false) {
+    bool allowUnsignedByteColor = false,
+    bool positionOnly = false) {
     bool interpolated = false;
     for (const auto& attribute : current.VertexAttributes) {
+        if (positionOnly && attribute.Location != 0U) {
+            continue;
+        }
         const bool allowU8 = allowUnsignedByteColor &&
                              attribute.Location != 0U &&
                              attribute.ComponentCount == 4U;
@@ -3549,6 +3557,7 @@ struct VisualDrawMatch {
     bool Unique = false;
     bool EqualCardinality = false;
     bool StructuralLayoutVerified = false;
+    bool DynamicWorldVertexVerified = false;
 };
 
 // A 2D flat wipe/iris draw (e.g. dynamic ring-buffered WipeRing or circular
@@ -3744,6 +3753,701 @@ bool HaveMatchingDynamicFlatLayout(const Sm3dlPicaVulkanDrawPlan& previous,
     return EqualNormalizedIndexBytes(previous, current);
 }
 
+bool DecodeParticleVertexAttribute(Sm3dlPicaVertexFormat format, std::span<const uint8_t> bytes,
+                                   size_t byteOffset, uint8_t componentCount, std::array<float, 4>& out) {
+    const size_t elemSize = VertexFormatByteSize(format);
+    const size_t count = std::min<size_t>(componentCount, 4U);
+    if (elemSize == 0U || byteOffset > bytes.size() || count * elemSize > bytes.size() - byteOffset) {
+        return false;
+    }
+    out = {0.0F, 0.0F, 0.0F, 1.0F};
+    const uint8_t* ptr = bytes.data() + byteOffset;
+    for (size_t i = 0; i < count; ++i) {
+        switch (format) {
+        case Sm3dlPicaVertexFormat::SignedByte: {
+            int8_t v = 0;
+            std::memcpy(&v, ptr + i, 1U);
+            out[i] = static_cast<float>(v);
+            break;
+        }
+        case Sm3dlPicaVertexFormat::UnsignedByte: {
+            out[i] = static_cast<float>(ptr[i]);
+            break;
+        }
+        case Sm3dlPicaVertexFormat::SignedShort: {
+            int16_t v = 0;
+            std::memcpy(&v, ptr + i * 2U, 2U);
+            out[i] = static_cast<float>(v);
+            break;
+        }
+        case Sm3dlPicaVertexFormat::Float: {
+            float v = 0.0F;
+            std::memcpy(&v, ptr + i * 4U, 4U);
+            out[i] = v;
+            break;
+        }
+        }
+    }
+    return true;
+}
+
+bool IsDynamicWorldCandidate(const Sm3dlPicaVulkanDrawPlan& plan) noexcept {
+    if (FlatLayerDraw(plan) || StencilDraw(plan)) {
+        return false;
+    }
+    if (plan.VertexCount == 0U || plan.VertexCount > 1536U ||
+        plan.VertexAttributes.empty() || plan.VertexBindings.empty() ||
+        plan.State.ShaderInterface.GeometryShaderEnabled) {
+        return false;
+    }
+    const auto& prog = plan.VertexShader.TemporalProgram;
+    if (!prog || !prog->ProgramWords || prog->ProgramWords->empty() ||
+        !prog->SwizzleWords || prog->SwizzleWords->empty()) {
+        return false;
+    }
+    for (size_t c = 0U; c < 4U; ++c) {
+        if (prog->OutputSemantics[c][0] >= 16U || prog->OutputSemantics[c][1] >= 4U) {
+            return false;
+        }
+    }
+    const Dp4CameraUniformRows dp4 = FindDp4CameraUniformRows(*prog);
+    if (!dp4.HasProjection || !dp4.HasView || !dp4.HasModel ||
+        dp4.ProjectionFirstRow + 4U > 96U || dp4.ViewFirstRow + 3U > 96U ||
+        !HasPerspectiveProjectionAt(plan.VertexShader.Uniforms.Floats, dp4.ProjectionFirstRow)) {
+        return false;
+    }
+    for (const auto& attr : plan.VertexAttributes) {
+        if (attr.Location != 0U || attr.ComponentCount < 3U) {
+            continue;
+        }
+        if (attr.Format != Sm3dlPicaVertexFormat::Float &&
+            attr.Format != Sm3dlPicaVertexFormat::SignedShort) {
+            continue;
+        }
+        const auto* binding = FindVertexBinding(plan, attr.Binding);
+        if (binding == nullptr || binding->InputRate != Sm3dlPicaVertexInputRate::PerVertex ||
+            binding->ByteStride == 0U) {
+            continue;
+        }
+        const size_t attrBytes = VertexFormatByteSize(attr.Format) * attr.ComponentCount;
+        if (attr.ByteOffset <= binding->ByteStride &&
+            attrBytes <= static_cast<size_t>(binding->ByteStride - attr.ByteOffset) &&
+            binding->ResolvedBytes().size() >= binding->ByteStride) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t ComputeDynamicWorldDrawIdentity(const Sm3dlPicaVulkanDrawPlan& plan) {
+    uint64_t hash = kFnvOffset;
+    HashValue(hash, plan.CompositionDomain);
+    HashValue(hash, plan.Composition.Layer);
+    HashValue(hash, plan.VertexShader.StateKey);
+    HashValue(hash, plan.FragmentShader.StateKey);
+    HashValue(hash, plan.VertexShader.Uniforms.BooleanMask);
+    for (size_t i = 0U; i < 4U; ++i) {
+        for (size_t c = 0U; c < 4U; ++c) {
+            HashValue(hash, plan.VertexShader.Uniforms.Integers[i][c]);
+        }
+    }
+    HashValue(hash, plan.Indexed);
+    HashValue(hash, plan.IndicesAre16Bit);
+    HashValue(hash, plan.VertexCount);
+    for (const auto& binding : plan.VertexBindings) {
+        HashValue(hash, binding.Binding);
+        HashValue(hash, binding.ByteStride);
+        HashValue(hash, binding.InputRate);
+        HashValue(hash, binding.ResolvedBytes().size());
+    }
+    for (const auto& attribute : plan.VertexAttributes) {
+        HashValue(hash, attribute.Location);
+        HashValue(hash, attribute.Binding);
+        HashValue(hash, attribute.Format);
+        HashValue(hash, attribute.ComponentCount);
+        HashValue(hash, attribute.ByteOffset);
+    }
+    HashNormalizedIndexBytes(hash, plan);
+    for (const auto& texture : plan.Textures) {
+        HashValue(hash, texture.Slot);
+        HashValue(hash, texture.State.Enabled);
+        HashValue(hash, texture.State.Width);
+        HashValue(hash, texture.State.Height);
+        HashValue(hash, texture.State.Format);
+        HashValue(hash, texture.State.Type);
+        HashValue(hash, texture.State.WrapS);
+        HashValue(hash, texture.State.WrapT);
+        HashValue(hash, texture.State.MinLinear);
+        HashValue(hash, texture.State.MagLinear);
+        HashValue(hash, texture.State.PhysicalAddress);
+    }
+    HashValue(hash, plan.State.Framebuffer.ColorPhysicalAddress);
+    HashValue(hash, plan.State.Framebuffer.Width);
+    HashValue(hash, plan.State.Framebuffer.Height);
+    HashValue(hash, plan.State.Framebuffer.ColorFormat);
+    HashValue(hash, plan.State.Framebuffer.DepthFormat);
+    HashValue(hash, plan.State.Framebuffer.Flipped);
+    HashValue(hash, plan.State.Topology);
+    HashValue(hash, plan.State.OutputMerger.Blend.Enabled);
+    return hash;
+}
+
+bool HaveMatchingDynamicWorldLayout(const Sm3dlPicaVulkanDrawPlan& previous,
+                                    const Sm3dlPicaVulkanDrawPlan& current) {
+    if (!IsDynamicWorldCandidate(previous) || !IsDynamicWorldCandidate(current)) {
+        return false;
+    }
+    if (previous.CompositionDomain != current.CompositionDomain ||
+        previous.Composition != current.Composition ||
+        previous.VertexShader.StateKey != current.VertexShader.StateKey ||
+        previous.FragmentShader.StateKey != current.FragmentShader.StateKey ||
+        previous.VertexShader.Uniforms.BooleanMask != current.VertexShader.Uniforms.BooleanMask ||
+        previous.VertexShader.Uniforms.Integers != current.VertexShader.Uniforms.Integers ||
+        previous.Indexed != current.Indexed ||
+        previous.IndicesAre16Bit != current.IndicesAre16Bit ||
+        previous.VertexCount != current.VertexCount ||
+        previous.VertexBindings.size() != current.VertexBindings.size() ||
+        previous.VertexAttributes.size() != current.VertexAttributes.size() ||
+        previous.Textures.size() != current.Textures.size() ||
+        previous.State.Framebuffer.ColorPhysicalAddress != current.State.Framebuffer.ColorPhysicalAddress ||
+        previous.State.Framebuffer.Width != current.State.Framebuffer.Width ||
+        previous.State.Framebuffer.Height != current.State.Framebuffer.Height ||
+        previous.State.Framebuffer.ColorFormat != current.State.Framebuffer.ColorFormat ||
+        previous.State.Framebuffer.DepthFormat != current.State.Framebuffer.DepthFormat ||
+        previous.State.Framebuffer.Flipped != current.State.Framebuffer.Flipped ||
+        previous.State.Topology != current.State.Topology ||
+        previous.State.OutputMerger.Blend.Enabled != current.State.OutputMerger.Blend.Enabled) {
+        return false;
+    }
+    const auto& prevProg = previous.VertexShader.TemporalProgram;
+    const auto& curProg = current.VertexShader.TemporalProgram;
+    if (prevProg.get() != curProg.get() &&
+        (prevProg->MainOffset != curProg->MainOffset ||
+         prevProg->OutputSemantics != curProg->OutputSemantics ||
+         *prevProg->ProgramWords != *curProg->ProgramWords ||
+         *prevProg->SwizzleWords != *curProg->SwizzleWords)) {
+        return false;
+    }
+    if (!previous.VertexAttributes.empty()) {
+        const size_t attrCount = previous.VertexAttributes.size();
+        const bool sameAttrs =
+            attrCount == 16U
+                ? Sm3dlPicaBytesEqualFixed16<96U>(
+                      previous.VertexAttributes.data(),
+                      current.VertexAttributes.data())
+                : std::memcmp(previous.VertexAttributes.data(),
+                              current.VertexAttributes.data(),
+                              attrCount * sizeof(Sm3dlPicaVulkanVertexAttribute)) == 0;
+        if (!sameAttrs) {
+            return false;
+        }
+    }
+    for (size_t index = 0U; index < previous.VertexBindings.size(); ++index) {
+        const auto& left = previous.VertexBindings[index];
+        const auto& right = current.VertexBindings[index];
+        if (left.Binding != right.Binding ||
+            left.ByteStride != right.ByteStride ||
+            left.InputRate != right.InputRate ||
+            left.ResolvedBytes().size() != right.ResolvedBytes().size()) {
+            return false;
+        }
+    }
+    for (size_t index = 0U; index < previous.Textures.size(); ++index) {
+        const auto& left = previous.Textures[index];
+        const auto& right = current.Textures[index];
+        if (left.Slot != right.Slot || left.State.Enabled != right.State.Enabled ||
+            left.State.Width != right.State.Width || left.State.Height != right.State.Height ||
+            left.State.Format != right.State.Format || left.State.Type != right.State.Type ||
+            left.State.WrapS != right.State.WrapS || left.State.WrapT != right.State.WrapT ||
+            left.State.MinLinear != right.State.MinLinear || left.State.MagLinear != right.State.MagLinear ||
+            left.State.PhysicalAddress != right.State.PhysicalAddress) {
+            return false;
+        }
+    }
+    return EqualNormalizedIndexBytes(previous, current);
+}
+
+struct DynamicWorldPlace {
+    static constexpr size_t kMaxSamples = 16U;
+    float CentroidNdcX = 0.0F;
+    float CentroidNdcY = 0.0F;
+    float SpanNdc = 0.0F;
+    float MeanClipW = 0.0F;
+    size_t SampleCount = 0U;
+    std::array<uint32_t, kMaxSamples> SampledVIdx{};
+    std::array<float, kMaxSamples> SampledNdcX{};
+    std::array<float, kMaxSamples> SampledNdcY{};
+};
+
+size_t CollectDynamicWorldSampleVertices(const Sm3dlPicaVulkanDrawPlan& plan,
+                                         std::array<uint32_t, DynamicWorldPlace::kMaxSamples>& out) noexcept {
+    const auto indexBytes = plan.ResolvedIndexBytes();
+    const size_t indexElemBytes = plan.IndicesAre16Bit ? 2U : 1U;
+    if (plan.Indexed &&
+        (indexBytes.empty() || static_cast<size_t>(plan.VertexCount) > indexBytes.size() / indexElemBytes)) {
+        return 0U;
+    }
+    size_t count = 0U;
+    const auto addVertexAt = [&](uint32_t elemIdx) noexcept -> bool {
+        uint32_t vIdx = elemIdx;
+        if (plan.Indexed) {
+            uint32_t raw = 0U;
+            if (plan.IndicesAre16Bit) {
+                uint16_t raw16 = 0U;
+                std::memcpy(&raw16, indexBytes.data() + static_cast<size_t>(elemIdx) * 2U, 2U);
+                raw = raw16;
+            } else {
+                raw = indexBytes[elemIdx];
+            }
+            const int64_t shifted = static_cast<int64_t>(raw) + static_cast<int64_t>(plan.BaseVertex);
+            if (shifted < 0 || shifted > 0x7FFFFFFFLL) {
+                return false;
+            }
+            vIdx = static_cast<uint32_t>(shifted);
+        }
+        for (size_t k = 0U; k < count; ++k) {
+            if (out[k] == vIdx) {
+                return true;
+            }
+        }
+        if (count < out.size()) {
+            out[count++] = vIdx;
+        }
+        return true;
+    };
+    if (plan.VertexCount <= 32U) {
+        for (uint32_t i = 0U; i < plan.VertexCount && count < out.size(); ++i) {
+            if (!addVertexAt(i)) {
+                return 0U;
+            }
+        }
+    } else {
+        for (size_t k = 0U; k < out.size(); ++k) {
+            const uint32_t i = static_cast<uint32_t>((k * static_cast<size_t>(plan.VertexCount)) / out.size());
+            if (!addVertexAt(i)) {
+                return 0U;
+            }
+        }
+    }
+    return count;
+}
+
+bool EvaluateDynamicWorldPlace(const Sm3dlPicaVulkanDrawPlan& plan,
+                               const std::array<std::array<float, 4>, 96>& camFloats,
+                               const Dp4CameraUniformRows& dp4,
+                               const std::array<uint32_t, DynamicWorldPlace::kMaxSamples>& sampleVIdx,
+                               size_t sampleVIdxCount,
+                               DynamicWorldPlace& out) {
+    out = {};
+    if (sampleVIdxCount == 0U || !plan.VertexShader.TemporalProgram) {
+        return false;
+    }
+    const auto& prog = *plan.VertexShader.TemporalProgram;
+    struct ResolvedAttr {
+        uint8_t Location = 0U;
+        Sm3dlPicaVertexFormat Format = Sm3dlPicaVertexFormat::Float;
+        uint8_t ComponentCount = 0U;
+        uint16_t ByteOffset = 0U;
+        uint16_t ByteStride = 0U;
+        std::span<const uint8_t> Bytes;
+    };
+    std::array<std::array<float, 4>, 16> baseAttrs{};
+    for (auto& vec : baseAttrs) vec = {0.0F, 0.0F, 0.0F, 1.0F};
+    std::array<ResolvedAttr, 16> perVertexAttrs{};
+    size_t perVertexCount = 0U;
+    for (const auto& attr : plan.VertexAttributes) {
+        if (attr.Location >= 16U) continue;
+        const auto* binding = FindVertexBinding(plan, attr.Binding);
+        if (binding == nullptr) return false;
+        const auto bytes = binding->ResolvedBytes();
+        if (binding->InputRate == Sm3dlPicaVertexInputRate::PerInstance) {
+            if (!DecodeParticleVertexAttribute(attr.Format, bytes, attr.ByteOffset, attr.ComponentCount,
+                                               baseAttrs[attr.Location])) {
+                return false;
+            }
+        } else if (perVertexCount < perVertexAttrs.size()) {
+            perVertexAttrs[perVertexCount++] = {
+                attr.Location, attr.Format, attr.ComponentCount, attr.ByteOffset, binding->ByteStride, bytes,
+            };
+        }
+    }
+    if (perVertexCount == 0U) return false;
+
+    std::array<std::array<float, 4>, 96> evalFloats = plan.VertexShader.Uniforms.Floats;
+    for (size_t r = 0U; r < 4U; ++r) {
+        evalFloats[dp4.ProjectionFirstRow + r] = camFloats[dp4.ProjectionFirstRow + r];
+    }
+    for (size_t r = 0U; r < 3U; ++r) {
+        evalFloats[dp4.ViewFirstRow + r] = camFloats[dp4.ViewFirstRow + r];
+    }
+    std::array<std::array<uint8_t, 4>, 4> ints{};
+    for (size_t i = 0U; i < 4U; ++i) {
+        for (size_t c = 0U; c < 4U; ++c) {
+            ints[i][c] = static_cast<uint8_t>(plan.VertexShader.Uniforms.Integers[i][c] & 0xFFU);
+        }
+    }
+    std::array<bool, 16> bools{};
+    for (size_t i = 0U; i < 16U; ++i) {
+        bools[i] = ((plan.VertexShader.Uniforms.BooleanMask >> i) & 1U) != 0U;
+    }
+    PicaVertexProgramCpuInput cpuIn{};
+    cpuIn.Program = *prog.ProgramWords;
+    cpuIn.Swizzles = *prog.SwizzleWords;
+    const uint64_t progId = TemporalProgramCpuIdentity(prog);
+    cpuIn.ProgramIdentity = progId;
+    cpuIn.SwizzleIdentity = progId;
+    cpuIn.FloatUniforms = &evalFloats;
+    cpuIn.IntegerUniforms = &ints;
+    cpuIn.BooleanUniforms = &bools;
+    cpuIn.EntryPoint = prog.MainOffset;
+
+    const auto& sem = prog.OutputSemantics;
+    float sumX = 0.0F;
+    float sumY = 0.0F;
+    float sumW = 0.0F;
+    float minX = std::numeric_limits<float>::max();
+    float maxX = std::numeric_limits<float>::lowest();
+    float minY = std::numeric_limits<float>::max();
+    float maxY = std::numeric_limits<float>::lowest();
+    std::array<std::array<float, 4>, 16> attrs{};
+    for (size_t s = 0U; s < sampleVIdxCount; ++s) {
+        const uint32_t vIdx = sampleVIdx[s];
+        attrs = baseAttrs;
+        for (size_t a = 0U; a < perVertexCount; ++a) {
+            const auto& attr = perVertexAttrs[a];
+            const size_t offset = static_cast<size_t>(vIdx) * attr.ByteStride + attr.ByteOffset;
+            if (!DecodeParticleVertexAttribute(attr.Format, attr.Bytes, offset, attr.ComponentCount,
+                                               attrs[attr.Location])) {
+                return false;
+            }
+        }
+        const auto res = EvaluatePicaVertexProgramOnCpu(cpuIn, attrs);
+        if (!res.Completed) {
+            return false;
+        }
+        const float clipX = res.Outputs[sem[0][0]][sem[0][1]];
+        const float clipY = res.Outputs[sem[1][0]][sem[1][1]];
+        const float clipZ = res.Outputs[sem[2][0]][sem[2][1]];
+        const float clipW = res.Outputs[sem[3][0]][sem[3][1]];
+        if (!std::isfinite(clipX) || !std::isfinite(clipY) ||
+            !std::isfinite(clipZ) || !std::isfinite(clipW) || clipW <= 1.0e-4F) {
+            return false;
+        }
+        const float ndcX = clipX / clipW;
+        const float ndcY = clipY / clipW;
+        if (!std::isfinite(ndcX) || !std::isfinite(ndcY) ||
+            std::fabs(ndcX) > 8.0F || std::fabs(ndcY) > 8.0F) {
+            return false;
+        }
+        out.SampledVIdx[out.SampleCount] = vIdx;
+        out.SampledNdcX[out.SampleCount] = ndcX;
+        out.SampledNdcY[out.SampleCount] = ndcY;
+        ++out.SampleCount;
+        sumX += ndcX;
+        sumY += ndcY;
+        sumW += clipW;
+        minX = std::min(minX, ndcX);
+        maxX = std::max(maxX, ndcX);
+        minY = std::min(minY, ndcY);
+        maxY = std::max(maxY, ndcY);
+    }
+    if (out.SampleCount == 0U) {
+        return false;
+    }
+    const float invCount = 1.0F / static_cast<float>(out.SampleCount);
+    out.CentroidNdcX = sumX * invCount;
+    out.CentroidNdcY = sumY * invCount;
+    out.MeanClipW = sumW * invCount;
+    out.SpanNdc = std::hypot(maxX - minX, maxY - minY);
+    return true;
+}
+
+bool VerifyDynamicWorldMidpoint(const Sm3dlPicaVulkanDrawPlan& previous,
+                                const Sm3dlPicaVulkanDrawPlan& current,
+                                const std::array<std::array<float, 4>, 96>& camFloats,
+                                const Dp4CameraUniformRows& dp4,
+                                const DynamicWorldPlace& prevPlace,
+                                const DynamicWorldPlace& curPlace) {
+    if (prevPlace.SampleCount == 0U || prevPlace.SampleCount != curPlace.SampleCount ||
+        !current.VertexShader.TemporalProgram) {
+        return false;
+    }
+    const auto& prog = *current.VertexShader.TemporalProgram;
+    struct ResolvedAttr {
+        uint8_t Location = 0U;
+        Sm3dlPicaVertexFormat Format = Sm3dlPicaVertexFormat::Float;
+        uint8_t ComponentCount = 0U;
+        uint16_t ByteOffset = 0U;
+        uint16_t ByteStride = 0U;
+        std::span<const uint8_t> PrevBytes;
+        std::span<const uint8_t> CurBytes;
+    };
+    std::array<std::array<float, 4>, 16> baseAttrs{};
+    for (auto& vec : baseAttrs) vec = {0.0F, 0.0F, 0.0F, 1.0F};
+    std::array<ResolvedAttr, 16> perVertexAttrs{};
+    size_t perVertexCount = 0U;
+    for (const auto& attr : current.VertexAttributes) {
+        if (attr.Location >= 16U) continue;
+        const auto* prevBinding = FindVertexBinding(previous, attr.Binding);
+        const auto* curBinding = FindVertexBinding(current, attr.Binding);
+        if (prevBinding == nullptr || curBinding == nullptr) return false;
+        const auto prevBytes = prevBinding->ResolvedBytes();
+        const auto curBytes = curBinding->ResolvedBytes();
+        if (curBinding->InputRate == Sm3dlPicaVertexInputRate::PerInstance) {
+            if (!DecodeParticleVertexAttribute(attr.Format, curBytes, attr.ByteOffset, attr.ComponentCount,
+                                               baseAttrs[attr.Location])) {
+                return false;
+            }
+        } else if (perVertexCount < perVertexAttrs.size()) {
+            perVertexAttrs[perVertexCount++] = {
+                attr.Location, attr.Format, attr.ComponentCount, attr.ByteOffset,
+                curBinding->ByteStride, prevBytes, curBytes,
+            };
+        }
+    }
+    if (perVertexCount == 0U) return false;
+
+    std::array<std::array<float, 4>, 96> midFloats{};
+    const auto& prevFloats = previous.VertexShader.Uniforms.Floats;
+    const auto& curFloats = current.VertexShader.Uniforms.Floats;
+    for (size_t r = 0U; r < 96U; ++r) {
+        for (size_t c = 0U; c < 4U; ++c) {
+            midFloats[r][c] = InterpolateFinite(prevFloats[r][c], curFloats[r][c], 0.5F);
+        }
+    }
+    for (size_t r = 0U; r < 4U; ++r) {
+        midFloats[dp4.ProjectionFirstRow + r] = camFloats[dp4.ProjectionFirstRow + r];
+    }
+    for (size_t r = 0U; r < 3U; ++r) {
+        midFloats[dp4.ViewFirstRow + r] = camFloats[dp4.ViewFirstRow + r];
+    }
+    std::array<std::array<uint8_t, 4>, 4> ints{};
+    for (size_t i = 0U; i < 4U; ++i) {
+        for (size_t c = 0U; c < 4U; ++c) {
+            ints[i][c] = static_cast<uint8_t>(current.VertexShader.Uniforms.Integers[i][c] & 0xFFU);
+        }
+    }
+    std::array<bool, 16> bools{};
+    for (size_t i = 0U; i < 16U; ++i) {
+        bools[i] = ((current.VertexShader.Uniforms.BooleanMask >> i) & 1U) != 0U;
+    }
+    PicaVertexProgramCpuInput cpuIn{};
+    cpuIn.Program = *prog.ProgramWords;
+    cpuIn.Swizzles = *prog.SwizzleWords;
+    const uint64_t progId = TemporalProgramCpuIdentity(prog);
+    cpuIn.ProgramIdentity = progId;
+    cpuIn.SwizzleIdentity = progId;
+    cpuIn.FloatUniforms = &midFloats;
+    cpuIn.IntegerUniforms = &ints;
+    cpuIn.BooleanUniforms = &bools;
+    cpuIn.EntryPoint = prog.MainOffset;
+
+    const auto& sem = prog.OutputSemantics;
+    const size_t n = curPlace.SampleCount;
+    std::array<size_t, 4> testIdx{};
+    size_t testCount = 0U;
+    if (n <= 4U) {
+        for (size_t s = 0U; s < n; ++s) testIdx[testCount++] = s;
+    } else {
+        testIdx[0] = 0U;
+        testIdx[1] = n / 3U;
+        testIdx[2] = (2U * n) / 3U;
+        testIdx[3] = n - 1U;
+        testCount = 4U;
+    }
+    float minX = std::numeric_limits<float>::max();
+    float maxX = std::numeric_limits<float>::lowest();
+    float minY = std::numeric_limits<float>::max();
+    float maxY = std::numeric_limits<float>::lowest();
+    float prevTestMinX = std::numeric_limits<float>::max();
+    float prevTestMaxX = std::numeric_limits<float>::lowest();
+    float prevTestMinY = std::numeric_limits<float>::max();
+    float prevTestMaxY = std::numeric_limits<float>::lowest();
+    float curTestMinX = std::numeric_limits<float>::max();
+    float curTestMaxX = std::numeric_limits<float>::lowest();
+    float curTestMinY = std::numeric_limits<float>::max();
+    float curTestMaxY = std::numeric_limits<float>::lowest();
+    std::array<std::array<float, 4>, 16> attrs{};
+    for (size_t t = 0U; t < testCount; ++t) {
+        const size_t s = testIdx[t];
+        const uint32_t vIdx = curPlace.SampledVIdx[s];
+        attrs = baseAttrs;
+        for (size_t a = 0U; a < perVertexCount; ++a) {
+            const auto& attr = perVertexAttrs[a];
+            const size_t offset = static_cast<size_t>(vIdx) * attr.ByteStride + attr.ByteOffset;
+            if (attr.Location == 0U) {
+                std::array<float, 4> pVal{};
+                std::array<float, 4> cVal{};
+                if (!DecodeParticleVertexAttribute(attr.Format, attr.PrevBytes, offset, attr.ComponentCount, pVal) ||
+                    !DecodeParticleVertexAttribute(attr.Format, attr.CurBytes, offset, attr.ComponentCount, cVal)) {
+                    return false;
+                }
+                const size_t compCount = std::min<size_t>(attr.ComponentCount, 4U);
+                std::array<float, 4> mVal = {0.0F, 0.0F, 0.0F, 1.0F};
+                for (size_t c = 0U; c < compCount; ++c) {
+                    mVal[c] = InterpolateFinite(pVal[c], cVal[c], 0.5F);
+                }
+                attrs[0] = mVal;
+            } else {
+                if (!DecodeParticleVertexAttribute(attr.Format, attr.CurBytes, offset, attr.ComponentCount,
+                                                   attrs[attr.Location])) {
+                    return false;
+                }
+            }
+        }
+        const auto res = EvaluatePicaVertexProgramOnCpu(cpuIn, attrs);
+        if (!res.Completed) {
+            return false;
+        }
+        const float clipX = res.Outputs[sem[0][0]][sem[0][1]];
+        const float clipY = res.Outputs[sem[1][0]][sem[1][1]];
+        const float clipZ = res.Outputs[sem[2][0]][sem[2][1]];
+        const float clipW = res.Outputs[sem[3][0]][sem[3][1]];
+        if (!std::isfinite(clipX) || !std::isfinite(clipY) ||
+            !std::isfinite(clipZ) || !std::isfinite(clipW) || clipW <= 1.0e-4F) {
+            return false;
+        }
+        const float midX = clipX / clipW;
+        const float midY = clipY / clipW;
+        if (!std::isfinite(midX) || !std::isfinite(midY)) {
+            return false;
+        }
+        const float expX = 0.5F * (prevPlace.SampledNdcX[s] + curPlace.SampledNdcX[s]);
+        const float expY = 0.5F * (prevPlace.SampledNdcY[s] + curPlace.SampledNdcY[s]);
+        if (std::hypot(midX - expX, midY - expY) > 0.15F) {
+            return false;
+        }
+        minX = std::min(minX, midX);
+        maxX = std::max(maxX, midX);
+        minY = std::min(minY, midY);
+        maxY = std::max(maxY, midY);
+        prevTestMinX = std::min(prevTestMinX, prevPlace.SampledNdcX[s]);
+        prevTestMaxX = std::max(prevTestMaxX, prevPlace.SampledNdcX[s]);
+        prevTestMinY = std::min(prevTestMinY, prevPlace.SampledNdcY[s]);
+        prevTestMaxY = std::max(prevTestMaxY, prevPlace.SampledNdcY[s]);
+        curTestMinX = std::min(curTestMinX, curPlace.SampledNdcX[s]);
+        curTestMaxX = std::max(curTestMaxX, curPlace.SampledNdcX[s]);
+        curTestMinY = std::min(curTestMinY, curPlace.SampledNdcY[s]);
+        curTestMaxY = std::max(curTestMaxY, curPlace.SampledNdcY[s]);
+    }
+    if (testCount >= 2U) {
+        const float prevTestSpan = std::hypot(prevTestMaxX - prevTestMinX, prevTestMaxY - prevTestMinY);
+        const float curTestSpan = std::hypot(curTestMaxX - curTestMinX, curTestMaxY - curTestMinY);
+        const float minRefSpan = std::min(prevTestSpan, curTestSpan);
+        if (minRefSpan > 0.02F) {
+            const float midSpan = std::hypot(maxX - minX, maxY - minY);
+            if (midSpan < 0.15F * minRefSpan) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Exact maximum-cardinality, minimum-total-cost bipartite assignment for small
+// groups (<= 16 x 16) via successive shortest augmenting paths (Bellman-Ford).
+constexpr size_t kDynamicWorldMaxGroup = 16U;
+
+void SolveMinCostMaxCardinalityBipartite(
+    size_t numPrev,
+    size_t numCur,
+    const std::array<std::array<float, kDynamicWorldMaxGroup>, kDynamicWorldMaxGroup>& costCurPrev,
+    std::array<int8_t, kDynamicWorldMaxGroup>& prevForCurOut) noexcept {
+    prevForCurOut.fill(-1);
+    if (numPrev == 0U || numCur == 0U ||
+        numPrev > kDynamicWorldMaxGroup || numCur > kDynamicWorldMaxGroup) {
+        return;
+    }
+    struct FlowEdge {
+        uint8_t To = 0U;
+        uint8_t Rev = 0U;
+        uint8_t Cap = 0U;
+        double Cost = 0.0;
+    };
+    constexpr size_t kMaxNodes = 2U + 2U * kDynamicWorldMaxGroup;
+    constexpr size_t kMaxAdj = kDynamicWorldMaxGroup + 2U;
+    std::array<std::array<FlowEdge, kMaxAdj>, kMaxNodes> adj{};
+    std::array<uint8_t, kMaxNodes> deg{};
+    const auto addEdge = [&](uint8_t u, uint8_t v, double w) noexcept {
+        const uint8_t idxU = deg[u]++;
+        const uint8_t idxV = deg[v]++;
+        adj[u][idxU] = {v, idxV, 1U, w};
+        adj[v][idxV] = {u, idxU, 0U, -w};
+    };
+    const uint8_t src = 0U;
+    const uint8_t prevBase = 1U;
+    const uint8_t curBase = static_cast<uint8_t>(1U + numPrev);
+    const uint8_t sink = static_cast<uint8_t>(1U + numPrev + numCur);
+    const size_t nodeCount = static_cast<size_t>(sink) + 1U;
+    for (size_t p = 0U; p < numPrev; ++p) {
+        addEdge(src, static_cast<uint8_t>(prevBase + p), 0.0);
+    }
+    for (size_t c = 0U; c < numCur; ++c) {
+        addEdge(static_cast<uint8_t>(curBase + c), sink, 0.0);
+    }
+    for (size_t p = 0U; p < numPrev; ++p) {
+        for (size_t c = 0U; c < numCur; ++c) {
+            const float w = costCurPrev[c][p];
+            if (std::isfinite(w)) {
+                addEdge(static_cast<uint8_t>(prevBase + p),
+                        static_cast<uint8_t>(curBase + c),
+                        static_cast<double>(w));
+            }
+        }
+    }
+    const size_t maxFlow = std::min(numPrev, numCur);
+    constexpr double kInf = 1.0e30;
+    std::array<double, kMaxNodes> dist{};
+    std::array<int8_t, kMaxNodes> parentNode{};
+    std::array<int8_t, kMaxNodes> parentEdge{};
+    for (size_t iter = 0U; iter < maxFlow; ++iter) {
+        dist.fill(kInf);
+        parentNode.fill(-1);
+        parentEdge.fill(-1);
+        dist[src] = 0.0;
+        for (size_t step = 0U; step + 1U < nodeCount; ++step) {
+            bool updated = false;
+            for (size_t u = 0U; u < nodeCount; ++u) {
+                if (dist[u] >= kInf * 0.5) continue;
+                for (uint8_t eIdx = 0U; eIdx < deg[u]; ++eIdx) {
+                    const auto& e = adj[u][eIdx];
+                    if (e.Cap == 0U) continue;
+                    const double cand = dist[u] + e.Cost;
+                    if (cand < dist[e.To] - 1.0e-12) {
+                        dist[e.To] = cand;
+                        parentNode[e.To] = static_cast<int8_t>(u);
+                        parentEdge[e.To] = static_cast<int8_t>(eIdx);
+                        updated = true;
+                    }
+                }
+            }
+            if (!updated) break;
+        }
+        if (parentNode[sink] < 0) {
+            break;
+        }
+        for (uint8_t v = sink; v != src;) {
+            const uint8_t u = static_cast<uint8_t>(parentNode[v]);
+            const uint8_t eIdx = static_cast<uint8_t>(parentEdge[v]);
+            auto& fwd = adj[u][eIdx];
+            auto& rev = adj[v][fwd.Rev];
+            fwd.Cap = 0U;
+            rev.Cap = 1U;
+            v = u;
+        }
+    }
+    for (size_t p = 0U; p < numPrev; ++p) {
+        const uint8_t u = static_cast<uint8_t>(prevBase + p);
+        for (uint8_t eIdx = 0U; eIdx < deg[u]; ++eIdx) {
+            const auto& e = adj[u][eIdx];
+            if (e.To >= curBase && e.To < sink && e.Cap == 0U) {
+                const size_t c = static_cast<size_t>(e.To - curBase);
+                prevForCurOut[c] = static_cast<int8_t>(p);
+            }
+        }
+    }
+}
+
 struct VisualDrawMatching {
     std::vector<std::optional<VisualDrawMatch>> PreviousByCurrent;
     size_t StrictUniqueMatches = 0;
@@ -3772,6 +4476,9 @@ struct VisualDrawDeltaFlags {
     bool LightBinding = false;
     bool PerInstanceVertex = false;
     bool PerVertex = false;
+    // When true, PerVertex interpolation touches only Location 0 (vertex
+    // positions), preserving non-position attributes (UVs, colors, bone IDs).
+    bool PerVertexPositionOnly = false;
     // True when ChangedVertexFloatRows stores the precomputed FlatPositionRows
     // mask from Analysis for a VertexUniformsPositionOnly draw.
     bool FlatPositionRowsValid = false;
@@ -6495,7 +7202,8 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
             }
             if (hasPrevHistory) {
                 const size_t prevIdx = previousIndices[p].second;
-                if (prevIdx < moveHistory.Known.size() && moveHistory.Known[prevIdx] != 0U) {
+                if (prevIdx < moveHistory.Known.size() &&
+                    (moveHistory.Known[prevIdx] == 1U || moveHistory.Known[prevIdx] == 2U)) {
                     const auto& vPrev = moveHistory.Delta[prevIdx];
                     const float vPrevSq =
                         vPrev[0] * vPrev[0] + vPrev[1] * vPrev[1] + vPrev[2] * vPrev[2];
@@ -6723,7 +7431,8 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
             if (bestP == previousCount) continue;
             if (secondCost < std::numeric_limits<float>::max() && bestCost > kOutlierClearRatio * secondCost) continue;
             const size_t prevIdx = previousIndices[bestP].second;
-            if (hasPrevHistory && prevIdx < moveHistory.Known.size() && moveHistory.Known[prevIdx] != 0U) {
+            if (hasPrevHistory && prevIdx < moveHistory.Known.size() &&
+                (moveHistory.Known[prevIdx] == 1U || moveHistory.Known[prevIdx] == 2U)) {
                 continue;
             }
             const size_t curIdx = currentIndices[c].second;
@@ -7415,6 +8124,193 @@ void BuildVisualDrawMatching(
     }
 
     matchDynamicFlat(/*uniqueOnly=*/false);
+
+    // Pair dynamic ring-VBO 3D world draws (e.g. fast projectiles/trails whose
+    // DataOffset, BaseVertex, and raw IndexBytes rotate every guest frame while
+    // normalized topology stays identical) on non-NW4C titles before falling
+    // back to camera-only PipelineOrdinal. Uses camera-cancelled CPU shader
+    // evaluation, velocity-aware min-cost max-cardinality bipartite assignment,
+    // and midpoint shader verification so fast world-space draws advance
+    // smoothly at 60 FPS without cross-pairing local-space draws or ghosting on
+    // spawns/despawns.
+    if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
+        hasUnmatched(scratch.PreviousMatched) && hasUnmatched(scratch.CurrentMatched)) {
+        auto& prevKeys = scratch.PreviousKeys;
+        auto& currKeys = scratch.CurrentKeys;
+        prevKeys.clear();
+        currKeys.clear();
+        for (size_t i = 0U; i < previous.Draws.size(); ++i) {
+            if (scratch.PreviousMatched[i] == 0U && IsDynamicWorldCandidate(previous.Draws[i])) {
+                prevKeys.push_back(
+                    {ComputeDynamicWorldDrawIdentity(previous.Draws[i]), static_cast<uint32_t>(i)});
+            }
+        }
+        if (!prevKeys.empty()) {
+            for (size_t i = 0U; i < current.Draws.size(); ++i) {
+                if (scratch.CurrentMatched[i] == 0U && IsDynamicWorldCandidate(current.Draws[i])) {
+                    currKeys.push_back(
+                        {ComputeDynamicWorldDrawIdentity(current.Draws[i]), static_cast<uint32_t>(i)});
+                }
+            }
+        }
+        if (!prevKeys.empty() && !currKeys.empty()) {
+            std::sort(prevKeys.begin(), prevKeys.end());
+            std::sort(currKeys.begin(), currKeys.end());
+            const auto& moveHistory = activeMoveState->History;
+            auto& moveBuilding = activeMoveState->Building;
+            const bool hasPrevHistory = moveHistory.Sequence == previous.Sequence;
+            ForEachCommonVisualGroup(
+                prevKeys, currKeys,
+                [&](std::span<const VisualKeyedDraw> prevGroup,
+                    std::span<const VisualKeyedDraw> currGroup) {
+                    if (prevGroup.empty() || currGroup.empty() ||
+                        prevGroup.size() > kDynamicWorldMaxGroup ||
+                        currGroup.size() > kDynamicWorldMaxGroup) {
+                        return;
+                    }
+                    const auto& refDraw = current.Draws[currGroup[0].second];
+                    const Dp4CameraUniformRows dp4 =
+                        FindDp4CameraUniformRows(*refDraw.VertexShader.TemporalProgram);
+                    const auto& camFloats = refDraw.VertexShader.Uniforms.Floats;
+                    std::array<uint32_t, DynamicWorldPlace::kMaxSamples> sampleVIdx{};
+                    const size_t sampleVIdxCount =
+                        CollectDynamicWorldSampleVertices(refDraw, sampleVIdx);
+                    if (sampleVIdxCount == 0U) {
+                        return;
+                    }
+                    std::array<size_t, kDynamicWorldMaxGroup> validPrevIdx{};
+                    std::array<DynamicWorldPlace, kDynamicWorldMaxGroup> prevPlaces{};
+                    size_t numPrev = 0U;
+                    for (size_t p = 0U; p < prevGroup.size(); ++p) {
+                        const size_t prevIdx = prevGroup[p].second;
+                        if (scratch.PreviousMatched[prevIdx] != 0U) continue;
+                        const auto& prevDraw = previous.Draws[prevIdx];
+                        if (!HaveMatchingDynamicWorldLayout(prevDraw, refDraw)) continue;
+                        if (EvaluateDynamicWorldPlace(prevDraw, camFloats, dp4,
+                                                      sampleVIdx, sampleVIdxCount,
+                                                      prevPlaces[numPrev])) {
+                            validPrevIdx[numPrev++] = prevIdx;
+                        }
+                    }
+                    if (numPrev == 0U) {
+                        return;
+                    }
+                    std::array<size_t, kDynamicWorldMaxGroup> validCurIdx{};
+                    std::array<DynamicWorldPlace, kDynamicWorldMaxGroup> curPlaces{};
+                    size_t numCur = 0U;
+                    for (size_t c = 0U; c < currGroup.size(); ++c) {
+                        const size_t curIdx = currGroup[c].second;
+                        if (scratch.CurrentMatched[curIdx] != 0U) continue;
+                        const auto& curDraw = current.Draws[curIdx];
+                        if (c != 0U && !HaveMatchingDynamicWorldLayout(refDraw, curDraw)) continue;
+                        bool sameCam = true;
+                        for (size_t r = 0U; r < 4U && sameCam; ++r) {
+                            sameCam = SameFloatRowBits(
+                                camFloats[dp4.ProjectionFirstRow + r],
+                                curDraw.VertexShader.Uniforms.Floats[dp4.ProjectionFirstRow + r]);
+                        }
+                        for (size_t r = 0U; r < 3U && sameCam; ++r) {
+                            sameCam = SameFloatRowBits(
+                                camFloats[dp4.ViewFirstRow + r],
+                                curDraw.VertexShader.Uniforms.Floats[dp4.ViewFirstRow + r]);
+                        }
+                        if (!sameCam) continue;
+                        if (EvaluateDynamicWorldPlace(curDraw, camFloats, dp4,
+                                                      sampleVIdx, sampleVIdxCount,
+                                                      curPlaces[numCur])) {
+                            validCurIdx[numCur++] = curIdx;
+                        }
+                    }
+                    if (numCur == 0U) {
+                        return;
+                    }
+                    std::array<std::array<float, kDynamicWorldMaxGroup>, kDynamicWorldMaxGroup> cost{};
+                    for (auto& row : cost) {
+                        row.fill(std::numeric_limits<float>::infinity());
+                    }
+                    bool anyValidEdge = false;
+                    for (size_t c = 0U; c < numCur; ++c) {
+                        const auto& curPlace = curPlaces[c];
+                        const auto& curDraw = current.Draws[validCurIdx[c]];
+                        for (size_t p = 0U; p < numPrev; ++p) {
+                            const auto& prevPlace = prevPlaces[p];
+                            const float dx = curPlace.CentroidNdcX - prevPlace.CentroidNdcX;
+                            const float dy = curPlace.CentroidNdcY - prevPlace.CentroidNdcY;
+                            const float rawDist = std::hypot(dx, dy);
+                            if (rawDist > 0.55F) continue;
+                            if (!(prevPlace.MeanClipW > 1.0e-4F) || !(curPlace.MeanClipW > 1.0e-4F)) {
+                                continue;
+                            }
+                            const float wRatio = curPlace.MeanClipW / prevPlace.MeanClipW;
+                            if (wRatio < 0.5F || wRatio > 2.0F) continue;
+                            const float minSpan = std::min(prevPlace.SpanNdc, curPlace.SpanNdc);
+                            const float maxSpan = std::max(prevPlace.SpanNdc, curPlace.SpanNdc);
+                            if (maxSpan > 3.5F * minSpan + 0.08F) continue;
+
+                            float scoreDist = rawDist;
+                            const size_t prevIdx = validPrevIdx[p];
+                            if (hasPrevHistory && prevIdx < moveHistory.Known.size() &&
+                                moveHistory.Known[prevIdx] == 3U) {
+                                const float vx = moveHistory.Delta[prevIdx][0];
+                                const float vy = moveHistory.Delta[prevIdx][1];
+                                const float vMag = std::hypot(vx, vy);
+                                if (vMag >= 0.03F) {
+                                    const float dot = dx * vx + dy * vy;
+                                    if (rawDist >= 0.05F && dot < -0.25F * rawDist * vMag) {
+                                        continue;
+                                    }
+                                    const float predErr = std::hypot(dx - vx, dy - vy);
+                                    if (vMag >= 0.08F && predErr > std::max(0.12F, 0.75F * vMag)) {
+                                        continue;
+                                    }
+                                    scoreDist = predErr;
+                                }
+                            }
+                            const auto& prevDraw = previous.Draws[prevIdx];
+                            if (!VerifyDynamicWorldMidpoint(prevDraw, curDraw, camFloats, dp4,
+                                                            prevPlace, curPlace)) {
+                                continue;
+                            }
+                            cost[c][p] = scoreDist * scoreDist;
+                            anyValidEdge = true;
+                        }
+                    }
+                    if (!anyValidEdge) {
+                        return;
+                    }
+                    std::array<int8_t, kDynamicWorldMaxGroup> prevForCur{};
+                    SolveMinCostMaxCardinalityBipartite(numPrev, numCur, cost, prevForCur);
+                    const bool unique = (prevGroup.size() == 1U && currGroup.size() == 1U);
+                    const bool equalCard = (prevGroup.size() == currGroup.size());
+                    for (size_t c = 0U; c < numCur; ++c) {
+                        if (prevForCur[c] < 0) continue;
+                        const size_t p = static_cast<size_t>(prevForCur[c]);
+                        const size_t prevIdx = validPrevIdx[p];
+                        const size_t curIdx = validCurIdx[c];
+                        matching.PreviousByCurrent[curIdx] = {
+                            prevIdx,
+                            VisualDrawMatchKind::StructuralOrdinal,
+                            unique,
+                            equalCard,
+                            /*StructuralLayoutVerified=*/false,
+                            /*DynamicWorldVertexVerified=*/true,
+                        };
+                        scratch.PreviousMatched[prevIdx] = 1U;
+                        scratch.CurrentMatched[curIdx] = 1U;
+                        ++matching.StructuralOrdinalMatches;
+                        if (curIdx < moveBuilding.Delta.size() && curIdx < moveBuilding.Known.size()) {
+                            moveBuilding.Delta[curIdx] = {
+                                curPlaces[c].CentroidNdcX - prevPlaces[p].CentroidNdcX,
+                                curPlaces[c].CentroidNdcY - prevPlaces[p].CentroidNdcY,
+                                0.0F,
+                            };
+                            moveBuilding.Known[curIdx] = 3U;
+                            moveBuilding.HasEntries = true;
+                        }
+                    }
+                });
+        }
+    }
 
     if (hasUnmatched(scratch.PreviousMatched) && hasUnmatched(scratch.CurrentMatched)) {
         if (scratch.CurrentPipeline.MatchesFrame(previous)) {
@@ -8307,9 +9203,11 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         const bool isFlat = FlatLayerDraw(currentDraw);
         const bool isSpbd = isFlat && IsNw4cSpbdParticleDraw(currentDraw);
         VisualDrawDeltaFlags delta;
+        const bool dynamicWorld = currentMatch.DynamicWorldVertexVerified;
         const bool checkPerVertexBase =
-            PerVertexBlendAllowed(currentDraw) &&
-            previousDraw.BaseVertex == currentDraw.BaseVertex;
+            dynamicWorld ||
+            (PerVertexBlendAllowed(currentDraw) &&
+             previousDraw.BaseVertex == currentDraw.BaseVertex);
         uint32_t diffPerInstMask = 0U;
         uint32_t diffPerVertMask = 0U;
         for (size_t idx = 0; idx < currentDraw.VertexBindings.size(); ++idx) {
@@ -8338,16 +9236,19 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         const bool skipSpbdVertexDiff = isSpbd && policy != 0;
         const bool allowFlatU8Color = isFlat;
         delta.PerInstanceVertex =
-            !skipSpbdVertexDiff && diffPerInstMask != 0U &&
+            !skipSpbdVertexDiff && !dynamicWorld && diffPerInstMask != 0U &&
             InterpolatableVertexValuesDiffer(
                 previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerInstance,
                 allowFlatU8Color, diffPerInstMask);
+        delta.PerVertexPositionOnly = dynamicWorld;
         delta.PerVertex =
             !skipSpbdVertexDiff && diffPerVertMask != 0U &&
-            (currentMatch.StructuralLayoutVerified || EqualIndexBytes(previousDraw, currentDraw)) &&
+            (dynamicWorld
+                 ? EqualNormalizedIndexBytes(previousDraw, currentDraw)
+                 : (currentMatch.StructuralLayoutVerified || EqualIndexBytes(previousDraw, currentDraw))) &&
             InterpolatableVertexValuesDiffer(
                 previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerVertex,
-                allowFlatU8Color, diffPerVertMask);
+                allowFlatU8Color, diffPerVertMask, delta.PerVertexPositionOnly);
         const ContinuousVertexUniformAnalysis vertexUniformAnalysis =
             analyzeContinuousVertexUniforms(previousDraw, currentDraw, checkQuiet, isTopTarget);
         const bool continuousVertexUniformsDiffer = vertexUniformAnalysis.Differ;
@@ -8432,7 +9333,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                         jumps = !along;
                     }
                 }
-            } else if (!nw4cView && PlaceJumpRulesEnabled() && continuousVertexUniformsDiffer) {
+            } else if (!nw4cView && PlaceJumpRulesEnabled() && continuousVertexUniformsDiffer &&
+                       !currentMatch.DynamicWorldVertexVerified) {
                 const size_t previousIndex = currentMatch.PreviousIndex;
                 const bool prevHistOk = moveHistoryStore.Sequence == previous.Sequence &&
                                         previousIndex < moveHistoryStore.Known.size() &&
@@ -8539,7 +9441,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 isFlat && !isSpbd && IsDynamicFlatUiPair(previousDraw, currentDraw, currentMatch);
             const bool weakPair =
                 (kind == VisualDrawMatchKind::StructuralOrdinal &&
-                 !textureSwapAllowed && !confidentStencil && !dynamicFlatWipe && !dynamicFlatUi) ||
+                 !textureSwapAllowed && !confidentStencil && !dynamicFlatWipe && !dynamicFlatUi &&
+                 !currentMatch.DynamicWorldVertexVerified) ||
                 kind == VisualDrawMatchKind::PipelineOrdinal || jumps;
             const bool weakParticles = WeakParticleDraw(previousDraw, currentDraw, kind);
             if (RecordArrayDraw(currentDraw)) CountParticlePair(!weakParticles);
@@ -11661,44 +12564,6 @@ inline bool RowsRangeEqual(
     const uint64_t h = (h0 ^ (h1 >> 17U)) * 0x94d049bb133111ebULL;
     const uint64_t tag = h ^ (h >> 32U);
     return tag != 0U ? tag : 1ULL;
-}
-
-bool DecodeParticleVertexAttribute(Sm3dlPicaVertexFormat format, std::span<const uint8_t> bytes,
-                                   size_t byteOffset, uint8_t componentCount, std::array<float, 4>& out) {
-    const size_t elemSize = VertexFormatByteSize(format);
-    const size_t count = std::min<size_t>(componentCount, 4U);
-    if (elemSize == 0U || byteOffset > bytes.size() || count * elemSize > bytes.size() - byteOffset) {
-        return false;
-    }
-    out = {0.0F, 0.0F, 0.0F, 1.0F};
-    const uint8_t* ptr = bytes.data() + byteOffset;
-    for (size_t i = 0; i < count; ++i) {
-        switch (format) {
-        case Sm3dlPicaVertexFormat::SignedByte: {
-            int8_t v = 0;
-            std::memcpy(&v, ptr + i, 1U);
-            out[i] = static_cast<float>(v);
-            break;
-        }
-        case Sm3dlPicaVertexFormat::UnsignedByte: {
-            out[i] = static_cast<float>(ptr[i]);
-            break;
-        }
-        case Sm3dlPicaVertexFormat::SignedShort: {
-            int16_t v = 0;
-            std::memcpy(&v, ptr + i * 2U, 2U);
-            out[i] = static_cast<float>(v);
-            break;
-        }
-        case Sm3dlPicaVertexFormat::Float: {
-            float v = 0.0F;
-            std::memcpy(&v, ptr + i * 4U, 4U);
-            out[i] = v;
-            break;
-        }
-        }
-    }
-    return true;
 }
 
 // Per-thread 4-way set-associative cache of single-vertex exact uniform read
@@ -16956,7 +17821,8 @@ void InterpolateCompatibleVisualDraw(const Sm3dlPicaVulkanDrawPlan& previous, co
                                      int weakPairPolicy = 0,
                                      VisualSampleMotionCache* motionCache = nullptr,
                                      bool strictUnique = false,
-                                     bool equalCardinality = false) {
+                                     bool equalCardinality = false,
+                                     bool dynamicWorldVertexVerified = false) {
     output = current;
     // A pair made by order, or a draw of the 2D layer (WeakPairPolicy): the
     // newer step's draw, with the camera rows blended at most.
@@ -17018,15 +17884,18 @@ void InterpolateCompatibleVisualDraw(const Sm3dlPicaVulkanDrawPlan& previous, co
         InterpolateVisualScissor(previous, current, alpha, output.State.Scissor);
     }
     InterpolateVisualLightBinding(previous.LightBinding, current.LightBinding, alpha, output.LightBinding, scenePoints);
-    const bool perInstanceInterpolated = InterpolateVertexValues(
-        previous, current, alpha, Sm3dlPicaVertexInputRate::PerInstance,
-        output.VertexBindings);
+    const bool perInstanceInterpolated =
+        !dynamicWorldVertexVerified &&
+        InterpolateVertexValues(
+            previous, current, alpha, Sm3dlPicaVertexInputRate::PerInstance,
+            output.VertexBindings);
     bool perVertexInterpolated = false;
-    if (PerVertexBlendAllowed(current) && previous.BaseVertex == current.BaseVertex &&
-        EqualIndexBytes(previous, current)) {
+    if ((PerVertexBlendAllowed(current) && previous.BaseVertex == current.BaseVertex &&
+         EqualIndexBytes(previous, current)) ||
+        (dynamicWorldVertexVerified && EqualNormalizedIndexBytes(previous, current))) {
       perVertexInterpolated = InterpolateVertexValues(
           previous, current, alpha, Sm3dlPicaVertexInputRate::PerVertex,
-          output.VertexBindings);
+          output.VertexBindings, false, dynamicWorldVertexVerified);
     }
     if (perInstanceInterpolated || perVertexInterpolated) {
       output.GeometryIdentityAvailable = false;
@@ -17126,7 +17995,8 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
             const bool dynamicFlatUi = IsDynamicFlatUiPair(previousDraw, currentDraw, *match);
             const bool flatUnique = match->Kind == VisualDrawMatchKind::StrictUnique || dynamicFlatWipe;
             bool nonNw4cJump = false;
-            if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) && PlaceJumpRulesEnabled()) {
+            if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) && PlaceJumpRulesEnabled() &&
+                !match->DynamicWorldVertexVerified) {
                 std::array<float, 3> ignoredDelta{};
                 bool ignoredValid = false;
                 nonNw4cJump = NonNw4cDrawTransformJumps(previousDraw, currentDraw, false, {},
@@ -17134,7 +18004,8 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
             }
             const bool weakPair =
                 (match->Kind == VisualDrawMatchKind::StructuralOrdinal &&
-                 !textureSwapAllowed && !confidentStencil && !dynamicFlatWipe && !dynamicFlatUi) ||
+                 !textureSwapAllowed && !confidentStencil && !dynamicFlatWipe && !dynamicFlatUi &&
+                 !match->DynamicWorldVertexVerified) ||
                 match->Kind == VisualDrawMatchKind::PipelineOrdinal || nonNw4cJump;
             const bool weakStencil =
                 stencilScaleSnap || (!confidentStencil && WeakStencilDraw(previousDraw, currentDraw, match->Kind));
@@ -17146,23 +18017,28 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                                                     weakStencil
                                                 ? WeakPairPolicy()
                                                 : 0,
-                                            motionCachePtr, flatUnique, match->EqualCardinality);
+                                            motionCachePtr, flatUnique, match->EqualCardinality,
+                                            match->DynamicWorldVertexVerified);
             VisualDrawDeltaFlags delta;
             if (drawDeltas != nullptr) {
                 delta = (*drawDeltas)[currentIndex];
             } else {
                 const bool allowFlatU8Color = FlatLayerDraw(currentDraw);
+                const bool dynamicWorld = match->DynamicWorldVertexVerified;
                 delta.PerInstanceVertex =
+                    !dynamicWorld &&
                     InterpolatableVertexValuesDiffer(previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerInstance,
                                                      allowFlatU8Color);
+                delta.PerVertexPositionOnly = dynamicWorld;
                 delta.PerVertex =
-                    PerVertexBlendAllowed(currentDraw) &&
-                    previousDraw.BaseVertex == currentDraw.BaseVertex &&
-                    EqualIndexBytes(previousDraw, currentDraw) &&
+                    ((PerVertexBlendAllowed(currentDraw) &&
+                      previousDraw.BaseVertex == currentDraw.BaseVertex &&
+                      EqualIndexBytes(previousDraw, currentDraw)) ||
+                     (dynamicWorld && EqualNormalizedIndexBytes(previousDraw, currentDraw))) &&
                     InterpolatableVertexValuesDiffer(
                         previousDraw, currentDraw,
                         Sm3dlPicaVertexInputRate::PerVertex,
-                        allowFlatU8Color);
+                        allowFlatU8Color, 0xFFFFFFFFU, delta.PerVertexPositionOnly);
                 delta.VertexUniforms =
                     VertexUniformBlendAllowed(currentDraw) &&
                     ContinuousVertexUniformValuesDiffer(previousDraw,
@@ -17613,8 +18489,12 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                     prevBinding->ResolvedBytes().size() != curBytes.size()) {
                     return false;
                 }
+                const bool posOnly =
+                    curBinding.InputRate == Sm3dlPicaVertexInputRate::PerVertex &&
+                    delta.PerVertexPositionOnly;
                 for (const auto& attr : currentDraw.VertexAttributes) {
                     if (attr.Binding != curBinding.Binding) continue;
+                    if (posOnly && attr.Location != 0U) continue;
                     const bool allowU8 = allowFlatU8Color && attr.Location != 0U && attr.ComponentCount == 4U;
                     if ((attr.Format == Sm3dlPicaVertexFormat::UnsignedByte && !allowU8) ||
                         (currentDraw.VertexShader.TemporalProgram &&
@@ -17662,7 +18542,8 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
             }
             if (delta.PerVertex) {
                 InterpolateVertexValues(previousDraw, currentDraw, alpha, Sm3dlPicaVertexInputRate::PerVertex,
-                                        sampled.VertexBindings, allowFlatU8Color);
+                                        sampled.VertexBindings, allowFlatU8Color,
+                                        delta.PerVertexPositionOnly);
             }
         }
         if (delta.Continuous) {
