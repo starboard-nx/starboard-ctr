@@ -117,6 +117,24 @@ inline void SetActiveFragmentFastMathV11(bool enabled) noexcept {
 [[nodiscard]] bool LookupWarmShaderState(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags,
                                          uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut,
                                          uint8_t& stageFlagsOut) noexcept;
+
+// Thread-safe readiness and compile-failure checks against the active ShaderStore.
+[[nodiscard]] bool HasReadyShaderKey(ShaderStage stage, uint64_t dkshKey) noexcept;
+[[nodiscard]] bool IsShaderKeyCompileFailed(uint64_t dkshKey) noexcept;
+
+// Queries readiness of a canonical vertex shader variant (pack, compiled cache,
+// or runtime-loaded) and, if not ready and not previously failed, queues an
+// asynchronous background UAM compile without blocking the caller.
+enum class OptionalVertexStageStatus : uint8_t {
+    Ready = 0U,
+    Pending = 1U,
+    Failed = 2U,
+    Unavailable = 3U,
+};
+
+[[nodiscard]] OptionalVertexStageStatus ProbeOrQueueOptionalVertexStage(
+    std::string_view canonicalGlsl, uint64_t stateKey, uint16_t dialectFlags,
+    uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut) noexcept;
 #else
 [[nodiscard]] inline bool TryCompileGlslStageToDkshBackground(ShaderStage, std::string_view,
                                                               std::vector<uint8_t>& outDksh,
@@ -130,9 +148,61 @@ inline void SetActiveFragmentFastMathV11(bool enabled) noexcept {
     return false;
 }
 
-[[nodiscard]] inline bool LookupWarmShaderState(ShaderStage, uint64_t, uint16_t,
-                                                uint64_t&, uint32_t&, uint8_t&) noexcept {
+enum class OptionalVertexStageStatus : uint8_t {
+    Ready = 0U,
+    Pending = 1U,
+    Failed = 2U,
+    Unavailable = 3U,
+};
+
+// Host unit-test seam for warm-pack readiness, compile-failure negative cache,
+// and prepass family pairing tests without requiring Switch libnx/UAM.
+struct HostWarmShaderTestHooks {
+    bool (*LookupWarmState)(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags,
+                            uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut,
+                            uint8_t& stageFlagsOut) = nullptr;
+    bool (*HasReadyKey)(ShaderStage stage, uint64_t dkshKey) = nullptr;
+    bool (*IsCompileFailed)(uint64_t dkshKey) = nullptr;
+    OptionalVertexStageStatus (*ProbeOrQueue)(std::string_view canonicalGlsl, uint64_t stateKey,
+                                              uint16_t dialectFlags, uint64_t& dkshKeyOut,
+                                              uint32_t& usedUniformBytesOut) = nullptr;
+};
+
+inline HostWarmShaderTestHooks& HostWarmShaderTestHookSlot() noexcept {
+    static HostWarmShaderTestHooks hooks{};
+    return hooks;
+}
+
+[[nodiscard]] inline bool LookupWarmShaderState(ShaderStage stage, uint64_t stateKey, uint16_t dialectFlags,
+                                                uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut,
+                                                uint8_t& stageFlagsOut) noexcept {
+    if (auto* fn = HostWarmShaderTestHookSlot().LookupWarmState) {
+        return fn(stage, stateKey, dialectFlags, dkshKeyOut, usedUniformBytesOut, stageFlagsOut);
+    }
     return false;
+}
+
+[[nodiscard]] inline bool HasReadyShaderKey(ShaderStage stage, uint64_t dkshKey) noexcept {
+    if (auto* fn = HostWarmShaderTestHookSlot().HasReadyKey) {
+        return fn(stage, dkshKey);
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool IsShaderKeyCompileFailed(uint64_t dkshKey) noexcept {
+    if (auto* fn = HostWarmShaderTestHookSlot().IsCompileFailed) {
+        return fn(dkshKey);
+    }
+    return false;
+}
+
+[[nodiscard]] inline OptionalVertexStageStatus ProbeOrQueueOptionalVertexStage(
+    std::string_view canonicalGlsl, uint64_t stateKey, uint16_t dialectFlags,
+    uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut) noexcept {
+    if (auto* fn = HostWarmShaderTestHookSlot().ProbeOrQueue) {
+        return fn(canonicalGlsl, stateKey, dialectFlags, dkshKeyOut, usedUniformBytesOut);
+    }
+    return OptionalVertexStageStatus::Unavailable;
 }
 #endif
 
@@ -754,6 +824,24 @@ inline constexpr uint16_t kShaderDialectFastMathV11 = 1U << 8U;
     return stage == ShaderStage::Vertex &&
            (dialectFlags & kShaderDialectPositionOnly) != 0U &&
            (dialectFlags & kShaderDialectBoolSpecialized) == 0U;
+}
+
+// Optimization-only vertex variants (bool-specialized or position-only) must
+// never stall the render thread when a ready generic fallback exists.
+[[nodiscard]] constexpr bool IsOptimizationOnlyVertexVariant(ShaderStage stage,
+                                                             uint16_t dialectFlags) noexcept {
+    return stage == ShaderStage::Vertex &&
+           (dialectFlags & (kShaderDialectBoolSpecialized | kShaderDialectPositionOnly)) != 0U;
+}
+
+[[nodiscard]] constexpr bool ShouldBlockForPicaStageResolve(ShaderStage stage,
+                                                            uint16_t dialectFlags,
+                                                            bool hasReadyFallback,
+                                                            bool requestedBlock) noexcept {
+    if (hasReadyFallback && IsOptimizationOnlyVertexVariant(stage, dialectFlags)) {
+        return false;
+    }
+    return requestedBlock;
 }
 
 // Returns true when a fallback vertex stage replaces a canonicalizing primary

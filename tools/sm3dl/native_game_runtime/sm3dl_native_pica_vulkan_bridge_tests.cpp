@@ -1,6 +1,7 @@
 #include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_native_pica_framebuffer_transfer.h"
 #include "sm3dl_native_pica_presentation_scheduler.h"
+#include "starboard_title_hooks.h"
 #include "starboard_title_identity.h"
 
 #include "fast/backends/gfx_deko3d_pica_plan.h"
@@ -1535,8 +1536,9 @@ int main() {
         Require(cap.VertexPtr != reinterpret_cast<const uint8_t*>(&planA.VertexShader.Uniforms),
                 "FlipViewport=-1 unexpectedly used zero-copy vertex span");
 
-        // Matching FlipViewport + PaddingZero=0 uses zero-copy pointer and identical bytes.
+        // Matching FlipViewport + CanonicalizeNormquat + PaddingZero=0 uses zero-copy pointer and identical bytes.
         planA.VertexShader.Uniforms.FlipViewport = 1;
+        planA.VertexShader.Uniforms.CanonicalizeNormquat = 1;
         planA.VertexShader.Uniforms.PaddingZero = 0U;
         planA.FragmentShader.Uniforms.LightingRevision = 9001U;
         Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, planA, &error), error);
@@ -3911,11 +3913,11 @@ int main() {
         Require(cap.Gen == firstCompactGen,
                 "compact v10 UBO generation must be unaffected by FogLut-only identity churn");
 
-        // Exceeding 32 distinct compact materials must evict slots and bump Generation cleanly.
+        // Exceeding 256 distinct compact materials must evict slots and bump Generation cleanly.
         const uint64_t* trackedGenPtr = cap.GenPtr;
         const uint64_t trackedGenBefore = *trackedGenPtr;
         bool observedEvictionBump = false;
-        for (uint32_t m = 0U; m < 80U; ++m) {
+        for (uint32_t m = 0U; m < 2048U && !observedEvictionBump; ++m) {
             auto matPlan = compactPlan;
             matPlan.FragmentShader.Uniforms.TevConstants[0][0] =
                 static_cast<float>(m + 10U) * 0.03125F;
@@ -3926,7 +3928,7 @@ int main() {
             }
         }
         Require(observedEvictionBump,
-                "evicting a 32-slot compact cache entry must advance its slot Generation");
+                "evicting a compact cache entry must advance its slot Generation");
     }
 
     // End-to-end single-target dead-epoch pruning through
@@ -4190,6 +4192,309 @@ int main() {
         }
 
         Sm3dlNativeGame::SetSm3dlPicaDepthPrepassMenuValue(prevPrepassMode);
+    }
+
+    // Phase 54A: CanonicalizeSm3dlPicaVertexBoolMask + VertexSpecTracker
+    // (64-slot non-bricking overflow, frame-based admission, warm HasReadyKey
+    // gate, compile-failure negative cache, and prepass/main family pairing).
+    {
+        // Build a synthetic PICA200 vertex program exercising nested IFU (b0 -> b1),
+        // CALLU (b2 -> subroutine testing b4), and JMPU (b3 normal, b5 inverted),
+        // plus 7 independent bools (b6..b12) so 128 canonical masks exist.
+        auto makeFlow = [](uint32_t op, uint32_t dest, uint32_t num, uint32_t boolId) noexcept -> uint32_t {
+            return (op << 26U) | ((boolId & 0xFU) << 22U) | ((dest & 0xFFFU) << 10U) | (num & 0xFFU);
+        };
+        constexpr uint32_t kOpNop = 0x21U;
+        constexpr uint32_t kOpEnd = 0x22U;
+        constexpr uint32_t kOpCallu = 0x26U;
+        constexpr uint32_t kOpIfu = 0x27U;
+        constexpr uint32_t kOpJmpu = 0x2DU;
+
+        // Program layout:
+        // 0: IFU b0 (else=4, num=0)
+        // 1:   IFU b1 (else=3, num=0)
+        // 2:     NOP
+        // 3:   NOP
+        // 4: CALLU b2 (target=10, num=3)
+        // 5: JMPU b3 (dest=7, num=0 -> jump if b3==1)
+        // 6:   IFU b5 (else=7, num=0)  // only reached when b3==0
+        // 7: END
+        // 10: IFU b4 (else=12, num=0)  // inside CALLU b2
+        // 11:   NOP
+        // 12: NOP
+        std::vector<uint32_t> canonProg(13U, kOpNop << 26U);
+        canonProg[0] = makeFlow(kOpIfu, 4U, 0U, 0U);
+        canonProg[1] = makeFlow(kOpIfu, 3U, 0U, 1U);
+        canonProg[4] = makeFlow(kOpCallu, 10U, 3U, 2U);
+        canonProg[5] = makeFlow(kOpJmpu, 7U, 0U, 3U);
+        canonProg[6] = makeFlow(kOpIfu, 7U, 0U, 5U);
+        canonProg[7] = (kOpEnd << 26U);
+        canonProg[10] = makeFlow(kOpIfu, 12U, 0U, 4U);
+
+        // b0=0 -> b1 unreachable (cleared); b2=0 -> b4 unreachable (cleared);
+        // b3=1 -> jumps over pc 6 so b5 unreachable (cleared); unused b15 cleared.
+        const uint16_t rawSkip = static_cast<uint16_t>(
+            (1U << 1U) | (1U << 3U) | (1U << 4U) | (1U << 5U) | (1U << 15U));
+        const uint16_t effSkip = Sm3dlNativeGame::CanonicalizeSm3dlPicaVertexBoolMask(
+            canonProg, 0U, rawSkip);
+        Require(effSkip == (1U << 3U),
+                "Phase 54A: CanonicalizeSm3dlPicaVertexBoolMask must clear unreachable IFU/CALLU/JMPU and unused bools");
+
+        // b0=1, b1=1, b2=1, b4=1, b3=0, b5=1 -> all 5 active bools reached & preserved!
+        const uint16_t rawReach = static_cast<uint16_t>(
+            (1U << 0U) | (1U << 1U) | (1U << 2U) | (1U << 4U) | (1U << 5U) | (1U << 14U));
+        const uint16_t effReach = Sm3dlNativeGame::CanonicalizeSm3dlPicaVertexBoolMask(
+            canonProg, 0U, rawReach);
+        Require(effReach == ((1U << 0U) | (1U << 1U) | (1U << 2U) | (1U << 4U) | (1U << 5U)),
+                "Phase 54A: CanonicalizeSm3dlPicaVertexBoolMask must preserve all reached bools and strip unused b14");
+
+        // VertexSpecTracker + Prepass Family Pairing + Non-Bricking 64-Slot Cache tests.
+        struct SpecCaptureBackend final : Sm3dl::Renderer::PicaRenderBackend {
+            bool SupportsDepth = true;
+            uint16_t LastDialect = 0U;
+            uint64_t LastKey = 0U;
+            uint64_t LastPrewarmedDksh = 0U;
+            [[nodiscard]] bool UsesMinimalPicaDrawView() const noexcept override { return true; }
+            [[nodiscard]] bool SupportsPicaDepthOnlyDraws() const override { return SupportsDepth; }
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView& draw, std::string*) override {
+                LastDialect = draw.VertexShaderDialectFlags;
+                LastKey = draw.VertexShaderKey;
+                LastPrewarmedDksh = draw.PrewarmedVertexDkshKey;
+                return true;
+            }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
+            bool SubmitPicaMemoryFill(const Sm3dl::Renderer::PicaMemoryFillView&, std::string*) override {
+                return true;
+            }
+            bool SubmitPicaDisplayTransfer(const Sm3dl::Renderer::PicaDisplayTransferView&, std::string*) override {
+                return true;
+            }
+        } specBackend;
+
+        // Build a valid blueprint with 7 reachable bools (b0..b6) so 128 canonical masks exist.
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan specPlan = firstPlan;
+        auto bp = std::make_shared<Sm3dlNativeGame::Sm3dlPicaVertexShaderBlueprint>();
+        bp->BaseStateKey = 0x54A00001ULL;
+        bp->BaseDialectFlags = 0U;
+        bp->VertexMainOffset = 0U;
+        bp->OutputMask = 0x1U;
+        bp->OutputMapRegisters[0] = 0x03020100U;
+        bp->SwizzleWords = {0x0000000FU};
+        bp->ProgramWords.clear();
+        for (uint32_t b = 0U; b < 7U; ++b) {
+            const uint32_t pc = static_cast<uint32_t>(bp->ProgramWords.size());
+            bp->ProgramWords.push_back(makeFlow(kOpIfu, pc + 2U, 0U, b));
+            bp->ProgramWords.push_back(kOpNop << 26U);
+        }
+        // MOV o0, v0 (opcode 0x13, dest=0(o0), src1=0(v0), desc=0) + END.
+        bp->ProgramWords.push_back((0x13U << 26U));
+        bp->ProgramWords.push_back(kOpEnd << 26U);
+        bp->Stats.UsedBoolMask = 0x007FU;
+        bp->Stats.CodeWords = static_cast<uint32_t>(bp->ProgramWords.size());
+        specPlan.VertexShader.StateKey = bp->BaseStateKey;
+        specPlan.VertexShader.DialectFlags = 0U;
+        specPlan.VertexShader.UsedBoolMask = bp->Stats.UsedBoolMask;
+        specPlan.VertexShader.CodeWords = bp->Stats.CodeWords;
+        specPlan.VertexShader.Blueprint = bp;
+
+        struct MockWarmState {
+            std::unordered_map<uint64_t, uint64_t> WarmMap; // (stateKey ^ (dialect<<48)) -> dkshKey
+            std::unordered_set<uint64_t> ReadyKeys;
+            std::unordered_set<uint64_t> FailedKeys;
+            std::unordered_map<uint64_t, Fast::Deko3d::OptionalVertexStageStatus> ProbeStatus; // keyed by (stateKey ^ (dialect<<48))
+            uint32_t ProbeCalls = 0U;
+        };
+        static MockWarmState gMock;
+        gMock = {};
+        auto& hookSlot = Fast::Deko3d::HostWarmShaderTestHookSlot();
+        const auto savedWarmHooks = hookSlot;
+        hookSlot.LookupWarmState = [](Fast::Deko3d::ShaderStage stage, uint64_t stateKey,
+                                      uint16_t dialectFlags, uint64_t& dkshKeyOut,
+                                      uint32_t& usedUniformBytesOut, uint8_t& stageFlagsOut) -> bool {
+            if (stage != Fast::Deko3d::ShaderStage::Vertex) return false;
+            const auto it = gMock.WarmMap.find(stateKey ^ (static_cast<uint64_t>(dialectFlags) << 48U));
+            if (it == gMock.WarmMap.end()) return false;
+            dkshKeyOut = it->second;
+            usedUniformBytesOut = 256U;
+            stageFlagsOut = 0U;
+            return true;
+        };
+        hookSlot.HasReadyKey = [](Fast::Deko3d::ShaderStage stage, uint64_t dkshKey) -> bool {
+            return stage == Fast::Deko3d::ShaderStage::Vertex && gMock.ReadyKeys.count(dkshKey) != 0U;
+        };
+        hookSlot.IsCompileFailed = [](uint64_t dkshKey) -> bool {
+            return gMock.FailedKeys.count(dkshKey) != 0U;
+        };
+        hookSlot.ProbeOrQueue = [](std::string_view, uint64_t stateKey, uint16_t dialectFlags,
+                                   uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut)
+            -> Fast::Deko3d::OptionalVertexStageStatus {
+            ++gMock.ProbeCalls;
+            const uint64_t k = stateKey ^ (static_cast<uint64_t>(dialectFlags) << 48U);
+            dkshKeyOut = k ^ 0xD00DULL;
+            usedUniformBytesOut = 256U;
+            if (const auto it = gMock.ProbeStatus.find(k); it != gMock.ProbeStatus.end()) {
+                if (it->second == Fast::Deko3d::OptionalVertexStageStatus::Ready) {
+                    gMock.ReadyKeys.insert(dkshKeyOut);
+                } else if (it->second == Fast::Deko3d::OptionalVertexStageStatus::Failed) {
+                    gMock.FailedKeys.insert(dkshKeyOut);
+                }
+                return it->second;
+            }
+            return Fast::Deko3d::OptionalVertexStageStatus::Pending;
+        };
+
+        const auto savedTitleHooks = StarboardCtr::GetTitleHooks();
+        auto hooksWithSpec = savedTitleHooks;
+        hooksWithSpec.EnableRuntimeVertexBoolSpec = false;
+        StarboardCtr::SetTitleHooks(hooksWithSpec);
+        Sm3dlNativeGame::ResetSm3dlPicaVertexSpecCache();
+
+        // (1) Disabled by default: never specializes even when warm-ready.
+        const uint16_t warmMask = 0x0005U;
+        const uint64_t warmStateKey = Sm3dlNativeGame::DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+            bp->BaseStateKey, warmMask);
+        const uint16_t dFull = Fast::Deko3d::kShaderDialectBoolSpecialized;
+        const uint16_t dPos = Fast::Deko3d::kShaderDialectBoolSpecialized |
+                              Fast::Deko3d::kShaderDialectPositionOnly;
+        gMock.WarmMap[warmStateKey ^ (static_cast<uint64_t>(dFull) << 48U)] = 0xAA01ULL;
+        gMock.WarmMap[warmStateKey ^ (static_cast<uint64_t>(dPos) << 48U)] = 0xAA02ULL;
+        gMock.ReadyKeys.insert(0xAA01ULL);
+        gMock.ReadyKeys.insert(0xAA02ULL);
+        specPlan.VertexShader.Uniforms.BooleanMask = warmMask;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+        Require((specBackend.LastDialect & Fast::Deko3d::kShaderDialectBoolSpecialized) == 0U,
+                "Phase 54A: EnableRuntimeVertexBoolSpec=false must leave vertex shaders generic");
+
+        // Enable runtime bool spec for the remaining tracker tests.
+        hooksWithSpec.EnableRuntimeVertexBoolSpec = true;
+        StarboardCtr::SetTitleHooks(hooksWithSpec);
+        Sm3dlNativeGame::ResetSm3dlPicaVertexSpecCache();
+
+        // (2) Warm state-map entry WITHOUT HasReadyKey MUST NOT fast-admit on frame 1!
+        const uint16_t staleWarmMask = 0x0003U;
+        const uint64_t staleWarmKey = Sm3dlNativeGame::DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+            bp->BaseStateKey, staleWarmMask);
+        gMock.WarmMap[staleWarmKey ^ (static_cast<uint64_t>(dFull) << 48U)] = 0xBB01ULL;
+        gMock.WarmMap[staleWarmKey ^ (static_cast<uint64_t>(dPos) << 48U)] = 0xBB02ULL;
+        // Intentionally NOT inserted into gMock.ReadyKeys!
+        specPlan.VertexShader.Uniforms.BooleanMask = staleWarmMask;
+        for (int drawInFrame = 0; drawInFrame < 8; ++drawInFrame) {
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+            Require((specBackend.LastDialect & Fast::Deko3d::kShaderDialectBoolSpecialized) == 0U,
+                    "Phase 54A: 8 draws in 1 frame (and unready warm state-map) must NOT admit bool spec");
+        }
+        Require(gMock.ProbeCalls == 0U,
+                "Phase 54A: frame-based admission must not probe/queue during frame 1 burst");
+
+        // (3) Verified warm-ready entry (BOTH full + pos-only in ReadyKeys) skips frame wait on frame 1!
+        specPlan.VertexShader.Uniforms.BooleanMask = warmMask;
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawOverrides depthOv;
+        depthOv.DepthOnly = true;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error, 0U, &depthOv), error);
+        Require((specBackend.LastDialect & dPos) == dPos && specBackend.LastPrewarmedDksh == 0xAA02ULL,
+                "Phase 54A: verified warm-ready pair must immediately specialize prepass on frame 1");
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+        Require((specBackend.LastDialect & dFull) == dFull &&
+                    (specBackend.LastDialect & Fast::Deko3d::kShaderDialectPositionOnly) == 0U &&
+                    specBackend.LastPrewarmedDksh == 0xAA01ULL,
+                "Phase 54A: verified warm-ready pair must immediately specialize main draw on frame 1");
+
+        // (4) Prepass family pairing across cold admission & mid-frame completion:
+        //     mode 0 Ready, mode 1 Pending -> BOTH prepass & main stay generic;
+        //     even if mode 1 completes mid-frame, main draw STILL stays generic until next frame!
+        const uint16_t pairMask = 0x0009U;
+        const uint64_t pairKey = Sm3dlNativeGame::DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+            bp->BaseStateKey, pairMask);
+        gMock.ProbeStatus[pairKey ^ (static_cast<uint64_t>(dFull) << 48U)] =
+            Fast::Deko3d::OptionalVertexStageStatus::Ready;
+        gMock.ProbeStatus[pairKey ^ (static_cast<uint64_t>(dPos) << 48U)] =
+            Fast::Deko3d::OptionalVertexStageStatus::Pending;
+        specPlan.VertexShader.Uniforms.BooleanMask = pairMask;
+        // Observe across frames 1, 2, 3 (still below 4-frame threshold -> no probe yet).
+        for (int f = 0; f < 3; ++f) {
+            Sm3dlNativeGame::AdvanceSm3dlPicaVertexSpecFrame();
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+            Require((specBackend.LastDialect & Fast::Deko3d::kShaderDialectBoolSpecialized) == 0U,
+                    "Phase 54A: cold mask must not specialize before 4 distinct frames");
+        }
+        // Frame 4: admitted! Prepass copy runs first: full=Ready, pos=Pending -> stays generic!
+        Sm3dlNativeGame::AdvanceSm3dlPicaVertexSpecFrame();
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error, 0U, &depthOv), error);
+        Require((specBackend.LastDialect & Fast::Deko3d::kShaderDialectBoolSpecialized) == 0U,
+                "Phase 54A family pairing: prepass must stay generic while pos-only variant is pending");
+        // Flip pos-only to Ready MID-FRAME before the main draw: main draw MUST STILL stay generic!
+        gMock.ProbeStatus[pairKey ^ (static_cast<uint64_t>(dPos) << 48U)] =
+            Fast::Deko3d::OptionalVertexStageStatus::Ready;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+        Require((specBackend.LastDialect & Fast::Deko3d::kShaderDialectBoolSpecialized) == 0U,
+                "Phase 54A family pairing: mid-frame pos-only completion must not split prepass vs main family");
+        // Frame 5: now BOTH full and pos-only are Ready -> BOTH prepass AND main switch atomically!
+        Sm3dlNativeGame::AdvanceSm3dlPicaVertexSpecFrame();
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error, 0U, &depthOv), error);
+        Require((specBackend.LastDialect & dPos) == dPos,
+                "Phase 54A family pairing: frame 5 prepass switches atomically to bool-spec pos-only");
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+        Require((specBackend.LastDialect & dFull) == dFull &&
+                    (specBackend.LastDialect & Fast::Deko3d::kShaderDialectPositionOnly) == 0U,
+                "Phase 54A family pairing: frame 5 main draw switches atomically to bool-spec full");
+
+        // (5) Compile-failure negative cache: failed compile never retries on subsequent frames.
+        const uint16_t failMask = 0x0011U;
+        const uint64_t failKey = Sm3dlNativeGame::DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+            bp->BaseStateKey, failMask);
+        gMock.ProbeStatus[failKey ^ (static_cast<uint64_t>(dFull) << 48U)] =
+            Fast::Deko3d::OptionalVertexStageStatus::Failed;
+        gMock.ProbeStatus[failKey ^ (static_cast<uint64_t>(dPos) << 48U)] =
+            Fast::Deko3d::OptionalVertexStageStatus::Ready;
+        specPlan.VertexShader.Uniforms.BooleanMask = failMask;
+        for (int f = 0; f < 4; ++f) {
+            Sm3dlNativeGame::AdvanceSm3dlPicaVertexSpecFrame();
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+        }
+        const uint32_t probesAfterFail = gMock.ProbeCalls;
+        for (int f = 0; f < 3; ++f) {
+            Sm3dlNativeGame::AdvanceSm3dlPicaVertexSpecFrame();
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+            Require((specBackend.LastDialect & Fast::Deko3d::kShaderDialectBoolSpecialized) == 0U,
+                    "Phase 54A negative cache: failed mask must stay generic");
+        }
+        Require(gMock.ProbeCalls == probesAfterFail,
+                "Phase 54A negative cache: failed compile must never re-probe on later frames");
+
+        // (6) Non-bricking 64-mask overflow: populate 64 warm-ready masks, then observe 6 more
+        //     unseen masks (65..70) -- unseen masks fall back cleanly while slots 0..63 stay active!
+        Sm3dlNativeGame::ResetSm3dlPicaVertexSpecCache();
+        gMock = {};
+        for (uint16_t m = 0U; m < 64U; ++m) {
+            const uint64_t sk = Sm3dlNativeGame::DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+                bp->BaseStateKey, m);
+            const uint64_t dkF = 0x10000ULL + m * 2U;
+            const uint64_t dkP = 0x10001ULL + m * 2U;
+            gMock.WarmMap[sk ^ (static_cast<uint64_t>(dFull) << 48U)] = dkF;
+            gMock.WarmMap[sk ^ (static_cast<uint64_t>(dPos) << 48U)] = dkP;
+            gMock.ReadyKeys.insert(dkF);
+            gMock.ReadyKeys.insert(dkP);
+            specPlan.VertexShader.Uniforms.BooleanMask = m;
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+            Require((specBackend.LastDialect & dFull) == dFull && specBackend.LastPrewarmedDksh == dkF,
+                    "Phase 54A: all 64 hot mask slots must specialize cleanly");
+        }
+        // Masks 64..69 exceed kMaxMasksPerVs (64): fall back to generic WITHOUT bricking 0..63!
+        for (uint16_t m = 64U; m < 70U; ++m) {
+            specPlan.VertexShader.Uniforms.BooleanMask = m;
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+            Require((specBackend.LastDialect & Fast::Deko3d::kShaderDialectBoolSpecialized) == 0U,
+                    "Phase 54A: masks beyond 64-slot cap must fall back cleanly to generic");
+        }
+        specPlan.VertexShader.Uniforms.BooleanMask = 17U;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(specBackend, specPlan, &error), error);
+        Require((specBackend.LastDialect & dFull) == dFull &&
+                    specBackend.LastPrewarmedDksh == (0x10000ULL + 17U * 2U),
+                "Phase 54A: overflow past 64 masks must NEVER brick existing tracked slots");
+
+        Sm3dlNativeGame::ResetSm3dlPicaVertexSpecCache();
+        StarboardCtr::SetTitleHooks(savedTitleHooks);
+        hookSlot = savedWarmHooks;
     }
 
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";

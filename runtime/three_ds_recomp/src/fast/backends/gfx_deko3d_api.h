@@ -71,6 +71,9 @@ struct Deko3dBackendCounters {
     uint64_t PicaShadowProducersSkipped = 0; // FragmentOperationMode 3 (no image store yet)
     uint64_t PicaNoEffectSkipped = 0;
     uint64_t PicaDepthOnlyDraws = 0; // config/depth_prepass
+    uint64_t PicaBoolSpecDraws = 0;  // draws rendered with a bool-specialized vertex stage
+    uint64_t PicaBoolSpecFallbackDraws = 0; // bool-specialized vertex stage fell back to generic
+    uint64_t PicaPosOnlyDraws = 0;   // draws rendered with a position-only vertex stage
     Deko3d::PicaNormquatGsCensus PicaNormquatGs; // embedded pica_normquat alignment GS decision on lit draws, by reason
     Deko3d::PicaCutoutTwoPassCensus PicaCutoutTwoPass; // config/deko3d_cutout_prepass decision on depth-writing cutouts
     uint64_t PicaTransfers = 0;
@@ -286,6 +289,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         size_t FragmentUsedBytes = static_cast<size_t>(-1);
         uint8_t FragmentStageFlags = 0U;
         bool VertexStageUsedPreCanonFallback = false;
+        bool VertexUsedFallback = false;
     };
     // The shaders of a draw (package 3); no draw ever compiles.
     PicaProgram ResolvePicaProgram(const GfxNativePicaDrawView& draw, bool noColorShader = false,

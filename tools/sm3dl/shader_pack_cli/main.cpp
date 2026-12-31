@@ -8,12 +8,12 @@
 // Modes:
 //   --info
 //       Prints compiler identity and recipe version.
-//   --extract --romfs <path> --code <path> [--fast 1|0] [--extra-fragment-states <path>] --out <path|->
+//   --extract --romfs <path> --code <path> [--fast 1|0] [--extra-fragment-states <path>] [--extra-vertex-bool-masks <path>] --out <path|->
 //       Extracts all static GLSL 4.3 vertex/fragment jobs into an SPJB v1 stream.
 //   --uam-worker
 //       Persistent binary stdin/stdout worker process (one process per core,
 //       required because UAM/Mesa holds process-global compiler state).
-//   --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0] [--extra-fragment-states <path>] [--jobs <N>]
+//   --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0] [--extra-fragment-states <path>] [--extra-vertex-bool-masks <path>] [--jobs <N>]
 //       Convenience build for CLI usage and automated tests (parallelizes across
 //       worker processes on POSIX unless --jobs 1 is specified).
 
@@ -229,6 +229,7 @@ int RunUamWorker() {
 int RunExtract(const std::filesystem::path& romfsPath,
                const std::filesystem::path& codePath,
                const std::filesystem::path& extraFragmentStatesPath,
+               const std::filesystem::path& extraVertexBoolMasksPath,
                const std::string& outArg,
                bool fastMath) {
     SetFastMathEnv(fastMath);
@@ -239,6 +240,7 @@ int RunExtract(const std::filesystem::path& romfsPath,
     extractOpts.FastMathDialect = fastMath ? Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11
                                            : Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceExact;
     extractOpts.ExtraFragmentStatesPath = extraFragmentStatesPath;
+    extractOpts.ExtraVertexBoolMasksPath = extraVertexBoolMasksPath;
     std::string err;
     if (!Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
             romfsPath, codePath, jobs, extractOpts, &stats, &err)) {
@@ -297,6 +299,7 @@ int RunExtract(const std::filesystem::path& romfsPath,
 int RunBuild(const std::filesystem::path& romfsPath,
              const std::filesystem::path& codePath,
              const std::filesystem::path& extraFragmentStatesPath,
+             const std::filesystem::path& extraVertexBoolMasksPath,
              const std::filesystem::path& outPackPath,
              const std::filesystem::path& outStampPath,
              bool fastMath,
@@ -309,6 +312,7 @@ int RunBuild(const std::filesystem::path& romfsPath,
     extractOpts.FastMathDialect = fastMath ? Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11
                                            : Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceExact;
     extractOpts.ExtraFragmentStatesPath = extraFragmentStatesPath;
+    extractOpts.ExtraVertexBoolMasksPath = extraVertexBoolMasksPath;
     std::string err;
     if (!Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
             romfsPath, codePath, jobs, extractOpts, &stats, &err)) {
@@ -558,9 +562,9 @@ void PrintUsage() {
     std::fprintf(stderr,
                  "usage:\n"
                  "  starboard-shader-pack --info\n"
-                 "  starboard-shader-pack --extract --romfs <path> --code <path> [--fast 1|0] [--extra-fragment-states <path>] --out <path|->\n"
+                 "  starboard-shader-pack --extract --romfs <path> --code <path> [--fast 1|0] [--extra-fragment-states <path>] [--extra-vertex-bool-masks <path>] --out <path|->\n"
                  "  starboard-shader-pack --uam-worker\n"
-                 "  starboard-shader-pack --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0] [--extra-fragment-states <path>] [--jobs <N>]\n");
+                 "  starboard-shader-pack --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0] [--extra-fragment-states <path>] [--extra-vertex-bool-masks <path>] [--jobs <N>]\n");
 }
 
 } // namespace
@@ -590,6 +594,7 @@ int main(int argc, char** argv) {
     std::filesystem::path romfsPath;
     std::filesystem::path codePath;
     std::filesystem::path extraFragmentStatesPath;
+    std::filesystem::path extraVertexBoolMasksPath;
     std::filesystem::path outPackPath;
     std::filesystem::path outStampPath;
     std::string outArg;
@@ -617,6 +622,10 @@ int main(int argc, char** argv) {
             const char* v = needValue("--extra-fragment-states");
             if (!v) return 2;
             extraFragmentStatesPath = v;
+        } else if (arg == "--extra-vertex-bool-masks") {
+            const char* v = needValue("--extra-vertex-bool-masks");
+            if (!v) return 2;
+            extraVertexBoolMasksPath = v;
         } else if (arg == "--out") {
             const char* v = needValue("--out");
             if (!v) return 2;
@@ -655,14 +664,16 @@ int main(int argc, char** argv) {
             PrintUsage();
             return 2;
         }
-        return RunExtract(romfsPath, codePath, extraFragmentStatesPath, outArg, fastMath);
+        return RunExtract(romfsPath, codePath, extraFragmentStatesPath,
+                          extraVertexBoolMasksPath, outArg, fastMath);
     }
     if (mode == "--build") {
         if (romfsPath.empty() || codePath.empty() || outPackPath.empty()) {
             PrintUsage();
             return 2;
         }
-        return RunBuild(romfsPath, codePath, extraFragmentStatesPath, outPackPath, outStampPath,
+        return RunBuild(romfsPath, codePath, extraFragmentStatesPath,
+                        extraVertexBoolMasksPath, outPackPath, outStampPath,
                         fastMath, requestedJobs);
     }
 

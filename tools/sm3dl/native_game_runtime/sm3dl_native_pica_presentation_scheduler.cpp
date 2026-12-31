@@ -1854,6 +1854,11 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     return false;
   };
 
+  // Advance per-frame vertex-specialization epoch once per presented/replayed
+  // visual frame so frame-based admission and prepass/main family pairing stay
+  // latched consistently across every draw in this frame.
+  AdvanceSm3dlPicaVertexSpecFrame();
+
   // The order the draws are issued in: native order, or with the sky moved
   // behind the opaque geometry (PlanSkyLast).
   static thread_local std::vector<uint32_t> order;

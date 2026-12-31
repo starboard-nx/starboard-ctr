@@ -220,6 +220,7 @@ struct StaticPrecompileExtractionStats {
     size_t ModelsScanned = 0U;
     size_t MaterialsScanned = 0U;
     size_t ExtraFragmentStatesSeeded = 0U;
+    size_t ExtraVertexBoolMasksSeeded = 0U;
     size_t UniqueVertexJobs = 0U;
     size_t UniqueFragmentJobs = 0U;
     size_t GenerationFailures = 0U;
@@ -256,9 +257,33 @@ struct CompiledShaderBlob {
     std::vector<uint8_t> Dksh;
 };
 
+struct ExtraVertexBoolMaskEntry {
+    uint64_t StateKey = 0U; // 0 = applies to any extracted VS with matching UsedBoolMask
+    uint16_t RawMask = 0U;
+};
+
+struct ExtraVertexBoolMaskSet {
+    std::vector<uint16_t> GlobalMasks;
+    std::vector<ExtraVertexBoolMaskEntry> PerStateMasks;
+
+    [[nodiscard]] bool Empty() const noexcept {
+        return GlobalMasks.empty() && PerStateMasks.empty();
+    }
+};
+
+// Parses an ASCII extra vertex bool-mask manifest (comments starting with # or
+// ; and blank lines ignored). Supported line forms:
+//   mask=0x0442
+//   0x0442
+//   state=0123456789abcdef mask=0x0442
+[[nodiscard]] bool ParseExtraVertexBoolMasksText(std::string_view text,
+                                                 ExtraVertexBoolMaskSet& outSet,
+                                                 std::string* error = nullptr);
+
 struct StaticPrecompileExtractOptions {
     Sm3dlPicaFastMathDialect FastMathDialect = Sm3dlPicaFastMathDialect::GlobalDefault;
     std::filesystem::path ExtraFragmentStatesPath;
+    std::filesystem::path ExtraVertexBoolMasksPath;
     bool SingleThreaded = false;
     const std::atomic<bool>* CancelRequested = nullptr;
     std::function<void()> YieldCallback{};

@@ -133,6 +133,10 @@ template <typename T> struct PicaStageEntry {
     // canonicalize_normquat) is bound in place of a canonicalizing primary
     // vertex stage (e.g. older v2..v11 shader packs).
     bool UsedPreCanonFallback = false;
+    // True when any generic fallback shader was bound in place of the requested
+    // primary stage (e.g. while an optional bool-specialized or position-only
+    // vertex stage compiles asynchronously or failed to compile).
+    bool UsedFallback = false;
 };
 
 // Stage resolutions by canonical source identity. T is the shader object
@@ -219,18 +223,32 @@ template <typename T> struct PicaPendingStage {
     uint8_t StageFlags = 0U;
     uint8_t FallbackStageFlags = 0U;
     bool FallbackUsedPreCanon = false;
+    // Deferred persistence metadata: recorded into stage_meta / shader_state_map
+    // ONLY after background compilation succeeds (never while pending or failed).
+    uint64_t CanonicalMetaHash = 0U;
+    uint32_t CanonicalMetaSize = 0U;
+    uint64_t StateKey = 0U;
+    uint16_t DialectFlags = 0U;
+    bool RecordOnCompile = false;
+};
+
+struct NoOpPicaStageCompiledCallback {
+    template <typename T>
+    constexpr void operator()(const PicaPendingStage<T>&) const noexcept {}
 };
 
 // Resolves a stage through `cache` and `pendingStages`, returning a ready
 // FallbackShader immediately (never blocking, never skipping draws) while the
 // primary stage compiles asynchronously in the background, and hot-swapping to
 // the primary shader as soon as it completes.
-template <typename T, typename PendingMap, typename PollPending, typename ResolveFresh>
+template <typename T, typename PendingMap, typename PollPending, typename ResolveFresh,
+          typename OnCompiled = NoOpPicaStageCompiledCallback>
 PicaStageEntry<T> ResolvePicaStageWithFallback(
     PicaStageCache<T>& cache, PendingMap& pendingStages,
     const Renderer3ds::PicaShaderSourceIdentity& identity,
     bool block, uint64_t waitLimitNs,
-    PollPending&& pollPending, ResolveFresh&& resolveFresh) {
+    PollPending&& pollPending, ResolveFresh&& resolveFresh,
+    OnCompiled&& onCompiled = {}) {
     if (!pendingStages.empty()) {
         if (const auto pending = pendingStages.find(identity); pending != pendingStages.end()) {
             const bool hasFallback = pending->second.FallbackShader != nullptr;
@@ -243,10 +261,14 @@ PicaStageEntry<T> ResolvePicaStageWithFallback(
             if (shader == nullptr && !failed) {
                 if (hasFallback) {
                     return {pending->second.FallbackShader, pending->second.FallbackUsedUniformBytes, true,
-                            pending->second.FallbackStageFlags, pending->second.FallbackUsedPreCanon};
+                            pending->second.FallbackStageFlags, pending->second.FallbackUsedPreCanon, true};
                 }
-                return {nullptr, pending->second.UsedUniformBytes, true, pending->second.StageFlags, false};
+                return {nullptr, pending->second.UsedUniformBytes, true, pending->second.StageFlags, false, false};
             }
+            if (shader != nullptr && pending->second.RecordOnCompile) {
+                onCompiled(pending->second);
+            }
+            const bool usedFallback = shader == nullptr && hasFallback;
             const T* resolved = shader != nullptr ? shader : pending->second.FallbackShader;
             const size_t usedBytes = shader != nullptr
                                          ? pending->second.UsedUniformBytes
@@ -256,7 +278,7 @@ PicaStageEntry<T> ResolvePicaStageWithFallback(
                                       : pending->second.FallbackStageFlags;
             const bool usedPreCanonFallback =
                 shader != nullptr ? false : pending->second.FallbackUsedPreCanon;
-            const PicaStageEntry<T> entry{resolved, usedBytes, false, flags, usedPreCanonFallback};
+            const PicaStageEntry<T> entry{resolved, usedBytes, false, flags, usedPreCanonFallback, usedFallback};
             cache.Insert(identity, entry);
             pendingStages.erase(pending);
             return entry;
@@ -272,13 +294,19 @@ PicaStageEntry<T> ResolvePicaStageWithFallback(
     });
 }
 
-template <typename T, typename PendingMap, typename TakeCompiledFn>
+template <typename T, typename PendingMap, typename TakeCompiledFn,
+          typename OnCompiled = NoOpPicaStageCompiledCallback>
 void DrainPendingPicaStages(PicaStageCache<T>& cache, PendingMap& pendingStages,
-                            TakeCompiledFn&& takeCompiled) {
+                            TakeCompiledFn&& takeCompiled,
+                            OnCompiled&& onCompiled = {}) {
     for (auto it = pendingStages.begin(); it != pendingStages.end();) {
         bool failed = false;
         const T* shader = takeCompiled(it->second.Key, &failed);
         if (shader != nullptr || failed) {
+            if (shader != nullptr && it->second.RecordOnCompile) {
+                onCompiled(it->second);
+            }
+            const bool usedFallback = shader == nullptr && it->second.FallbackShader != nullptr;
             const T* resolved = shader != nullptr ? shader : it->second.FallbackShader;
             const size_t usedBytes = shader != nullptr
                                          ? it->second.UsedUniformBytes
@@ -288,7 +316,7 @@ void DrainPendingPicaStages(PicaStageCache<T>& cache, PendingMap& pendingStages,
                                       : it->second.FallbackStageFlags;
             const bool usedPreCanonFallback =
                 shader != nullptr ? false : it->second.FallbackUsedPreCanon;
-            cache.Insert(it->first, {resolved, usedBytes, false, flags, usedPreCanonFallback});
+            cache.Insert(it->first, {resolved, usedBytes, false, flags, usedPreCanonFallback, usedFallback});
             it = pendingStages.erase(it);
         } else {
             ++it;

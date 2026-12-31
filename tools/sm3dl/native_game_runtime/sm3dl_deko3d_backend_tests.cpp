@@ -1596,8 +1596,8 @@ void TestTransferAndScanout() {
               Fast::Deko3d::kTransitionSyncPackResolvesPerFrame == 64U,
           "modern and transition pack resolves/frame are expanded");
   Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (8ULL << 20), "normal replacement bytes/frame is 8 MiB");
-  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'500'000ULL,
-          "normal replacement time budget is 2.5 ms");
+  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'000'000ULL,
+          "normal replacement time budget is 2.0 ms");
   Require(Fast::Deko3d::kTransitionSyncPackWaitBudgetMs == 6U &&
               Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs == 6'000'000ULL &&
               Fast::Deko3d::kTransitionSyncPackUploadBudgetNs == 2'500'000ULL &&
@@ -3438,10 +3438,16 @@ void TestEarlySubmitAlignedAndAdaptive() {
       const Event confirmed = FeedAdaptive(controller, kWindow, 240U, 60U, 13100U, 30U);
       Require(confirmed == Event::Confirmed && controller.MaxParts() == 2U && controller.UnalignedFallback(),
               "wave 28P: unaligned part 2 confirms when idle drops cleanly without barrier regression");
-      // Barrier rise still rolls back cleanly and clears unaligned fallback.
-      const Event rolled = FeedAdaptive(controller, kWindow, 240U, 60U, 13600U, 500U);
+      // Phase 54A: a barrier rise within the proportional cap while still beating
+      // the 1-part baseline total by >= 0.25 ms stays Kept; a genuine barrier
+      // regression past the proportional cap without a net total GPU win rolls
+      // back cleanly and clears unaligned fallback.
+      const Event keptWithinCap = FeedAdaptive(controller, kWindow, 240U, 60U, 13600U, 500U);
+      Require(keptWithinCap == Event::Kept && controller.MaxParts() == 2U && controller.UnalignedFallback(),
+              "wave 28P/54A: unaligned barrier within proportional cap and net total win stays kept");
+      const Event rolled = FeedAdaptive(controller, kWindow, 240U, 60U, 14700U, 1300U);
       Require(rolled == Event::RollbackBarrier && controller.MaxParts() == 1U && !controller.UnalignedFallback(),
-              "wave 28P: barrier regression rolls back unaligned fallback to 1 part");
+              "wave 28P: genuine barrier regression rolls back unaligned fallback to 1 part");
     }
     // Wave D2b: the drained boundary in front of a depth-only prepass segment takes the aligned part 2.
     // The frame is replayed the way MaybeSubmitAlignedScenePart (start of a draw) and
@@ -17768,12 +17774,19 @@ int main() {
         }
         Require(ev == EarlySubmitAdaptiveEvent::Kept && c.MaxParts() == 2U && c.UnalignedFallback(),
                 "Wave 40A: confirmed unaligned 2-part stays kept in steady state");
-        // Negative (post-probe): further +0.30 ms barrier rise (0.33 -> 0.63 ms > 0.25 ms strict) rolls back!
+        // Phase 54A: post-probe +0.30 ms barrier rise (0.33 -> 0.63 ms) stays
+        // Kept while within the proportional cap and beating baseline total by >= 0.25 ms.
         for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
           ev = c.Observe({183U, 620'000ULL, 12'800'000ULL, 630'000ULL, false});
         }
+        Require(ev == EarlySubmitAdaptiveEvent::Kept && c.MaxParts() == 2U && c.UnalignedFallback(),
+                "Wave 40A/54A: post-probe barrier rise within proportional cap + net total win stays kept");
+        // Negative (post-probe): genuine barrier rise past proportional cap with no net total win rolls back!
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          ev = c.Observe({183U, 620'000ULL, 14'200'000ULL, 1'300'000ULL, false});
+        }
         Require(ev == EarlySubmitAdaptiveEvent::RollbackBarrier && c.MaxParts() == 1U && !c.UnalignedFallback(),
-                "Wave 40A negative: post-probe barrier rise > 0.25 ms rolls back cleanly");
+                "Wave 40A negative: post-probe barrier rise past cap without net total win rolls back cleanly");
       }
 
       // Negative: unaligned probe barrier rise above 0.60 ms hard cap rolls back even with huge idle savings.
@@ -19038,6 +19051,257 @@ int main() {
       }
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 53 dynamic ScaleForce pacing + EarlySubmit Bugs C/D/E: ok");
+  }
+
+  // ---- Phase 54A: EarlySubmit sw_auto4 fix + ResolvePicaStage non-blocking/deferred persist + non-curtain tex_ms ----
+  {
+    using namespace Fast::Deko3d;
+    const uint32_t kW = kEarlySubmitAdaptiveWindowFrames;
+    const uint32_t kS = kEarlySubmitAdaptiveSettleFrames;
+    auto feedN = [](EarlySubmitAdaptiveController& c, uint32_t n, uint32_t draws, uint64_t idleUs,
+                    uint64_t busyUs, uint64_t barrierUs, bool alignedMissed) {
+      EarlySubmitAdaptiveEvent last = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < n; ++i) {
+        const auto ev = c.Observe({draws, idleUs * 1000ULL, busyUs * 1000ULL, barrierUs * 1000ULL, alignedMissed});
+        if (ev != EarlySubmitAdaptiveEvent::None) {
+          last = ev;
+        }
+      }
+      return last;
+    };
+
+    // 54A-1a: Exact real-Switch sw_auto4 DRS-transition replay -> MUST stay Kept!
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedN(c, kW, 180U, 6770U, 12880U, 10U, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Phase 54A sw_auto4 setup: raised at 6.77 ms idle");
+      (void)feedN(c, kS, 180U, 1560U, 12250U, 10U, true);
+      Require(feedN(c, kW, 180U, 1560U, 12250U, 10U, true) == EarlySubmitAdaptiveEvent::FallbackUnaligned,
+              "Phase 54A sw_auto4 setup: FallbackUnaligned at 1.56 ms idle / 12.25 ms busy / 0.01 ms bar");
+      (void)feedN(c, kS, 180U, 30U, 12560U, 10U, false);
+      Require(feedN(c, kW, 180U, 30U, 12560U, 10U, false) == EarlySubmitAdaptiveEvent::Confirmed &&
+                  !c.Probing() && c.UnalignedFallback(),
+              "Phase 54A sw_auto4 setup: Confirmed at 0.03 ms idle / 12.56 ms busy / 0.01 ms bar");
+
+      // Subcase 1: Without DRS step, steady post-confirmation barrier bump (+0.31 ms -> 0.32 ms)
+      // stays within unaligned proportionalCap (min(0.60, 1.53/2) = 0.60 ms) AND preserves net total win -> Kept!
+      EarlySubmitAdaptiveController steadyBar = c;
+      Require(feedN(steadyBar, kW, 180U, 30U, 12560U, 320U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                  steadyBar.MaxParts() == 2U && steadyBar.Rollbacks() == 0U,
+              "Phase 54A: post-confirmation unaligned proportionalCap + netSteadyTotalWin keeps 0.32 ms barrier");
+
+      // Subcase 2: Exact sw_auto4 DRS 3.00->2.75 transition mid-window followed by busy=13.90, bar=0.32 ms:
+      // NoteRenderScaleChanged() clears partial window, settles, and re-references on next full window -> Kept!
+      (void)feedN(c, 10U, 180U, 30U, 12560U, 10U, false);
+      c.NoteRenderScaleChanged();
+      Require(c.ReReferencePending(), "Phase 54A: NoteRenderScaleChanged arms re-reference on confirmed 2-part");
+      Require(feedN(c, kS, 180U, 30U, 13900U, 320U, false) == EarlySubmitAdaptiveEvent::None,
+              "Phase 54A: NoteRenderScaleChanged settles for kEarlySubmitAdaptiveSettleFrames");
+      Require(feedN(c, kW, 180U, 30U, 13900U, 320U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                  !c.ReReferencePending() && c.MaxParts() == 2U && c.Rollbacks() == 0U,
+              "Phase 54A sw_auto4 DRS replay: first full window after DRS re-references and returns Kept");
+      Require(feedN(c, kW, 180U, 30U, 13900U, 320U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                  c.MaxParts() == 2U && c.Rollbacks() == 0U,
+              "Phase 54A sw_auto4 DRS replay: subsequent steady window at new scale stays Kept");
+    }
+
+    // 54A-1b: Negative test -- genuine steady-state barrier regression (> proportionalCap) erasing net total win
+    //         MUST still trigger RollbackBarrier!
+    {
+      EarlySubmitAdaptiveController c;
+      (void)feedN(c, kW, 180U, 6770U, 12880U, 10U, false);
+      (void)feedN(c, kS, 180U, 1560U, 12250U, 10U, true);
+      (void)feedN(c, kW, 180U, 1560U, 12250U, 10U, true);
+      (void)feedN(c, kS, 180U, 30U, 12560U, 10U, false);
+      Require(feedN(c, kW, 180U, 30U, 12560U, 10U, false) == EarlySubmitAdaptiveEvent::Confirmed,
+              "Phase 54A negative setup: confirmed unaligned 2-part");
+      // Barrier spikes +0.85 ms (0.01 -> 0.86 ms > 0.60 ms cap) AND busy rises to 13.70 ms
+      // (total 13.73 vs baseline 13.81 = only 0.08 ms < 0.25 ms netSteadyTotalWin floor).
+      Require(feedN(c, kW, 180U, 30U, 13700U, 860U, false) == EarlySubmitAdaptiveEvent::RollbackBarrier &&
+                  c.MaxParts() == 1U && c.Rollbacks() == 1U,
+              "Phase 54A negative: steady barrier spike without net total win must still trigger RollbackBarrier");
+    }
+
+    // 54A-1c: Aligned path untouched + NoteRenderScaleChanged safe on aligned 2-part.
+    {
+      EarlySubmitAdaptiveController aligned = RaisedAdaptiveController(1200U, 12000U, 20U);
+      Require(feedN(aligned, kW, 320U, 200U, 12000U, 20U, false) == EarlySubmitAdaptiveEvent::Confirmed &&
+                  !aligned.UnalignedFallback(),
+              "Phase 54A aligned setup: confirmed aligned 2-part");
+      // Genuine aligned barrier regression erasing net total win still rolls back cleanly.
+      EarlySubmitAdaptiveController alignedNeg = aligned;
+      Require(feedN(alignedNeg, kW, 320U, 200U, 12900U, 320U, false) == EarlySubmitAdaptiveEvent::RollbackBarrier,
+              "Phase 54A aligned negative: barrier regression without net win triggers RollbackBarrier");
+      // Dock / DRS resolution step on aligned 2-part re-references cleanly without false rollback.
+      aligned.NoteRenderScaleChanged();
+      (void)feedN(aligned, kS, 320U, 200U, 14500U, 80U, false);
+      Require(feedN(aligned, kW, 320U, 200U, 14500U, 80U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                  aligned.MaxParts() == 2U,
+              "Phase 54A aligned DRS/dock step re-references cleanly as Kept");
+    }
+
+    // 54A-2/3: ShouldBlockForPicaStageResolve + ResolvePicaStageWithFallback deferred onCompiled persistence.
+    {
+      static_assert(!ShouldBlockForPicaStageResolve(
+          ShaderStage::Vertex, kShaderDialectBoolSpecialized, /*hasReadyFallback=*/true, /*requestedBlock=*/true));
+      static_assert(!ShouldBlockForPicaStageResolve(
+          ShaderStage::Vertex, kShaderDialectPositionOnly, /*hasReadyFallback=*/true, /*requestedBlock=*/true));
+      static_assert(!ShouldBlockForPicaStageResolve(
+          ShaderStage::Vertex, kShaderDialectBoolSpecialized | kShaderDialectPositionOnly, true, true));
+      static_assert(ShouldBlockForPicaStageResolve(
+          ShaderStage::Vertex, kShaderDialectBoolSpecialized, /*hasReadyFallback=*/false, /*requestedBlock=*/true));
+      static_assert(ShouldBlockForPicaStageResolve(
+          ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, /*hasReadyFallback=*/true, /*requestedBlock=*/true));
+      static_assert(ShouldBlockForPicaStageResolve(
+          ShaderStage::Fragment, kShaderDialectFastMathV11, /*hasReadyFallback=*/true, /*requestedBlock=*/true));
+
+      struct FakeStage { int Tag = 0; };
+      const FakeStage fallbackStage{1};
+      const FakeStage primaryStage{2};
+      PicaStageCache<FakeStage> stageCache;
+      std::unordered_map<Fast::Renderer3ds::PicaShaderSourceIdentity, PicaPendingStage<FakeStage>,
+                         PicaShaderIdentityHash>
+          pendingMap;
+      const Fast::Renderer3ds::PicaShaderSourceIdentity idFail{0x1111ULL, 0x2222ULL, 100U};
+      const Fast::Renderer3ds::PicaShaderSourceIdentity idOk{0x3333ULL, 0x4444ULL, 100U};
+      uint32_t recordedSuccesses = 0U;
+      uint64_t lastRecordedKey = 0U;
+      auto onCompiled = [&](const PicaPendingStage<FakeStage>& info) {
+        ++recordedSuccesses;
+        lastRecordedKey = info.Key;
+      };
+
+      // Compile failure path: while pending -> fallback returned, onCompiled NOT called;
+      // on failure -> fallback cached, onCompiled STILL NOT called (zero stale state-map entries!).
+      const auto rFailPending = ResolvePicaStageWithFallback(
+          stageCache, pendingMap, idFail, true, 0U,
+          [](uint64_t, bool, uint64_t, bool* failed) -> const FakeStage* {
+            if (failed) *failed = false;
+            return nullptr;
+          },
+          [&](PicaPendingStage<FakeStage>& p) -> PicaStageEntry<FakeStage> {
+            p = {0xFA11ULL, 256U, &fallbackStage, 512U, 0U, 0U, false, 0xAAAAULL, 100U, 0xBBBBULL,
+                 kShaderDialectBoolSpecialized, true};
+            return {&fallbackStage, 512U, true, 0U, false};
+          },
+          onCompiled);
+      Require(rFailPending.Pending && rFailPending.Shader == &fallbackStage && recordedSuccesses == 0U,
+              "Phase 54A: pending stage must return fallback without persisting state map");
+      const auto rFailed = ResolvePicaStageWithFallback(
+          stageCache, pendingMap, idFail, true, 0U,
+          [](uint64_t, bool, uint64_t, bool* failed) -> const FakeStage* {
+            if (failed) *failed = true;
+            return nullptr;
+          },
+          [&](PicaPendingStage<FakeStage>&) -> PicaStageEntry<FakeStage> { return {}; },
+          onCompiled);
+      Require(!rFailed.Pending && rFailed.Shader == &fallbackStage && recordedSuccesses == 0U,
+              "Phase 54A: failed compile must NEVER fire onCompiled or poison state map");
+
+      // Compile success path via DrainPendingPicaStages: onCompiled fires exactly once on completion!
+      (void)ResolvePicaStageWithFallback(
+          stageCache, pendingMap, idOk, false, 0U,
+          [](uint64_t, bool, uint64_t, bool*) -> const FakeStage* { return nullptr; },
+          [&](PicaPendingStage<FakeStage>& p) -> PicaStageEntry<FakeStage> {
+            p = {0x600DULL, 192U, &fallbackStage, 512U, 0U, 0U, false, 0xCCCCULL, 100U, 0xDDDDULL,
+                 kShaderDialectBoolSpecialized, true};
+            return {&fallbackStage, 512U, true, 0U, false};
+          },
+          onCompiled);
+      Require(recordedSuccesses == 0U && pendingMap.size() == 1U,
+              "Phase 54A: newly queued compile must stay unrecorded until worker finishes");
+      DrainPendingPicaStages(
+          stageCache, pendingMap,
+          [&](uint64_t key, bool* failed) -> const FakeStage* {
+            if (failed) *failed = false;
+            return key == 0x600DULL ? &primaryStage : nullptr;
+          },
+          onCompiled);
+      Require(recordedSuccesses == 1U && lastRecordedKey == 0x600DULL && pendingMap.empty(),
+              "Phase 54A: DrainPendingPicaStages must fire onCompiled exactly once upon success");
+    }
+
+    // 54A-6: Tightened non-curtain live upload budget (2.0 ms) + 256 KiB world strip upload threshold.
+    {
+      static_assert(kNormalReplacementUploadBudgetNs == 2'000'000ULL);
+      static_assert(kPicaWorldStripUploadMinBytes == (256ULL << 10));
+      static_assert(ShouldUsePicaStripReplacementUpload(
+          256U, 256U, 349525U, false, false, 1U, /*is2dUi=*/false));
+      static_assert(!ShouldUsePicaStripReplacementUpload(
+          256U, 256U, 349525U, false, false, 1U, /*is2dUi=*/true));
+      static_assert(!ShouldUsePicaStripReplacementUpload(
+          256U, 256U, 87381U, false, false, 1U, /*is2dUi=*/false));
+      static_assert(!AllowsReplacementTextureUpload(
+          128ULL << 10, 128ULL << 10, kNormalReplacementBytesPerFrame,
+          2'000'000ULL, kNormalReplacementUploadBudgetNs));
+      static_assert(AllowsReplacementTextureUpload(
+          128ULL << 10, 128ULL << 10, kNormalReplacementBytesPerFrame,
+          1'999'999ULL, kNormalReplacementUploadBudgetNs));
+
+      // Phase 54A strip-upload / pre-uploaded adoption parity (prevents infinite strip loop):
+      // 1. Active global color-transform hook + non-matching large texture:
+      //    runRenderThreadColorTransform == false -> strip upload enqueues, completes, and adopts!
+      {
+        const bool expand = NeedsPicaReplacementRgba8Expansion(
+            /*isBlockCompressed=*/true, /*isRgba8=*/false,
+            /*runRenderThreadColorTransform=*/false, /*nonZeroBorder=*/false);
+        Require(!expand, "Phase 54A: BC7 non-matching texture does not need RGBA8 expansion");
+        Require(ShouldUsePicaStripReplacementUpload(1024U, 1024U, 1'398'101U, false, expand, 42U, false),
+                "Phase 54A: large non-matching BC7 texture uses async strip upload");
+        Require(CanAdoptPicaPreUploadedReplacement(
+                    /*preGen=*/7U, /*replGen=*/7U, /*preFmt=*/6U, /*replFmt=*/6U,
+                    1024U, 1024U, 1024U, 1024U, 11U, 11U,
+                    /*preCtApplied=*/false, /*replCtApplied=*/false,
+                    /*runRenderThreadColorTransform=*/false, expand),
+                "Phase 54A: completed strip upload adopts cleanly even when global color-transform hook is active");
+      }
+      // 2. nonZeroBorder == true + large Rgba8 / BC7 texture:
+      //    expandToRgba8 == false -> strip upload completes and adopts cleanly (no infinite re-enqueue)!
+      for (const bool isBc : {false, true}) {
+        const bool isRgba8 = !isBc;
+        const bool expand = NeedsPicaReplacementRgba8Expansion(isBc, isRgba8, false, /*nonZeroBorder=*/true);
+        Require(!expand, "Phase 54A: Rgba8 and BC7 with nonZeroBorder do not expand to RGBA8");
+        Require(ShouldUsePicaStripReplacementUpload(512U, 512U, 1ULL << 20, false, expand, 99U, false),
+                "Phase 54A: large Rgba8/BC7 with nonZeroBorder uses async strip upload");
+        Require(CanAdoptPicaPreUploadedReplacement(
+                    3U, 3U, isBc ? 6U : 0U, isBc ? 6U : 0U, 512U, 512U, 512U, 512U, 10U, 10U,
+                    false, false, false, expand),
+                "Phase 54A: large Rgba8/BC7 with nonZeroBorder adopts cleanly on completion");
+      }
+      // 3. nonZeroBorder == true + large R8/RG8 texture:
+      //    expandToRgba8 == true -> BOTH adoption and strip upload return false (takes single-shot RGBA8 expand).
+      {
+        const bool expand = NeedsPicaReplacementRgba8Expansion(
+            /*isBlockCompressed=*/false, /*isRgba8=*/false, false, /*nonZeroBorder=*/true);
+        Require(expand, "Phase 54A: swizzled R8/RG8 with nonZeroBorder requires RGBA8 expansion");
+        Require(!ShouldUsePicaStripReplacementUpload(1024U, 1024U, 4ULL << 20, false, expand, 77U, true),
+                "Phase 54A: R8/RG8 with nonZeroBorder bypasses strip upload to single-shot RGBA8 expand");
+        Require(!CanAdoptPicaPreUploadedReplacement(
+                    3U, 3U, 1U, 1U, 1024U, 1024U, 1024U, 1024U, 3U, 3U,
+                    false, false, false, expand),
+                "Phase 54A: R8/RG8 with nonZeroBorder does not adopt unexpanded pre-upload");
+      }
+      // 4. Negative: matched untransformed texture requiring render-thread color transform
+      //    rejects BOTH adoption and strip upload; mismatched levels/ctApplied also reject adoption.
+      {
+        const bool expand = NeedsPicaReplacementRgba8Expansion(false, true, true, false);
+        Require(!ShouldUsePicaStripReplacementUpload(512U, 512U, 1ULL << 20, true, expand, 88U, false),
+                "Phase 54A: render-thread color-transform texture bypasses strip upload");
+        Require(!CanAdoptPicaPreUploadedReplacement(
+                    3U, 3U, 0U, 0U, 512U, 512U, 512U, 512U, 10U, 10U,
+                    false, false, true, expand),
+                "Phase 54A: render-thread color-transform texture does not adopt untransformed pre-upload");
+        Require(!CanAdoptPicaPreUploadedReplacement(
+                    3U, 3U, 0U, 0U, 512U, 512U, 512U, 512U, 10U, 3U,
+                    false, false, false, false),
+                "Phase 54A: level mismatch rejects pre-upload adoption");
+        Require(!CanAdoptPicaPreUploadedReplacement(
+                    3U, 3U, 0U, 0U, 512U, 512U, 512U, 512U, 10U, 10U,
+                    true, false, false, false),
+                "Phase 54A: ColorTransformApplied mismatch rejects pre-upload adoption");
+      }
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Phase 54A EarlySubmit + StageResolve + NonCurtainTexCap + StripParity: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

@@ -279,6 +279,7 @@ void GfxRenderingAPIDeko3d::OnResize() {
             Sm3dl::GlWidescreenEnabled() ? Sm3dl::GlWidescreenFactor(width, height) : 1.0F;
         mTargets.ReconfigureScale(newScale, widescreen, /*preserveDisplays=*/true);
         mTargets.SetDocked(docked);
+        mEarlySubmitAdaptive.NoteRenderScaleChanged();
         {
             const auto remaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mSharpen, mBloom, mAo);
             const bool depthSampling =
@@ -812,12 +813,29 @@ void GfxRenderingAPIDeko3d::PrepareNativePicaPrograms(std::span<const Renderer3d
 
 void GfxRenderingAPIDeko3d::DrainCompletedPendingStages() {
     auto takeCompiled = [&](uint64_t key, bool* failed) { return mShaders.TakeCompiled(key, failed); };
+    auto recordCompiled = [&](Deko3d::ShaderStage stage) {
+        return [this, stage](const Deko3d::PicaPendingStage<DkShader>& info) {
+            if (info.Key == 0U) {
+                return;
+            }
+            if (info.CanonicalMetaHash != 0U) {
+                mShaders.RecordStageMeta(stage, info.CanonicalMetaHash, info.CanonicalMetaSize, info.Key,
+                                         info.UsedUniformBytes);
+            }
+            if (info.StateKey != 0U) {
+                mShaders.RecordShaderStateMap(stage, info.StateKey, info.DialectFlags, info.Key,
+                                              info.UsedUniformBytes, info.StageFlags);
+            }
+        };
+    };
     const size_t pendingBefore = mPendingVertexStages.size() + mPendingFragmentStages.size();
     if (!mPendingVertexStages.empty()) {
-        Deko3d::DrainPendingPicaStages(mVertexStages, mPendingVertexStages, takeCompiled);
+        Deko3d::DrainPendingPicaStages(mVertexStages, mPendingVertexStages, takeCompiled,
+                                       recordCompiled(Deko3d::ShaderStage::Vertex));
     }
     if (!mPendingFragmentStages.empty()) {
-        Deko3d::DrainPendingPicaStages(mFragmentStages, mPendingFragmentStages, takeCompiled);
+        Deko3d::DrainPendingPicaStages(mFragmentStages, mPendingFragmentStages, takeCompiled,
+                                       recordCompiled(Deko3d::ShaderStage::Fragment));
     }
     if (mPendingVertexStages.size() + mPendingFragmentStages.size() != pendingBefore) {
         InvalidateProgramCaches();
@@ -877,6 +895,10 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             // shader_state_map before GLSL generation even ran on the CPU.
             if (prewarmedDkshKey != 0U) {
                 if (const DkShader* prewarmedShader = mShaders.FindReadyKey(stage, prewarmedDkshKey)) {
+                    if (stateKey != 0U) {
+                        mShaders.RecordShaderStateMap(stage, stateKey, dialectFlags, prewarmedDkshKey,
+                                                      prewarmedUsedBytes, prewarmedStageFlags);
+                    }
                     return {prewarmedShader, static_cast<size_t>(prewarmedUsedBytes), false, prewarmedStageFlags};
                 }
                 if (canonical.empty()) {
@@ -957,6 +979,9 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                     }
                 }
             }
+            const bool stageBlock =
+                Deko3d::ShouldBlockForPicaStageResolve(stage, dialectFlags, fallbackKey != 0U, block);
+            const uint64_t stageWaitLimitNs = stageBlock ? waitLimitNs : 0U;
             const auto& beforeStats = mShaders.Stats();
             const uint64_t compiledBefore = beforeStats.Compiled;
             const uint64_t failuresBefore = beforeStats.CompileFailures;
@@ -966,8 +991,8 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             uint64_t key = 0;
             const DkShader* shader = nullptr;
             if (optionalReadyOnly) {
-                shader = mShaders.FindWithFallback(stage, translated, fallbackKey, block, &pending, &key, waitLimitNs,
-                                                   &usedFallback, /*allowCompile=*/false);
+                shader = mShaders.FindWithFallback(stage, translated, fallbackKey, stageBlock, &pending, &key,
+                                                   stageWaitLimitNs, &usedFallback, /*allowCompile=*/false);
                 if (shader == nullptr && !translatedFallback.empty()) {
                     // Neither the optional optimization variant nor its generic
                     // fallback is ready (e.g. no shader pack installed): resolve
@@ -982,9 +1007,9 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                 resolvedFromOptionalFallback = usedFallback;
             } else {
                 shader = fallbackKey != 0U
-                             ? mShaders.FindWithFallback(stage, translated, fallbackKey, block, &pending, &key,
-                                                         waitLimitNs, &usedFallback, /*allowCompile=*/true)
-                             : mShaders.Find(stage, translated, block, &pending, &key, waitLimitNs);
+                             ? mShaders.FindWithFallback(stage, translated, fallbackKey, stageBlock, &pending, &key,
+                                                         stageWaitLimitNs, &usedFallback, /*allowCompile=*/true)
+                             : mShaders.Find(stage, translated, stageBlock, &pending, &key, stageWaitLimitNs);
             }
             const auto& afterStats = mShaders.Stats();
             const bool triggeredUam =
@@ -1019,7 +1044,12 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                     : ((canonicalStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U
                            ? PicaGlUniformTrim::FragmentUsedBytesCompact(translated)
                            : PicaGlUniformTrim::FragmentUsedBytes(translated));
-            if (key != 0U && !resolvedFromOptionalFallback && ((shader != nullptr && !usedFallback) || pending)) {
+            // Persist stage_meta / shader_state_map ONLY for stages that are
+            // already compiled and ready. Pending compiles defer persistence
+            // to onCompiled so failed or interrupted compiles never leave
+            // dangling DKSH keys in shader_state_map.v1.cache.
+            const bool canRecordStateMap = key != 0U && !resolvedFromOptionalFallback;
+            if (canRecordStateMap && !pending && shader != nullptr && !usedFallback) {
                 if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
                     mShaders.RecordStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), key,
                                              usedBytes);
@@ -1035,14 +1065,36 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                     pendingInfo = {key, fallbackUsedBytes, nullptr, static_cast<size_t>(-1), 0U, 0U, false};
                     return {nullptr, fallbackUsedBytes, true, 0U, false};
                 }
-                pendingInfo = {key, usedBytes, usedFallback ? shader : nullptr,
+                pendingInfo = {key,
+                               usedBytes,
+                               usedFallback ? shader : nullptr,
                                usedFallback ? fallbackUsedBytes : static_cast<size_t>(-1),
-                               canonicalStageFlags, 0U, entryUsedPreCanonFallback};
+                               canonicalStageFlags,
+                               0U,
+                               entryUsedPreCanonFallback,
+                               (canRecordStateMap && identity.Size <= UINT32_MAX) ? canonicalMetaHash : 0U,
+                               identity.Size <= UINT32_MAX ? static_cast<uint32_t>(identity.Size) : 0U,
+                               canRecordStateMap ? stateKey : 0U,
+                               dialectFlags,
+                               canRecordStateMap};
                 return {usedFallback ? shader : nullptr, usedFallback ? fallbackUsedBytes : usedBytes, true,
-                        usedFallback ? uint8_t{0U} : canonicalStageFlags, entryUsedPreCanonFallback};
+                        usedFallback ? uint8_t{0U} : canonicalStageFlags, entryUsedPreCanonFallback, usedFallback};
             }
             return {shader, usedFallback ? fallbackUsedBytes : usedBytes, false,
-                    usedFallback ? uint8_t{0U} : canonicalStageFlags, entryUsedPreCanonFallback};
+                    usedFallback ? uint8_t{0U} : canonicalStageFlags, entryUsedPreCanonFallback, usedFallback};
+        },
+        [&](const Deko3d::PicaPendingStage<DkShader>& info) {
+            if (info.Key == 0U) {
+                return;
+            }
+            if (info.CanonicalMetaHash != 0U) {
+                mShaders.RecordStageMeta(stage, info.CanonicalMetaHash, info.CanonicalMetaSize, info.Key,
+                                         info.UsedUniformBytes);
+            }
+            if (info.StateKey != 0U) {
+                mShaders.RecordShaderStateMap(stage, info.StateKey, info.DialectFlags, info.Key,
+                                              info.UsedUniformBytes, info.StageFlags);
+            }
         });
     if (pendingStages.size() != pendingBefore) {
         InvalidateProgramCaches();
@@ -1439,6 +1491,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         program.Vertex = vertex.Shader;
         program.VertexUsedBytes = vertex.UsedUniformBytes;
         program.VertexStageUsedPreCanonFallback = vertex.UsedPreCanonFallback;
+        program.VertexUsedFallback = vertex.UsedFallback;
         // Depth-only copy (config/depth_prepass) or colour-mask-zero
         // stencil/depth pass without discard/gl_FragDepth: bind the empty
         // embedded fragment shader so Maxwell rasterises depth/stencil without
@@ -1535,6 +1588,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     program.Vertex = vertex.Shader;
     program.VertexUsedBytes = vertex.UsedUniformBytes;
     program.VertexStageUsedPreCanonFallback = vertex.UsedPreCanonFallback;
+    program.VertexUsedFallback = vertex.UsedFallback;
     Deko3d::PicaStageEntry<DkShader> uber;
     if (program.Vertex != nullptr) {
         // Not blocking (except coupled stencil draws or transition sync above):
@@ -1689,6 +1743,13 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                     static_cast<unsigned long long>(mCounters.PicaMsaaReenters),
                     static_cast<unsigned long long>(mCounters.PicaMsaaPostSplitDeferrals),
                     static_cast<unsigned long long>(mCounters.PicaFastMsaaNoGiVibPasses));
+    }
+    if (mCounters.PicaBoolSpecDraws != 0U || mCounters.PicaBoolSpecFallbackDraws != 0U ||
+        mCounters.PicaPosOnlyDraws != 0U) {
+        Deko3d::Log("pica vertex_spec (%s): bool_spec=%llu fallback=%llu pos_only=%llu", when,
+                    static_cast<unsigned long long>(mCounters.PicaBoolSpecDraws),
+                    static_cast<unsigned long long>(mCounters.PicaBoolSpecFallbackDraws),
+                    static_cast<unsigned long long>(mCounters.PicaPosOnlyDraws));
     }
     if (mCounters.PicaDepthProbeFrames != 0U) {
         Deko3d::Log("pica depth probes (%s): frames=%llu draws=%llu vis=%llu occ=%llu calib0=%llu", when,

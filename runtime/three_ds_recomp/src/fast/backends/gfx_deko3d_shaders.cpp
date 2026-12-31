@@ -7,6 +7,8 @@
 #include "fast/backends/gfx_deko3d_programs.h"
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/pica_ab_cycle.h"
+#include "fast/renderer3ds/pica_gl_uniform_trim.h"
+#include "fast/renderer3ds/pica_shader_translator.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -264,8 +266,8 @@ std::atomic<uint32_t>& LiveUamCompileDemand() noexcept {
     static std::atomic<uint32_t> demand{0U};
     return demand;
 }
-std::atomic<const ShaderStore*>& ActiveWarmShaderStore() noexcept {
-    static std::atomic<const ShaderStore*> store{nullptr};
+std::atomic<ShaderStore*>& ActiveWarmShaderStore() noexcept {
+    static std::atomic<ShaderStore*> store{nullptr};
     return store;
 }
 
@@ -377,6 +379,48 @@ bool LookupWarmShaderState(ShaderStage stage, uint64_t stateKey, uint16_t dialec
                                           stageFlagsOut);
 }
 
+bool HasReadyShaderKey(ShaderStage stage, uint64_t dkshKey) noexcept {
+    const ShaderStore* store = ActiveWarmShaderStore().load(std::memory_order_acquire);
+    if (store == nullptr || dkshKey == 0U) {
+        return false;
+    }
+    return store->HasReadyKeyThreadSafe(stage, dkshKey);
+}
+
+bool IsShaderKeyCompileFailed(uint64_t dkshKey) noexcept {
+    const ShaderStore* store = ActiveWarmShaderStore().load(std::memory_order_acquire);
+    if (store == nullptr || dkshKey == 0U) {
+        return false;
+    }
+    return store->IsCompileFailedThreadSafe(dkshKey);
+}
+
+OptionalVertexStageStatus ProbeOrQueueOptionalVertexStage(
+    std::string_view canonicalGlsl, uint64_t /*stateKey*/, uint16_t /*dialectFlags*/,
+    uint64_t& dkshKeyOut, uint32_t& usedUniformBytesOut) noexcept {
+    dkshKeyOut = 0U;
+    usedUniformBytesOut = 0U;
+    ShaderStore* store = ActiveWarmShaderStore().load(std::memory_order_acquire);
+    if (store == nullptr || canonicalGlsl.empty()) {
+        return OptionalVertexStageStatus::Unavailable;
+    }
+    try {
+        std::string translated;
+        std::string error;
+        if (!Renderer3ds::TranslatePicaShaderToOpenGl43(canonicalGlsl, translated, &error)) {
+            return OptionalVertexStageStatus::Failed;
+        }
+        const size_t usedBytes = PicaGlUniformTrim::VertexUsedBytes(translated);
+        if (usedBytes > UINT32_MAX) {
+            return OptionalVertexStageStatus::Failed;
+        }
+        usedUniformBytesOut = static_cast<uint32_t>(usedBytes);
+        return store->ProbeOrQueueTranslatedStage(ShaderStage::Vertex, translated, dkshKeyOut);
+    } catch (...) {
+        return OptionalVertexStageStatus::Unavailable;
+    }
+}
+
 bool ShaderStore::Init(Device& device) {
     mCode = device.MakeBlock(kCodeBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached |
                                              DkMemBlockFlags_Code,
@@ -423,6 +467,10 @@ bool ShaderStore::Init(Device& device) {
     mStateMapCache.Clear();
     mWarmStateMapSnapshot.Clear();
     mBootCachedKeys.clear();
+    mRuntimeReadyKeys.clear();
+    mCompiledDoneCount.store(0U, std::memory_order_relaxed);
+    mRuntimeReadyCount.store(0U, std::memory_order_relaxed);
+    mCompileFailedCount.store(0U, std::memory_order_relaxed);
     mStageMetaUnsavedCount = 0U;
     mStageMetaDirty = false;
     mStateMapUnsavedCount = 0U;
@@ -667,6 +715,10 @@ void ShaderStore::Shutdown() noexcept {
     mStateMapCache.Clear();
     mWarmStateMapSnapshot.Clear();
     mBootCachedKeys.clear();
+    mRuntimeReadyKeys.clear();
+    mCompiledDoneCount.store(0U, std::memory_order_relaxed);
+    mRuntimeReadyCount.store(0U, std::memory_order_relaxed);
+    mCompileFailedCount.store(0U, std::memory_order_relaxed);
     gCompiledRamCache.Clear();
     mCompiledPack.Clear();
     mLoaded.clear();
@@ -877,6 +929,9 @@ void ShaderStore::CompactCompiledPackOnShutdown() noexcept {
 }
 
 bool ShaderStore::HasReadyKey(ShaderStage stage, uint64_t key) const noexcept {
+    if (key == 0U) {
+        return false;
+    }
     if (mLoaded.count(key) != 0U) {
         return true;
     }
@@ -890,7 +945,79 @@ bool ShaderStore::HasReadyKey(ShaderStage stage, uint64_t key) const noexcept {
     if (mPackOther.Count() != 0U && !mPackOther.Find(key, &packedStage).empty() && packedStage == stage) {
         return true;
     }
-    return mCompileEnabled && mCachedKeys.count(key) != 0U;
+    if (mCompileEnabled && mCachedKeys.count(key) != 0U) {
+        return true;
+    }
+    if (mRuntimeReadyCount.load(std::memory_order_acquire) != 0U) {
+        std::lock_guard lock(mJobMutex);
+        if (mRuntimeReadyKeys.count(key) != 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ShaderStore::HasReadyKeyThreadSafe(ShaderStage stage, uint64_t key) const noexcept {
+    if (key == 0U) {
+        return false;
+    }
+    ShaderStage packedStage = stage;
+    if (!mPack.Find(key, &packedStage).empty() && packedStage == stage) {
+        return true;
+    }
+    if (mCompiledPack.Count() != 0U && !mCompiledPack.Find(key, &packedStage).empty() && packedStage == stage) {
+        return true;
+    }
+    if (mCompileEnabled && mBootCachedKeys.count(key) != 0U) {
+        return true;
+    }
+    if (mRuntimeReadyCount.load(std::memory_order_acquire) != 0U) {
+        std::lock_guard lock(mJobMutex);
+        if (mRuntimeReadyKeys.count(key) != 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ShaderStore::IsCompileFailedThreadSafe(uint64_t key) const noexcept {
+    if (key == 0U || mCompileFailedCount.load(std::memory_order_acquire) == 0U) {
+        return false;
+    }
+    std::lock_guard lock(mJobMutex);
+    return mCompileFailed.count(key) != 0U;
+}
+
+OptionalVertexStageStatus ShaderStore::ProbeOrQueueTranslatedStage(
+    ShaderStage stage, std::string_view translatedText, uint64_t& keyOut) noexcept {
+    keyOut = 0U;
+    if (translatedText.empty()) {
+        return OptionalVertexStageStatus::Unavailable;
+    }
+    const uint64_t key = ShaderTextKey(stage, translatedText);
+    keyOut = key;
+    if (HasReadyKeyThreadSafe(stage, key)) {
+        return OptionalVertexStageStatus::Ready;
+    }
+    if (!mCompileEnabled) {
+        return OptionalVertexStageStatus::Unavailable;
+    }
+    try {
+        std::lock_guard lock(mJobMutex);
+        if (mRuntimeReadyKeys.count(key) != 0U || mCompiledDone.count(key) != 0U) {
+            return OptionalVertexStageStatus::Ready;
+        }
+        if (mCompileFailed.count(key) != 0U) {
+            return OptionalVertexStageStatus::Failed;
+        }
+        if (mQueued.insert(key).second) {
+            mJobs.push_back({stage, key, std::string(translatedText), false, stage == ShaderStage::Vertex});
+            mJobReady.notify_one();
+        }
+        return OptionalVertexStageStatus::Pending;
+    } catch (...) {
+        return OptionalVertexStageStatus::Unavailable;
+    }
 }
 
 void ShaderStore::RecordStageMeta(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength,
@@ -1000,6 +1127,33 @@ const DkShader* ShaderStore::FindReadyKey(ShaderStage stage, uint64_t key) {
         }
         mCachedKeys.erase(key);
     }
+    if (mCompileEnabled && mCompiledDoneCount.load(std::memory_order_acquire) != 0U) {
+        std::vector<uint8_t> doneDksh;
+        {
+            std::lock_guard lock(mJobMutex);
+            if (const auto done = mCompiledDone.find(key); done != mCompiledDone.end()) {
+                doneDksh = std::move(done->second);
+                mCompiledDone.erase(done);
+                mQueued.erase(key);
+                mCompiledDoneCount.store(static_cast<uint32_t>(mCompiledDone.size()), std::memory_order_release);
+            }
+        }
+        if (!doneDksh.empty()) {
+            if (const DkShader* compiled = Load(key, doneDksh); compiled != nullptr) {
+                mCachedKeys.insert(key);
+                return compiled;
+            }
+            // Loading failed (e.g. code heap full): clear readiness and mark
+            // failed so callers do not repeatedly retry a permanently unloaded key.
+            std::lock_guard lock(mJobMutex);
+            if (mRuntimeReadyKeys.erase(key) != 0U) {
+                mRuntimeReadyCount.store(static_cast<uint32_t>(mRuntimeReadyKeys.size()), std::memory_order_release);
+            }
+            if (mCompileFailed.insert(key).second) {
+                mCompileFailedCount.store(static_cast<uint32_t>(mCompileFailed.size()), std::memory_order_release);
+            }
+        }
+    }
     return nullptr;
 }
 
@@ -1028,6 +1182,8 @@ const DkShader* ShaderStore::FindWithFallback(ShaderStage stage, std::string_vie
                         doneDksh = std::move(done->second);
                         mCompiledDone.erase(done);
                         mQueued.erase(key);
+                        mCompiledDoneCount.store(static_cast<uint32_t>(mCompiledDone.size()),
+                                                 std::memory_order_release);
                     } else if (mCompileFailed.count(key) != 0U) {
                         compileFailed = true;
                     } else if (mQueued.insert(key).second) {
@@ -1165,6 +1321,7 @@ const DkShader* ShaderStore::CompileOrQueue(ShaderStage stage, uint64_t key, std
                 dksh = std::move(done->second);
                 mCompiledDone.erase(done);
                 mQueued.erase(key);
+                mCompiledDoneCount.store(static_cast<uint32_t>(mCompiledDone.size()), std::memory_order_release);
             }
         }
         if (waited) {
@@ -1226,6 +1383,7 @@ const DkShader* ShaderStore::TakeCompiled(uint64_t key, bool* failed) {
         dksh = std::move(done->second);
         mCompiledDone.erase(done);
         mQueued.erase(key);
+        mCompiledDoneCount.store(static_cast<uint32_t>(mCompiledDone.size()), std::memory_order_release);
     }
     const DkShader* shader = Load(key, dksh);
     if (shader != nullptr) {
@@ -1288,6 +1446,7 @@ const DkShader* ShaderStore::WaitCompiled(uint64_t key, bool* failed, uint64_t w
         dksh = std::move(done->second);
         mCompiledDone.erase(done);
         mQueued.erase(key);
+        mCompiledDoneCount.store(static_cast<uint32_t>(mCompiledDone.size()), std::memory_order_release);
     }
     if (waited) {
         const auto waitedNs = static_cast<uint64_t>(
@@ -1497,8 +1656,16 @@ void ShaderStore::CompileWorker() {
                 // defer FAT32 SD-card persistence until no blocking compile is active.
                 mPendingDiskWrites.push_back({job.Key, dksh});
                 mCompiledDone.emplace(job.Key, std::move(dksh));
+                mCompiledDoneCount.store(static_cast<uint32_t>(mCompiledDone.size()), std::memory_order_release);
+                if (mRuntimeReadyKeys.insert(job.Key).second) {
+                    mRuntimeReadyCount.store(static_cast<uint32_t>(mRuntimeReadyKeys.size()),
+                                             std::memory_order_release);
+                }
             } else {
-                mCompileFailed.insert(job.Key);
+                if (mCompileFailed.insert(job.Key).second) {
+                    mCompileFailedCount.store(static_cast<uint32_t>(mCompileFailed.size()),
+                                              std::memory_order_release);
+                }
                 mQueued.erase(job.Key);
             }
         }
@@ -1559,6 +1726,12 @@ const DkShader* ShaderStore::Load(uint64_t key, std::span<const uint8_t> dksh) {
     mStats.CodeBytes = mCodeUsed;
     ++mStats.Loaded;
     mCodeWritten = true;
+    {
+        std::lock_guard lock(mJobMutex);
+        if (mRuntimeReadyKeys.insert(key).second) {
+            mRuntimeReadyCount.store(static_cast<uint32_t>(mRuntimeReadyKeys.size()), std::memory_order_release);
+        }
+    }
     return mLoaded.emplace(key, std::move(shader)).first->second.get();
 }
 

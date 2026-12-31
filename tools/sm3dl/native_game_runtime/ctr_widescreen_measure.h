@@ -597,12 +597,16 @@ struct DrawVertexFetcher {
     }
 };
 
+struct NoOpBeforeFullScan {
+    constexpr void operator()() const noexcept {}
+};
+
 // Fast per-draw NDC bounds measurement using one hoisted
 // PicaVertexProgramOutputSession, batched vertex/index memory spans, static
 // and draw-refined affine shortcuts (covering 1D-monotone 2D/UI, rotated
 // affine 2D/UI, rigid perspective 3D, and grouped MOVA sprite shaders), and
 // live-register deduplication for general shaders.
-template <typename StateT, typename MemoryT>
+template <typename StateT, typename MemoryT, typename BeforeFullScanFn = NoOpBeforeFullScan>
 [[nodiscard]] NdcBoundsResult MeasureNdcFastUncached(
     const StateT& state,
     const MemoryT& memory,
@@ -615,7 +619,12 @@ template <typename StateT, typename MemoryT>
     std::vector<std::array<float, 4>>* scratchActiveInputs = nullptr,
     uint32_t* evalCountOut = nullptr,
     uint16_t* liveInputMaskOut = nullptr,
-    bool requireConstantW = false) {
+    bool requireConstantW = false,
+    uint32_t* pathBitOut = nullptr,
+    BeforeFullScanFn&& beforeFullScan = {}) {
+    if (pathBitOut != nullptr) {
+        *pathBitOut = 0U;
+    }
     NdcBoundsResult empty{};
     const auto& input = state.VertexInput;
     const uint32_t vertexCount = input.VertexCount;
@@ -738,8 +747,11 @@ template <typename StateT, typename MemoryT>
         vertexCount > 16U) {
         const size_t regCount = fetcherPtr->ActiveRegCount;
         if (regCount <= 16U) {
+            // Spread probe indices across the full vertex range instead of
+            // clustering 0, 1, 2 on the same initial triangle.
             const std::array<uint32_t, 5> probeIdx{
-                0U, 1U, 2U, vertexCount / 2U, vertexCount - 1U};
+                0U, vertexCount / 4U, vertexCount / 2U, (vertexCount * 3U) / 4U,
+                vertexCount - 1U};
             std::array<std::array<float, 4>, 16> probeRow{};
             float minW = 0.0F;
             float maxW = 0.0F;
@@ -768,6 +780,9 @@ template <typename StateT, typename MemoryT>
                     empty.ConstantW = false;
                     session.FlushReads();
                     empty.InvalidClip = true;
+                    if (pathBitOut != nullptr) {
+                        *pathBitOut = kMeasurePathProbeInvalidClip;
+                    }
                     return empty;
                 }
                 const float w = clip[posW];
@@ -786,6 +801,9 @@ template <typename StateT, typename MemoryT>
                         // NonConstantW rejection.
                         session.FlushReads();
                         empty.NonConstantW = true;
+                        if (pathBitOut != nullptr) {
+                            *pathBitOut = kMeasurePathProbeNonConstantW;
+                        }
                         return empty;
                     }
                 }
@@ -794,10 +812,13 @@ template <typename StateT, typename MemoryT>
                 reg = {0.0F, 0.0F, 0.0F, 1.0F};
             }
         }
+        beforeFullScan();
         if (localFetcherNeedsBatch) {
             localFetcher.PrepareBatch(state, memory, vertexCount);
             localFetcherNeedsBatch = false;
         }
+    } else {
+        beforeFullScan();
     }
     std::array<std::array<float, 4>, 256> stackCompactBuf{};
     std::vector<std::array<float, 4>> localHeapCompactBuf;
@@ -982,6 +1003,9 @@ template <typename StateT, typename MemoryT>
                         }
                         empty.NonConstantW = true;
                     }
+                    if (pathBitOut != nullptr) {
+                        *pathBitOut = kMeasurePathAffine;
+                    }
                     return empty;
                 }
                 if (wConst) {
@@ -997,6 +1021,9 @@ template <typename StateT, typename MemoryT>
                         const uint32_t onlyZero = 0U;
                         NdcBoundsResult bounds{};
                         if (evalIndicesExact(&onlyZero, 1U, bounds)) {
+                            if (pathBitOut != nullptr) {
+                                *pathBitOut = kMeasurePathAffine;
+                            }
                             return bounds;
                         }
                     } else if (monoX && monoY) {
@@ -1023,6 +1050,9 @@ template <typename StateT, typename MemoryT>
                                   picks.begin() + static_cast<std::ptrdiff_t>(pickCount));
                         NdcBoundsResult bounds{};
                         if (evalIndicesExact(picks.data(), pickCount, bounds)) {
+                            if (pathBitOut != nullptr) {
+                                *pathBitOut = kMeasurePathAffine;
+                            }
                             return bounds;
                         }
                     } else if (varyCount <= 4U && vertexCount > varyCount + 4U) {
@@ -1185,6 +1215,9 @@ template <typename StateT, typename MemoryT>
                                     }
                                     if (evalOk) {
                                         b.Valid = true;
+                                        if (pathBitOut != nullptr) {
+                                            *pathBitOut = kMeasurePathAffine;
+                                        }
                                         return b;
                                     }
                                 }
@@ -1426,6 +1459,9 @@ template <typename StateT, typename MemoryT>
                                             b.Valid = true;
                                             b.ConstantW =
                                                 (maxProjW - minProjW) <= 1.0e-3 * std::max(1.0, maxProjW);
+                                            if (pathBitOut != nullptr) {
+                                                *pathBitOut = kMeasurePathAffine;
+                                            }
                                             return b;
                                         }
                                     }
@@ -1477,7 +1513,7 @@ template <typename StateT, typename MemoryT>
             ++depCount;
         }
         if (depOk && depCount > 0U) {
-            constexpr size_t kMaxAddrGroups = 16U;
+            constexpr size_t kMaxAddrGroups = 32U;
             struct AddrGroup {
                 uint64_t Key = 0U;
                 uint32_t FirstIdx = 0U;
@@ -1619,6 +1655,9 @@ template <typename StateT, typename MemoryT>
                                   picks.begin() + static_cast<std::ptrdiff_t>(pickCount));
                         NdcBoundsResult bounds{};
                         if (evalIndicesExact(picks.data(), pickCount, bounds)) {
+                            if (pathBitOut != nullptr) {
+                                *pathBitOut = kMeasurePathFixedAddrAffine;
+                            }
                             return bounds;
                         }
                     }
@@ -1693,6 +1732,9 @@ template <typename StateT, typename MemoryT>
                 empty.ConstantW = false;
                 session.FlushReads();
                 empty.InvalidClip = true;
+                if (pathBitOut != nullptr) {
+                    *pathBitOut = kMeasurePathFastDedup3;
+                }
                 return empty;
             }
             const float w = clip[posW];
@@ -1710,13 +1752,20 @@ template <typename StateT, typename MemoryT>
                 maxW = std::max(maxW, w);
                 if (requireConstantW && (maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
                     empty.ConstantW = false;
+                    session.FlushReads();
                     empty.NonConstantW = true;
+                    if (pathBitOut != nullptr) {
+                        *pathBitOut = kMeasurePathFastDedup3;
+                    }
                     return empty;
                 }
             }
         }
         bounds.Valid = any;
         bounds.ConstantW = any && ((maxW - minW) <= 1.0e-3F * std::max(1.0F, maxW));
+        if (pathBitOut != nullptr) {
+            *pathBitOut = kMeasurePathFastDedup3;
+        }
         return bounds;
     }
 
@@ -1753,6 +1802,9 @@ template <typename StateT, typename MemoryT>
             empty.ConstantW = false;
             session.FlushReads();
             empty.InvalidClip = true;
+            if (pathBitOut != nullptr) {
+                *pathBitOut = kMeasurePathStreaming4;
+            }
             return empty;
         }
         const float w = clip[posW];
@@ -1770,13 +1822,20 @@ template <typename StateT, typename MemoryT>
             maxW = std::max(maxW, w);
             if (requireConstantW && (maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
                 empty.ConstantW = false;
+                session.FlushReads();
                 empty.NonConstantW = true;
+                if (pathBitOut != nullptr) {
+                    *pathBitOut = kMeasurePathStreaming4;
+                }
                 return empty;
             }
         }
     }
     bounds.Valid = any;
     bounds.ConstantW = any && ((maxW - minW) <= 1.0e-3F * std::max(1.0F, maxW));
+    if (pathBitOut != nullptr) {
+        *pathBitOut = kMeasurePathStreaming4;
+    }
     return bounds;
 }
 
@@ -2399,77 +2458,96 @@ class NdcBoundsMemoCache {
 
         // Sample global certificate and index write generation strictly before
         // reading indices, then loader write generations before reading vertices.
+        // For large requireConstantW draws (> kMaxContentMemoVertices), defer
+        // PrepareBatch and RangeWriteGeneration until AFTER the 5-vertex spread
+        // constant-W probe survives so perspective 3D draws never pay for
+        // scanning all indices or sampling write generations (and probe
+        // rejections are NOT memoized because data write gens were not sampled).
+        const bool deferLargeBatchForProbe =
+            !smallDraw && requireConstantW && !fetcherInitialized;
         if (mCertProbeFrame != currentFrame) {
             mCertProbeFrame = currentFrame;
             mCertProbe.BeginBatch();
         }
-        uint64_t sampledGlobalCert =
-            fetcherInitialized
-                ? genMismatchCert
-                : (versionEligible ? mCertProbe.TryAcquire(memory, /*detectMidBatchChange=*/true) : 0U);
+        uint64_t sampledGlobalCert = 0U;
         std::optional<uint64_t> sampledIndexGen;
-        if (versionEligible && input.Indexed) {
-            if (fetcherInitialized) {
-                if (genMismatchCertifiable && genMismatchIdxGen != 0U) {
-                    sampledIndexGen = genMismatchIdxGen;
-                }
-            } else {
-                sampledIndexGen = memory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
-            }
-        }
+        bool canCertifyVersion = false;
+        std::array<VersionLoader, kMaxVersionLoaders> sampledLoaders{};
 
-        if (!fetcherInitialized && (smallDraw || versionEligible)) {
-            const uint16_t liveFilter =
-                (!smallDraw || !hasProgReadMask) ? uint16_t{0xFFFFU} : progLiveInputMask;
-            fetcher.Init(defaultAttrs, state, /*needFullBase=*/!smallDraw, liveFilter);
+        if (deferLargeBatchForProbe) {
+            fetcher.Init(defaultAttrs, state, /*needFullBase=*/true, uint16_t{0xFFFFU});
             if (fetcher.InvalidLayout) {
                 return {};
             }
-            fetcher.PrepareBatch(state, memory, input.VertexCount);
             fetcherInitialized = true;
-        }
-
-        bool canCertifyVersion =
-            versionEligible && fetcher.FastLayout && fetcher.BatchReady &&
-            fetcher.LoaderCount == activeLoaderCount &&
-            (!activeInputsPrefetched || genMismatchCertifiable) &&
-            (!input.Indexed || (sampledIndexGen.has_value() && *sampledIndexGen != 0U));
-        std::array<VersionLoader, kMaxVersionLoaders> sampledLoaders{};
-        if (canCertifyVersion) {
-            const uint64_t spanCount =
-                static_cast<uint64_t>(fetcher.BatchMaxVertex) - fetcher.BatchMinVertex + 1U;
-            const MemoEntry* candEntry =
-                activeInputsPrefetched ? &mEntries[genMismatchSlot] : nullptr;
-            for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
-                const uint64_t spanStart64 =
-                    uint64_t{curLoaderPhys[k]} +
-                    uint64_t{fetcher.BatchMinVertex} * curLoaderStride[k];
-                const uint64_t spanBytes64 = spanCount * curLoaderStride[k];
-                if (spanStart64 > 0xFFFFFFFFULL || spanBytes64 == 0U ||
-                    spanBytes64 > 0xFFFFFFFFULL) {
-                    canCertifyVersion = false;
-                    break;
-                }
-                const uint32_t spanStart = static_cast<uint32_t>(spanStart64);
-                const uint32_t spanBytes = static_cast<uint32_t>(spanBytes64);
-                uint64_t genVal = 0U;
-                if (candEntry != nullptr) {
-                    if (spanStart != candEntry->VersionLoaders[k].SpanStart ||
-                        spanBytes != candEntry->VersionLoaders[k].SpanBytes ||
-                        genMismatchLoaderGens[k] == 0U) {
-                        canCertifyVersion = false;
-                        break;
+        } else {
+            sampledGlobalCert =
+                fetcherInitialized
+                    ? genMismatchCert
+                    : (versionEligible ? mCertProbe.TryAcquire(memory, /*detectMidBatchChange=*/true)
+                                       : 0U);
+            if (versionEligible && input.Indexed) {
+                if (fetcherInitialized) {
+                    if (genMismatchCertifiable && genMismatchIdxGen != 0U) {
+                        sampledIndexGen = genMismatchIdxGen;
                     }
-                    genVal = genMismatchLoaderGens[k];
                 } else {
-                    const auto gen = memory.RangeWriteGeneration(spanStart, spanBytes);
-                    if (!gen.has_value() || *gen == 0U) {
+                    sampledIndexGen =
+                        memory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
+                }
+            }
+            if (!fetcherInitialized && (smallDraw || versionEligible)) {
+                const uint16_t liveFilter =
+                    (!smallDraw || !hasProgReadMask) ? uint16_t{0xFFFFU} : progLiveInputMask;
+                fetcher.Init(defaultAttrs, state, /*needFullBase=*/!smallDraw, liveFilter);
+                if (fetcher.InvalidLayout) {
+                    return {};
+                }
+                fetcher.PrepareBatch(state, memory, input.VertexCount);
+                fetcherInitialized = true;
+            }
+            canCertifyVersion =
+                versionEligible && fetcher.FastLayout && fetcher.BatchReady &&
+                fetcher.LoaderCount == activeLoaderCount &&
+                (!activeInputsPrefetched || genMismatchCertifiable) &&
+                (!input.Indexed || (sampledIndexGen.has_value() && *sampledIndexGen != 0U));
+            if (canCertifyVersion) {
+                const uint64_t spanCount =
+                    static_cast<uint64_t>(fetcher.BatchMaxVertex) - fetcher.BatchMinVertex + 1U;
+                const MemoEntry* candEntry =
+                    activeInputsPrefetched ? &mEntries[genMismatchSlot] : nullptr;
+                for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                    const uint64_t spanStart64 =
+                        uint64_t{curLoaderPhys[k]} +
+                        uint64_t{fetcher.BatchMinVertex} * curLoaderStride[k];
+                    const uint64_t spanBytes64 = spanCount * curLoaderStride[k];
+                    if (spanStart64 > 0xFFFFFFFFULL || spanBytes64 == 0U ||
+                        spanBytes64 > 0xFFFFFFFFULL) {
                         canCertifyVersion = false;
                         break;
                     }
-                    genVal = *gen;
+                    const uint32_t spanStart = static_cast<uint32_t>(spanStart64);
+                    const uint32_t spanBytes = static_cast<uint32_t>(spanBytes64);
+                    uint64_t genVal = 0U;
+                    if (candEntry != nullptr) {
+                        if (spanStart != candEntry->VersionLoaders[k].SpanStart ||
+                            spanBytes != candEntry->VersionLoaders[k].SpanBytes ||
+                            genMismatchLoaderGens[k] == 0U) {
+                            canCertifyVersion = false;
+                            break;
+                        }
+                        genVal = genMismatchLoaderGens[k];
+                    } else {
+                        const auto gen = memory.RangeWriteGeneration(spanStart, spanBytes);
+                        if (!gen.has_value() || *gen == 0U) {
+                            canCertifyVersion = false;
+                            break;
+                        }
+                        genVal = *gen;
+                    }
+                    sampledLoaders[k] = {curLoaderLayout[k], genVal, curLoaderPhys[k], spanStart,
+                                         spanBytes, 0U};
                 }
-                sampledLoaders[k] = {curLoaderLayout[k], genVal, curLoaderPhys[k], spanStart, spanBytes, 0U};
             }
         }
 
@@ -2577,20 +2655,74 @@ class NdcBoundsMemoCache {
                            readBuf.data(), readCount);
         };
 
-        // Large draw (> 64 vertices): evaluate via fast path (affine/MOVA/dedup)
-        // and store a version-only entry when certifiable (avoiding active-input
-        // pool bloat while still giving zero-gather hits on subsequent frames).
+        // Large draw (> kMaxContentMemoVertices): evaluate via fast path
+        // (probe/affine/MOVA/dedup) and store a version-only entry when
+        // certifiable (never memoizing deferred probe rejections whose data
+        // write generations were skipped).
         if (!smallDraw) {
             ++mStats.Misses;
             ++mStats.LargeDraws;
             std::array<uint64_t, 2> uniformReads{};
             uint16_t learnedLiveMask = 0xFFFFU;
+            uint32_t localEvals = 0U;
+            uint32_t localPathBit = 0U;
+            const auto onBeforeFullScan = [&]() {
+                if (deferLargeBatchForProbe) {
+                    sampledGlobalCert = versionEligible
+                                            ? mCertProbe.TryAcquire(memory, /*detectMidBatchChange=*/true)
+                                            : 0U;
+                    if (versionEligible && input.Indexed) {
+                        sampledIndexGen =
+                            memory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
+                    }
+                    fetcher.PrepareBatch(state, memory, input.VertexCount);
+                    canCertifyVersion =
+                        versionEligible && fetcher.FastLayout && fetcher.BatchReady &&
+                        fetcher.LoaderCount == activeLoaderCount &&
+                        (!input.Indexed || (sampledIndexGen.has_value() && *sampledIndexGen != 0U));
+                    if (canCertifyVersion) {
+                        const uint64_t spanCount =
+                            static_cast<uint64_t>(fetcher.BatchMaxVertex) -
+                            fetcher.BatchMinVertex + 1U;
+                        for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                            const uint64_t spanStart64 =
+                                uint64_t{curLoaderPhys[k]} +
+                                uint64_t{fetcher.BatchMinVertex} * curLoaderStride[k];
+                            const uint64_t spanBytes64 = spanCount * curLoaderStride[k];
+                            if (spanStart64 > 0xFFFFFFFFULL || spanBytes64 == 0U ||
+                                spanBytes64 > 0xFFFFFFFFULL) {
+                                canCertifyVersion = false;
+                                break;
+                            }
+                            const uint32_t spanStart = static_cast<uint32_t>(spanStart64);
+                            const uint32_t spanBytes = static_cast<uint32_t>(spanBytes64);
+                            const auto gen = memory.RangeWriteGeneration(spanStart, spanBytes);
+                            if (!gen.has_value() || *gen == 0U) {
+                                canCertifyVersion = false;
+                                break;
+                            }
+                            sampledLoaders[k] = {curLoaderLayout[k], *gen, curLoaderPhys[k],
+                                                 spanStart, spanBytes, 0U};
+                        }
+                    }
+                }
+            };
             const NdcBoundsResult bounds = MeasureNdcFastUncached(
                 state, memory, shaderView, defaultAttrs, posInfo,
-                canCertifyVersion ? &uniformReads : nullptr,
+                versionEligible ? &uniformReads : nullptr,
                 nullptr, fetcherInitialized ? &fetcher : nullptr,
-                &mScratchActiveInputs, evalCountOut, &learnedLiveMask,
-                requireConstantW);
+                &mScratchActiveInputs, &localEvals, &learnedLiveMask,
+                requireConstantW, &localPathBit, onBeforeFullScan);
+            if (evalCountOut != nullptr) {
+                *evalCountOut += localEvals;
+            }
+            mStats.LargeDrawEvals += localEvals;
+            mStats.LargeDrawPathMask |= localPathBit;
+            if (input.VertexCount >= mStats.MaxLargeDrawVerts) {
+                mStats.MaxLargeDrawVerts = input.VertexCount;
+                mStats.MaxLargeDrawVsHash =
+                    programIdentity != 0U ? programIdentity : static_cast<uint64_t>(progCount);
+            }
             if (canCertifyVersion && (bounds.Valid || bounds.NonConstantW || bounds.InvalidClip)) {
                 const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);
                 if (hasProgramId) {

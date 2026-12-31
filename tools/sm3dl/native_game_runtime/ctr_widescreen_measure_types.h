@@ -17,7 +17,7 @@ namespace Sm3dlNativeGame {
 namespace CtrWidescreenMeasureDetail {
 
 inline constexpr uint32_t kMaxMeasuredVertices = 1536U;
-inline constexpr uint32_t kMaxContentMemoVertices = 64U;
+inline constexpr uint32_t kMaxContentMemoVertices = 128U;
 inline constexpr size_t kMemoEntries = 512U;
 inline constexpr size_t kMaxVersionLoaders = 4U;
 
@@ -114,12 +114,23 @@ struct CompactActiveInputsView {
     uint8_t ActiveRegCount = 0U;
 };
 
+inline constexpr uint32_t kMeasurePathProbeNonConstantW = 1U << 0U;
+inline constexpr uint32_t kMeasurePathProbeInvalidClip = 1U << 1U;
+inline constexpr uint32_t kMeasurePathAffine = 1U << 2U;
+inline constexpr uint32_t kMeasurePathFixedAddrAffine = 1U << 3U;
+inline constexpr uint32_t kMeasurePathFastDedup3 = 1U << 4U;
+inline constexpr uint32_t kMeasurePathStreaming4 = 1U << 5U;
+
 struct MemoStats {
     uint64_t Hits = 0;
     uint64_t VersionHits = 0;
     uint64_t ContentHits = 0;
     uint64_t Misses = 0;
     uint64_t LargeDraws = 0;
+    uint64_t LargeDrawEvals = 0;
+    uint32_t MaxLargeDrawVerts = 0;
+    uint32_t LargeDrawPathMask = 0;
+    uint64_t MaxLargeDrawVsHash = 0;
 };
 
 class NdcBoundsMemoCache;

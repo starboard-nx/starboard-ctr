@@ -3708,15 +3708,33 @@ class EarlySubmitAdaptiveController {
             return EarlySubmitAdaptiveEvent::FallbackUnaligned;
         }
         const uint64_t needGain = std::max(kEarlySubmitAdaptiveMinIdleGainNs, mBaseline.IdleNs / 4U);
-        const bool idleDroppedQuarter = (means.IdleNs + needGain <= mBaseline.IdleNs);
-        const uint64_t idleGain = (mBaseline.IdleNs > means.IdleNs) ? (mBaseline.IdleNs - means.IdleNs) : 0U;
         const uint64_t baselineTotalNs = mBaseline.IdleNs + mBaseline.BusyNs;
         const uint64_t windowTotalNs = means.IdleNs + means.BusyNs;
+        // After a DRS or dock resolution change, re-reference busy & barrier
+        // on the first full window at the new scale instead of rolling back
+        // across resolution steps. (mBaseline.IdleNs stays preserved so 2-part
+        // idle savings remain measured against the 1-part baseline.)
+        if (mReReferenceNextWindow) {
+            mReReferenceNextWindow = false;
+            mReference.BusyNs = means.BusyNs;
+            mReference.BarrierNs = means.BarrierNs;
+            mBaseline.BusyNs = means.BusyNs;
+            mBaseline.BarrierNs = means.BarrierNs;
+            return EarlySubmitAdaptiveEvent::Kept;
+        }
+        const bool idleDroppedQuarter = (means.IdleNs + needGain <= mBaseline.IdleNs);
+        const uint64_t idleGain = (mBaseline.IdleNs > means.IdleNs) ? (mBaseline.IdleNs - means.IdleNs) : 0U;
         const uint64_t needTotalGain = std::max(needGain, kEarlySubmitAdaptiveMinTotalGainNs);
         const bool netGpuTotalWin =
             idleGain >= kEarlySubmitAdaptiveMinIdleGainNs &&
             means.BusyNs < mBaseline.BusyNs &&
             (windowTotalNs + needTotalGain <= baselineTotalNs);
+        // Note: BusyNs (GpuSceneSplit::Busy() + tail) already includes BarrierNs,
+        // so windowTotalNs and baselineTotalNs represent exact total GPU time
+        // without double-counting barriers.
+        const bool netSteadyTotalWin =
+            !mProbe &&
+            (windowTotalNs + kEarlySubmitAdaptiveMinTotalGainNs <= baselineTotalNs);
         // When FallbackUnaligned had to replace a warmup-spike (> 5 ms)
         // baseline using a window that already included aligned 2-part splits,
         // mBaseline.IdleNs understates true 1-part idle (e.g. 0.50-0.84 ms).
@@ -3733,14 +3751,14 @@ class EarlySubmitAdaptiveController {
         const bool idleDroppedEnough = idleDroppedQuarter || netGpuTotalWin || partialSplitIdleOk;
         const uint64_t gain = idleDroppedEnough ? idleGain : 0U;
         uint64_t barrierSlack = kEarlySubmitAdaptiveBarrierSlackNs;
-        if (mUnalignedFallback && mProbe && idleDroppedEnough) {
+        if (mUnalignedFallback && idleDroppedEnough) {
             const uint64_t proportionalCap =
                 std::min(kEarlySubmitAdaptiveUnalignedBarrierCapNs, gain / 2U);
             if (proportionalCap > barrierSlack) {
                 barrierSlack = proportionalCap;
             }
         }
-        if (means.BarrierNs > mReference.BarrierNs + barrierSlack) {
+        if (means.BarrierNs > mReference.BarrierNs + barrierSlack && !netSteadyTotalWin) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBarrier);
         }
         if (!idleDroppedEnough) {
@@ -3752,9 +3770,6 @@ class EarlySubmitAdaptiveController {
         // Once confirmed (!mProbe), never roll back a window whose net total GPU
         // time (busy + idle) remains at least 0.25 ms faster than the 1-part baseline.
         const uint64_t busyRef = std::max(mReference.BusyNs, mBaseline.BusyNs);
-        const bool netSteadyTotalWin =
-            !mProbe &&
-            (windowTotalNs + kEarlySubmitAdaptiveMinTotalGainNs <= baselineTotalNs);
         if (means.BusyNs > busyRef + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U) &&
             !netSteadyTotalWin) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBusy);
@@ -3769,9 +3784,23 @@ class EarlySubmitAdaptiveController {
         return probe ? EarlySubmitAdaptiveEvent::Confirmed : EarlySubmitAdaptiveEvent::Kept;
     }
 
+    // Called on DRS scale steps and dock transitions: discard the mixed-scale
+    // partial window, settle for kEarlySubmitAdaptiveSettleFrames, and re-reference
+    // busy & barrier on the first full window at the new resolution scale.
+    constexpr void NoteRenderScaleChanged() noexcept {
+        ClearWindow();
+        if (mMaxParts >= 2U) {
+            mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
+            if (!mProbe) {
+                mReReferenceNextWindow = true;
+            }
+        }
+    }
+
     [[nodiscard]] constexpr uint32_t MaxParts() const noexcept { return mMaxParts; }
     [[nodiscard]] constexpr bool UnalignedFallback() const noexcept { return mUnalignedFallback; }
     [[nodiscard]] constexpr bool Probing() const noexcept { return mProbe; }
+    [[nodiscard]] constexpr bool ReReferencePending() const noexcept { return mReReferenceNextWindow; }
     [[nodiscard]] constexpr uint32_t HoldoffFrames() const noexcept { return mHoldoffFrames; }
     [[nodiscard]] constexpr uint32_t HoldoffLevel() const noexcept { return mHoldoffLevel; }
     [[nodiscard]] constexpr uint32_t Raises() const noexcept { return mRaises; }
@@ -3792,6 +3821,7 @@ class EarlySubmitAdaptiveController {
         mUnalignedFallback = false;
         mBaselineFromPartialSplit = false;
         mProbe = false;
+        mReReferenceNextWindow = false;
         mPassedWindows = 0U;
         mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
     }
@@ -3807,6 +3837,7 @@ class EarlySubmitAdaptiveController {
     bool mUnalignedFallback = false;
     bool mBaselineFromPartialSplit = false;
     bool mProbe = false;
+    bool mReReferenceNextWindow = false;
     uint32_t mWindowFrames = 0;
     uint32_t mWindowIdleFrames = 0;
     uint32_t mWindowAlignedMisses = 0;
@@ -4618,7 +4649,7 @@ constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 6'000'000ULL;
 constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 6'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
-constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'500'000ULL;
+constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
 constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 4'000'000ULL;
 constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 2'500'000ULL;
 constexpr uint64_t kTransitionCurtainDrainPackUploadBudgetNs = 3'000'000ULL;
@@ -9686,6 +9717,10 @@ class PicaBlockServiceQueue {
 // the immediate single-shot upload path so UI renders on Frame 1.
 inline constexpr uint32_t kPicaStripUploadMinDim = 512U;
 inline constexpr uint64_t kPicaStripUploadMinBytes = 512ULL << 10;
+// Non-2D-UI 3D world HD textures route to the async strip ring starting at
+// 256 KiB so seamless live overworld crossings never stack synchronous
+// mid-size uploads and slab allocations onto a single render-thread frame.
+inline constexpr uint64_t kPicaWorldStripUploadMinBytes = 256ULL << 10;
 inline constexpr uint32_t kPicaStripUploadBaseRows = 256U;
 inline constexpr uint32_t kPicaStripStagingSlotBytes = 2U << 20;
 inline constexpr uint32_t kPicaStripStagingRingSlots = 3U;
@@ -9699,14 +9734,53 @@ inline constexpr uint32_t kPicaStripMaxTotalStripsPerFrame = 16U;
 inline constexpr uint64_t kPicaStripAbandonIdleFrames = 180U;
 inline constexpr size_t kPicaMaxPendingStripUploads = 8U;
 
+// True when a replacement texture requires CPU-side render-thread RGBA8
+// expansion (either for render-thread color transform or for non-zero border
+// color on swizzled R8/RG8 formats where image-view swizzle overrides border
+// channels on Maxwell). Rgba8 and BC1/BC3/BC7 never need RGBA8 expansion for
+// nonZeroBorder because their sampler border color works natively.
+[[nodiscard]] constexpr bool NeedsPicaReplacementRgba8Expansion(
+    bool isBlockCompressed, bool isRgba8,
+    bool runRenderThreadColorTransform, bool nonZeroBorder) noexcept {
+    return !isBlockCompressed && !isRgba8 &&
+           (runRenderThreadColorTransform || nonZeroBorder);
+}
+
+// Single source of truth shared by mPreUploadedReplacements adoption AND
+// ShouldUsePicaStripReplacementUpload: both must agree so a completed async
+// strip upload can never be rejected on adoption and re-enqueued infinitely.
+[[nodiscard]] constexpr bool CanUsePicaPreUploadedOrStripReplacement(
+    bool runRenderThreadColorTransform, bool expandToRgba8) noexcept {
+    return !runRenderThreadColorTransform && !expandToRgba8;
+}
+
+[[nodiscard]] constexpr bool CanAdoptPicaPreUploadedReplacement(
+    uint64_t preGeneration, uint64_t replGeneration,
+    uint8_t preFormat, uint8_t replFormat,
+    uint32_t preWidth, uint32_t replWidth,
+    uint32_t preHeight, uint32_t replHeight,
+    uint32_t preLevels, uint32_t expectedLevels,
+    bool preColorTransformApplied, bool replColorTransformApplied,
+    bool runRenderThreadColorTransform, bool expandToRgba8) noexcept {
+    return CanUsePicaPreUploadedOrStripReplacement(runRenderThreadColorTransform, expandToRgba8) &&
+           preGeneration == replGeneration &&
+           preFormat == replFormat &&
+           preWidth == replWidth &&
+           preHeight == replHeight &&
+           preLevels == expectedLevels &&
+           preColorTransformApplied == replColorTransformApplied;
+}
+
 [[nodiscard]] constexpr bool ShouldUsePicaStripReplacementUpload(
     uint32_t width, uint32_t height, uint64_t totalStagingBytes,
-    bool hasRenderThreadTransform, bool expandToRgba8, uint64_t sourceId) noexcept {
+    bool hasRenderThreadTransform, bool expandToRgba8, uint64_t sourceId,
+    bool is2dUi = true) noexcept {
     if (sourceId == 0U || width == 0U || height == 0U || totalStagingBytes == 0U ||
-        hasRenderThreadTransform || expandToRgba8) {
+        !CanUsePicaPreUploadedOrStripReplacement(hasRenderThreadTransform, expandToRgba8)) {
         return false;
     }
-    return totalStagingBytes >= kPicaStripUploadMinBytes ||
+    const uint64_t minBytes = is2dUi ? kPicaStripUploadMinBytes : kPicaWorldStripUploadMinBytes;
+    return totalStagingBytes >= minBytes ||
            (width >= kPicaStripUploadMinDim && height >= kPicaStripUploadMinDim);
 }
 

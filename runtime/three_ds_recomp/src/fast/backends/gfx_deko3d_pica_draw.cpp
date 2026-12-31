@@ -1526,6 +1526,7 @@ void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView
         PreservePicaDirectSnapshot(target);
     }
     if (mTargets.ApplyDynamicScaleAtColorClear(key, target)) {
+        mEarlySubmitAdaptive.NoteRenderScaleChanged();
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
         mBoundTargetIsMsaa = false;
@@ -2013,6 +2014,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             PreservePicaDirectSnapshot(*target);
         }
         if (mTargets.ApplyDynamicScale(colorKey, *target)) {
+            mEarlySubmitAdaptive.NoteRenderScaleChanged();
             mBoundTarget = nullptr;
             mBoundDepth = nullptr;
             mBoundTargetIsMsaa = false;
@@ -2259,6 +2261,17 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     if (drawSkipped) {
         ++mCounters.PicaDrawsSkipped;
         return true;
+    }
+    if ((draw.VertexShaderDialectFlags & Deko3d::kShaderDialectBoolSpecialized) != 0U) {
+        if (program.VertexUsedFallback) {
+            ++mCounters.PicaBoolSpecFallbackDraws;
+        } else {
+            ++mCounters.PicaBoolSpecDraws;
+        }
+    }
+    if ((draw.VertexShaderDialectFlags & Deko3d::kShaderDialectPositionOnly) != 0U &&
+        !program.VertexUsedFallback) {
+        ++mCounters.PicaPosOnlyDraws;
     }
     std::array<DkResHandle, 3> copiedTextures{};
     std::array<bool, 3> copiedTextureOpaque{false, false, false};
@@ -7183,6 +7196,7 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
             PreservePicaDirectSnapshot(target);
         }
         if (mTargets.ApplyDynamicScaleAtColorClear(key, target)) {
+            mEarlySubmitAdaptive.NoteRenderScaleChanged();
             mBoundTarget = nullptr;
             mBoundDepth = nullptr;
             mBoundTargetIsMsaa = false;

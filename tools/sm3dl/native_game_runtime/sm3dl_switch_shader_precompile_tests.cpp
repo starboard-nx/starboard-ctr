@@ -2554,6 +2554,152 @@ void RunSyntheticTests() {
         }
     }
 
+    // Phase 54A: --extra-vertex-bool-masks parser + zero-diff omission + canonicalized deduped extraction.
+    {
+        // 1. ParseExtraVertexBoolMasksText unit checks.
+        Sm3dlNativeGame::ExtraVertexBoolMaskSet parsed;
+        std::string parseErr;
+        Require(Sm3dlNativeGame::ParseExtraVertexBoolMasksText(
+                    "# comment line\n"
+                    "; another comment\n"
+                    "\n"
+                    "mask=0x0442\n"
+                    "0x0001 # inline comment\n"
+                    "mask=0x0442\n"
+                    "state=0123456789abcdef mask=0x0003\n"
+                    "state=0xfeedface00000001 mask=0x00ff\n",
+                    parsed, &parseErr),
+                ("Phase 54A: ParseExtraVertexBoolMasksText failed: " + parseErr).c_str());
+        Require(parsed.GlobalMasks.size() == 2U &&
+                    parsed.GlobalMasks[0] == 0x0442U &&
+                    parsed.GlobalMasks[1] == 0x0001U,
+                "Phase 54A: global masks must parse and deduplicate cleanly");
+        Require(parsed.PerStateMasks.size() == 2U &&
+                    parsed.PerStateMasks[0].StateKey == 0x0123456789abcdefULL &&
+                    parsed.PerStateMasks[0].RawMask == 0x0003U &&
+                    parsed.PerStateMasks[1].StateKey == 0xfeedface00000001ULL &&
+                    parsed.PerStateMasks[1].RawMask == 0x00ffU,
+                "Phase 54A: per-state masks must parse 64-bit hex state keys cleanly");
+        Sm3dlNativeGame::ExtraVertexBoolMaskSet badParsed;
+        Require(!Sm3dlNativeGame::ParseExtraVertexBoolMasksText("mask=0x10000\n", badParsed, &parseErr),
+                "Phase 54A: out-of-range 17-bit bool mask must fail parsing");
+        Require(!Sm3dlNativeGame::ParseExtraVertexBoolMasksText("state=0x0 mask=0x1\n", badParsed, &parseErr),
+                "Phase 54A: zero state key must fail parsing");
+
+        // 2. Build a synthetic DVLB inside a minimal code.bin with nested IFU b0 { IFU b1 { ... } }
+        //    so bool specialization emits distinct GLSL and canonicalization collapses mask 0x0002 -> 0x0000.
+        auto makeFlow = [](uint32_t op, uint32_t dest, uint32_t num, uint32_t boolId) noexcept -> uint32_t {
+            return (op << 26U) | ((boolId & 0xFU) << 22U) | ((dest & 0xFFFU) << 10U) | (num & 0xFFU);
+        };
+        auto putLe32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+            buf[off + 0U] = static_cast<uint8_t>(v & 0xFFU);
+            buf[off + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+            buf[off + 2U] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+            buf[off + 3U] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+        };
+        auto putLe16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+            buf[off + 0U] = static_cast<uint8_t>(v & 0xFFU);
+            buf[off + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+        };
+        // Program:
+        // 0: MOV o0, v0 (desc 0)
+        // 1: IFU b0 (else=5, num=0)
+        // 2:   ADD o0, c0, v0 (desc 0)
+        // 3:   IFU b1 (else=5, num=0)
+        // 4:     ADD o1, c1, v0 (desc 0)
+        // 5: END
+        const std::array<uint32_t, 6> codeWords{
+            (0x13U << 26U), // MOV o0, v0
+            makeFlow(0x27U, 5U, 0U, 0U), // IFU b0 -> else 5
+            (0x00U << 26U) | (0U << 21U) | (0x20U << 12U) | (0U << 7U), // ADD o0, c0, v0
+            makeFlow(0x27U, 5U, 0U, 1U), // IFU b1 -> else 5
+            (0x00U << 26U) | (1U << 21U) | (0x21U << 12U) | (0U << 7U), // ADD o1, c1, v0
+            (0x22U << 26U), // END
+        };
+        // Construct minimal valid DVLB + DVLP + DVLE (1 program, 2 outputs: pos + color),
+        // matching the exact PICA DVLB binary layout (8+4*N DVLB header, 28-byte DVLP header).
+        const uint32_t dvlpOff = 12U;
+        const uint32_t dvlpCodeOff = 28U;
+        const uint32_t dvlpSwizOff = dvlpCodeOff + static_cast<uint32_t>(codeWords.size() * 4U);
+        const uint32_t dvlpSize = dvlpSwizOff + 8U; // 1 swizzle entry (8 bytes: opdesc + mask)
+        const uint32_t dvleOff = dvlpOff + dvlpSize;
+        const uint32_t outTblOff = 0x40U; // relative to DVLE
+        const uint32_t dvleSize = outTblOff + 2U * 8U;
+        std::vector<uint8_t> dvlb(dvleOff + dvleSize, 0U);
+        std::memcpy(dvlb.data(), "DVLB", 4U);
+        putLe32(dvlb, 4U, 1U); // 1 DVLE
+        putLe32(dvlb, 8U, dvleOff);
+        // DVLP header at dvlpOff (28 bytes)
+        std::memcpy(dvlb.data() + dvlpOff, "DVLP", 4U);
+        putLe32(dvlb, dvlpOff + 8U, dvlpCodeOff);
+        putLe32(dvlb, dvlpOff + 12U, static_cast<uint32_t>(codeWords.size()));
+        putLe32(dvlb, dvlpOff + 16U, dvlpSwizOff);
+        putLe32(dvlb, dvlpOff + 20U, 1U); // 1 swizzle desc
+        for (size_t i = 0U; i < codeWords.size(); ++i) {
+            putLe32(dvlb, dvlpOff + dvlpCodeOff + i * 4U, codeWords[i]);
+        }
+        // Identity xyzw swizzle for src1 and src2 (0x1B = (0<<6)|(1<<4)|(2<<2)|3), dest_mask=0xF.
+        const uint32_t idSwiz = 0x0FU | (0x1BU << 5U) | (0x1BU << 14U);
+        putLe32(dvlb, dvlpOff + dvlpSwizOff, idSwiz);
+        putLe32(dvlb, dvlpOff + dvlpSwizOff + 4U, 0x0FU);
+        // DVLE header at dvleOff
+        std::memcpy(dvlb.data() + dvleOff, "DVLE", 4U);
+        putLe32(dvlb, dvleOff + 8U, 0U); // main_offset = 0
+        putLe32(dvlb, dvleOff + 12U, static_cast<uint32_t>(codeWords.size()));
+        putLe16(dvlb, dvleOff + 16U, 0x01U); // inMask = v0
+        putLe16(dvlb, dvleOff + 18U, 0x03U); // outMask = o0|o1
+        putLe32(dvlb, dvleOff + 40U, outTblOff);
+        putLe32(dvlb, dvleOff + 44U, 2U); // 2 outputs
+        // Output 0: Position (type 0), reg 0, mask 0xF
+        putLe16(dvlb, dvleOff + outTblOff + 0U, 0U);
+        putLe16(dvlb, dvleOff + outTblOff + 2U, 0U);
+        putLe16(dvlb, dvleOff + outTblOff + 4U, 0x0FU);
+        // Output 1: Color (type 2), reg 1, mask 0xF
+        putLe16(dvlb, dvleOff + outTblOff + 8U, 2U);
+        putLe16(dvlb, dvleOff + outTblOff + 10U, 1U);
+        putLe16(dvlb, dvleOff + outTblOff + 12U, 0x0FU);
+
+        const std::filesystem::path maskRomDir = tmpDir / "bool_mask_romfs";
+        std::filesystem::create_directories(maskRomDir, ec);
+        const std::filesystem::path maskCodePath = tmpDir / "bool_mask_code.bin";
+        {
+            std::ofstream f(maskCodePath, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(dvlb.data()), static_cast<std::streamsize>(dvlb.size()));
+        }
+        const std::filesystem::path maskFilePath = tmpDir / "extra_vertex_bool_masks.txt";
+        {
+            std::ofstream f(maskFilePath, std::ios::binary | std::ios::trunc);
+            f << "# 0x0002 canonicalizes to 0x0000 since b1 is inside IFU b0\n";
+            f << "mask=0x0000\n";
+            f << "mask=0x0002\n";
+            f << "mask=0x0003\n";
+        }
+
+        Sm3dlNativeGame::StaticPrecompileExtractOptions baseOpts{};
+        baseOpts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11;
+        baseOpts.SingleThreaded = true;
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> baseJobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats baseStats{};
+        std::string maskErr;
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                    maskRomDir, maskCodePath, baseJobs, baseOpts, &baseStats, &maskErr),
+                ("Phase 54A baseline extract failed: " + maskErr).c_str());
+        Require(baseStats.UniqueVertexJobs >= 2U && baseStats.ExtraVertexBoolMasksSeeded == 0U,
+                "Phase 54A: omitted --extra-vertex-bool-masks must emit zero extra bool-spec jobs");
+
+        Sm3dlNativeGame::StaticPrecompileExtractOptions maskedOpts = baseOpts;
+        maskedOpts.ExtraVertexBoolMasksPath = maskFilePath;
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> maskedJobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats maskedStats{};
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                    maskRomDir, maskCodePath, maskedJobs, maskedOpts, &maskedStats, &maskErr),
+                ("Phase 54A masked extract failed: " + maskErr).c_str());
+        Require(maskedStats.ExtraVertexBoolMasksSeeded == 2U,
+                "Phase 54A: mask 0x0002 must canonicalize/dedup with 0x0000 leaving exactly 2 canonical masks (0x0000 and 0x0003)");
+        Require(maskedStats.UniqueVertexJobs > baseStats.UniqueVertexJobs,
+                "Phase 54A: --extra-vertex-bool-masks must emit additional specialized vertex jobs");
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 

@@ -126,8 +126,20 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
             const uint64_t wsVer = wsMemo.VersionHits >= windowWsMemo.VersionHits ? (wsMemo.VersionHits - windowWsMemo.VersionHits) : wsMemo.VersionHits;
             const uint64_t wsCon = wsMemo.ContentHits >= windowWsMemo.ContentHits ? (wsMemo.ContentHits - windowWsMemo.ContentHits) : wsMemo.ContentHits;
             const uint64_t wsLg = wsMemo.LargeDraws >= windowWsMemo.LargeDraws ? (wsMemo.LargeDraws - windowWsMemo.LargeDraws) : wsMemo.LargeDraws;
+            const uint64_t wsLgEv = wsMemo.LargeDrawEvals >= windowWsMemo.LargeDrawEvals ? (wsMemo.LargeDrawEvals - windowWsMemo.LargeDrawEvals) : wsMemo.LargeDrawEvals;
             perf << " ws_memo=" << wsHits << '/' << wsMiss
-                 << "(v=" << wsVer << ",c=" << wsCon << ",lg=" << wsLg << ')';
+                 << "(v=" << wsVer << ",c=" << wsCon << ",lg=" << wsLg;
+            if (wsLg > 0U || wsMemo.MaxLargeDrawVerts > 0U) {
+              char lgBuf[96];
+              std::snprintf(lgBuf, sizeof(lgBuf),
+                            ",lg_max=%u,lg_ev=%llu,lg_p=0x%x,lg_vs=0x%llx",
+                            static_cast<unsigned>(wsMemo.MaxLargeDrawVerts),
+                            static_cast<unsigned long long>(wsLgEv),
+                            static_cast<unsigned>(wsMemo.LargeDrawPathMask),
+                            static_cast<unsigned long long>(wsMemo.MaxLargeDrawVsHash));
+              perf << lgBuf;
+            }
+            perf << ')';
             windowWsMemo = wsMemo;
           }
           {

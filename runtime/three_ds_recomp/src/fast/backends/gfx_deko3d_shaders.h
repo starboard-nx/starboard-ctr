@@ -94,6 +94,11 @@ class ShaderStore {
     [[nodiscard]] bool LookupStageMeta(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength,
                                        uint64_t& dkshKeyOut, size_t& usedUniformBytesOut) const noexcept;
     [[nodiscard]] bool HasReadyKey(ShaderStage stage, uint64_t key) const noexcept;
+    [[nodiscard]] bool HasReadyKeyThreadSafe(ShaderStage stage, uint64_t key) const noexcept;
+    [[nodiscard]] bool IsCompileFailedThreadSafe(uint64_t key) const noexcept;
+    [[nodiscard]] OptionalVertexStageStatus ProbeOrQueueTranslatedStage(ShaderStage stage,
+                                                                        std::string_view translatedText,
+                                                                        uint64_t& keyOut) noexcept;
     void RecordStageMeta(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength, uint64_t dkshKey,
                          size_t usedUniformBytes);
     // Warm PICA state-key -> (dkshKey, usedUniformBytes, stageFlags) persistence
@@ -188,7 +193,7 @@ class ShaderStore {
     std::unordered_map<uint64_t, uint32_t> mAwaited; // guarded by mJobMutex
     std::unordered_set<uint64_t> mCachedKeys; // shadercache/compiled at start, plus what this run wrote
     std::unordered_set<uint64_t> mBootCachedKeys; // immutable boot snapshot for lock-free warm state lookups
-    std::mutex mJobMutex;
+    mutable std::mutex mJobMutex;
     std::condition_variable mJobReady;
     std::deque<CompileJob> mJobs;
     std::deque<PendingDiskWrite> mPendingDiskWrites;
@@ -213,8 +218,12 @@ class ShaderStore {
     std::atomic<uint64_t> mHostFrame{0U};
     std::atomic<bool> mPreloadDeferReleased{false};
     std::unordered_map<uint64_t, std::vector<uint8_t>> mCompiledDone;
+    std::unordered_set<uint64_t> mRuntimeReadyKeys; // guarded by mJobMutex: compiled/loaded this session
     std::unordered_set<uint64_t> mQueued;
     std::unordered_set<uint64_t> mCompileFailed;
+    std::atomic<uint32_t> mCompiledDoneCount{0U};
+    std::atomic<uint32_t> mRuntimeReadyCount{0U};
+    std::atomic<uint32_t> mCompileFailedCount{0U};
     uint32_t mBlockingWaiters = 0;
     bool mStopWorker = false;
     // Every compile runs on this one thread: its 4 MiB stack (mesa's GLSL

@@ -365,6 +365,8 @@ NdcBoundsResult ReferenceMeasureDrawNdcBounds(
 
     NdcBoundsResult out{};
     bool any = false;
+    float minW = 0.0F;
+    float maxW = 0.0F;
     for (uint32_t i = 0U; i < vertexCount; ++i) {
         uint32_t vtx = input.VertexOffset + i;
         if (input.Indexed) {
@@ -401,15 +403,19 @@ NdcBoundsResult ReferenceMeasureDrawNdcBounds(
         if (!any) {
             out.MinX = out.MaxX = ndcX;
             out.MinY = out.MaxY = ndcY;
+            minW = maxW = w;
             any = true;
         } else {
             out.MinX = std::min(out.MinX, ndcX);
             out.MaxX = std::max(out.MaxX, ndcX);
             out.MinY = std::min(out.MinY, ndcY);
             out.MaxY = std::max(out.MaxY, ndcY);
+            minW = std::min(minW, w);
+            maxW = std::max(maxW, w);
         }
     }
     out.Valid = any;
+    out.ConstantW = any && ((maxW - minW) <= 1.0e-3F * std::max(1.0F, maxW));
     return out;
 }
 
@@ -1150,6 +1156,203 @@ void RunMemoCacheAndInvalidationTests() {
         Require(BitExactBounds(resAliasB, refAliasB) && !BitExactBounds(resAliasB, refAliasA),
                 "aliased memory write at same address without gen bump must never return stale bounds");
         mem.PhysicalAliases = false;
+    }
+
+    // Phase 54A Rank 6 ws_memo exact speedups + soundness tests:
+    // (1) kMaxContentMemoVertices == 128U: 120-vertex draw hits Layer 2 ContentHits on identical rewrite.
+    {
+        static_assert(kMaxContentMemoVertices == 128U);
+        NdcBoundsMemoCache c128;
+        std::vector<float> v120(120U * 4U);
+        for (uint32_t i = 0U; i < 120U; ++i) {
+            v120[i * 4U + 0U] = -0.6F + static_cast<float>(i) * 0.01F;
+            v120[i * 4U + 1U] = -0.3F + static_cast<float>(i % 12U) * 0.05F;
+            v120[i * 4U + 2U] = 0.0F;
+            v120[i * 4U + 3U] = 1.0F;
+        }
+        mem.WriteRaw(kPhysBase + kVtxOff, v120.data(), v120.size() * sizeof(float));
+        auto r120 = regs;
+        r120[0x228U] = 120U;
+        TestDrawState s120{};
+        DecodeTestDrawState(r120, false, s120);
+        const auto ref120 = ReferenceMeasureDrawNdcBounds(s120, mem, sv, defaults, pos0);
+        const auto b120a = c128.Measure(r120, s120, mem, sv, defaults, pos0, 1U, &evals);
+        Require(BitExactBounds(b120a, ref120) && c128.Stats().LargeDraws == 0U,
+                "Phase 54A: 120-vertex draw must be classified as smallDraw (<= 128) with content memo");
+        // Rewrite identical bytes to bump write generation -> Layer 2 ContentHit with 0 evals!
+        mem.WriteRaw(kPhysBase + kVtxOff, v120.data(), v120.size() * sizeof(float));
+        evals = 0U;
+        const auto b120b = c128.Measure(r120, s120, mem, sv, defaults, pos0, 2U, &evals);
+        Require(BitExactBounds(b120b, ref120) && c128.Stats().ContentHits == 1U && evals == 0U,
+                "Phase 54A: 120-vertex same-byte rewrite must take Layer 2 ContentHit with 0 evals");
+    }
+
+    // (2) Spread 5-vertex probe (0, n/4, n/2, 3n/4, n-1) + deferred PrepareBatch + non-memoized probe rejection.
+    {
+        NdcBoundsMemoCache cLarge;
+        constexpr uint32_t kN = 200U;
+        std::vector<float> v200(kN * 4U);
+        std::vector<uint16_t> idx200(kN);
+        for (uint32_t i = 0U; i < kN; ++i) {
+            v200[i * 4U + 0U] = -0.5F + static_cast<float>(i) * 0.005F;
+            v200[i * 4U + 1U] = 0.25F;
+            v200[i * 4U + 2U] = 0.0F;
+            // All vertices w=1.0 EXCEPT index n/4 = 50 has w=2.0 (missed by old {0,1,2,n/2,n-1} probe!).
+            v200[i * 4U + 3U] = (i == 50U) ? 2.0F : 1.0F;
+            idx200[i] = static_cast<uint16_t>(i);
+        }
+        mem.WriteRaw(kPhysBase + kVtxOff, v200.data(), v200.size() * sizeof(float));
+        mem.WriteRaw(kPhysBase + kIdxOff, idx200.data(), idx200.size() * sizeof(uint16_t));
+        auto r200 = regs;
+        r200[0x228U] = kN;
+        TestDrawState s200{};
+        DecodeTestDrawState(r200, true, s200);
+        // Simple identity pass-through shader so o0 = v0.
+        const std::array<uint32_t, 2> passProg{
+            PicaAsm::F1(PicaAsm::kMov, PicaAsm::O(0U), PicaAsm::V(0U), 0U, 4U),
+            PicaAsm::End(),
+        };
+        ShaderProgramView svPass{passProg, swz, 901U, 401U, &floats, &ints, &bools};
+
+        evals = 0U;
+        uint32_t pathBit = 0U;
+        const auto directProbe = MeasureNdcFastUncached(
+            s200, mem, svPass, defaults, pos0, nullptr, nullptr, nullptr, nullptr,
+            &evals, nullptr, /*requireConstantW=*/true, &pathBit);
+        Require(!directProbe.Valid && directProbe.NonConstantW && evals == 2U &&
+                    pathBit == kMeasurePathProbeNonConstantW,
+                "Phase 54A: spread probe (0, n/4, ...) must reject w-variation at n/4 in 2 evals");
+
+        // Through NdcBoundsMemoCache with requireConstantW=true: defers PrepareBatch & does NOT memoize
+        // probe rejection, and populates LargeDraw diagnostics cleanly.
+        evals = 0U;
+        const auto memoReject = cLarge.Measure(
+            r200, s200, mem, svPass, defaults, pos0, 1U, &evals, /*requireConstantW=*/true);
+        Require(!memoReject.Valid && memoReject.NonConstantW && evals == 2U &&
+                    cLarge.Stats().LargeDraws == 1U && cLarge.Stats().LargeDrawEvals == 2U &&
+                    cLarge.Stats().MaxLargeDrawVerts == kN &&
+                    (cLarge.Stats().LargeDrawPathMask & kMeasurePathProbeNonConstantW) != 0U &&
+                    cLarge.Stats().MaxLargeDrawVsHash == 901U,
+                "Phase 54A: large requireConstantW probe rejection must record diagnostics accurately");
+        // Overwrite vertex 50 to w=1.0 WITHOUT bumping generation: because probe rejection was NOT
+        // memoized, the next call must re-evaluate and return valid bit-exact constant-W bounds!
+        v200[50U * 4U + 3U] = 1.0F;
+        mem.WriteRaw(kPhysBase + kVtxOff, v200.data(), v200.size() * sizeof(float),
+                     /*bumpGeneration=*/false);
+        const auto refNowConst = ReferenceMeasureDrawNdcBounds(s200, mem, svPass, defaults, pos0);
+        const auto memoNowConst = cLarge.Measure(
+            r200, s200, mem, svPass, defaults, pos0, 2U, &evals, /*requireConstantW=*/true);
+        Require(memoNowConst.Valid && memoNowConst.ConstantW && BitExactBounds(memoNowConst, refNowConst),
+                "Phase 54A: deferred probe rejection must NOT be memoized without data write generations");
+    }
+
+    // (3) Fast Path 3 monotonic requireConstantW early-exit + FlushReads + bit-exact equivalence
+    //     against ReferenceMeasureDrawNdcBounds.
+    {
+        constexpr uint32_t kN = 200U;
+        // Non-affine shader (RCP on v0.w -> c86.x * rcp(v0.w) in w) forces Fast Path 3.
+        const std::array<uint32_t, 5> nonAffineProg{
+            PicaAsm::F1(0x0EU, PicaAsm::R(0U), PicaAsm::V(0U), 0U, 6U),                // RCP r0.x, v0.w
+            PicaAsm::F1(PicaAsm::kMul, PicaAsm::R(1U), PicaAsm::C(86U), PicaAsm::V(0U), 4U),
+            PicaAsm::F1(PicaAsm::kMul, PicaAsm::R(1U), PicaAsm::C(89U), PicaAsm::R(0U), 7U),
+            PicaAsm::F1(PicaAsm::kMov, PicaAsm::O(0U), PicaAsm::R(1U), 0U, 4U),
+            PicaAsm::End(),
+        };
+        std::array<uint32_t, 8> swz8{};
+        for (size_t i = 0U; i < swz.size(); ++i) swz8[i] = swz[i];
+        swz8[6] = PicaAsm::Desc(0x8U, 0xFFU);
+        swz8[7] = PicaAsm::Desc(0x1U, 0xFFU, false, 0x00U);
+        auto flt3 = floats;
+        flt3[86] = {1.0F, 1.0F, 1.0F, 1.0F};
+        flt3[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+        ShaderProgramView svFp3{nonAffineProg, swz8, 902U, 402U, &flt3, &ints, &bools};
+
+        // Case A: probe indices {0, 50, 100, 150, 199} all have w=1.0, vertex 60 has w=0.5 (rcp=2.0) ->
+        // survives 5-vertex probe, hits Fast Path 3 early-exit at vertex 60, flushes reads!
+        std::vector<float> vFp3(kN * 4U);
+        for (uint32_t i = 0U; i < kN; ++i) {
+            vFp3[i * 4U + 0U] = -0.5F + static_cast<float>(i) * 0.005F;
+            vFp3[i * 4U + 1U] = -0.25F + static_cast<float>(i % 7U) * 0.07F;
+            vFp3[i * 4U + 2U] = 0.0F;
+            vFp3[i * 4U + 3U] = (i == 60U) ? 0.5F : 1.0F;
+        }
+        mem.WriteRaw(kPhysBase + kVtxOff, vFp3.data(), vFp3.size() * sizeof(float));
+        auto rFp3 = regs;
+        rFp3[0x228U] = kN;
+        TestDrawState sFp3{};
+        DecodeTestDrawState(rFp3, false, sFp3);
+        const auto refFp3NonConst = ReferenceMeasureDrawNdcBounds(sFp3, mem, svFp3, defaults, pos0);
+        std::array<uint64_t, 2> readsFp3{};
+        uint32_t evalsFp3 = 0U;
+        uint32_t pathFp3 = 0U;
+        const auto fastFp3NonConst = MeasureNdcFastUncached(
+            sFp3, mem, svFp3, defaults, pos0, &readsFp3, nullptr, nullptr, nullptr,
+            &evalsFp3, nullptr, /*requireConstantW=*/true, &pathFp3);
+        Require(!refFp3NonConst.ConstantW && !fastFp3NonConst.Valid && fastFp3NonConst.NonConstantW &&
+                    pathFp3 == kMeasurePathFastDedup3 && evalsFp3 < 80U &&
+                    (readsFp3[1] & (1ULL << (86U - 64U))) != 0ULL &&
+                    (readsFp3[1] & (1ULL << (89U - 64U))) != 0ULL,
+                "Phase 54A: Fast Path 3 early-exit must match reference NonConstantW, exit early, and flush reads");
+
+        // Case B: near-constant W within 1e-3 tolerance -> Fast Path 3 matches Reference bit-exact!
+        vFp3[60U * 4U + 3U] = 0.9995F; // rcp ~ 1.0005003, maxW-minW = 0.0005 <= 0.001*1.0005
+        mem.WriteRaw(kPhysBase + kVtxOff, vFp3.data(), vFp3.size() * sizeof(float));
+        const auto refFp3Const = ReferenceMeasureDrawNdcBounds(sFp3, mem, svFp3, defaults, pos0);
+        pathFp3 = 0U;
+        const auto fastFp3Const = MeasureNdcFastUncached(
+            sFp3, mem, svFp3, defaults, pos0, nullptr, nullptr, nullptr, nullptr,
+            &evalsFp3, nullptr, /*requireConstantW=*/true, &pathFp3);
+        Require(refFp3Const.Valid && refFp3Const.ConstantW &&
+                    pathFp3 == kMeasurePathFastDedup3 && BitExactBounds(fastFp3Const, refFp3Const),
+                "Phase 54A: Fast Path 3 near-constant-W draw must match ReferenceMeasureDrawNdcBounds bit-exact");
+    }
+
+    // (4) kMaxAddrGroups = 32U: 24-group fixed-address MOVA draw takes Fast Path 2 (kMeasurePathFixedAddrAffine)
+    //     and matches ReferenceMeasureDrawNdcBounds bit-for-bit!
+    {
+        const std::array<uint32_t, 6> movaProg{
+            PicaAsm::F1(0x12U, 0U, PicaAsm::V(0U), 0U, 6U),                                        // MOVA a0.x, v0.z
+            PicaAsm::F1(PicaAsm::kAdd, PicaAsm::R(0U), PicaAsm::C(0U), PicaAsm::V(0U), 0U, 1U),    // ADD r0.x, c0[a0.x], v0
+            PicaAsm::F1(PicaAsm::kAdd, PicaAsm::R(0U), PicaAsm::C(0U), PicaAsm::V(0U), 1U, 1U),    // ADD r0.y, c0[a0.x], v0
+            PicaAsm::F1(PicaAsm::kMov, PicaAsm::R(0U), PicaAsm::C(89U), 0U, 7U),                   // MOV r0.zw, c89
+            PicaAsm::F1(PicaAsm::kMov, PicaAsm::O(0U), PicaAsm::R(0U), 0U, 4U),                    // MOV o0, r0
+            PicaAsm::End(),
+        };
+        std::array<uint32_t, 8> swzMova{};
+        for (size_t i = 0U; i < swz.size(); ++i) swzMova[i] = swz[i];
+        swzMova[6] = PicaAsm::Desc(0x8U, 0xAAU); // dst x, src1 zzzz
+        swzMova[7] = PicaAsm::Desc(0x3U);               // dst zw, src1 xyzw
+        auto fltMova = floats;
+        for (uint32_t g = 0U; g < 24U; ++g) {
+            fltMova[g] = {static_cast<float>(g) * 0.02F - 0.24F, static_cast<float>(g % 6U) * 0.05F, 0.0F, 0.0F};
+        }
+        fltMova[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+        ShaderProgramView svMova{movaProg, swzMova, 903U, 403U, &fltMova, &ints, &bools};
+        constexpr uint32_t kMovaVerts = 24U * 6U; // 24 sprite quads (144 verts > 128, 24 groups > old 16 cap)
+        std::vector<float> vMova(kMovaVerts * 4U);
+        for (uint32_t g = 0U; g < 24U; ++g) {
+            for (uint32_t q = 0U; q < 6U; ++q) {
+                const uint32_t idx = g * 6U + q;
+                vMova[idx * 4U + 0U] = (q == 1U || q == 2U || q == 4U) ? 0.03F : -0.03F;
+                vMova[idx * 4U + 1U] = (q == 2U || q == 4U || q == 5U) ? 0.04F : -0.04F;
+                vMova[idx * 4U + 2U] = static_cast<float>(g);
+                vMova[idx * 4U + 3U] = 1.0F;
+            }
+        }
+        mem.WriteRaw(kPhysBase + kVtxOff, vMova.data(), vMova.size() * sizeof(float));
+        auto rMova = regs;
+        rMova[0x228U] = kMovaVerts;
+        TestDrawState sMova{};
+        DecodeTestDrawState(rMova, false, sMova);
+        const auto refMova = ReferenceMeasureDrawNdcBounds(sMova, mem, svMova, defaults, pos0);
+        uint32_t evalsMova = 0U;
+        uint32_t pathMova = 0U;
+        const auto fastMova = MeasureNdcFastUncached(
+            sMova, mem, svMova, defaults, pos0, nullptr, nullptr, nullptr, nullptr,
+            &evalsMova, nullptr, /*requireConstantW=*/true, &pathMova);
+        Require(refMova.Valid && pathMova == kMeasurePathFixedAddrAffine &&
+                    evalsMova < kMovaVerts && BitExactBounds(fastMova, refMova),
+                "Phase 54A: 24-group MOVA sprite draw must take kMeasurePathFixedAddrAffine and match reference bit-exact");
     }
 
     // LiveInputMask filtering & direct Layer-1 gen-mismatch in-place refresh:

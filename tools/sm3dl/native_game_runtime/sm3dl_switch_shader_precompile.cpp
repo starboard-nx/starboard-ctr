@@ -1755,7 +1755,8 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
                            const Sm3dlPicaDecodedDrawState& state,
                            std::unordered_set<uint64_t>& seenVertexKeys,
                            std::vector<StaticPrecompileShaderJob>& outJobs,
-                           StaticPrecompileExtractionStats& stats) {
+                           StaticPrecompileExtractionStats& stats,
+                           const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr) {
     Sm3dlPicaVertexShaderGenOptions baseOpts{};
     baseOpts.BuildTemporalSources = false;
     baseOpts.BuildTemporalProgram = false;
@@ -1782,17 +1783,76 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
     posOnlyOpts.CanonicalizeNormalQuaternion = false;
     posOnlyOpts.PositionOnly = true;
     EmitSingleVertexJob(packet, state, posOnlyOpts, seenVertexKeys, outJobs, stats);
+
+    if (extraVertexBoolMasks == nullptr || extraVertexBoolMasks->Empty()) {
+        return;
+    }
+    const auto vsStats = AnalyzeSm3dlPicaVertexProgramStats(
+        packet, state.ShaderInterface.VertexMainOffset);
+    if (vsStats.UsedBoolMask == 0U) {
+        return;
+    }
+    std::vector<uint16_t> rawMasks = extraVertexBoolMasks->GlobalMasks;
+    if (!extraVertexBoolMasks->PerStateMasks.empty()) {
+        const uint64_t stdKey = ComputeSm3dlPicaVertexShaderStateKey(packet, false);
+        const uint64_t canonKey = ComputeSm3dlPicaVertexShaderStateKey(packet, true);
+        for (const auto& entry : extraVertexBoolMasks->PerStateMasks) {
+            if (entry.StateKey == 0U || entry.StateKey == stdKey ||
+                entry.StateKey == canonKey) {
+                rawMasks.push_back(entry.RawMask);
+            }
+        }
+    }
+    if (rawMasks.empty()) {
+        return;
+    }
+    std::vector<uint16_t> canonicalMasks;
+    canonicalMasks.reserve(rawMasks.size());
+    for (const uint16_t rawMask : rawMasks) {
+        const uint16_t eff = CanonicalizeSm3dlPicaVertexBoolMask(
+            packet, state.ShaderInterface.VertexMainOffset, rawMask,
+            vsStats.UsedBoolMask);
+        if (std::find(canonicalMasks.begin(), canonicalMasks.end(), eff) ==
+            canonicalMasks.end()) {
+            canonicalMasks.push_back(eff);
+        }
+    }
+    for (const uint16_t effMask : canonicalMasks) {
+        ++stats.ExtraVertexBoolMasksSeeded;
+        Sm3dlPicaVertexShaderGenOptions specOpts{};
+        specOpts.BuildTemporalSources = false;
+        specOpts.BuildTemporalProgram = false;
+        specOpts.SpecializedBoolMask = effMask;
+#if defined(__SWITCH__)
+        specOpts.CanonicalizeNormalQuaternion =
+            StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
+        EmitSingleVertexJob(packet, state, specOpts, seenVertexKeys, outJobs, stats);
+#else
+        specOpts.CanonicalizeNormalQuaternion = false;
+        EmitSingleVertexJob(packet, state, specOpts, seenVertexKeys, outJobs, stats);
+        specOpts.CanonicalizeNormalQuaternion = true;
+        EmitSingleVertexJob(packet, state, specOpts, seenVertexKeys, outJobs, stats);
+#endif
+        Sm3dlPicaVertexShaderGenOptions specPosOpts{};
+        specPosOpts.BuildTemporalSources = false;
+        specPosOpts.BuildTemporalProgram = false;
+        specPosOpts.CanonicalizeNormalQuaternion = false;
+        specPosOpts.PositionOnly = true;
+        specPosOpts.SpecializedBoolMask = effMask;
+        EmitSingleVertexJob(packet, state, specPosOpts, seenVertexKeys, outJobs, stats);
+    }
 }
 
 void EmitVertexJobsFromBytes(std::span<const uint8_t> raw,
                              std::unordered_set<uint64_t>& seenVertexKeys,
                              std::vector<StaticPrecompileShaderJob>& outJobs,
-                             StaticPrecompileExtractionStats& stats) {
+                             StaticPrecompileExtractionStats& stats,
+                             const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr) {
     if (!ContainsAscii4(raw, "DVLB")) return;
     const auto extracted = ExtractPicaDvlbVertexPrograms(raw, true);
     for (const auto& entry : extracted) {
         EmitVertexJobVariants(entry.Packet, entry.State, seenVertexKeys,
-                              outJobs, stats);
+                              outJobs, stats, extraVertexBoolMasks);
     }
 }
 
@@ -1907,7 +1967,8 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
                         std::unordered_set<uint64_t>& seenVertexKeys,
                         std::vector<StaticPrecompileShaderJob>& outVertexJobs,
                         UniqueRegCollector& fragRegs,
-                        StaticPrecompileExtractionStats& stats) {
+                        StaticPrecompileExtractionStats& stats,
+                        const ExtraVertexBoolMaskSet* extraVertexBoolMasks = nullptr) {
     if (blob.size() < 0x40U || std::memcmp(blob.data(), "SPBD", 4U) != 0) return;
 
     // 1. Pre-baked PICA200 vertex shader command lists starting with (param=0, hdr=0x000F02CB).
@@ -1993,7 +2054,7 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
         packet.Registers[0x0280U] = 0U;
 
         EmitVertexJobVariants(packet, state, seenVertexKeys, outVertexJobs,
-                              stats);
+                              stats, extraVertexBoolMasks);
     }
 
     // 2. Pre-baked particle fragment TEV + MATC blocks starting with 0x804F00C0.
@@ -2624,6 +2685,7 @@ struct ArchiveWorkerAccum {
     std::vector<DeferredCmbMaterial> DeferredCmbMaterials;
     LutAbsMap BchLutAbs;
     StaticPrecompileExtractionStats Stats;
+    const ExtraVertexBoolMaskSet* ExtraVertexBoolMasks = nullptr;
     bool SawFlyt = false;
     bool SawBch = false;
     bool SawCmb = false;
@@ -2647,10 +2709,12 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
     if (dec.size() >= 0x84U && std::memcmp(dec.data(), "MSHD", 4U) == 0 &&
         std::memcmp(dec.data() + 0x80U, "DVLB", 4U) == 0) {
         EmitVertexJobsFromBytes(dec.subspan(0x80U),
-                                acc.SeenVertexKeys, acc.VertexJobs, acc.Stats);
+                                acc.SeenVertexKeys, acc.VertexJobs, acc.Stats,
+                                acc.ExtraVertexBoolMasks);
         return;
     }
-    EmitVertexJobsFromBytes(dec, acc.SeenVertexKeys, acc.VertexJobs, acc.Stats);
+    EmitVertexJobsFromBytes(dec, acc.SeenVertexKeys, acc.VertexJobs, acc.Stats,
+                            acc.ExtraVertexBoolMasks);
     if (ExtractCmbMaterials(dec, acc.DeferredCmbMaterials, acc.Stats)) {
         acc.SawCmb = true;
     }
@@ -2676,7 +2740,8 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
             continue;
         }
         if (blob.size() >= 0x40U && std::memcmp(blob.data(), "SPBD", 4U) == 0) {
-            ExtractSpbdShaders(blob, acc.SeenVertexKeys, acc.VertexJobs, acc.FragRegs, acc.Stats);
+            ExtractSpbdShaders(blob, acc.SeenVertexKeys, acc.VertexJobs, acc.FragRegs, acc.Stats,
+                               acc.ExtraVertexBoolMasks);
             continue;
         }
         if (blob.size() >= 0x38U && std::memcmp(blob.data(), "BCH\0", 4U) == 0) {
@@ -2751,6 +2816,7 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
         stats.CgfxFilesScanned += acc.Stats.CgfxFilesScanned;
         stats.ModelsScanned += acc.Stats.ModelsScanned;
         stats.MaterialsScanned += acc.Stats.MaterialsScanned;
+        stats.ExtraVertexBoolMasksSeeded += acc.Stats.ExtraVertexBoolMasksSeeded;
         stats.GenerationFailures += acc.Stats.GenerationFailures;
         sawFlyt = sawFlyt || acc.SawFlyt;
         sawBch = sawBch || acc.SawBch;
@@ -3103,6 +3169,113 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         romfsPath, codeBinPath, outJobs, StaticPrecompileExtractOptions{}, outStats, error);
 }
 
+bool ParseExtraVertexBoolMasksText(std::string_view text,
+                                   ExtraVertexBoolMaskSet& outSet,
+                                   std::string* error) {
+    outSet = {};
+    auto parseHexU64 = [](std::string_view tok, uint64_t& outVal) noexcept -> bool {
+        if (tok.size() >= 2U && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+            tok.remove_prefix(2U);
+        }
+        if (tok.empty() || tok.size() > 16U) {
+            return false;
+        }
+        uint64_t val = 0U;
+        for (const char ch : tok) {
+            uint64_t digit = 0U;
+            if (ch >= '0' && ch <= '9') {
+                digit = static_cast<uint64_t>(ch - '0');
+            } else if (ch >= 'a' && ch <= 'f') {
+                digit = static_cast<uint64_t>(10 + (ch - 'a'));
+            } else if (ch >= 'A' && ch <= 'F') {
+                digit = static_cast<uint64_t>(10 + (ch - 'A'));
+            } else {
+                return false;
+            }
+            val = (val << 4U) | digit;
+        }
+        outVal = val;
+        return true;
+    };
+    size_t pos = 0U;
+    size_t lineNo = 0U;
+    while (pos < text.size()) {
+        ++lineNo;
+        const size_t eol = text.find('\n', pos);
+        std::string_view line = (eol == std::string_view::npos)
+                                    ? text.substr(pos)
+                                    : text.substr(pos, eol - pos);
+        pos = (eol == std::string_view::npos) ? text.size() : (eol + 1U);
+        if (const size_t commentPos = line.find_first_of("#;");
+            commentPos != std::string_view::npos) {
+            line = line.substr(0U, commentPos);
+        }
+        std::vector<std::string_view> tokens;
+        size_t cur = 0U;
+        while (cur < line.size()) {
+            while (cur < line.size() &&
+                   (line[cur] == ' ' || line[cur] == '\t' || line[cur] == '\r')) {
+                ++cur;
+            }
+            if (cur >= line.size()) break;
+            const size_t start = cur;
+            while (cur < line.size() &&
+                   line[cur] != ' ' && line[cur] != '\t' && line[cur] != '\r') {
+                ++cur;
+            }
+            tokens.push_back(line.substr(start, cur - start));
+        }
+        if (tokens.empty()) {
+            continue;
+        }
+        bool hasState = false;
+        uint64_t stateKey = 0U;
+        bool hasMask = false;
+        uint64_t rawMask = 0U;
+        for (const std::string_view tok : tokens) {
+            if (tok.rfind("state=", 0U) == 0U) {
+                if (!parseHexU64(tok.substr(6U), stateKey) || stateKey == 0U) {
+                    if (error != nullptr) {
+                        *error = "invalid state key on line " + std::to_string(lineNo);
+                    }
+                    return false;
+                }
+                hasState = true;
+            } else if (tok.rfind("mask=", 0U) == 0U) {
+                if (!parseHexU64(tok.substr(5U), rawMask) || rawMask > 0xFFFFULL) {
+                    if (error != nullptr) {
+                        *error = "invalid bool mask on line " + std::to_string(lineNo);
+                    }
+                    return false;
+                }
+                hasMask = true;
+            } else if (tokens.size() == 1U) {
+                if (!parseHexU64(tok, rawMask) || rawMask > 0xFFFFULL) {
+                    if (error != nullptr) {
+                        *error = "invalid bool mask token on line " + std::to_string(lineNo);
+                    }
+                    return false;
+                }
+                hasMask = true;
+            }
+        }
+        if (!hasMask) {
+            if (error != nullptr) {
+                *error = "missing mask= value on line " + std::to_string(lineNo);
+            }
+            return false;
+        }
+        const uint16_t mask16 = static_cast<uint16_t>(rawMask);
+        if (hasState) {
+            outSet.PerStateMasks.push_back({stateKey, mask16});
+        } else if (std::find(outSet.GlobalMasks.begin(), outSet.GlobalMasks.end(), mask16) ==
+                   outSet.GlobalMasks.end()) {
+            outSet.GlobalMasks.push_back(mask16);
+        }
+    }
+    return true;
+}
+
 bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath,
                                           const std::filesystem::path& codeBinPath,
                                           std::vector<StaticPrecompileShaderJob>& outJobs,
@@ -3113,6 +3286,32 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     StaticPrecompileExtractionStats stats;
     std::unordered_set<uint64_t> seenVertexKeys;
     UniqueRegCollector fragRegs;
+
+    ExtraVertexBoolMaskSet extraVertexBoolMasks;
+    const ExtraVertexBoolMaskSet* extraVertexBoolMasksPtr = nullptr;
+    if (!options.ExtraVertexBoolMasksPath.empty()) {
+        std::vector<uint8_t> maskBytes;
+        if (!ReadFileBytes(options.ExtraVertexBoolMasksPath, maskBytes)) {
+            if (error != nullptr) {
+                *error = "could not read extra vertex bool masks file: " +
+                         options.ExtraVertexBoolMasksPath.string();
+            }
+            return false;
+        }
+        const std::string_view maskText(
+            reinterpret_cast<const char*>(maskBytes.data()), maskBytes.size());
+        std::string parseErr;
+        if (!ParseExtraVertexBoolMasksText(maskText, extraVertexBoolMasks, &parseErr)) {
+            if (error != nullptr) {
+                *error = "failed parsing extra vertex bool masks (" +
+                         options.ExtraVertexBoolMasksPath.string() + "): " + parseErr;
+            }
+            return false;
+        }
+        if (!extraVertexBoolMasks.Empty()) {
+            extraVertexBoolMasksPtr = &extraVertexBoolMasks;
+        }
+    }
 
     const auto isCancelled = [&]() noexcept -> bool {
         return options.CancelRequested != nullptr &&
@@ -3157,7 +3356,8 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             if (error != nullptr) *error = "could not read code.bin: " + codeBinPath.string();
             return false;
         }
-        EmitVertexJobsFromBytes(codeBytes, seenVertexKeys, outJobs, stats);
+        EmitVertexJobsFromBytes(codeBytes, seenVertexKeys, outJobs, stats,
+                                extraVertexBoolMasksPtr);
         CollectCodeBinFragmentRegs(codeBytes, fragRegs, stats.FoundCodeBinEftTable);
         reportProgress(1U, 1U, "code", true);
         if (options.YieldCallback) {
@@ -3195,6 +3395,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         reportProgress(0U, extents.size(), "files", true);
         if (workers <= 1U) {
             ArchiveWorkerAccum acc;
+            acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
             std::vector<uint8_t> buf;
             for (size_t idx = 0U; idx < extents.size(); ++idx) {
                 if (isCancelled()) {
@@ -3223,6 +3424,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         } else {
             img.close();
             std::vector<ArchiveWorkerAccum> accums(workers);
+            for (auto& acc : accums) acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
             std::atomic<size_t> nextIdx{0U};
             std::atomic<size_t> doneIdx{0U};
             RunParallelWorkerLoop(workers, [&](unsigned w) {
@@ -3268,6 +3470,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         reportProgress(0U, szsFiles.size(), "files", true);
         if (workers <= 1U) {
             ArchiveWorkerAccum acc;
+            acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
             std::vector<uint8_t> buf;
             for (size_t idx = 0U; idx < szsFiles.size(); ++idx) {
                 if (isCancelled()) {
@@ -3290,6 +3493,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch, sawCmb);
         } else {
             std::vector<ArchiveWorkerAccum> accums(workers);
+            for (auto& acc : accums) acc.ExtraVertexBoolMasks = extraVertexBoolMasksPtr;
             std::atomic<size_t> nextIdx{0U};
             std::atomic<size_t> doneIdx{0U};
             RunParallelWorkerLoop(workers, [&](unsigned w) {

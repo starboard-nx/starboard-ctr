@@ -1573,6 +1573,13 @@ inline Sm3dlPicaVertexSemanticLocations ResolveSm3dlCmbVertexSemanticLocations(
 // (TitleHooks::EnableRuntimeVertexBoolSpec, overridden on Switch by config/vs_bool_spec).
 [[nodiscard]] bool IsRuntimeVertexBoolSpecEnabled() noexcept;
 
+// Advances the per-frame epoch used by VertexSpecTracker for frame-based
+// admission and prepass/main family pairing (called once per visual frame).
+void AdvanceSm3dlPicaVertexSpecFrame() noexcept;
+
+// Clears the thread-local VertexSpecializationCache (used by host unit tests).
+void ResetSm3dlPicaVertexSpecCache() noexcept;
+
 // Monotonic time spent generating vertex and fragment GLSL on shader cache
 // misses (0 on hits; sampled only when a hitch line is formatted).
 [[nodiscard]] uint64_t GetSm3dlPicaShaderGenNanoseconds() noexcept;

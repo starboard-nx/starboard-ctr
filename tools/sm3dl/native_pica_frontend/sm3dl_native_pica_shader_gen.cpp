@@ -1460,6 +1460,144 @@ Sm3dlPicaVertexProgramStats AnalyzeSm3dlPicaVertexProgramStats(
     return stats;
 }
 
+uint16_t CanonicalizeSm3dlPicaVertexBoolMask(
+    std::span<const uint32_t> programWords,
+    uint32_t mainOffset,
+    uint16_t rawMask,
+    uint16_t usedBoolMaskFallback) noexcept {
+    const size_t progWords = programWords.size();
+    if (progWords == 0U || mainOffset >= progWords || progWords > 512U) {
+        return static_cast<uint16_t>(rawMask & usedBoolMaskFallback);
+    }
+    uint16_t reachedBools = 0U;
+    std::array<uint16_t, 512> maxLimit{};
+    struct Range {
+        uint16_t Start;
+        uint16_t Limit;
+    };
+    std::array<Range, 256> stack{};
+    size_t sp = 0U;
+    const auto pushRange = [&](size_t start, size_t limit) noexcept {
+        if (start >= progWords) return;
+        const size_t clampedLimit = std::min(limit, progWords);
+        if (start >= clampedLimit) return;
+        if (maxLimit[start] >= clampedLimit) return;
+        if (sp < stack.size()) {
+            stack[sp++] = {static_cast<uint16_t>(start),
+                           static_cast<uint16_t>(clampedLimit)};
+        }
+    };
+    pushRange(mainOffset, progWords);
+    bool stackOverflow = false;
+    while (sp > 0U) {
+        const Range range = stack[--sp];
+        for (size_t pc = range.Start; pc < range.Limit; ++pc) {
+            if (maxLimit[pc] >= range.Limit) break;
+            maxLimit[pc] = range.Limit;
+            const nihstro::Instruction instr{programWords[pc]};
+            const auto id = instr.opcode.Value().EffectiveOpCode();
+            if (id == nihstro::OpCode::Id::END) {
+                break;
+            }
+            if (id == nihstro::OpCode::Id::JMPU) {
+                const uint32_t boolId = instr.flow_control.bool_uniform_id.Value();
+                if (boolId < 16U) {
+                    reachedBools |= static_cast<uint16_t>(1U << boolId);
+                    const bool bitSet = (rawMask & (1U << boolId)) != 0U;
+                    const bool invert = (instr.flow_control.num_instructions.Value() & 1U) != 0U;
+                    if (bitSet != invert) {
+                        if (sp + 1U >= stack.size()) {
+                            stackOverflow = true;
+                            break;
+                        }
+                        pushRange(instr.flow_control.dest_offset.Value(), range.Limit);
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if (id == nihstro::OpCode::Id::JMPC) {
+                if (sp + 1U >= stack.size()) {
+                    stackOverflow = true;
+                    break;
+                }
+                pushRange(instr.flow_control.dest_offset.Value(), range.Limit);
+            } else if (id == nihstro::OpCode::Id::CALLU) {
+                const uint32_t boolId = instr.flow_control.bool_uniform_id.Value();
+                if (boolId < 16U) {
+                    reachedBools |= static_cast<uint16_t>(1U << boolId);
+                    if ((rawMask & (1U << boolId)) != 0U) {
+                        if (sp + 1U >= stack.size()) {
+                            stackOverflow = true;
+                            break;
+                        }
+                        const size_t target = instr.flow_control.dest_offset.Value();
+                        const size_t count = instr.flow_control.num_instructions.Value();
+                        pushRange(target, target + count);
+                    }
+                }
+            } else if (id == nihstro::OpCode::Id::CALL ||
+                       id == nihstro::OpCode::Id::CALLC) {
+                if (sp + 1U >= stack.size()) {
+                    stackOverflow = true;
+                    break;
+                }
+                const size_t target = instr.flow_control.dest_offset.Value();
+                const size_t count = instr.flow_control.num_instructions.Value();
+                pushRange(target, target + count);
+            } else if (id == nihstro::OpCode::Id::LOOP) {
+                if (sp + 2U >= stack.size()) {
+                    stackOverflow = true;
+                    break;
+                }
+                const size_t loopEnd =
+                    static_cast<size_t>(instr.flow_control.dest_offset.Value()) + 1U;
+                pushRange(loopEnd, range.Limit);
+                pushRange(pc + 1U, std::min(loopEnd, static_cast<size_t>(range.Limit)));
+                break;
+            } else if (id == nihstro::OpCode::Id::IFU) {
+                const uint32_t boolId = instr.flow_control.bool_uniform_id.Value();
+                if (boolId < 16U) {
+                    reachedBools |= static_cast<uint16_t>(1U << boolId);
+                    if (sp + 2U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    const size_t elseStart = instr.flow_control.dest_offset.Value();
+                    const size_t elseCount = instr.flow_control.num_instructions.Value();
+                    const size_t afterElse = elseStart + elseCount;
+                    pushRange(afterElse, range.Limit);
+                    if ((rawMask & (1U << boolId)) != 0U) {
+                        pushRange(pc + 1U, std::min(elseStart, static_cast<size_t>(range.Limit)));
+                    } else if (elseCount > 0U) {
+                        pushRange(elseStart, afterElse);
+                    }
+                    break;
+                }
+            } else if (id == nihstro::OpCode::Id::IFC) {
+                if (sp + 2U >= stack.size()) {
+                    stackOverflow = true;
+                    break;
+                }
+                const size_t elseStart = instr.flow_control.dest_offset.Value();
+                const size_t elseCount = instr.flow_control.num_instructions.Value();
+                const size_t afterElse = elseStart + elseCount;
+                pushRange(afterElse, range.Limit);
+                if (elseCount > 0U) {
+                    pushRange(elseStart, afterElse);
+                }
+                pushRange(pc + 1U, std::min(elseStart, static_cast<size_t>(range.Limit)));
+                break;
+            }
+        }
+        if (stackOverflow) break;
+    }
+    if (stackOverflow) {
+        return static_cast<uint16_t>(rawMask & usedBoolMaskFallback);
+    }
+    return static_cast<uint16_t>(rawMask & reachedBools);
+}
+
 std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint>
 BuildSm3dlPicaVertexShaderBlueprint(
     const Sm3dlPicaDrawPacket& packet,

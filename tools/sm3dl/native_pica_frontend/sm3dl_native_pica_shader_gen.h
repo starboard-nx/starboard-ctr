@@ -385,6 +385,36 @@ struct Sm3dlPicaGeneratedVertexShader {
     const Sm3dlPicaDrawPacket& packet,
     uint32_t mainOffset) noexcept;
 
+// Canonicalizes a 16-bit vertex shader boolean uniform mask against the
+// reachable control flow from `mainOffset`: clears both unused bool bits and
+// any bool bits that are only tested inside branches never reached under
+// `rawMask` (e.g. inner IFU/CALLU/JMPU gated by a false outer bool).
+[[nodiscard]] uint16_t CanonicalizeSm3dlPicaVertexBoolMask(
+    std::span<const uint32_t> programWords,
+    uint32_t mainOffset,
+    uint16_t rawMask,
+    uint16_t usedBoolMaskFallback = 0xFFFFU) noexcept;
+
+[[nodiscard]] inline uint16_t CanonicalizeSm3dlPicaVertexBoolMask(
+    const Sm3dlPicaVertexShaderBlueprint& blueprint,
+    uint16_t rawMask) noexcept {
+    return CanonicalizeSm3dlPicaVertexBoolMask(
+        blueprint.ProgramWords, blueprint.VertexMainOffset, rawMask,
+        blueprint.Stats.UsedBoolMask);
+}
+
+[[nodiscard]] inline uint16_t CanonicalizeSm3dlPicaVertexBoolMask(
+    const Sm3dlPicaDrawPacket& packet,
+    uint32_t mainOffset,
+    uint16_t rawMask,
+    uint16_t usedBoolMaskFallback = 0xFFFFU) noexcept {
+    const size_t progWords = std::min<size_t>(
+        packet.VertexShader.ProgramWordCount, packet.VertexShader.Program.size());
+    return CanonicalizeSm3dlPicaVertexBoolMask(
+        std::span<const uint32_t>(packet.VertexShader.Program.data(), progWords),
+        mainOffset, rawMask, usedBoolMaskFallback);
+}
+
 [[nodiscard]] std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint>
 BuildSm3dlPicaVertexShaderBlueprint(
     const Sm3dlPicaDrawPacket& packet,
