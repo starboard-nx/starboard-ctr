@@ -807,6 +807,12 @@ class AzaharTexturePackRuntime final {
     // scene-prewarm decode jobs from older epochs without cancelling live
     // demand loads. Returns the new monotonically increasing epoch (> 0).
     [[nodiscard]] uint64_t AdvanceScenePrewarmEpoch() noexcept;
+    // Lock-free query of the active scene-prewarm epoch (0 before first advance).
+    [[nodiscard]] uint64_t CurrentScenePrewarmEpoch() const noexcept;
+    // Lock-free monotonic revision bumped whenever a texture belonging to the
+    // current scene-prewarm epoch becomes ready in the CPU replacement cache,
+    // enabling O(1) zero-lock short-circuiting of live VRAM pre-upload trickles.
+    [[nodiscard]] uint64_t CurrentScenePrewarmReadyRevision() const noexcept;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);

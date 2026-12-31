@@ -5475,6 +5475,7 @@ class AzaharTexturePackRuntime::Impl {
         if (mScenePrewarmEpoch == 0U) {
             mScenePrewarmEpoch = 1U;
         }
+        mScenePrewarmEpochAtomic.store(mScenePrewarmEpoch, std::memory_order_release);
         mCurrentScenePrewarmHashes.clear();
         mCurrentScenePrewarmHashSet.clear();
         mPendingScenePrewarmLoads = 0U;
@@ -5495,6 +5496,14 @@ class AzaharTexturePackRuntime::Impl {
         SyncPendingLoadsLocked();
         mIdle.notify_all();
         return mScenePrewarmEpoch;
+    }
+
+    uint64_t CurrentScenePrewarmEpoch() const noexcept {
+        return mScenePrewarmEpochAtomic.load(std::memory_order_acquire);
+    }
+
+    uint64_t CurrentScenePrewarmReadyRevision() const noexcept {
+        return mScenePrewarmReadyRevisionAtomic.load(std::memory_order_acquire);
     }
 
     void SetHashAliases(std::span<const AzaharTextureHashAlias> aliases) {
@@ -5695,6 +5704,7 @@ class AzaharTexturePackRuntime::Impl {
                     mOverlayResidentSizes.insert_or_assign(chosenHash, bytes);
                     mOverlayResidentBytes += bytes;
                     SyncLoadedTexturesLocked();
+                    NoteScenePrewarmReadyIfTrackedLocked(chosenHash);
                 }
             }
         }
@@ -6379,7 +6389,7 @@ class AzaharTexturePackRuntime::Impl {
         }
         const uint64_t lookupHash = chosen.LookupHash;
         const IndexedTexture& chosenTexture = *chosen.Indexed;
-        RecordCurrentScenePrewarmHashLocked(lookupHash);
+        const bool newlyRecordedSceneHash = RecordCurrentScenePrewarmHashLocked(lookupHash);
         const uint64_t sourceId = ReplacementSourceId(
             chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash, mConfiguration.GenerateMipmaps,
             mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch, /*uiTexture=*/false,
@@ -6398,6 +6408,8 @@ class AzaharTexturePackRuntime::Impl {
             ReleaseProactiveResidentAccountingLocked(lookupHash);
             ReleaseBackgroundPrewarmResidentAccountingLocked(lookupHash);
             ReleaseOverlayResidentAccountingLocked(lookupHash);
+        } else if (newlyRecordedSceneHash && !cachedStale) {
+            NoteScenePrewarmReadyIfTrackedLocked(lookupHash);
         }
         if (cachedStale &&
             !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
@@ -6926,13 +6938,20 @@ class AzaharTexturePackRuntime::Impl {
                job.ScenePrewarmEpoch == mScenePrewarmEpoch &&
                job.Generation == mGeneration;
     }
-    void RecordCurrentScenePrewarmHashLocked(uint64_t hash) {
+    bool RecordCurrentScenePrewarmHashLocked(uint64_t hash) {
         static constexpr size_t kMaxCurrentScenePrewarmHashes = 1024U;
         if (hash == 0U || mCurrentScenePrewarmHashes.size() >= kMaxCurrentScenePrewarmHashes) {
-            return;
+            return false;
         }
         if (mCurrentScenePrewarmHashSet.insert(hash).second) {
             mCurrentScenePrewarmHashes.push_back(hash);
+            return true;
+        }
+        return false;
+    }
+    void NoteScenePrewarmReadyIfTrackedLocked(uint64_t hash) noexcept {
+        if (hash != 0U && mCurrentScenePrewarmHashSet.contains(hash)) {
+            mScenePrewarmReadyRevisionAtomic.fetch_add(1U, std::memory_order_release);
         }
     }
     [[nodiscard]] std::chrono::steady_clock::time_point TraceNow() const noexcept {
@@ -7438,6 +7457,7 @@ class AzaharTexturePackRuntime::Impl {
                 ReleaseOverlayResidentAccountingLocked(job.Hash);
                 mReplacementCache.insert_or_assign(job.Hash, std::move(patched));
                 SyncLoadedTexturesLocked();
+                NoteScenePrewarmReadyIfTrackedLocked(job.Hash);
             }
             if (!failure.empty()) {
                 mLastError = std::move(failure);
@@ -7505,6 +7525,7 @@ class AzaharTexturePackRuntime::Impl {
                         mProactiveResidentBytes += bytes;
                         mProactivePrewarmLoadedCount.fetch_add(1U, std::memory_order_acq_rel);
                         SyncLoadedTexturesLocked();
+                        NoteScenePrewarmReadyIfTrackedLocked(job.Hash);
                     } else {
                         // Budget reached: drop remaining proactive queue entries cleanly.
                         mRetiredReplacements.push_back(std::move(replacement));
@@ -7609,6 +7630,7 @@ class AzaharTexturePackRuntime::Impl {
                             ReleaseBackgroundPrewarmResidentAccountingLocked(job.Hash);
                             mReplacementCache.insert_or_assign(job.Hash, material->ColorReplacement);
                             SyncLoadedTexturesLocked();
+                            NoteScenePrewarmReadyIfTrackedLocked(job.Hash);
                         }
                         if (material) {
                             mMaterialCache.insert_or_assign(job.Hash, std::move(material));
@@ -7635,6 +7657,7 @@ class AzaharTexturePackRuntime::Impl {
                                     mBackgroundPrewarmResidentSizes.insert_or_assign(job.Hash, bytes);
                                     mBackgroundPrewarmResidentBytes += bytes;
                                     SyncLoadedTexturesLocked();
+                                    NoteScenePrewarmReadyIfTrackedLocked(job.Hash);
                                 } else {
                                     mRetiredReplacements.push_back(std::move(replacement));
                                     DropRemainingBackgroundPrewarmLocked();
@@ -7645,6 +7668,7 @@ class AzaharTexturePackRuntime::Impl {
                                 ReleaseBackgroundPrewarmResidentAccountingLocked(job.Hash);
                                 mReplacementCache.insert_or_assign(job.Hash, std::move(replacement));
                                 SyncLoadedTexturesLocked();
+                                NoteScenePrewarmReadyIfTrackedLocked(job.Hash);
                             }
                         }
                         if (!failure.empty()) {
@@ -9160,6 +9184,8 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<uint32_t> mPendingLoadsCountAtomic{0U};
     std::atomic<uint32_t> mPendingDemandLoadsCountAtomic{0U};
     std::atomic<uint32_t> mPendingScenePrewarmLoadsCountAtomic{0U};
+    std::atomic<uint64_t> mScenePrewarmEpochAtomic{0U};
+    std::atomic<uint64_t> mScenePrewarmReadyRevisionAtomic{0U};
     std::atomic<bool> mProactivePendingAtomic{false};
     std::atomic<void (*)(const char*)> mTraceCallback{nullptr};
     std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
@@ -9342,6 +9368,14 @@ void AzaharTexturePackRuntime::CollectReadyPrewarmReplacements(
 
 uint64_t AzaharTexturePackRuntime::AdvanceScenePrewarmEpoch() noexcept {
     return mImpl->AdvanceScenePrewarmEpoch();
+}
+
+uint64_t AzaharTexturePackRuntime::CurrentScenePrewarmEpoch() const noexcept {
+    return mImpl->CurrentScenePrewarmEpoch();
+}
+
+uint64_t AzaharTexturePackRuntime::CurrentScenePrewarmReadyRevision() const noexcept {
+    return mImpl->CurrentScenePrewarmReadyRevision();
 }
 
 uint64_t AzaharTexturePackRuntime::ResolveHashAlias(uint64_t hash) const noexcept {

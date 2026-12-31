@@ -282,7 +282,20 @@ class PicaResources {
     void PreUploadBootReplacements(uint64_t budgetNs = 1'500'000ULL,
                                    uint64_t budgetBytes = 2ULL << 20,
                                    bool includeScenePrewarm = false,
-                                   bool bypassStripQueue = false);
+                                   bool bypassStripQueue = false,
+                                   bool publishDeferred = true);
+    [[nodiscard]] uint64_t LastTrickledScenePrewarmReadyRev() const noexcept {
+        return mLastTrickledSceneReadyRev;
+    }
+    [[nodiscard]] uint64_t PriorFrameUploadNs() const noexcept {
+        return mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame;
+    }
+    [[nodiscard]] bool ReplacementUploadDeferredThisFrame() const noexcept {
+        return mReplacementUploadDeferredThisFrame;
+    }
+    [[nodiscard]] size_t PendingStripUploadsCount() const noexcept {
+        return mPendingStripUploads.size();
+    }
     // Publishes whether any pack resolve or GPU replacement upload remained
     // pending during this frame's PICA draws so the transition curtain sees
     // the exact state of the frame just recorded before swap/present.
@@ -1077,6 +1090,8 @@ class PicaResources {
         uint64_t Generation = 0U;
         uint8_t Format = 0U;
         bool ColorTransformApplied = false;
+        uint64_t ScenePrewarmEpoch = 0U;
+        bool FromScenePrewarm = false;
     };
     struct PendingStripUpload {
         uint64_t SourceId = 0U;
@@ -1093,6 +1108,8 @@ class PicaResources {
         uint8_t ReplacementFormat = 0U;
         bool IsBlockCompressed = false;
         bool IsBootPreUpload = false;
+        bool FromScenePrewarm = false;
+        uint64_t ScenePrewarmEpoch = 0U;
         bool ColorTransformApplied = false;
         bool OpaqueAlpha = false;
         bool DedicatedBlock = false;
@@ -1112,19 +1129,34 @@ class PicaResources {
         }
         return false;
     }
+    [[nodiscard]] bool HasPendingStripUploadSourceId(uint64_t sourceId) const noexcept {
+        if (sourceId == 0U) {
+            return false;
+        }
+        for (const PendingStripUpload& entry : mPendingStripUploads) {
+            if (entry.SourceId == sourceId) {
+                return true;
+            }
+        }
+        return false;
+    }
     void PollStripStagingRing() noexcept;
     void AbandonPendingStripUpload(PendingStripUpload& entry, bool retireForGpu) noexcept;
     void AbandonPendingStripUploadBySourceId(uint64_t sourceId, bool retireForGpu) noexcept;
     void ClearPendingStripUploads(bool retireForGpu) noexcept;
     bool EnqueuePendingStripUpload(
         const std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr,
-        DkImageFormat dkFormat, uint32_t levels, uint32_t elemBytes, bool isBootPreUpload);
+        DkImageFormat dkFormat, uint32_t levels, uint32_t elemBytes, bool isBootPreUpload,
+        bool fromScenePrewarm = false, uint64_t scenePrewarmEpoch = 0U);
     void AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLargeStrips, bool allowBootEntries,
                                     bool boosted = false);
+    void PruneStaleScenePreUploadedReplacements(uint64_t currentSceneEpoch) noexcept;
     void ClearPreUploadedReplacements(bool retireForGpu) noexcept;
     std::unordered_map<uint64_t, PreUploadedReplacement> mPreUploadedReplacements;
     std::unordered_set<uint64_t> mPreUploadAttemptedSourceIds;
     uint64_t mPreUploadGeneration = 0U;
+    uint64_t mLastPrunedPreUploadEpoch = 0U;
+    uint64_t mLastTrickledSceneReadyRev = 0U;
     std::vector<std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>> mPreUploadedReplacementScratch;
     DkMemBlock mStripStagingBlock = nullptr;
     uint8_t* mStripStagingCpu = nullptr;

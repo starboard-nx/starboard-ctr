@@ -1,6 +1,7 @@
 // Native PICA on Vulkan: texture records, storage, uploads and materials.
 #ifdef ENABLE_SM3DL_VULKAN
 #include "gfx_vulkan_pica_internal.h"
+#include "fast/backends/gfx_deko3d.h"
 #include "sm3dl/renderer/texture_color_transform.h"
 
 #include <mutex>
@@ -557,6 +558,7 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
         NativePicaTextureKey replacementKey = key;
         replacementKey.CustomReplacement = true;
         if (!shadow2d) {
+            mHadPicaTextureResolveThisFrame = true;
             if (const auto replacement =
                     mNativePicaTextures.find(replacementKey);
                 replacement != mNativePicaTextures.end()) {
@@ -587,14 +589,22 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                     replacementKey.ReplacementGeneration = resolved.Replacement->Generation;
                     const uint64_t replacementBytes =
                         resolved.Replacement->Rgba8->size();
+                    const bool curtainBoost =
+                        Deko3dOpaqueBlackoutActive() ||
+                        ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance()
+                            .TransitionCurtainDrainActive();
+                    const uint64_t uploadBudgetBytes =
+                        curtainBoost ? (kCustomTextureUploadBudgetBytes * 4ULL)
+                                     : kCustomTextureUploadBudgetBytes;
+                    mHadPicaTextureResolveThisFrame = true;
                     const bool budgetAvailable =
                         mCustomTextureUploadBytesThisFrame == 0U ||
-                        (mCustomTextureUploadBytesThisFrame <
-                             kCustomTextureUploadBudgetBytes &&
+                        (mCustomTextureUploadBytesThisFrame < uploadBudgetBytes &&
                          replacementBytes <=
-                             kCustomTextureUploadBudgetBytes -
-                                 mCustomTextureUploadBytesThisFrame);
+                             uploadBudgetBytes - mCustomTextureUploadBytesThisFrame);
                     if (!budgetAvailable) {
+                        mCustomTextureUploadDeferredThisFrame = true;
+                        Deko3d::SetPendingReplacementUploads(true);
                         return ensureTextureUploaded(found->first, record);
                     }
                     std::vector<uint8_t> transformedReplacement;
@@ -646,6 +656,7 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                     if (inserted) {
                         mCustomTextureUploadBytesThisFrame +=
                             replacementBytes;
+                        Deko3d::RecordCompletedReplacementUpload();
                     }
                     return promoted;
                 }
@@ -805,13 +816,23 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                 replacementKey.ReplacementGeneration = replacementResult.Replacement->Generation;
                 const uint64_t replacementBytes =
                     replacementResult.Replacement->Rgba8->size();
+                const bool curtainBoost =
+                    Deko3dOpaqueBlackoutActive() ||
+                    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance()
+                        .TransitionCurtainDrainActive();
+                const uint64_t uploadBudgetBytes =
+                    curtainBoost ? (kCustomTextureUploadBudgetBytes * 4ULL)
+                                 : kCustomTextureUploadBudgetBytes;
+                mHadPicaTextureResolveThisFrame = true;
                 const bool budgetAvailable =
                     mCustomTextureUploadBytesThisFrame == 0U ||
-                    (mCustomTextureUploadBytesThisFrame <
-                         kCustomTextureUploadBudgetBytes &&
+                    (mCustomTextureUploadBytesThisFrame < uploadBudgetBytes &&
                      replacementBytes <=
-                         kCustomTextureUploadBudgetBytes -
-                             mCustomTextureUploadBytesThisFrame);
+                         uploadBudgetBytes - mCustomTextureUploadBytesThisFrame);
+                if (!budgetAvailable) {
+                    mCustomTextureUploadDeferredThisFrame = true;
+                    Deko3d::SetPendingReplacementUploads(true);
+                }
                 if (budgetAvailable) {
                     std::vector<uint8_t> transformedReplacement;
                     std::span<const uint8_t> replacementPixels =
@@ -871,6 +892,7 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                     if (inserted) {
                         mCustomTextureUploadBytesThisFrame +=
                             replacementBytes;
+                        Deko3d::RecordCompletedReplacementUpload();
                     }
                     return promoted;
                 }

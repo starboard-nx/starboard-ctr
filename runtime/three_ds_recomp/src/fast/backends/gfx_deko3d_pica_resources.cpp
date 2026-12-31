@@ -2370,6 +2370,9 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
             }
         }
     }
+    if (!mPreUploadedReplacements.empty() || !mPendingStripUploads.empty()) {
+        PruneStaleScenePreUploadedReplacements(packRuntime.CurrentScenePrewarmEpoch());
+    }
     if (!mPreUploadedReplacements.empty()) {
         constexpr uint64_t kPreUploadExpireFrames = 3600U;
         for (auto it = mPreUploadedReplacements.begin(); it != mPreUploadedReplacements.end();) {
@@ -6606,7 +6609,8 @@ void PicaResources::AbandonPendingStripUploadBySourceId(uint64_t sourceId, bool 
 
 bool PicaResources::EnqueuePendingStripUpload(
     const std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr,
-    DkImageFormat dkFormat, uint32_t levels, uint32_t elemBytes, bool isBootPreUpload) {
+    DkImageFormat dkFormat, uint32_t levels, uint32_t elemBytes, bool isBootPreUpload,
+    bool fromScenePrewarm, uint64_t scenePrewarmEpoch) {
     if (replacementPtr == nullptr || mDevice == nullptr || mStripStagingFailed) {
         return false;
     }
@@ -6623,6 +6627,13 @@ bool PicaResources::EnqueuePendingStripUpload(
                 it->LastRequestedFrame = mFrame;
                 if (!isBootPreUpload) {
                     it->IsBootPreUpload = false;
+                    it->FromScenePrewarm = false;
+                    it->ScenePrewarmEpoch = 0U;
+                } else if (fromScenePrewarm && it->FromScenePrewarm) {
+                    it->ScenePrewarmEpoch = scenePrewarmEpoch;
+                } else if (!fromScenePrewarm) {
+                    it->FromScenePrewarm = false;
+                    it->ScenePrewarmEpoch = 0U;
                 }
                 return true;
             }
@@ -6670,6 +6681,8 @@ bool PicaResources::EnqueuePendingStripUpload(
     entry.ReplacementFormat = replacementFormat;
     entry.IsBlockCompressed = replacement.IsBlockCompressed();
     entry.IsBootPreUpload = isBootPreUpload;
+    entry.FromScenePrewarm = isBootPreUpload && fromScenePrewarm;
+    entry.ScenePrewarmEpoch = entry.FromScenePrewarm ? scenePrewarmEpoch : 0U;
     entry.ColorTransformApplied = replacement.ColorTransformApplied;
     entry.OpaqueAlpha = replacement.OpaqueAlpha;
     entry.FirstRequestedFrame = mFrame;
@@ -6943,7 +6956,8 @@ void PicaResources::AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLa
                 mPreUploadedReplacements.emplace(
                     entry.SourceId,
                     PreUploadedReplacement{entry.Tex, entry.Generation, entry.ReplacementFormat,
-                                           entry.ColorTransformApplied});
+                                           entry.ColorTransformApplied, entry.ScenePrewarmEpoch,
+                                           entry.FromScenePrewarm});
                 entry.Tex.GpuResidentRegisteredHash = 0U;
                 entry.Tex.Allocation = {};
                 entry.Tex.ImageSlot = 0U;
@@ -6965,6 +6979,39 @@ void PicaResources::AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLa
     }
 }
 
+void PicaResources::PruneStaleScenePreUploadedReplacements(uint64_t currentSceneEpoch) noexcept {
+    if (currentSceneEpoch == mLastPrunedPreUploadEpoch) {
+        return;
+    }
+    mLastPrunedPreUploadEpoch = currentSceneEpoch;
+    if (!mPreUploadedReplacements.empty()) {
+        for (auto it = mPreUploadedReplacements.begin(); it != mPreUploadedReplacements.end();) {
+            if (ShouldEvictPreUploadedReplacementForEpoch(
+                    it->second.FromScenePrewarm, it->second.ScenePrewarmEpoch, currentSceneEpoch)) {
+                mTextureBytes -= std::min(mTextureBytes, it->second.Tex.Bytes);
+                RetireImage(it->second.Tex, std::min(it->second.Tex.LastUsedFrame, mFrame));
+                it = mPreUploadedReplacements.erase(it);
+                mStats.TextureBytes = mTextureBytes;
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (!mPendingStripUploads.empty()) {
+        for (size_t i = 0U; i < mPendingStripUploads.size();) {
+            PendingStripUpload& entry = mPendingStripUploads[i];
+            if (entry.IsBootPreUpload &&
+                ShouldEvictPreUploadedReplacementForEpoch(
+                    entry.FromScenePrewarm, entry.ScenePrewarmEpoch, currentSceneEpoch)) {
+                AbandonPendingStripUpload(entry, /*retireForGpu=*/true);
+                mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+}
+
 void PicaResources::ClearPreUploadedReplacements(bool retireForGpu) noexcept {
     for (auto& [sourceId, entry] : mPreUploadedReplacements) {
         mTextureBytes -= std::min(mTextureBytes, entry.Tex.Bytes);
@@ -6977,16 +7024,20 @@ void PicaResources::ClearPreUploadedReplacements(bool retireForGpu) noexcept {
     mPreUploadedReplacements.clear();
     mPreUploadAttemptedSourceIds.clear();
     mPreUploadGeneration = 0U;
+    mLastPrunedPreUploadEpoch = 0U;
+    mLastTrickledSceneReadyRev = 0U;
     mStats.TextureBytes = mTextureBytes;
 }
 
 void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budgetBytes,
-                                              bool includeScenePrewarm, bool bypassStripQueue) {
+                                              bool includeScenePrewarm, bool bypassStripQueue,
+                                              bool publishDeferred) {
     if (!mFrameTexturePackActive || mDevice == nullptr || !mDevice->FrameOpen() || budgetNs == 0U ||
         budgetBytes == 0U) {
         return;
     }
-    if (includeScenePrewarm) {
+    const bool isLiveTrickle = includeScenePrewarm && !bypassStripQueue && !publishDeferred;
+    if (includeScenePrewarm && publishDeferred) {
         mPreUploadCheckedThisFrame = true;
     }
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
@@ -7002,10 +7053,16 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         ClearPreUploadedReplacements(/*retireForGpu=*/true);
     }
     mPreUploadGeneration = packGen;
+    const uint64_t currentSceneEpoch = packRuntime.CurrentScenePrewarmEpoch();
+    const uint64_t sceneReadyRev = includeScenePrewarm ? packRuntime.CurrentScenePrewarmReadyRevision() : 0U;
+    PruneStaleScenePreUploadedReplacements(currentSceneEpoch);
     constexpr size_t kMaxPreUploadedTextures = 256U;
     constexpr uint64_t kMaxSinglePreUploadBytes = 24ULL << 20;
     if (mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
         mTextureBytes + (8ULL << 20) >= mBudgetBytes) {
+        if (isLiveTrickle && sceneReadyRev != 0U) {
+            mLastTrickledSceneReadyRev = sceneReadyRev;
+        }
         return;
     }
     const uint64_t priorFrameUploadNs = mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame;
@@ -7019,6 +7076,9 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
                                                         kMaxPreUploadedTextures);
     }
     if (mPreUploadedReplacementScratch.empty()) {
+        if (includeScenePrewarm && sceneReadyRev != 0U) {
+            mLastTrickledSceneReadyRev = sceneReadyRev;
+        }
         return;
     }
     const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
@@ -7026,6 +7086,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
     const auto startTime = std::chrono::steady_clock::now();
     uint64_t uploadedBytes = 0U;
     uint32_t uploadedCount = 0U;
+    uint32_t stripEnqueuedCount = 0U;
     bool deferredRemaining = false;
     const uint64_t maxDirectBytes = bypassStripQueue ? kMaxSinglePreUploadBytes : (16ULL << 20);
     for (const auto& replacementPtr : mPreUploadedReplacementScratch) {
@@ -7039,6 +7100,9 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             continue;
         }
         if (mPreUploadedReplacements.contains(replacement.SourceId)) {
+            continue;
+        }
+        if (!bypassStripQueue && HasPendingStripUploadSourceId(replacement.SourceId)) {
             continue;
         }
         if (includeScenePrewarm) {
@@ -7118,15 +7182,31 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             }
             continue;
         }
+        const bool entryFromScenePrewarm =
+            includeScenePrewarm && currentSceneEpoch != 0U &&
+            !packRuntime.IsBootPrewarmHash(replacement.NativeHash);
+        const uint64_t entrySceneEpoch = entryFromScenePrewarm ? currentSceneEpoch : 0U;
         if (!bypassStripQueue && !mStripStagingFailed &&
             ShouldUsePicaStripReplacementUpload(replacement.Width, replacement.Height, stagingBytes,
                                                 /*hasRenderThreadTransform=*/false, /*expandToRgba8=*/false,
                                                 replacement.SourceId, replacement.UiTexture)) {
+            if (isLiveTrickle &&
+                (stripEnqueuedCount >= 1U ||
+                 mPendingStripUploads.size() >= kLiveScenePrewarmTrickleMaxPendingStrips)) {
+                deferredRemaining = true;
+                break;
+            }
             if (EnqueuePendingStripUpload(replacementPtr, dkFormat, levels,
-                                          isBlockCompressed ? srcBlockBytes : srcBpp, /*isBootPreUpload=*/true)) {
+                                          isBlockCompressed ? srcBlockBytes : srcBpp,
+                                          /*isBootPreUpload=*/true, entryFromScenePrewarm,
+                                          entrySceneEpoch)) {
+                ++stripEnqueuedCount;
                 if (!includeScenePrewarm) {
                     mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
                 }
+            } else if (includeScenePrewarm) {
+                deferredRemaining = true;
+                break;
             }
             continue;
         }
@@ -7212,16 +7292,22 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         mPreUploadedReplacements.emplace(
             replacement.SourceId,
             PreUploadedReplacement{texture, packGen, static_cast<uint8_t>(replacement.Format),
-                                   replacement.ColorTransformApplied});
+                                   replacement.ColorTransformApplied, entrySceneEpoch,
+                                   entryFromScenePrewarm});
         RecordCompletedReplacementUpload();
         uploadedBytes += stagingBytes;
         ++uploadedCount;
     }
     mPreUploadedReplacementScratch.clear();
-    if (includeScenePrewarm && deferredRemaining) {
-        NoteReplacementUploadDeferredThisFrame();
+    if (includeScenePrewarm) {
+        if (publishDeferred && deferredRemaining) {
+            NoteReplacementUploadDeferredThisFrame();
+        }
+        if (!deferredRemaining && sceneReadyRev != 0U) {
+            mLastTrickledSceneReadyRev = sceneReadyRev;
+        }
     }
-    if (!mPendingStripUploads.empty()) {
+    if (!mPendingStripUploads.empty() && !isLiveTrickle) {
         const uint64_t elapsedNs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
         if (priorFrameUploadNs + elapsedNs < budgetNs) {

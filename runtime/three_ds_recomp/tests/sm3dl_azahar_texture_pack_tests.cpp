@@ -4260,21 +4260,36 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsPrioritizesAct
 
         const uint64_t epoch1 = rt.AdvanceScenePrewarmEpoch();
         ASSERT_GT(epoch1, 0U);
+        EXPECT_EQ(rt.CurrentScenePrewarmEpoch(), epoch1);
+        const uint64_t revBeforeEpoch1 = rt.CurrentScenePrewarmReadyRevision();
         (void)rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, epoch1);
         (void)rt.ResolveByHashOrQueue(hashUnrelated, 16U, 16U, 0U, true);
         rt.WaitForPendingLoads();
+        EXPECT_GT(rt.CurrentScenePrewarmReadyRevision(), revBeforeEpoch1);
+        const uint64_t revAfterUnrelated = rt.CurrentScenePrewarmReadyRevision();
+        // Polling an unrelated cached texture via ResolveByHashOrQueue must not bump scene ready revision.
+        (void)rt.ResolveByHashOrQueue(hashUnrelated, 16U, 16U, 0U, true);
+        EXPECT_EQ(rt.CurrentScenePrewarmReadyRevision(), revAfterUnrelated);
 
         const uint64_t epoch2 = rt.AdvanceScenePrewarmEpoch();
         ASSERT_GT(epoch2, epoch1);
+        EXPECT_EQ(rt.CurrentScenePrewarmEpoch(), epoch2);
         // Stale epoch and epoch=0 are dropped cleanly without polluting the current scene set.
         const auto staleZero = rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, 0U);
         const auto staleOld = rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, epoch1);
         EXPECT_EQ(staleZero.State, AzaharTextureResolveState::Missing);
         EXPECT_EQ(staleOld.State, AzaharTextureResolveState::Missing);
+        EXPECT_EQ(rt.CurrentScenePrewarmReadyRevision(), revAfterUnrelated);
 
         (void)rt.PrewarmSceneTextureByHash(hashSceneA, 16U, 16U, 0U, epoch2);
         (void)rt.PrewarmSceneTextureByHash(hashSceneB, 16U, 16U, 0U, epoch2);
         rt.WaitForPendingLoads();
+        const uint64_t revAfterEpoch2 = rt.CurrentScenePrewarmReadyRevision();
+        EXPECT_GT(revAfterEpoch2, revAfterUnrelated);
+        // Duplicate PrewarmSceneTextureByHash in same epoch must not spuriously bump ready revision.
+        EXPECT_EQ(rt.PrewarmSceneTextureByHash(hashSceneA, 16U, 16U, 0U, epoch2).State,
+                  AzaharTextureResolveState::Ready);
+        EXPECT_EQ(rt.CurrentScenePrewarmReadyRevision(), revAfterEpoch2);
 
         const uint64_t gen = rt.PackGeneration();
         ASSERT_GT(gen, 0U);
@@ -4293,12 +4308,19 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsPrioritizesAct
         rt.CollectReadyPrewarmReplacements(gen + 42U, ready, 128U);
         EXPECT_TRUE(ready.empty());
 
-        // Re-requesting an already-cached texture in a new epoch returns Ready immediately
-        // and records it into the active epoch list for VRAM pre-upload.
+        // Re-requesting an already-cached texture in a new epoch returns Ready immediately,
+        // records it into the active epoch list for VRAM pre-upload, and bumps ready revision once.
         const uint64_t epoch3 = rt.AdvanceScenePrewarmEpoch();
+        EXPECT_EQ(rt.CurrentScenePrewarmEpoch(), epoch3);
         const auto cachedHit = rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, epoch3);
         EXPECT_EQ(cachedHit.State, AzaharTextureResolveState::Ready);
         EXPECT_EQ(rt.PendingScenePrewarmLoadsCount(), 0U);
+        const uint64_t revAfterEpoch3 = rt.CurrentScenePrewarmReadyRevision();
+        EXPECT_GT(revAfterEpoch3, revAfterEpoch2);
+        // Second call in epoch3 is idempotent on ready revision.
+        EXPECT_EQ(rt.PrewarmSceneTextureByHash(hashOldScene, 16U, 16U, 0U, epoch3).State,
+                  AzaharTextureResolveState::Ready);
+        EXPECT_EQ(rt.CurrentScenePrewarmReadyRevision(), revAfterEpoch3);
         rt.CollectReadyPrewarmReplacements(gen, ready, 128U);
         ASSERT_EQ(ready.size(), 2U);
         EXPECT_EQ(ready[0]->NativeHash, hashOldScene);

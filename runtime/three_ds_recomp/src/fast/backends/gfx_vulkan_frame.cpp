@@ -1,6 +1,7 @@
 // Vulkan backend: presentation settings and the frame (StartFrame, EndFrame, FinishRender).
 #ifdef ENABLE_SM3DL_VULKAN
 #include "gfx_vulkan_internal.h"
+#include "fast/backends/gfx_deko3d.h"
 #include "fast/sm3dl/grass_stage_profile.h"
 #include "fast/renderer3ds/pica_surface_debug.h"
 #include "fast/renderer3ds/pica_surface_emission.h"
@@ -307,6 +308,8 @@ void GfxRenderingAPIVulkan::StartFrame() {
     mGrassSurfaceOccurrencesThisFrame.clear();
     mNativePicaDepthWritingDrawsThisFrame = 0;
     mCustomTextureUploadBytesThisFrame = 0;
+    mCustomTextureUploadDeferredThisFrame = false;
+    mHadPicaTextureResolveThisFrame = false;
     if (mFrameCounter > 3U) {
         Sm3dl::GrassSceneBridge::Instance().PruneBeforeFrame(mFrameCounter - 2U);
     }
@@ -918,6 +921,9 @@ void GfxRenderingAPIVulkan::EndFrame() {
                              mInFlightFences[mCurrentFrame],
                              mRenderFinishedSemaphores[mCurrentImage]);
     mGpuCopySubmittedFrames[mCurrentFrame] = mFrameCounter;
+    if (mHadPicaTextureResolveThisFrame || mCustomTextureUploadDeferredThisFrame) {
+        Deko3d::SetPendingReplacementUploads(mCustomTextureUploadDeferredThisFrame);
+    }
     mFrameActive = false;
     mFrameSubmitted = true;
 }

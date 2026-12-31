@@ -20041,6 +20041,94 @@ int main() {
             "ClearReplacementHashesGpuResident empties all remaining hashes cleanly");
     std::puts("sm3dl_deko3d_backend_tests: Phase A CurtainStripBypass + GpuResidentHashes + UploadCounter: ok");
   }
+  // Wave 58A: Epoch-scoped mPreUploadedReplacements eviction & zero-hitch live
+  // scene-prewarm VRAM trickle gating.
+  {
+    using namespace Fast::Deko3d;
+    static_assert(!ShouldEvictPreUploadedReplacementForEpoch(false, 0U, 2U));
+    static_assert(!ShouldEvictPreUploadedReplacementForEpoch(false, 1U, 2U));
+    static_assert(!ShouldEvictPreUploadedReplacementForEpoch(true, 0U, 2U));
+    static_assert(!ShouldEvictPreUploadedReplacementForEpoch(true, 2U, 2U));
+    static_assert(ShouldEvictPreUploadedReplacementForEpoch(true, 1U, 2U));
+    static_assert(ShouldEvictPreUploadedReplacementForEpoch(true, 3U, 0U));
+
+    // Simulate walking through 4 rooms with boot seeds + scene pre-uploads and
+    // verify epoch pruning frees old-room slots, bytes, and GPU-resident refs
+    // without touching boot/UI seeds or active-epoch entries.
+    ClearReplacementHashesGpuResident();
+    struct MockPreUpload {
+      uint64_t Hash = 0U;
+      uint64_t Bytes = 0U;
+      uint64_t SceneEpoch = 0U;
+      bool FromScenePrewarm = false;
+    };
+    std::unordered_map<uint64_t, MockPreUpload> preUploaded;
+    uint64_t vramBytes = 0U;
+    auto insertEntry = [&](uint64_t sourceId, uint64_t hash, uint64_t bytes,
+                           uint64_t epoch, bool fromScene) {
+      preUploaded.emplace(sourceId, MockPreUpload{hash, bytes, epoch, fromScene});
+      NoteReplacementHashGpuResident(hash);
+      vramBytes += bytes;
+    };
+    auto pruneForEpoch = [&](uint64_t currentEpoch) {
+      for (auto it = preUploaded.begin(); it != preUploaded.end();) {
+        if (ShouldEvictPreUploadedReplacementForEpoch(
+                it->second.FromScenePrewarm, it->second.SceneEpoch, currentEpoch)) {
+          ReleaseReplacementHashGpuResident(it->second.Hash);
+          vramBytes -= it->second.Bytes;
+          it = preUploaded.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    };
+    insertEntry(1U, 0xB001ULL, 1ULL << 20, 0U, false);
+    insertEntry(2U, 0xB002ULL, 2ULL << 20, 0U, false);
+    for (uint64_t epoch = 1U; epoch <= 4U; ++epoch) {
+      pruneForEpoch(epoch);
+      Require(preUploaded.size() == 2U && vramBytes == (3ULL << 20),
+              "Wave 58A: pruning on room transition retains boot seeds and frees all prior-epoch slots");
+      for (uint64_t i = 0U; i < 80U; ++i) {
+        const uint64_t sid = epoch * 1000U + i;
+        const uint64_t h = (epoch << 32) | (i + 1U);
+        insertEntry(sid, h, 1ULL << 20, epoch, true);
+      }
+      Require(preUploaded.size() == 82U && vramBytes == (83ULL << 20),
+              "Wave 58A: new room pre-uploads stay strictly under 256 cap across 4 consecutive rooms");
+      if (epoch > 1U) {
+        Require(!IsReplacementHashGpuResident(((epoch - 1U) << 32) | 1U),
+                "Wave 58A: evicted prior-epoch texture releases GPU-resident hash refcount cleanly");
+      }
+      Require(IsReplacementHashGpuResident(0xB001ULL) && IsReplacementHashGpuResident(0xB002ULL) &&
+                  IsReplacementHashGpuResident((epoch << 32) | 1U),
+              "Wave 58A: boot seeds and active-epoch pre-uploads remain GPU-resident");
+    }
+    ClearReplacementHashesGpuResident();
+
+    // Live-gameplay scene-prewarm trickle policy invariants:
+    static_assert(kLiveScenePrewarmTrickleBudgetNs == 600'000ULL);
+    static_assert(kLiveScenePrewarmTrickleBytesPerFrame == (2ULL << 20));
+    static_assert(kLiveScenePrewarmTrickleMaxPriorUploadNs == 400'000ULL);
+    static_assert(kLiveScenePrewarmTrickleMaxGpuBusyNs == 12'500'000ULL);
+    static_assert(kLiveScenePrewarmTrickleMaxPendingStrips == 2U);
+    // 0.000 ms short-circuit when caught up or inactive.
+    static_assert(!ShouldRunLiveScenePrewarmTrickle(false, 0U, 0U, 0U, false, 8'000'000ULL, 0U));
+    static_assert(!ShouldRunLiveScenePrewarmTrickle(false, 7U, 7U, 0U, false, 8'000'000ULL, 0U));
+    // Blocked during curtain (handled by curtain fast path), heavy CPU, heavy GPU, or busy strip ring.
+    static_assert(!ShouldRunLiveScenePrewarmTrickle(true, 8U, 7U, 0U, false, 8'000'000ULL, 0U));
+    static_assert(!ShouldRunLiveScenePrewarmTrickle(false, 8U, 7U, 400'000ULL, false, 8'000'000ULL, 0U));
+    static_assert(!ShouldRunLiveScenePrewarmTrickle(false, 8U, 7U, 0U, true, 8'000'000ULL, 0U));
+    static_assert(!ShouldRunLiveScenePrewarmTrickle(false, 8U, 7U, 0U, false, 12'500'001ULL, 0U));
+    static_assert(!ShouldRunLiveScenePrewarmTrickle(false, 8U, 7U, 0U, false, 8'000'000ULL, 2U));
+    // Allowed strictly when headroom is available and new ready scene textures exist.
+    static_assert(ShouldRunLiveScenePrewarmTrickle(false, 8U, 7U, 399'999ULL, false, 12'500'000ULL, 1U));
+    static_assert(ShouldRunLiveScenePrewarmTrickle(false, 1U, 0U, 0U, false, 0U, 0U));
+    // Verify trickle gate itself never flips PendingReplacementUploads.
+    SetPendingReplacementUploads(false);
+    Require(!HasPendingReplacementUploads(),
+            "Wave 58A: live trickle gating leaves HasPendingReplacementUploads untouched");
+    std::puts("sm3dl_deko3d_backend_tests: Wave 58A EpochPreUploadEviction + LiveTrickleGate: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

@@ -540,16 +540,30 @@ void GfxRenderingAPIDeko3d::EndFrame() {
                 }
             });
             if (mResourcesFrame == mDevice.Frame()) {
+                const auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
                 const bool curtainPreupload =
-                    Deko3dOpaqueBlackoutActive() ||
-                    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().TransitionCurtainDrainActive();
+                    Deko3dOpaqueBlackoutActive() || packRuntime.TransitionCurtainDrainActive();
                 if (curtainPreupload) {
                     mResources.PreUploadBootReplacements(8'000'000ULL, 24ULL << 20,
                                                          /*includeScenePrewarm=*/true,
-                                                         /*bypassStripQueue=*/true);
+                                                         /*bypassStripQueue=*/true,
+                                                         /*publishDeferred=*/true);
                 } else if (mResourcesFrame < 180U &&
                            (mPartFrame != mDevice.Frame() || mDrawsThisFrame <= 16U)) {
                     mResources.PreUploadBootReplacements(1'500'000ULL, 2ULL << 20);
+                } else if (Deko3d::ShouldRunLiveScenePrewarmTrickle(
+                               /*curtainPreupload=*/false,
+                               packRuntime.CurrentScenePrewarmReadyRevision(),
+                               mResources.LastTrickledScenePrewarmReadyRev(),
+                               mResources.PriorFrameUploadNs(),
+                               mResources.ReplacementUploadDeferredThisFrame(),
+                               mRecentGpuBusyNs,
+                               mResources.PendingStripUploadsCount())) {
+                    mResources.PreUploadBootReplacements(Deko3d::kLiveScenePrewarmTrickleBudgetNs,
+                                                         Deko3d::kLiveScenePrewarmTrickleBytesPerFrame,
+                                                         /*includeScenePrewarm=*/true,
+                                                         /*bypassStripQueue=*/false,
+                                                         /*publishDeferred=*/false);
                 }
             }
         }

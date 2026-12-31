@@ -1302,6 +1302,8 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI,
         mPointShadowSchedulePlan;
     uint64_t mFrameAzaharTextureGeneration = 0;
     uint64_t mCustomTextureUploadBytesThisFrame = 0;
+    bool mCustomTextureUploadDeferredThisFrame = false;
+    bool mHadPicaTextureResolveThisFrame = false;
     std::map<std::vector<uint8_t>, Renderer3ds::PicaDevicePipelineRecord> mNativePicaPipelines;
     uint64_t mNextPicaPipelineId = 1;
     uint64_t mNativePicaVulkanPipelineCreations = 0;

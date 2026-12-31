@@ -10294,6 +10294,46 @@ inline constexpr size_t kPicaMaxPendingStripUploads = 8U;
     return curtainDrain || curtainHdDrain || opaqueBlackout;
 }
 
+// Epoch-scoped eviction predicate for unused mPreUploadedReplacements and
+// prewarm strip entries: evicts stale off-camera scene-prewarm textures when
+// the active scene epoch advances while never touching boot/UI seeds or
+// current-epoch entries.
+[[nodiscard]] constexpr bool ShouldEvictPreUploadedReplacementForEpoch(
+    bool fromScenePrewarm, uint64_t entrySceneEpoch, uint64_t currentSceneEpoch) noexcept {
+    return fromScenePrewarm && entrySceneEpoch != 0U && entrySceneEpoch != currentSceneEpoch;
+}
+
+// Zero-hitch live-gameplay VRAM trickle budgets for off-camera scene-prewarm
+// textures that finish decoding during seamless transitions or after a black
+// curtain lifts. Large textures route through the non-hitching strip queue
+// (bypassStripQueue=false) strictly when both CPU and GPU have headroom.
+inline constexpr uint64_t kLiveScenePrewarmTrickleBudgetNs = 600'000ULL;
+inline constexpr uint64_t kLiveScenePrewarmTrickleBytesPerFrame = 2ULL << 20;
+inline constexpr uint64_t kLiveScenePrewarmTrickleMaxPriorUploadNs = 400'000ULL;
+inline constexpr uint64_t kLiveScenePrewarmTrickleMaxGpuBusyNs = 12'500'000ULL;
+inline constexpr size_t kLiveScenePrewarmTrickleMaxPendingStrips = 2U;
+
+[[nodiscard]] constexpr bool ShouldRunLiveScenePrewarmTrickle(
+    bool curtainPreupload,
+    uint64_t readyRevision,
+    uint64_t lastTrickledRevision,
+    uint64_t priorFrameUploadNs,
+    bool replacementUploadDeferredThisFrame,
+    uint64_t recentGpuBusyNs,
+    size_t pendingStripUploadsCount) noexcept {
+    if (curtainPreupload || readyRevision == 0U || readyRevision == lastTrickledRevision) {
+        return false;
+    }
+    if (replacementUploadDeferredThisFrame ||
+        priorFrameUploadNs >= kLiveScenePrewarmTrickleMaxPriorUploadNs) {
+        return false;
+    }
+    if (recentGpuBusyNs > kLiveScenePrewarmTrickleMaxGpuBusyNs) {
+        return false;
+    }
+    return pendingStripUploadsCount < kLiveScenePrewarmTrickleMaxPendingStrips;
+}
+
 // Computes the horizontal strip height (in texel rows) for a single mip level:
 //   - Always <= baseStripRows (default 256) and sized so one strip fits in
 //     maxStripBytes (default 2 MiB, >= 1 row or >= 4 rows for BC).
