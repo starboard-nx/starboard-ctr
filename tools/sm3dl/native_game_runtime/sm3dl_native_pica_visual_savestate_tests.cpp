@@ -568,6 +568,48 @@ int main() {
                     deferredSched.HasSnapshot(topAfterCopy, 2U) &&
                     backend.Transfers == std::vector<std::string>({"transfer:301", "transfer:302", "present:302"}),
                 "single-pass presentation must capture raw copy once in ns 2");
+
+        // Verify ViewUnexecutedDisplayTransferWork exposes plain LCD transfers
+        // for lazy CPU readback without discharging later raw copy producers.
+        {
+            Sm3dlPicaPresentationScheduler plainSched;
+            plainSched.BeginPresentation(11U);
+            auto plainDraw1 = drawA;
+            plainDraw1.SubmissionId = 41U;
+            auto plainDraw2 = drawB;
+            plainDraw2.SubmissionId = 42U;
+            auto plainLcd = topXfer;
+            plainLcd.CompletionId = 401U;
+            plainLcd.AfterDrawSubmissionId = plainDraw1.SubmissionId;
+            plainLcd.SignalInterrupt = false;
+            auto laterRaw = rawCopyXfer;
+            laterRaw.CompletionId = 402U;
+            laterRaw.AfterDrawSubmissionId = plainDraw2.SubmissionId;
+            laterRaw.SignalInterrupt = true;
+            plainSched.Capture(plainDraw1);
+            plainSched.Capture(plainLcd);
+            plainSched.Capture(plainDraw2);
+            plainSched.Capture(laterRaw);
+
+            Sm3dlPicaVisualFrameViewSample plainSample;
+            Require(!plainSched.ViewUnexecutedRawCopyWork(plainLcd.CompletionId, plainSample),
+                    "ViewUnexecutedRawCopyWork must not match plain LCD transfers");
+            Require(plainSched.ViewUnexecutedDisplayTransferWork(plainLcd.CompletionId, plainSample) &&
+                        plainSample.Draws.size() == 1U &&
+                        plainSample.Draws[0].BasePlan->SubmissionId == plainDraw1.SubmissionId &&
+                        plainSample.DisplayTransfers.size() == 1U &&
+                        plainSample.DisplayTransfers[0].CompletionId == plainLcd.CompletionId,
+                    "ViewUnexecutedDisplayTransferWork must expose plain LCD transfer prefix");
+            backend.Transfers.clear();
+            Require(plainSched.Execute(backend, plainSample, 1U,
+                        Sm3dlPicaPresentationExecutionKind::DependencyFlush,
+                        false, &error),
+                    error);
+            Require(plainSched.HasSnapshot(plainLcd, 1U) &&
+                        plainSched.ViewUnexecutedRawCopyWork(laterRaw.CompletionId, plainSample) &&
+                        plainSample.Draws.size() == 2U,
+                    "plain LCD DependencyFlush with zero raw copies must preserve later raw copy work");
+        }
     }
     std::cout << "sm3dl_native_pica_visual_savestate_tests: ok\n";
     return 0;

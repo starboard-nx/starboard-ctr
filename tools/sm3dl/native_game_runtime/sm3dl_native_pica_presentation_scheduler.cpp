@@ -129,6 +129,12 @@ bool Sm3dlPicaPresentationScheduler::ViewUnexecutedRawCopyWork(
   return mAccumulator.ViewUnexecutedRawCopyWork(targetCompletionId, output);
 }
 
+bool Sm3dlPicaPresentationScheduler::ViewUnexecutedDisplayTransferWork(
+    uint64_t targetCompletionId,
+    Sm3dlPicaVisualFrameViewSample& output) {
+  return mAccumulator.ViewUnexecutedDisplayTransferWork(targetCompletionId, output);
+}
+
 void Sm3dlPicaPresentationScheduler::CompleteDeferredDependencyWork() {
   mAccumulator.CompleteDependencyWork(/*executedOnGpu=*/false);
   ++mStats.DependencyFlushes;
@@ -2879,11 +2885,12 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         maxRawCompletionId = t.CompletionId;
       }
     }
-    mAccumulator.CompleteDependencyWork(
-        /*executedOnGpu=*/true,
-        maxRawCompletionId != 0U ? std::optional<uint64_t>(maxRawCompletionId)
-                                 : std::nullopt,
-        renderTargetNamespace);
+    if (maxRawCompletionId != 0U) {
+      mAccumulator.CompleteDependencyWork(
+          /*executedOnGpu=*/true,
+          std::optional<uint64_t>(maxRawCompletionId),
+          renderTargetNamespace);
+    }
     return true;
   }
   if (!topSnapshotExecuted && !topAlreadySnapshottedFromPriorFrame && !topSourceSkipped) {

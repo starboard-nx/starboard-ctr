@@ -89,6 +89,7 @@ struct StreamSpan {
     void* Cpu = nullptr;
     DkGpuAddr Gpu = DK_GPU_ADDR_INVALID;
     uint32_t Size = 0;
+    DkGpuAddr BlockGpu = DK_GPU_ADDR_INVALID;
 };
 
 struct DeviceStats {
@@ -213,7 +214,7 @@ class Device {
                 size <= slot.ActiveStreamSize && offset <= slot.ActiveStreamSize - size) [[likely]] {
                 slot.StreamUsed = offset + size;
                 mStats.StreamBytes += size;
-                return {slot.ActiveStreamCpu + offset, slot.ActiveStreamGpu + offset, size};
+                return {slot.ActiveStreamCpu + offset, slot.ActiveStreamGpu + offset, size, slot.ActiveStreamGpu};
             }
         }
         return StreamSlow(size, alignment);

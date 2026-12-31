@@ -2772,11 +2772,11 @@ int main(int argc, char** argv) {
         {
             // DeferWritesBatch: 50 strided spans collapse into 1 batch callback,
             // and CPU-overwritten strips are never clobbered by batch materialization.
-            NativeA32Memory mem;
+            Sm3dlNativeGame::NativeA32Memory mem;
             std::string mapErr;
             constexpr uint32_t kBase = 0x14000000U;
             constexpr size_t kRegionSize = 0x100000U;
-            Require(mem.MapRegion({"ram", kBase, kRegionSize, true, false}, &mapErr), mapErr);
+            Expect(mem.MapRegion({"ram", kBase, kRegionSize, true, false}, &mapErr), mapErr.c_str());
 
             std::vector<std::pair<uint32_t, size_t>> ranges;
             ranges.reserve(50U);
@@ -2785,49 +2785,58 @@ int main(int argc, char** argv) {
             }
             uint32_t batchCalls = 0U;
             size_t totalSpansSeen = 0U;
-            Require(mem.DeferWritesBatch(
-                        ranges,
-                        [&](std::span<const std::pair<uint32_t, std::span<uint8_t>>> spans) -> bool {
-                            ++batchCalls;
-                            totalSpansSeen += spans.size();
-                            for (const auto& [addr, buf] : spans) {
-                                const uint8_t tag = static_cast<uint8_t>(((addr - kBase) / 0x2000U) + 1U);
-                                std::fill(buf.begin(), buf.end(), tag);
-                            }
-                            return true;
-                        }),
-                    "DeferWritesBatch 50-span registration failed");
-            Require(mem.HasDeferredWrites(), "DeferWritesBatch must arm deferred writes");
+            Expect(mem.DeferWritesBatch(
+                       ranges,
+                       [&](std::span<const std::pair<uint32_t, std::span<uint8_t>>> spans) -> bool {
+                           ++batchCalls;
+                           totalSpansSeen += spans.size();
+                           for (const auto& [addr, buf] : spans) {
+                               const uint8_t tag = static_cast<uint8_t>(((addr - kBase) / 0x2000U) + 1U);
+                               std::fill(buf.begin(), buf.end(), tag);
+                           }
+                           return true;
+                       }),
+                   "DeferWritesBatch 50-span registration failed");
+            Expect(mem.HasDeferredWrites(), "DeferWritesBatch must arm deferred writes");
+            Expect(mem.HasDeferredWriteCovering(kBase, 0x1E00U) &&
+                       mem.HasDeferredWriteCovering(kBase + 49U * 0x2000U, 0x1E00U) &&
+                       !mem.HasDeferredWriteCovering(kBase, 0x2000U) &&
+                       !mem.HasDeferredWriteCovering(kBase + 0x1E00U, 0x10U),
+                   "HasDeferredWriteCovering must match exact armed spans");
             uint8_t b0 = 0U, b49 = 0U;
-            Require(mem.ReadFast<uint8_t>(kBase, &b0) && b0 == 1U, "span 0 batch read mismatch");
-            Require(mem.ReadFast<uint8_t>(kBase + 49U * 0x2000U, &b49) && b49 == 50U,
-                    "span 49 batch read mismatch");
-            Require(batchCalls == 1U && totalSpansSeen == 50U && !mem.HasDeferredWrites(),
-                    "50 strided spans must materialize in exactly 1 batch callback");
+            Expect(mem.ReadFast<uint8_t>(kBase, &b0) && b0 == 1U, "span 0 batch read mismatch");
+            Expect(mem.ReadFast<uint8_t>(kBase + 49U * 0x2000U, &b49) && b49 == 50U,
+                   "span 49 batch read mismatch");
+            Expect(batchCalls == 1U && totalSpansSeen == 50U && !mem.HasDeferredWrites() &&
+                       !mem.HasDeferredWriteCovering(kBase, 0x1E00U),
+                   "50 strided spans must materialize in exactly 1 batch callback");
 
             // Partial CPU overwrite of span 10 before read: callback must only receive 49 spans.
             batchCalls = 0U;
             totalSpansSeen = 0U;
-            Require(mem.DeferWritesBatch(
-                        ranges,
-                        [&](std::span<const std::pair<uint32_t, std::span<uint8_t>>> spans) -> bool {
-                            ++batchCalls;
-                            totalSpansSeen += spans.size();
-                            for (const auto& [addr, buf] : spans) {
-                                std::fill(buf.begin(), buf.end(), 0x5AU);
-                            }
-                            return true;
-                        }),
-                    "second DeferWritesBatch failed");
+            Expect(mem.DeferWritesBatch(
+                       ranges,
+                       [&](std::span<const std::pair<uint32_t, std::span<uint8_t>>> spans) -> bool {
+                           ++batchCalls;
+                           totalSpansSeen += spans.size();
+                           for (const auto& [addr, buf] : spans) {
+                               std::fill(buf.begin(), buf.end(), 0x5AU);
+                           }
+                           return true;
+                       }),
+                   "second DeferWritesBatch failed");
             std::vector<uint8_t> cpuStrip(0x1E00U, 0xA5U);
-            Require(mem.WriteBytes(kBase + 10U * 0x2000U, cpuStrip), "CPU overwrite span 10 failed");
+            Expect(mem.WriteBytes(kBase + 10U * 0x2000U, cpuStrip), "CPU overwrite span 10 failed");
+            Expect(!mem.HasDeferredWriteCovering(kBase + 10U * 0x2000U, 0x1E00U) &&
+                       mem.HasDeferredWriteCovering(kBase + 11U * 0x2000U, 0x1E00U),
+                   "HasDeferredWriteCovering must reflect CPU-overwritten span immediately");
             uint8_t check0 = 0U, check10 = 0U, check11 = 0U;
-            Require(mem.ReadFast<uint8_t>(kBase, &check0) && check0 == 0x5AU &&
-                        mem.ReadFast<uint8_t>(kBase + 10U * 0x2000U, &check10) && check10 == 0xA5U &&
-                        mem.ReadFast<uint8_t>(kBase + 11U * 0x2000U, &check11) && check11 == 0x5AU,
-                    "CPU-overwritten span 10 must stay untouched when sibling spans batch-materialize");
-            Require(batchCalls == 1U && totalSpansSeen == 49U && !mem.HasDeferredWrites(),
-                    "batch resolve after overwriting 1 span must receive 49 remaining spans in 1 call");
+            Expect(mem.ReadFast<uint8_t>(kBase, &check0) && check0 == 0x5AU &&
+                       mem.ReadFast<uint8_t>(kBase + 10U * 0x2000U, &check10) && check10 == 0xA5U &&
+                       mem.ReadFast<uint8_t>(kBase + 11U * 0x2000U, &check11) && check11 == 0x5AU,
+                   "CPU-overwritten span 10 must stay untouched when sibling spans batch-materialize");
+            Expect(batchCalls == 1U && totalSpansSeen == 49U && !mem.HasDeferredWrites(),
+                   "batch resolve after overwriting 1 span must receive 49 remaining spans in 1 call");
         }
 #if defined(SM3DL_NATIVE_A32_AOT_TESTS)
         // These blocks exist only in the generated true-AOT set, which the

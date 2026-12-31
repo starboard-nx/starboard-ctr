@@ -3252,6 +3252,74 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
     return true;
 }
 
+bool PicaTargets::ReadViewAsPicaFramebuffer(const DkImageView& sourceView, const DkImageRect& sourceRect,
+                                            uint32_t outputWidth, uint32_t outputHeight, uint8_t outputFormat,
+                                            bool outputTiled, bool flipVertically, std::vector<uint8_t>& outEncoded,
+                                            std::string* error) {
+    outEncoded.clear();
+    if (outputWidth == 0U || outputHeight == 0U || outputFormat > 4U ||
+        sourceRect.width == 0U || sourceRect.height == 0U ||
+        (outputTiled && ((outputWidth & 7U) != 0U || (outputHeight & 7U) != 0U))) {
+        if (error != nullptr) {
+            *error = "invalid PICA display transfer readback extent or format";
+        }
+        return false;
+    }
+    const DkImageLayout scratchLayout =
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, DkImageFlags_Usage2DEngine,
+                   outputWidth, outputHeight);
+    const uint64_t scratchBytes = dkImageLayoutGetSize(&scratchLayout);
+    const uint32_t scratchAlign = dkImageLayoutGetAlignment(&scratchLayout);
+    if (scratchBytes > 0x7FFFFFFFULL) {
+        if (error != nullptr) {
+            *error = "PICA display transfer readback scratch exceeds slab limit";
+        }
+        return false;
+    }
+    const auto scratchAlloc =
+        mResources->AllocateImageBlock(static_cast<uint32_t>(scratchBytes), scratchAlign, "display readback");
+    if (!scratchAlloc.Valid()) {
+        (void)mStats.RecordOomFailure();
+        if (error != nullptr) {
+            *error = "deko3d display transfer readback scratch memory";
+        }
+        return false;
+    }
+    DkImage scratchImage{};
+    DkImageView scratchView{};
+    dkImageInitialize(&scratchImage, &scratchLayout, scratchAlloc.Memory, scratchAlloc.Offset());
+    dkImageViewDefaults(&scratchView, &scratchImage);
+
+    DkCmdBuf cmd = mDevice->Cmd();
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
+    const DkImageRect dstRect = {0U, 0U, 0U, outputWidth, outputHeight, 1U};
+    // Both PicaTarget::ColorView and PicaDisplay::View keep attachment row order
+    // (row 0 = NDC y = -1). EncodePica{Linear,}Framebuffer flips attachment row
+    // (height - 1 - y) into native memory row y, matching DisplayTransfer with
+    // flipVertically == false; setting DkBlitFlag_FlipY when flipVertically == true
+    // produces the vertically flipped output.
+    const uint32_t blitFlags = DkBlitFlag_FilterLinear | (flipVertically ? DkBlitFlag_FlipY : 0U);
+    dkCmdBufBlitImage(cmd, &sourceView, &sourceRect, &scratchView, &dstRect, blitFlags, 0);
+    std::vector<uint8_t> rgba;
+    const bool readOk = mDevice->ReadImageRgba8(scratchView, outputWidth, outputHeight, rgba);
+    mRetired.push_back({scratchAlloc, PicaResources::kMaxImages, mFrame});
+    if (!readOk) {
+        if (error != nullptr) {
+            *error = "deko3d display transfer GPU->CPU image readback failed";
+        }
+        return false;
+    }
+    outEncoded =
+        outputTiled
+            ? Fast::Renderer3ds::EncodePicaFramebuffer(
+                  rgba, outputWidth, outputHeight, outputWidth, outputHeight, outputFormat)
+            : Fast::Renderer3ds::EncodePicaLinearFramebuffer(
+                  rgba, outputWidth, outputHeight, outputWidth, outputHeight, outputFormat);
+    return true;
+}
+
 DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
                                             bool* targetRebound, bool* unprocessed3d, bool* opaqueAlphaOut) {
     if (opaqueAlphaOut != nullptr) {

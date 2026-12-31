@@ -270,6 +270,17 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     [[nodiscard]] bool HasDeferredWrites() const noexcept {
         return !mDeferredWrites.empty();
     }
+    [[nodiscard]] bool HasDeferredWriteCovering(uint32_t address, size_t size) const noexcept {
+        if (mDeferredWrites.empty() || size == 0U) return false;
+        const uint64_t end = uint64_t{address} + size;
+        const auto it = std::lower_bound(
+            mDeferredWrites.begin(), mDeferredWrites.end(), address,
+            [](const DeferredWrite& write, uint32_t target) noexcept {
+                return uint64_t{write.Address} + write.Size <= target;
+            });
+        return it != mDeferredWrites.end() && it->Address <= address &&
+               uint64_t{it->Address} + it->Size >= end;
+    }
     [[nodiscard]] bool IsGuestPageDeferred(size_t guestPage) const noexcept {
         return !mDeferredPages.empty() &&
                std::binary_search(mDeferredPages.begin(), mDeferredPages.end(),

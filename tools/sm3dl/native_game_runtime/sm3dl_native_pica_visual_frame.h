@@ -487,6 +487,11 @@ class Sm3dlPicaVisualFrameAccumulator final {
     // lazy CPU readbacks can execute the producer prefix on demand.
     bool ViewUnexecutedRawCopyWork(uint64_t targetCompletionId,
                                    Sm3dlPicaVisualFrameViewSample& output);
+    // Views unexecuted draws, fills, and transfers through any pending display
+    // transfer completion (including plain LCD transfers) so lazy CPU readbacks
+    // of GPU-deferred display buffers can materialize them on demand.
+    bool ViewUnexecutedDisplayTransferWork(uint64_t targetCompletionId,
+                                           Sm3dlPicaVisualFrameViewSample& output);
     void CompleteDependencyWork(
         bool executedOnGpu = true,
         std::optional<uint64_t> throughCompletionId = std::nullopt,

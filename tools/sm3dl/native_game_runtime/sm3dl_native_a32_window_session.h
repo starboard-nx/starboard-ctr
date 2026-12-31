@@ -341,6 +341,9 @@ private:
   void DiscardInvalidatedRawCopyDeferredWrites();
   void ArmLazyRawCopyReadback(
       const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer);
+  void DiscardLazyDisplayTransferDeferredWrites();
+  void ArmLazyDisplayTransferReadback(
+      const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer);
   bool FlushNativeDependencies();
   // Render thread: configures the paced interpolation once the backend and
   // the pacer rate are known (and again if the rate changes).
@@ -592,6 +595,15 @@ private:
   bool droppedInterpolationOnLatestStep = false;
   uint64_t visualContinuityEpoch = 1U;
   std::map<uint32_t, Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission> displayTransfersByOutput;
+  struct LazyDisplayTransferSlot {
+    uint32_t OutputPhysicalAddress = 0U;
+    size_t OutputBytes = 0U;
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission LatestTransfer{};
+    std::vector<std::pair<uint32_t, size_t>> GuestRanges;
+    std::atomic<bool> Armed{false};
+    bool Materializing = false;
+  };
+  std::vector<std::shared_ptr<LazyDisplayTransferSlot>> lazyDisplayTransferSlots;
   uint64_t lastSubmittedDrawId = 0;
   // Diagnostic: raw TextureCopy destinations watched for guest access while
   // extended diagnostics are on. Empty otherwise, so normal runs are untouched.

@@ -297,6 +297,7 @@ void GfxRenderingAPIDeko3d::OnResize() {
         mResources.SetDocked(docked);
         mAllowMissingSourceAfterReset = true;
         mLastDirectPrimaryScanout = {};
+        mLastDisplayReadback = {};
         Deko3d::Log("dock change at frame %llu: %s, window %ux%u, resolution scale %.2f, widescreen factor %.3f",
                     static_cast<unsigned long long>(mDevice.Frame()), docked ? "docked" : "handheld", width, height,
                     static_cast<double>(newScale), static_cast<double>(widescreen));
@@ -434,6 +435,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
                 mAllowMissingSourceAfterReset = true;
                 mLastDirectPrimaryScanout = {};
                 mLastDirectOverlayScanout = {};
+                mLastDisplayReadback = {};
             }
         }
         if (!mFrameSmaaActive || mTargets.MsaaSamples() > 1U) {
@@ -1724,7 +1726,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCalls.CompletionsQueued),
                 static_cast<unsigned long long>(mCalls.CompletionsTaken));
     Deko3d::Log("pica (%s): draws issued=%llu skipped=%llu shadow_producers=%llu no_effect=%llu; transfers=%llu "
-                "repeated=%llu direct=%llu rejected=%llu raw_copies=%llu derived=%llu scanouts=%llu msaa_resolves=%llu "
+                "repeated=%llu direct=%llu rejected=%llu non_lcd_skipped=%llu disp_readbacks=%llu raw_copies=%llu derived=%llu scanouts=%llu msaa_resolves=%llu "
                 "fused_msaa_post=%llu lean_msaa_post=%llu resolve_grade_msaa=%llu direct_msaa_ao=%llu smaa=%llu fused_smaa_post=%llu "
                 "fills=%llu depth_fills_repeated=%llu alpha_zero_drop_draws=%llu depth_only_draws=%llu clears=%llu; "
                 "targets=%llu (%llu MiB) live=%zu (%llu MiB, peak %llu MiB) displays=%llu failures=%llu copy_rej=%llu; "
@@ -1737,6 +1739,8 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaTransfersRepeated),
                 static_cast<unsigned long long>(mCounters.PicaTransfersDirect),
                 static_cast<unsigned long long>(mCounters.PicaTransfersRejected),
+                static_cast<unsigned long long>(mCounters.PicaTransfersNonLcdSkipped),
+                static_cast<unsigned long long>(mCounters.PicaDisplayReadbacks),
                 static_cast<unsigned long long>(targets.RawCopiesCaptured),
                 static_cast<unsigned long long>(targets.RawCopiesDerived),
                 static_cast<unsigned long long>(mCounters.PicaScanouts),

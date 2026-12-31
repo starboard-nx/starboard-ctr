@@ -9414,6 +9414,20 @@ void TestWaveC4DrawStateElision() {
     static_assert(PlanPicaIndexBind(false, true, 0x1000U, true, 0x1010U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
     static_assert(PlanPicaIndexBind(false, true, 0x1000U, true, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{false, 0U}));
     static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1010U, 0U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    // Cross-block isolation: never reuse a bound index base from a different
+    // DkMemBlock (e.g. per-frame stream ring vs geometry slab, or slab A vs B)
+    // even when wantAddr > boundBase is aligned and within the index cap.
+    static_assert(Fast::Deko3d::PicaIndexBlocksMatch(0x1000U, 0x1000U, ~uint64_t{0}) == true);
+    static_assert(Fast::Deko3d::PicaIndexBlocksMatch(0x1000U, 0x2000U, ~uint64_t{0}) == false);
+    static_assert(Fast::Deko3d::PicaIndexBlocksMatch(~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}) == false);
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1000U, 2U, 6U, false) ==
+                  (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1010U, 2U, 6U, false) ==
+                  (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x10000000ULL, true, 0x11000000ULL, 2U, 6U, false) ==
+                  (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x10000000ULL, true, 0x11000000ULL, 2U, 6U, true) ==
+                  (PicaIndexBindPlan{false, 0x800000U}));
     // The cap: first index + count <= kPicaIndexBaseReuseMaxIndex, without overflow.
     static_assert(kPicaIndexBaseReuseMaxIndex == 0x0FFFFFFFU);
     constexpr uint64_t kFar = 0x1000U + (kPicaIndexBaseReuseMaxIndex - 6U) * 2U;
@@ -9452,60 +9466,77 @@ void TestWaveC4DrawStateElision() {
     }
 
     // 200000 indexed draws: streamed indices moving up, cached geometry at
-    // fixed addresses, both index formats, Reset() in between. Reuse on and
-    // off run side by side on their own register files.
+    // fixed addresses across distinct DkMemBlocks, both index formats, Reset()
+    // in between. Reuse on and off run side by side on their own register files.
     struct IndexRegisters {
-      bool Valid = false;    // the cache (mDrawState.IndexValid)
-      uint64_t Base = 0U;    // the cache (mDrawState.IndexBase)
-      uint32_t Format = 0U;  // the cache (mDrawState.IndexFormat)
+      bool Valid = false;          // the cache (mDrawState.IndexValid)
+      uint64_t Base = 0U;          // the cache (mDrawState.IndexBase)
+      uint64_t BlockBase = 0U;     // the cache (mDrawState.IndexBlockBase)
+      uint32_t Format = 0U;        // the cache (mDrawState.IndexFormat)
       uint64_t HwBase = 0xBAD0BAD0ULL;
+      uint64_t HwBlockBase = 0U;
       uint32_t HwFormat = 99U;
       uint64_t Binds = 0U;
     };
     IndexRegisters on{};
     IndexRegisters off{};
-    uint64_t streamHead = 0x40000000ULL;
-    const std::array<uint64_t, 4> cachedGeometry = {0x30000000ULL, 0x30004000ULL, 0x30004001ULL, 0x50000000ULL};
+    constexpr uint64_t kStreamBlock = 0x40000000ULL;
+    uint64_t streamHead = kStreamBlock;
+    const std::array<std::pair<uint64_t, uint64_t>, 4> cachedGeometry = {{
+        {0x30000000ULL, 0x30000000ULL},
+        {0x30004000ULL, 0x30000000ULL},
+        {0x30004001ULL, 0x30000000ULL},
+        {0x50000000ULL, 0x50000000ULL},
+    }};
     uint64_t draws = 0U;
     for (uint32_t step = 0U; step < 200000U; ++step) {
       const uint32_t event = next() % 64U;
       if (event == 0U) { // UI / post-FX / new frame: Reset()
         for (IndexRegisters* regs : {&on, &off}) {
           regs->Valid = false;
+          regs->BlockBase = ~uint64_t{0};
           regs->HwBase = 0xBAD00000ULL + next();
+          regs->HwBlockBase = ~uint64_t{0};
           regs->HwFormat = 99U;
         }
         if (next() % 4U == 0U) {
-          streamHead = 0x40000000ULL; // the stream starts over with the frame
+          streamHead = kStreamBlock; // the stream starts over with the frame
         }
       }
       const uint32_t size = (next() % 4U == 0U) ? 1U : 2U;
       const uint32_t count = 3U + 3U * (next() % 64U);
       uint64_t want = 0U;
+      uint64_t wantBlock = ~uint64_t{0};
       if (next() % 4U == 0U) {
-        want = cachedGeometry[next() % cachedGeometry.size()];
+        const auto [addr, blk] = cachedGeometry[next() % cachedGeometry.size()];
+        want = addr;
+        wantBlock = blk;
         if (size == 2U && (want & 1U) != 0U && next() % 2U == 0U) {
           want &= ~uint64_t{1};
         }
       } else {
         want = streamHead;
+        wantBlock = kStreamBlock;
         streamHead += (static_cast<uint64_t>(count) * size + 3U) & ~uint64_t{3};
       }
       for (IndexRegisters* regs : {&on, &off}) {
         const bool reuse = regs == &on;
+        const bool sameBlock = Fast::Deko3d::PicaIndexBlocksMatch(regs->BlockBase, wantBlock, ~uint64_t{0});
         const PicaIndexBindPlan plan =
-            PlanPicaIndexBind(reuse, regs->Valid, regs->Base, regs->Format == size, want, size, count);
+            PlanPicaIndexBind(reuse, regs->Valid, regs->Base, regs->Format == size, want, size, count, sameBlock);
         if (plan.Rebind) {
           regs->HwBase = want;
+          regs->HwBlockBase = wantBlock;
           regs->HwFormat = size;
           regs->Valid = true;
           regs->Base = want;
+          regs->BlockBase = wantBlock;
           regs->Format = size;
           ++regs->Binds;
         }
-        Require(regs->HwFormat == size &&
+        Require(regs->HwFormat == size && regs->HwBlockBase == wantBlock &&
                     regs->HwBase + static_cast<uint64_t>(plan.FirstIndex) * size == want,
-                "Wave C4: every indexed draw reads its own indices in its own format");
+                "Wave C4: every indexed draw reads its own indices in its own format and owning DkMemBlock");
         Require(static_cast<uint64_t>(plan.FirstIndex) + count <= kPicaIndexBaseReuseMaxIndex,
                 "Wave C4: firstIndex + count stays within the cap");
         Require(reuse || plan.FirstIndex == 0U, "Wave C4: reuse off is the pre-C4 bind rule");

@@ -329,6 +329,7 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
     latestVisualTransitionContinuous = false;
     visualSampleCadence.Reset();
     displayTransfersByOutput.clear();
+    DiscardLazyDisplayTransferDeferredWrites();
     lastSubmittedDrawId =
         Sm3dlNativeGame::SynchronizeRestoredPicaLastSubmittedDrawId(
             0U, submissionQueueStorage.has_value()
@@ -901,6 +902,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     visualFrameSampleScratch = {};
     visualFrameStepViewScratch = {};
     displayTransfersByOutput.clear();
+    DiscardLazyDisplayTransferDeferredWrites();
     drainedDraws.clear();
     drainedCompletions.clear();
     drainedDisplayTransfers.clear();

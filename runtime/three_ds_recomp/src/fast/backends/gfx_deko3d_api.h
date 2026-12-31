@@ -125,6 +125,8 @@ struct Deko3dBackendCounters {
     uint64_t PicaFusedSmaaPostFastNoGiPasses = 0;
     uint64_t PicaFusedSmaaPostNoAoPasses = 0;
     uint64_t PicaTransfersRejected = 0;
+    uint64_t PicaTransfersNonLcdSkipped = 0;
+    uint64_t PicaDisplayReadbacks = 0;
     uint64_t PicaScanouts = 0;
     uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
     uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
@@ -242,6 +244,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool ReadPicaRawTextureCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId,
                                      uint64_t afterDrawSubmissionId, uint32_t physicalAddress,
                                      std::span<uint8_t> bytes, std::string* error = nullptr) override;
+    [[nodiscard]] bool SupportsPicaDisplayTransferReadback() const override {
+        return true;
+    }
+    bool ReadPicaDisplayTransferBytes(const GfxNativePicaDisplayTransferView& transfer, uint32_t physicalAddress,
+                                      std::span<uint8_t> bytes, std::string* error = nullptr) override;
     [[nodiscard]] float PicaNamespaceResolutionScale(uint64_t targetNamespace) const noexcept override;
     bool SetPicaNamespaceResolutionScale(uint64_t targetNamespace, float scale) override;
 
@@ -482,8 +489,20 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint32_t OutputAddress = 0U;
         uint32_t OutputHeight = 0U;
         uint64_t CompletionId = 0U;
+        uint64_t SourceVersion = 0U;
         Deko3d::PicaTransferPlan Plan{};
     };
+    struct LastDisplayReadbackCache {
+        uint64_t Frame = ~0ULL;
+        uint64_t TargetNamespace = 0U;
+        uint32_t OutputAddress = 0U;
+        uint64_t CompletionId = 0U;
+        uint16_t OutputWidth = 0U;
+        uint16_t OutputHeight = 0U;
+        uint32_t Flags = 0U;
+        std::vector<uint8_t> Bytes;
+    };
+    LastDisplayReadbackCache mLastDisplayReadback{};
     struct PreservedTopScanout {
         bool Valid = false;
         uint64_t TargetNamespace = 0U;
@@ -650,9 +669,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         DkScissor Scissor{};
         bool IndexValid = false;
         DkIdxFormat IndexFormat = DkIdxFormat_Uint16;
-        // Address dkCmdBufBindIdxBuffer was given; draws above it reach their
-        // indices through firstIndex (Wave C4, Deko3d::PlanPicaIndexBind).
+        // Address dkCmdBufBindIdxBuffer was given; draws above it within the
+        // same owning DkMemBlock reach their indices through firstIndex
+        // (Wave C4, Deko3d::PlanPicaIndexBind).
         DkGpuAddr IndexBase = DK_GPU_ADDR_INVALID;
+        DkGpuAddr IndexBlockBase = DK_GPU_ADDR_INVALID;
         bool MultisampleValid = false;
         uint8_t MultisampleSamples = 1U;
         bool MultisampleAlphaToCoverage = false;

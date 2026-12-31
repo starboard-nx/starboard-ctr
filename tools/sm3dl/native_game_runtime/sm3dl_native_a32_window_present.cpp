@@ -2675,6 +2675,244 @@ void NativeA32WindowSession::ArmLazyRawCopyReadback(
       });
 }
 
+void NativeA32WindowSession::DiscardLazyDisplayTransferDeferredWrites() {
+  if (lazyDisplayTransferSlots.empty()) {
+    return;
+  }
+  if (processStorage.has_value()) {
+    auto &memory = processStorage->Memory();
+    for (const auto &slot : lazyDisplayTransferSlots) {
+      if (!slot) {
+        continue;
+      }
+      slot->Armed.store(false, std::memory_order_relaxed);
+      for (const auto &[guestAddress, size] : slot->GuestRanges) {
+        memory.DiscardDeferredWrites(guestAddress, size);
+      }
+    }
+  }
+  lazyDisplayTransferSlots.clear();
+}
+
+void NativeA32WindowSession::ArmLazyDisplayTransferReadback(
+    const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer) {
+  if (transfer.Transfer.TextureCopyBytes != 0U ||
+      transfer.IsCopyProducerTransfer() ||
+      transfer.OutputPhysicalAddress == 0U ||
+      !picaMemoryViewStorage.has_value() || !processStorage.has_value() ||
+      apiPointer == nullptr || !apiPointer->SupportsPicaDisplayTransferReadback()) {
+    return;
+  }
+  const uint64_t outBytes =
+      Sm3dlNativeGame::Sm3dlPicaDisplayTransferOutputBytes(transfer.Transfer);
+  if (outBytes == 0U || outBytes > 0x7FFFFFFFULL) {
+    return;
+  }
+  const size_t outputBytes = static_cast<size_t>(outBytes);
+  auto &memory = processStorage->Memory();
+
+  // Steady-state O(1) fast path: once a GPU-deferred display transfer output
+  // buffer (e.g. double-buffered LCD framebuffer) is armed, later frames only
+  // update LatestTransfer without re-running DeferWritesBatch or touching page
+  // tables unless the guest read or overwrote the range.
+  std::shared_ptr<LazyDisplayTransferSlot> slot;
+  for (const auto &existing : lazyDisplayTransferSlots) {
+    if (existing &&
+        existing->OutputPhysicalAddress == transfer.OutputPhysicalAddress) {
+      slot = existing;
+      break;
+    }
+  }
+  if (slot) {
+    slot->LatestTransfer = transfer;
+    if (slot->Materializing) {
+      return;
+    }
+    if (slot->OutputBytes != outputBytes) {
+      slot->Armed.store(false, std::memory_order_relaxed);
+      for (const auto &[guestAddress, size] : slot->GuestRanges) {
+        memory.DiscardDeferredWrites(guestAddress, size);
+      }
+      slot->GuestRanges.clear();
+      slot->OutputBytes = outputBytes;
+    } else if (slot->Armed.load(std::memory_order_relaxed) &&
+               !slot->GuestRanges.empty()) {
+      bool stillCovered = true;
+      for (const auto &[guestAddress, size] : slot->GuestRanges) {
+        if (!memory.HasDeferredWriteCovering(guestAddress, size)) {
+          stillCovered = false;
+          break;
+        }
+      }
+      if (stillCovered) {
+        return;
+      }
+    }
+  }
+
+  std::vector<std::pair<uint32_t, size_t>> ranges;
+  if (!picaMemoryViewStorage->ForEachGuestAlias(
+          transfer.OutputPhysicalAddress, outputBytes,
+          [&](uint32_t address, size_t size) {
+            ranges.emplace_back(address, size);
+            return true;
+          }) ||
+      ranges.empty()) {
+    return;
+  }
+  if (!slot) {
+    slot = std::make_shared<LazyDisplayTransferSlot>();
+    slot->OutputPhysicalAddress = transfer.OutputPhysicalAddress;
+    slot->OutputBytes = outputBytes;
+    slot->LatestTransfer = transfer;
+    lazyDisplayTransferSlots.push_back(slot);
+  }
+  slot->GuestRanges = ranges;
+  slot->Armed.store(true, std::memory_order_relaxed);
+  const std::weak_ptr<LazyDisplayTransferSlot> weakSlot = slot;
+  const bool armed = memory.DeferWritesBatch(
+      ranges,
+      [this, weakSlot](
+          std::span<const std::pair<uint32_t, std::span<uint8_t>>> batchSpans)
+          -> bool {
+        const auto lockedSlot = weakSlot.lock();
+        if (!lockedSlot) {
+          return true;
+        }
+        lockedSlot->Armed.store(false, std::memory_order_relaxed);
+        struct MaterializingScope {
+          LazyDisplayTransferSlot *Slot = nullptr;
+          explicit MaterializingScope(LazyDisplayTransferSlot *s) noexcept
+              : Slot(s) {
+            if (Slot != nullptr) Slot->Materializing = true;
+          }
+          ~MaterializingScope() noexcept {
+            if (Slot != nullptr) Slot->Materializing = false;
+          }
+        } materializingScope(lockedSlot.get());
+        if (!picaMemoryViewStorage.has_value() || apiPointer == nullptr ||
+            renderStream.ShutdownRequested()) {
+          return false;
+        }
+        const bool fromQueueLockedThread =
+            submissionQueueStorage.has_value() &&
+            submissionQueueStorage->IsLockedByCurrentThread();
+        if (hostServicesStorage.has_value() && processStorage.has_value() &&
+            !renderStream.InCommand() && !fromQueueLockedThread) {
+          hostServicesStorage->SynchronizePicaAsync(processStorage->Memory());
+          (void)DrainSubmittedPicaWork(nullptr);
+        }
+        const auto latest = lockedSlot->LatestTransfer;
+        if (latest.CompletionId == 0U || latest.OutputPhysicalAddress == 0U) {
+          return true;
+        }
+        std::vector<std::pair<uint32_t, std::span<uint8_t>>> physicalSpans;
+        physicalSpans.reserve(batchSpans.size());
+        for (const auto &[guestAddress, bytes] : batchSpans) {
+          const auto physical =
+              picaMemoryViewStorage->TranslateGuest(guestAddress, bytes.size());
+          if (!physical) {
+            return false;
+          }
+          physicalSpans.emplace_back(*physical, bytes);
+        }
+        const uint64_t dependencyNamespace =
+            (skipNativeReplay && !guestInterpolationEnabled)
+                ? kVisualInterpolationRenderTargetNamespace
+                : kNativeDependencyRenderTargetNamespace;
+        auto preCollectedGuestRefs = CollectGuestCopyReferences();
+        auto &renderApi = *apiPointer;
+        const auto buildView =
+            [&](uint64_t ns) -> Fast::Renderer3ds::PicaDisplayTransferView {
+          Fast::Renderer3ds::PicaDisplayTransferView view{};
+          view.CompletionId = latest.CompletionId;
+          view.RenderTargetNamespace = ns;
+          view.InputPhysicalAddress = latest.InputPhysicalAddress;
+          view.OutputPhysicalAddress = latest.OutputPhysicalAddress;
+          view.InputLineOffset = latest.InputLineOffset;
+          view.InputWidth =
+              static_cast<uint16_t>(latest.Transfer.InputSize & 0xFFFFU);
+          view.InputHeight =
+              static_cast<uint16_t>(latest.Transfer.InputSize >> 16U);
+          const uint16_t declaredOutW =
+              static_cast<uint16_t>(latest.Transfer.OutputSize & 0xFFFFU);
+          const uint16_t declaredOutH =
+              static_cast<uint16_t>(latest.Transfer.OutputSize >> 16U);
+          const uint32_t scaling = (latest.Transfer.Flags >> 24U) & 3U;
+          view.OutputWidth =
+              static_cast<uint16_t>(declaredOutW >> (scaling != 0U ? 1U : 0U));
+          view.OutputHeight =
+              static_cast<uint16_t>(declaredOutH >> (scaling == 2U ? 1U : 0U));
+          view.Flags = latest.Transfer.Flags;
+          view.TextureCopyBytes = latest.Transfer.TextureCopyBytes;
+          view.AfterDrawSubmissionId = latest.AfterDrawSubmissionId;
+          return view;
+        };
+        const auto executeAndReadAll = [&]() -> bool {
+          bool executedInDependencyNs = false;
+          Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazySample;
+          if (picaPresentationScheduler.ViewUnexecutedDisplayTransferWork(
+                  latest.CompletionId, lazySample)) {
+            uint64_t lastDraw = 0U;
+            for (const auto &draw : lazySample.Draws) {
+              if (draw.BasePlan != nullptr) {
+                lastDraw = std::max(lastDraw, draw.BasePlan->SubmissionId);
+              }
+            }
+            if (!picaPresentationScheduler.ResolveDeferredDraws(
+                    lastDraw,
+                    [&](Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan &plan) {
+                      return Sm3dlNativeGame::ResolveSm3dlPicaDeferredDrawPlan(
+                          plan, &renderError);
+                    })) {
+              return false;
+            }
+            guestCopyReferences = std::move(preCollectedGuestRefs);
+            PinGpuCopyResources(lazySample);
+            if (!picaPresentationScheduler.Execute(
+                    renderApi, lazySample, dependencyNamespace,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
+                        DependencyFlush,
+                    false, &renderError)) {
+              return false;
+            }
+            picaPresentationScheduler.ClearExecutedDraws(dependencyNamespace);
+            executedInDependencyNs = true;
+          }
+          const uint64_t primaryReadNs =
+              (!executedInDependencyNs && skipNativeReplay)
+                  ? kVisualInterpolationRenderTargetNamespace
+                  : dependencyNamespace;
+          const uint64_t fallbackReadNs =
+              (primaryReadNs == kVisualInterpolationRenderTargetNamespace)
+                  ? kNativeDependencyRenderTargetNamespace
+                  : kVisualInterpolationRenderTargetNamespace;
+          const auto primaryView = buildView(primaryReadNs);
+          const auto fallbackView = buildView(fallbackReadNs);
+          for (const auto &[physicalAddress, bytes] : physicalSpans) {
+            if (!renderApi.ReadPicaDisplayTransferBytes(
+                    primaryView, physicalAddress, bytes, &renderError) &&
+                !renderApi.ReadPicaDisplayTransferBytes(
+                    fallbackView, physicalAddress, bytes, &renderError)) {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (renderStream.InCommand() ||
+            renderStream.CurrentMode() ==
+                Sm3dlNativeGame::NativeRenderCommandStream::Mode::Inline) {
+          return executeAndReadAll();
+        }
+        bool readOk = false;
+        renderStream.Run([&] { readOk = executeAndReadAll(); });
+        return readOk;
+      });
+  if (!armed) {
+    slot->Armed.store(false, std::memory_order_relaxed);
+  }
+}
+
 bool NativeA32WindowSession::FlushNativeDependencies() {
   auto &api = *apiPointer;
   // The accumulator is guest-owned, so whether there is dependency work is

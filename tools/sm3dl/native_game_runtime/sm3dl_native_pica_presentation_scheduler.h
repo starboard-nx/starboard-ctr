@@ -178,6 +178,8 @@ public:
   bool ViewDependencyWork(Sm3dlPicaVisualFrameViewSample& output);
   bool ViewUnexecutedRawCopyWork(uint64_t targetCompletionId,
                                  Sm3dlPicaVisualFrameViewSample& output);
+  bool ViewUnexecutedDisplayTransferWork(uint64_t targetCompletionId,
+                                         Sm3dlPicaVisualFrameViewSample& output);
   // Discharges pending raw-copy PPF obligations without rendering a separate
   // native-namespace dependency prefix (used when raw copies stay GPU-resident
   // in the presentation namespace and guest memory never observes readbacks).

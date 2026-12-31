@@ -4259,6 +4259,7 @@ class PicaDepthPrepassGeoReuseCache {
         PicaVertexPlan Vertices{};
         uint64_t VertexStream = ~uint64_t{0};
         uint64_t IndexStream = ~uint64_t{0};
+        uint64_t IndexBlockBase = ~uint64_t{0};
         uint32_t IndexBytes = 0U;
         bool IndexIs16Bit = false;
         const void* CachedGeometry = nullptr;
@@ -9616,12 +9617,22 @@ struct PicaIndexBindPlan {
     [[nodiscard]] constexpr bool operator==(const PicaIndexBindPlan&) const noexcept = default;
 };
 
-// reuseEnabled false is the pre-C4 rule: rebind unless address and format are
-// the bound ones, firstIndex 0. indexSize is the size of one index in bytes.
+[[nodiscard]] constexpr bool PicaIndexBlocksMatch(uint64_t boundBlockBase, uint64_t wantBlockBase,
+                                                  uint64_t invalidAddr) noexcept {
+    return boundBlockBase != invalidAddr && wantBlockBase != invalidAddr &&
+           boundBlockBase == wantBlockBase;
+}
+
+// reuseEnabled false is the pre-C4 rule: rebind unless address, format, and
+// owning DkMemBlock are the bound ones, firstIndex 0. indexSize is the size of
+// one index in bytes. sameBlock must be false whenever the bound base and
+// wantAddr belong to different DkMemBlocks (e.g. per-frame stream ring vs a
+// geometry slab, or two distinct geometry slabs) so firstIndex never crosses
+// a DkMemBlock allocation boundary.
 [[nodiscard]] constexpr PicaIndexBindPlan PlanPicaIndexBind(bool reuseEnabled, bool boundValid, uint64_t boundBase,
                                                             bool sameFormat, uint64_t wantAddr, uint32_t indexSize,
-                                                            uint32_t indexCount) noexcept {
-    if (!boundValid || !sameFormat) {
+                                                            uint32_t indexCount, bool sameBlock = true) noexcept {
+    if (!boundValid || !sameFormat || !sameBlock) {
         return {true, 0U};
     }
     if (wantAddr == boundBase) {

@@ -749,6 +749,7 @@ void NativeA32WindowSession::Finish() {
   // calls would fail trying to read back GPU copies after shutdown.
   (void)hostServices.SynchronizePicaAsync(process.Memory());
   DiscardInvalidatedRawCopyDeferredWrites();
+  DiscardLazyDisplayTransferDeferredWrites();
   if (!renderStream.ShutdownRequested() && process.Memory().HasDeferredWrites()) {
     if (!process.Memory().MaterializeDeferredWrites()) {
       std::fprintf(stderr,

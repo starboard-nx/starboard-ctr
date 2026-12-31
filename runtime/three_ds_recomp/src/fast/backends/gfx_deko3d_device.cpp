@@ -2349,7 +2349,7 @@ StreamSpan Device::StreamSlow(uint32_t size, uint32_t alignment) {
                 slot.ActiveStreamGpu = info.Gpu;
                 slot.ActiveStreamSize = info.Size;
                 mStats.StreamBytes += size;
-                return {info.Cpu + offset, info.Gpu + offset, size};
+                return {info.Cpu + offset, info.Gpu + offset, size, info.Gpu};
             }
             ++slot.StreamBlock;
             slot.StreamUsed = 0;

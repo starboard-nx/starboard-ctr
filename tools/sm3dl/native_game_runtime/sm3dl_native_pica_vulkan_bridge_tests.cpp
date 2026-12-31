@@ -1325,6 +1325,46 @@ int main() {
         // Later presentation: a fresh frame without a raw-copy flush must have
         // no dependency prefix in ns 2, and a deferred write firing in this
         // later presentation must track ns 2 cleanly for its own frame only.
+        // Also verify ViewUnexecutedDisplayTransferWork exposes plain LCD
+        // transfers for on-demand CPU readback without discharging later raw
+        // copy producers or corrupting presentation replay.
+        {
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler plainScheduler;
+            CapturingPicaBackend plainBackend;
+            plainScheduler.BeginPresentation(204U);
+            auto pd1 = firstPlan;
+            pd1.SubmissionId = 41U;
+            auto pd2 = firstPlan;
+            pd2.SubmissionId = 42U;
+            auto plainLcd = topTransfer;
+            plainLcd.CompletionId = 80U;
+            plainLcd.AfterDrawSubmissionId = pd1.SubmissionId;
+            plainLcd.SignalInterrupt = false;
+            auto laterRaw = copy;
+            laterRaw.CompletionId = 81U;
+            laterRaw.AfterDrawSubmissionId = pd2.SubmissionId;
+            laterRaw.SignalInterrupt = true;
+            plainScheduler.Capture(pd1);
+            plainScheduler.Capture(plainLcd);
+            plainScheduler.Capture(pd2);
+            plainScheduler.Capture(laterRaw);
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample plainSample;
+            Require(!plainScheduler.ViewUnexecutedRawCopyWork(plainLcd.CompletionId, plainSample),
+                    "ViewUnexecutedRawCopyWork must not match plain LCD transfers");
+            Require(plainScheduler.ViewUnexecutedDisplayTransferWork(plainLcd.CompletionId, plainSample) &&
+                        plainSample.Draws.size() == 1U &&
+                        plainSample.Draws[0].BasePlan->SubmissionId == pd1.SubmissionId &&
+                        plainSample.DisplayTransfers.size() == 1U &&
+                        plainSample.DisplayTransfers[0].CompletionId == plainLcd.CompletionId,
+                    "ViewUnexecutedDisplayTransferWork must expose plain LCD transfer prefix");
+            Require(plainScheduler.Execute(plainBackend, plainSample, 1U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::DependencyFlush,
+                        false, &error),
+                    "plain LCD lazy DependencyFlush execution failed");
+            Require(plainScheduler.ViewUnexecutedRawCopyWork(laterRaw.CompletionId, plainSample) &&
+                        plainSample.Draws.size() == 2U,
+                    "plain LCD DependencyFlush with zero raw copies must not discharge later raw copy producers");
+        }
         multiScheduler.BeginPresentation(205U);
         auto d4 = firstPlan;
         d4.SubmissionId = 34U;

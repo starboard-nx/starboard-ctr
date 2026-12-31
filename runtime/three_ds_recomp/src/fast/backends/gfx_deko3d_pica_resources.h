@@ -192,6 +192,7 @@ struct PicaCachedGeometry {
     DkMemBlock DedicatedMemory = nullptr;
     uint32_t DedicatedBytes = 0;
     DkGpuAddr BaseGpu = DK_GPU_ADDR_INVALID;
+    DkGpuAddr IndexBlockBase = DK_GPU_ADDR_INVALID;
     PicaVertexPlan Vertices;
     uint64_t IndexOffset = 0;
     uint32_t IndexBytes = 0;
@@ -227,6 +228,7 @@ struct PicaDrawResources {
     PicaVertexPlan Vertices;
     DkGpuAddr VertexStream = DK_GPU_ADDR_INVALID;
     DkGpuAddr IndexStream = DK_GPU_ADDR_INVALID;
+    DkGpuAddr IndexBlockBase = DK_GPU_ADDR_INVALID;
     uint32_t IndexBytes = 0;
     bool IndexIs16Bit = false;
     DkGpuAddr VertexUniforms = DK_GPU_ADDR_INVALID;

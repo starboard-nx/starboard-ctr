@@ -8525,6 +8525,7 @@ bool PicaResources::TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& dr
     out.VertexStream = cached.BaseGpu;
     if (draw.Indexed) {
         out.IndexStream = cached.BaseGpu + cached.IndexOffset;
+        out.IndexBlockBase = cached.IndexBlockBase;
         out.IndexBytes = cached.IndexBytes;
         out.IndexIs16Bit = true;
     }
@@ -8593,6 +8594,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
         out.VertexStream = cached.BaseGpu;
         if (draw.Indexed) {
             out.IndexStream = cached.BaseGpu + cached.IndexOffset;
+            out.IndexBlockBase = cached.IndexBlockBase;
             out.IndexBytes = cached.IndexBytes;
             out.IndexIs16Bit = true;
         }
@@ -8794,6 +8796,9 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
         }
         FlushGeometryStorage(entry.Slab, targetBlock, targetOffset, targetBlockBytes, localPayloadBytes);
         uploadedBytesThisCall += localPayloadBytes;
+        if (prepared.Indexed) {
+            entry.IndexBlockBase = entry.BaseGpu - targetOffset;
+        }
     } else {
         entry.BaseGpu = firstSharedGpu;
     }
@@ -8831,6 +8836,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
     out.VertexStream = stored.BaseGpu;
     if (draw.Indexed) {
         out.IndexStream = stored.BaseGpu + stored.IndexOffset;
+        out.IndexBlockBase = stored.IndexBlockBase;
         out.IndexBytes = stored.IndexBytes;
         out.IndexIs16Bit = true;
     }
@@ -8857,6 +8863,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
     out.CachedGeometry = nullptr;
     out.VertexStream = DK_GPU_ADDR_INVALID;
     out.IndexStream = DK_GPU_ADDR_INVALID;
+    out.IndexBlockBase = DK_GPU_ADDR_INVALID;
     out.IndexBytes = 0U;
     out.IndexIs16Bit = false;
     out.VertexUniforms = DK_GPU_ADDR_INVALID;
@@ -8879,6 +8886,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             }
             out.VertexStream = reused->VertexStream;
             out.IndexStream = reused->IndexStream;
+            out.IndexBlockBase = reused->IndexBlockBase;
             out.IndexBytes = reused->IndexBytes;
             out.IndexIs16Bit = reused->IndexIs16Bit;
             if (out.CachedGeometry != nullptr) {
@@ -9035,6 +9043,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             }
             std::memcpy(stream.Cpu, draw.IndexBytes.data(), draw.IndexBytes.size());
             out.IndexStream = stream.Gpu;
+            out.IndexBlockBase = stream.BlockGpu;
             out.IndexBytes = static_cast<uint32_t>(draw.IndexBytes.size());
             out.IndexIs16Bit = draw.IndicesAre16Bit;
             mStats.IndexBytes += out.IndexBytes;
@@ -9048,6 +9057,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         }
         prepared.VertexStream = out.VertexStream;
         prepared.IndexStream = out.IndexStream;
+        prepared.IndexBlockBase = out.IndexBlockBase;
         prepared.IndexBytes = out.IndexBytes;
         prepared.IndexIs16Bit = out.IndexIs16Bit;
         prepared.CachedGeometry = out.CachedGeometry;

@@ -740,6 +740,56 @@ bool Sm3dlPicaVisualFrameAccumulator::ViewUnexecutedRawCopyWork(
     return true;
 }
 
+bool Sm3dlPicaVisualFrameAccumulator::ViewUnexecutedDisplayTransferWork(
+    uint64_t targetCompletionId,
+    Sm3dlPicaVisualFrameViewSample& output) {
+    if (targetCompletionId == 0U) {
+        return false;
+    }
+    std::optional<size_t> targetIndex;
+    for (size_t index = 0U; index < mPendingDisplayTransfers.size(); ++index) {
+        if (mPendingDisplayTransfers[index].CompletionId == targetCompletionId) {
+            targetIndex = index;
+            break;
+        }
+    }
+    if (!targetIndex.has_value()) {
+        return false;
+    }
+    const uint64_t lastDraw = mPendingDisplayTransfers[*targetIndex].AfterDrawSubmissionId;
+    output.TopTransfer = {};
+    output.Draws.clear();
+    bool hasDrawCopyRefs = false;
+    for (const auto& draw : mPendingDraws) {
+        if (draw.SubmissionId <= lastDraw) {
+            if (!hasDrawCopyRefs) {
+                if (draw.Deferred != nullptr) {
+                    hasDrawCopyRefs = !draw.Deferred->CopyReferences.empty();
+                } else {
+                    for (const auto& tex : draw.Textures) {
+                        if (!tex.CopyReferences.empty()) {
+                            hasDrawCopyRefs = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            output.Draws.push_back({.BasePlan = &draw});
+        }
+    }
+    output.HasDrawCopyReferences = hasDrawCopyRefs;
+    const auto endFill = std::find_if(
+        mPendingMemoryFills.begin(), mPendingMemoryFills.end(),
+        [lastDraw](const auto& fill) {
+            return fill.BeforeDrawSubmissionId > lastDraw;
+        });
+    output.MemoryFills = {mPendingMemoryFills.begin(), endFill};
+    output.DisplayTransfers =
+        std::span<const Sm3dlPicaDisplayTransferSubmission>(
+            mPendingDisplayTransfers).subspan(0U, *targetIndex + 1U);
+    return true;
+}
+
 bool Sm3dlPicaVisualFrameAccumulator::ResolveDeferredDraws(
     uint64_t throughSubmissionId,
     const std::function<bool(Sm3dlPicaVulkanDrawPlan&)>& resolve) {

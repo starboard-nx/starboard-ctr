@@ -722,6 +722,19 @@ class PicaRenderBackend {
         }
         return false;
     }
+    // True when the backend can lazily read back a GPU-deferred plain display
+    // transfer (e.g. linear LCD framebuffer capture) into guest RAM on demand.
+    [[nodiscard]] virtual bool SupportsPicaDisplayTransferReadback() const {
+        return false;
+    }
+    virtual bool ReadPicaDisplayTransferBytes(
+        const PicaDisplayTransferView&, uint32_t, std::span<uint8_t>,
+        std::string* error = nullptr) {
+        if (error != nullptr) {
+            *error = "rendering backend does not support PICA display transfer readback";
+        }
+        return false;
+    }
     // Host pixels per native pixel of a namespace's images. A namespace can
     // be given a lower scale than the backend's (a cheaper in-between frame);
     // its images are recreated at the next use. False: not supported.

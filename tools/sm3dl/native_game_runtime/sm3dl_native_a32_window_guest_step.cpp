@@ -1164,6 +1164,12 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
         captured.SignalInterrupt = false;
       }
       picaPresentationScheduler.Capture(captured);
+      if (apiPointer != nullptr &&
+          apiPointer->SupportsPicaDisplayTransferReadback() &&
+          transfer.Transfer.TextureCopyBytes == 0U &&
+          !transfer.IsCopyProducerTransfer()) {
+        ArmLazyDisplayTransferReadback(transfer);
+      }
       if (transfer.SignalInterrupt && transfer.Transfer.TextureCopyBytes == 0U) {
         if (!hostServices.SignalPicaInterrupt(
                 process.Memory(), Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf)) {

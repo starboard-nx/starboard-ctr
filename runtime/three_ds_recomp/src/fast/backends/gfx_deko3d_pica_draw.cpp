@@ -3683,15 +3683,20 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     if (draw.Indexed) {
         const DkIdxFormat idxFormat = res.IndexIs16Bit ? DkIdxFormat_Uint16 : DkIdxFormat_Uint8;
         // Wave C4: indices a whole number of indices above the bound address
-        // are reached through firstIndex, without a new bind.
+        // within the same DkMemBlock are reached through firstIndex, without a
+        // new bind; cross-block transitions (e.g. stream ring <-> geometry slab
+        // or slab A <-> slab B) always rebind cleanly.
+        const bool sameIndexBlock = Deko3d::PicaIndexBlocksMatch(
+            mDrawState.IndexBlockBase, res.IndexBlockBase, DK_GPU_ADDR_INVALID);
         const Deko3d::PicaIndexBindPlan indexBind = Deko3d::PlanPicaIndexBind(
             mIndexBaseReuse, mDrawState.IndexValid, mDrawState.IndexBase, mDrawState.IndexFormat == idxFormat,
-            res.IndexStream, indexSize, res.IndexBytes / indexSize);
+            res.IndexStream, indexSize, res.IndexBytes / indexSize, sameIndexBlock);
         if (indexBind.Rebind) {
             dkCmdBufBindIdxBuffer(cmd, idxFormat, res.IndexStream);
             mDrawState.IndexValid = true;
             mDrawState.IndexFormat = idxFormat;
             mDrawState.IndexBase = res.IndexStream;
+            mDrawState.IndexBlockBase = res.IndexBlockBase;
         }
         firstIndex = indexBind.FirstIndex;
     }
@@ -4356,6 +4361,175 @@ bool GfxRenderingAPIDeko3d::ReadPicaRawTextureCopyBytes(uint64_t renderTargetNam
                                      physicalAddress, bytes, error);
 }
 
+bool GfxRenderingAPIDeko3d::ReadPicaDisplayTransferBytes(const GfxNativePicaDisplayTransferView& transfer,
+                                                         uint32_t physicalAddress, std::span<uint8_t> bytes,
+                                                         std::string* error) {
+    if (bytes.empty()) {
+        return true;
+    }
+    if (!mDeviceReady) {
+        if (error != nullptr) {
+            *error = "deko3d device not ready for display transfer readback";
+        }
+        return false;
+    }
+    const bool flipVertically = (transfer.Flags & 1U) != 0U;
+    const bool inputLinear = (transfer.Flags & 2U) != 0U;
+    const bool dontSwizzle = (transfer.Flags & 0x20U) != 0U;
+    const uint32_t outputFormat = (transfer.Flags >> 12U) & 7U;
+    const uint32_t scaling = (transfer.Flags >> 24U) & 3U;
+    const bool outputTiled = (inputLinear != dontSwizzle);
+    const uint32_t outW = transfer.OutputWidth;
+    const uint32_t outH = transfer.OutputHeight;
+    if (outW == 0U || outH == 0U || outputFormat > 4U || scaling > 2U ||
+        (outputTiled && ((outW & 7U) != 0U || (outH & 7U) != 0U))) {
+        if (error != nullptr) {
+            *error = "PICA display transfer readback format or extent is unsupported";
+        }
+        return false;
+    }
+    const uint32_t bpp = Deko3d::PicaColorBytesPerPixel(static_cast<uint8_t>(outputFormat));
+    const uint64_t totalOutBytes = uint64_t{outW} * outH * bpp;
+    if (physicalAddress < transfer.OutputPhysicalAddress ||
+        uint64_t{physicalAddress - transfer.OutputPhysicalAddress} + bytes.size() > totalOutBytes) {
+        if (error != nullptr) {
+            *error = "PICA display transfer readback range is outside output buffer";
+        }
+        return false;
+    }
+    EnsureFrame();
+    const size_t sliceOffset = static_cast<size_t>(physicalAddress - transfer.OutputPhysicalAddress);
+    if (mLastDisplayReadback.Frame == mDevice.Frame() &&
+        mLastDisplayReadback.TargetNamespace == transfer.RenderTargetNamespace &&
+        mLastDisplayReadback.OutputAddress == transfer.OutputPhysicalAddress &&
+        mLastDisplayReadback.CompletionId == transfer.CompletionId &&
+        mLastDisplayReadback.OutputWidth == transfer.OutputWidth &&
+        mLastDisplayReadback.OutputHeight == transfer.OutputHeight &&
+        mLastDisplayReadback.Flags == transfer.Flags &&
+        mLastDisplayReadback.Bytes.size() == totalOutBytes) {
+        std::memcpy(bytes.data(), mLastDisplayReadback.Bytes.data() + sliceOffset, bytes.size());
+        return true;
+    }
+
+    PicaDisplay* display = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
+    const auto [sourceKey, sourceTarget] =
+        mTargets.FindColor(transfer.RenderTargetNamespace, transfer.InputPhysicalAddress, transfer.InputWidth,
+                           transfer.InputHeight, transfer.InputLineOffset, transfer.OutputHeight, scaling);
+
+    const DkImageView* srcView = nullptr;
+    DkImageRect srcRect{};
+    const char* srcKind = "none";
+
+    const auto selectDisplay = [&](PicaDisplay& disp, const char* kindLabel) noexcept -> bool {
+        if (disp.ContentWidth == 0U || disp.ContentHeight == 0U) {
+            return false;
+        }
+        srcView = &disp.View;
+        srcRect = {0U, 0U, 0U, disp.ContentWidth, disp.ContentHeight, 1U};
+        srcKind = kindLabel;
+        return true;
+    };
+    const auto selectLiveTarget = [&](const char* kindLabel) -> bool {
+        if (sourceKey == nullptr || sourceTarget == nullptr) {
+            return false;
+        }
+        const PicaTransferPlan plan = PlanPicaTransfer(
+            transfer, sourceKey->Width, sourceKey->Height, sourceTarget->Extent.Scale,
+            sourceTarget->Extent.ScaleY, sourceTarget->Extent.Width, sourceTarget->Extent.Height,
+            sourceTarget->Alloc.Scale, sourceTarget->Alloc.ScaleY, sourceTarget->Extent.SsaaHalfX);
+        if (!plan.Valid) {
+            return false;
+        }
+        ResolvePicaTargetMsaaIfDirty(*sourceTarget, false);
+        srcView = &sourceTarget->ColorView;
+        srcRect = {0U, plan.SourceY, 0U, plan.SourceWidth, plan.SourceHeight, 1U};
+        srcKind = kindLabel;
+        return true;
+    };
+
+    // 1. Exact captured PicaDisplay snapshot for this CompletionId.
+    if (display != nullptr && transfer.CompletionId != 0U && display->LastCompletionId == transfer.CompletionId) {
+        (void)selectDisplay(*display, "display_exact");
+    }
+    // 2. Exact live PicaTarget matching direct scanout, pending CoW snapshot, or
+    //    unpresented transfer on the unmodified target version.
+    if (srcView == nullptr && sourceTarget != nullptr) {
+        const bool matchesPendingSnap =
+            sourceTarget->PendingDirectSnapshot.has_value() &&
+            sourceTarget->PendingDirectSnapshot->OutputAddress == transfer.OutputPhysicalAddress &&
+            (transfer.CompletionId == 0U ||
+             sourceTarget->PendingDirectSnapshot->CompletionId == transfer.CompletionId) &&
+            sourceTarget->PendingDirectSnapshot->CapturedVersion == sourceTarget->Version;
+        const bool matchesPrimaryDirect =
+            mLastDirectPrimaryScanout.Valid &&
+            mLastDirectPrimaryScanout.TargetNamespace == transfer.RenderTargetNamespace &&
+            mLastDirectPrimaryScanout.OutputAddress == transfer.OutputPhysicalAddress &&
+            (transfer.CompletionId == 0U || mLastDirectPrimaryScanout.CompletionId == transfer.CompletionId) &&
+            mLastDirectPrimaryScanout.SourceVersion == sourceTarget->Version;
+        const bool matchesOverlayDirect =
+            mLastDirectOverlayScanout.Valid &&
+            mLastDirectOverlayScanout.TargetNamespace == transfer.RenderTargetNamespace &&
+            mLastDirectOverlayScanout.OutputAddress == transfer.OutputPhysicalAddress &&
+            (transfer.CompletionId == 0U || mLastDirectOverlayScanout.CompletionId == transfer.CompletionId) &&
+            mLastDirectOverlayScanout.SourceVersion == sourceTarget->Version;
+        const bool matchesUnpresentedLive =
+            transfer.CompletionId != 0U &&
+            sourceTarget->LastUnpresentedTransferCompletionId == transfer.CompletionId &&
+            sourceTarget->LastUnpresentedTransferOutputAddress == transfer.OutputPhysicalAddress &&
+            sourceTarget->LastUnpresentedTransferVersion == sourceTarget->Version;
+        if (matchesPendingSnap || matchesPrimaryDirect || matchesOverlayDirect || matchesUnpresentedLive) {
+            (void)selectLiveTarget("target_exact");
+        }
+    }
+    // 3. Existing PicaDisplay for this output address (preserved snapshot before
+    //    a shared color target was overwritten by another screen).
+    if (srcView == nullptr && display != nullptr) {
+        (void)selectDisplay(*display, "display_fallback");
+    }
+    // 4. Live PicaTarget fallback (e.g. exclusive direct-scanout target without
+    //    an allocated PicaDisplay).
+    if (srcView == nullptr && sourceTarget != nullptr) {
+        (void)selectLiveTarget("target_fallback");
+    }
+    if (srcView == nullptr) {
+        if (error != nullptr) {
+            *error = "PICA display transfer GPU surface not found for readback";
+        }
+        return false;
+    }
+
+    std::vector<uint8_t> encoded;
+    if (!mTargets.ReadViewAsPicaFramebuffer(*srcView, srcRect, outW, outH, static_cast<uint8_t>(outputFormat),
+                                            outputTiled, flipVertically, encoded, error)) {
+        return false;
+    }
+    if (encoded.size() != totalOutBytes) {
+        if (error != nullptr) {
+            *error = "PICA display transfer readback encoded size mismatch";
+        }
+        return false;
+    }
+    std::memcpy(bytes.data(), encoded.data() + sliceOffset, bytes.size());
+    mLastDisplayReadback = {
+        mDevice.Frame(),
+        transfer.RenderTargetNamespace,
+        transfer.OutputPhysicalAddress,
+        transfer.CompletionId,
+        transfer.OutputWidth,
+        transfer.OutputHeight,
+        transfer.Flags,
+        std::move(encoded),
+    };
+    if (mCounters.PicaDisplayReadbacks++ < 8U) {
+        Deko3d::Log("targets: display transfer readback #%llu via %s (ns %llu, cid %llu, %08x -> %08x %ux%u fmt=%u %s)",
+                    static_cast<unsigned long long>(mCounters.PicaDisplayReadbacks), srcKind,
+                    static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                    static_cast<unsigned long long>(transfer.CompletionId), transfer.InputPhysicalAddress,
+                    transfer.OutputPhysicalAddress, outW, outH, outputFormat, outputTiled ? "tiled" : "linear");
+    }
+    return true;
+}
+
 bool GfxRenderingAPIDeko3d::SubmitPicaDirectTargetCopyDisplayTransfer(
     const GfxNativePicaDisplayTransferView& transfer, std::string* error) {
     ++mCalls.Transfers;
@@ -4579,10 +4753,24 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     if (!transfer.Present &&
         !IsPresentablePicaLcdDisplayTransfer(transfer.Flags, plan.OutputWidth, plan.OutputHeight)) {
+        if (transfer.CompletionId != 0U) {
+            source->LastUnpresentedTransferCompletionId = transfer.CompletionId;
+            source->LastUnpresentedTransferOutputAddress = transfer.OutputPhysicalAddress;
+            source->LastUnpresentedTransferVersion = source->Version;
+        }
         // Plain (non-raw-copy, non-chained) display transfers only populate
         // scanout-only PicaDisplay images. Non-LCD targets (e.g. 2x2 VRAM
         // downscales such as 256x200 or 32x64, or tiled outputs) are never
-        // presented, so skip their offscreen blit and DkBarrier_Full pair.
+        // presented, so skip their offscreen blit and DkBarrier_Full pair while
+        // counting and logging the first 10 skips for diagnosis.
+        if (mCounters.PicaTransfersNonLcdSkipped++ < 10U) {
+            Deko3d::Log("transfer skipped: non-presented non-LCD plain transfer "
+                        "(ns %llu, %08x %ux%u+%u -> %08x %ux%u, flags %08x)",
+                        static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                        transfer.InputPhysicalAddress, transfer.InputWidth, transfer.InputHeight,
+                        transfer.InputLineOffset, transfer.OutputPhysicalAddress,
+                        plan.OutputWidth, plan.OutputHeight, transfer.Flags);
+        }
         return true;
     }
     // A frame without 2D HUD draws (cutscenes, attract demos) never reaches
@@ -4796,6 +4984,10 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                     plan,
                     false,
                 };
+            } else if (transfer.CompletionId != 0U) {
+                source->LastUnpresentedTransferCompletionId = transfer.CompletionId;
+                source->LastUnpresentedTransferOutputAddress = transfer.OutputPhysicalAddress;
+                source->LastUnpresentedTransferVersion = source->Version;
             }
             return true;
         }
@@ -4858,6 +5050,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 transfer.OutputPhysicalAddress,
                 transfer.OutputHeight,
                 transfer.CompletionId,
+                source->Version,
                 plan,
             };
             mPreservedTopScanout = {
@@ -4878,6 +5071,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 transfer.OutputPhysicalAddress,
                 transfer.OutputHeight,
                 transfer.CompletionId,
+                source->Version,
                 plan,
             };
         }
@@ -7645,6 +7839,7 @@ bool GfxRenderingAPIDeko3d::ResetPicaState(std::string*) {
     mAllowMissingSourceAfterReset = true;
     mLastDirectPrimaryScanout = {};
     mLastDirectOverlayScanout = {};
+    mLastDisplayReadback = {};
     mResources.ClearExternalUniformPointers();
     mResources.ClearGeometryCache();
     mPendingFills.clear();

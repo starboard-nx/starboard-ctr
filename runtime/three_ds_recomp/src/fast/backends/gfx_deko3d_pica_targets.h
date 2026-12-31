@@ -99,6 +99,11 @@ struct PicaTarget {
     // transfer is deferred without copying into PicaDisplay, and materialized
     // into PicaDisplay before the next colour fill/clear/draw overwrites Color.
     std::optional<PicaPendingDirectSnapshot> PendingDirectSnapshot;
+    // Latest unpresented plain display transfer observed on this live target
+    // (allows exact lazy CPU readback without forcing an upfront blit).
+    uint64_t LastUnpresentedTransferCompletionId = 0U;
+    uint32_t LastUnpresentedTransferOutputAddress = 0U;
+    uint64_t LastUnpresentedTransferVersion = 0U;
     // True once this colour target has been shared across multiple screen
     // outputs or sub-rectangle transfers (e.g. upper 240x400 + lower 240x320
     // sharing the same 240x400 VRAM colour target); auto-expires once inactive.
@@ -582,6 +587,13 @@ class PicaTargets {
                                                 const DirectCopyMsaaShader* msaaShader = nullptr);
     bool ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId, uint64_t afterDrawSubmissionId,
                           uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
+    // Downscales a GPU image view rectangle to native outputWidth x outputHeight
+    // RGBA8 via the 2D engine, reads it back synchronously, and encodes it into
+    // native PICA linear or 8x8-tiled framebuffer bytes matching DisplayTransfer.
+    bool ReadViewAsPicaFramebuffer(const DkImageView& sourceView, const DkImageRect& sourceRect,
+                                   uint32_t outputWidth, uint32_t outputHeight, uint8_t outputFormat,
+                                   bool outputTiled, bool flipVertically, std::vector<uint8_t>& outEncoded,
+                                   std::string* error);
     // unprocessed3d (optional): set to whether the copy holds a 3D scene the
     // post pass has not run on (PicaRawCopy::CopySurfaceMeta::Unprocessed3d).
     // opaqueAlphaOut (optional): set to whether the bound copy image descriptor
