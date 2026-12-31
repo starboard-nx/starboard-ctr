@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -4212,6 +4213,88 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyBootPrewarmReplacementsReturnsPre
     // Wrong generation returns empty cleanly without blocking.
     rt.CollectReadyBootPrewarmReplacements(gen + 99U, ready, 64U);
     EXPECT_TRUE(ready.empty());
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyPrewarmReplacementsIncludesScenePrewarmAndPrioritizesBootSeeds) {
+    using namespace Sm3dl::Renderer;
+    const auto loadDir = Root / "load_scene_preupload";
+    std::filesystem::create_directories(loadDir);
+    WriteTextFile(loadDir / "pack.json", R"({"name":"ScenePreuploadTest","use_new_hash":true})");
+
+    const std::vector<uint8_t> nativeBoot(16U * 16U * 4U, 0x12U);
+    const std::vector<uint8_t> nativeSceneA(16U * 16U * 4U, 0x34U);
+    const std::vector<uint8_t> nativeSceneB(16U * 16U * 4U, 0x56U);
+    const uint64_t hashBoot = AzaharCityHash64(nativeBoot);
+    const uint64_t hashSceneA = AzaharCityHash64(nativeSceneA);
+    const uint64_t hashSceneB = AzaharCityHash64(nativeSceneB);
+    const std::vector<uint8_t> rgbaBoot(32U * 32U * 4U, 0xA1U);
+    const std::vector<uint8_t> rgbaSceneA(32U * 32U * 4U, 0xB2U);
+    const std::vector<uint8_t> rgbaSceneB(32U * 32U * 4U, 0xC3U);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashBoot, 0U, 0U), 32U, 32U, rgbaBoot);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashSceneA, 0U, 0U), 32U, 32U, rgbaSceneA);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashSceneB, 0U, 0U), 32U, 32U, rgbaSceneB);
+
+    // Case 1: Boot seed + scene-prewarm entries queued via ResolveByHashOrQueue.
+    {
+        AzaharTexturePackRuntime rt;
+        const std::array<AzaharBootPrewarmSeed, 1> seeds{{
+            {.Hash = hashBoot, .UseNewHash = true, .Width = 16U, .Height = 16U, .NativeFormat = 0U, .UiTexture = false, .Blocking = true},
+        }};
+        rt.SetBootPrewarmSeeds(seeds);
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .UserDirectory = Root,
+            .LoadDirectory = loadDir,
+        });
+        rt.WaitForPendingLoads();
+        (void)rt.ResolveByHashOrQueue(hashSceneA, 16U, 16U, 0U, true);
+        (void)rt.ResolveByHashOrQueue(hashSceneB, 16U, 16U, 0U, true);
+        rt.WaitForPendingLoads();
+
+        const uint64_t gen = rt.PackGeneration();
+        ASSERT_GT(gen, 0U);
+        std::vector<std::shared_ptr<const AzaharTextureReplacement>> ready;
+        rt.CollectReadyPrewarmReplacements(gen, ready, 128U);
+        ASSERT_EQ(ready.size(), 3U);
+        EXPECT_EQ(ready[0]->NativeHash, hashBoot);
+        std::unordered_set<uint64_t> hashes;
+        for (const auto& entry : ready) {
+            ASSERT_NE(entry, nullptr);
+            EXPECT_NE(entry->SourceId, 0U);
+            hashes.insert(entry->NativeHash);
+        }
+        EXPECT_TRUE(hashes.contains(hashBoot));
+        EXPECT_TRUE(hashes.contains(hashSceneA));
+        EXPECT_TRUE(hashes.contains(hashSceneB));
+
+        // Respects maxCount and rejects wrong generation.
+        rt.CollectReadyPrewarmReplacements(gen, ready, 2U);
+        EXPECT_EQ(ready.size(), 2U);
+        EXPECT_EQ(ready[0]->NativeHash, hashBoot);
+        rt.CollectReadyPrewarmReplacements(gen + 42U, ready, 128U);
+        EXPECT_TRUE(ready.empty());
+    }
+
+    // Case 2: Zero boot seeds configured -- still collects ResolveByHashOrQueue scene prewarms!
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .UserDirectory = Root,
+            .LoadDirectory = loadDir,
+        });
+        rt.WaitForPendingLoads();
+        (void)rt.ResolveByHashOrQueue(hashSceneA, 16U, 16U, 0U, true);
+        rt.WaitForPendingLoads();
+
+        const uint64_t gen = rt.PackGeneration();
+        std::vector<std::shared_ptr<const AzaharTextureReplacement>> ready;
+        rt.CollectReadyPrewarmReplacements(gen, ready, 128U);
+        ASSERT_EQ(ready.size(), 1U);
+        EXPECT_EQ(ready[0]->NativeHash, hashSceneA);
+    }
 }
 
 TEST_F(Sm3dlAzaharTexturePackTest, BoundedWaitForPendingLoadsDrainsCleanlyAndNeverHangs) {

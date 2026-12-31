@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #if !defined(_WIN32)
@@ -54,6 +55,19 @@ inline std::atomic<bool>& TexturePackActiveNowFlag() noexcept {
 inline std::atomic<bool>& PendingReplacementUploadsFlag() noexcept {
     static std::atomic<bool> pending{false};
     return pending;
+}
+inline std::atomic<uint64_t>& CompletedReplacementUploadsValue() noexcept {
+    static std::atomic<uint64_t> count{0U};
+    return count;
+}
+struct ResidentReplacementHashState {
+    std::mutex Mutex;
+    std::atomic<uint64_t> Count{0U};
+    std::unordered_map<uint64_t, uint32_t> RefCounts;
+};
+inline ResidentReplacementHashState& SharedResidentReplacementHashes() noexcept {
+    static ResidentReplacementHashState state;
+    return state;
 }
 inline std::atomic<uint8_t>& TexturePackDownscaleShiftValue() noexcept {
     static std::atomic<uint8_t> shift{0U};
@@ -286,6 +300,74 @@ inline void SetPendingReplacementUploads(bool pending) noexcept {
 
 [[nodiscard]] inline bool HasPendingReplacementUploads() noexcept {
     return detail::PendingReplacementUploadsFlag().load(std::memory_order_acquire);
+}
+
+inline void RecordCompletedReplacementUpload() noexcept {
+    detail::CompletedReplacementUploadsValue().fetch_add(1U, std::memory_order_release);
+}
+
+[[nodiscard]] inline uint64_t CompletedReplacementUploadsCount() noexcept {
+    return detail::CompletedReplacementUploadsValue().load(std::memory_order_acquire);
+}
+
+// Thread-safe refcounted registry of HD texture-pack replacement hashes
+// currently GPU-resident (either pre-uploaded or bound in the live texture
+// cache) so title scene prewarmers can skip already-resident textures
+// without re-decoding them on area re-entry.
+inline void NoteReplacementHashGpuResident(uint64_t hash) noexcept {
+    if (hash == 0U) {
+        return;
+    }
+    try {
+        auto& state = detail::SharedResidentReplacementHashes();
+        std::scoped_lock lock(state.Mutex);
+        auto& refs = state.RefCounts[hash];
+        if (refs == 0U) {
+            state.Count.fetch_add(1U, std::memory_order_release);
+        }
+        if (refs < UINT32_MAX) {
+            ++refs;
+        }
+    } catch (...) {
+    }
+}
+
+inline void ReleaseReplacementHashGpuResident(uint64_t hash) noexcept {
+    if (hash == 0U) {
+        return;
+    }
+    auto& state = detail::SharedResidentReplacementHashes();
+    std::scoped_lock lock(state.Mutex);
+    const auto it = state.RefCounts.find(hash);
+    if (it == state.RefCounts.end()) {
+        return;
+    }
+    if (it->second > 1U) {
+        --it->second;
+        return;
+    }
+    state.RefCounts.erase(it);
+    const uint64_t prev = state.Count.load(std::memory_order_relaxed);
+    state.Count.store(prev > 0U ? (prev - 1U) : 0U, std::memory_order_release);
+}
+
+inline void ClearReplacementHashesGpuResident() noexcept {
+    auto& state = detail::SharedResidentReplacementHashes();
+    std::scoped_lock lock(state.Mutex);
+    state.RefCounts.clear();
+    state.Count.store(0U, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool IsReplacementHashGpuResident(uint64_t hash) noexcept {
+    if (hash == 0U) {
+        return false;
+    }
+    auto& state = detail::SharedResidentReplacementHashes();
+    if (state.Count.load(std::memory_order_acquire) == 0U) {
+        return false;
+    }
+    std::scoped_lock lock(state.Mutex);
+    return state.RefCounts.find(hash) != state.RefCounts.end();
 }
 
 // Starboard-wide Black-Curtain HD Readiness Hold: during blackout/fade

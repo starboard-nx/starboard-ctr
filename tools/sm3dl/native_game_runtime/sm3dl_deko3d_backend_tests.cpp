@@ -7316,9 +7316,9 @@ void TestTransitionCurtainDrainState() {
   using namespace Fast::Deko3d;
 
   Require(kTransitionCurtainDrainPackResolvesPerFrame == 128U &&
-              kTransitionCurtainDrainPackBytesPerFrame == (16ULL << 20) &&
-              kTransitionCurtainDrainPackUploadBudgetNs == 3'000'000ULL,
-          "black-curtain drain time-slices GPU replacement uploads to <= 3 ms / 16 MiB / 128 resolves per 60 Hz frame");
+              kTransitionCurtainDrainPackBytesPerFrame == (32ULL << 20) &&
+              kTransitionCurtainDrainPackUploadBudgetNs == 10'000'000ULL,
+          "black-curtain drain time-slices GPU replacement uploads to <= 10 ms / 32 MiB / 128 resolves per 60 Hz frame");
   SetTexturePackActiveNow(true);
   SetPendingReplacementUploads(true);
   Require(TexturePackActiveNow() && HasPendingReplacementUploads(),
@@ -7434,26 +7434,26 @@ void TestTransitionCurtainDrainState() {
   Require(heldCount == TransitionCurtainDrainState::kDefaultMaxHoldFrames - 1U && !state.Holding(),
           "stalled pack load hard-caps at kDefaultMaxHoldFrames (36 frames / 600 ms) with zero deadlock");
 
-  // 4. Actively draining large scene gets extended 45-frame (750 ms) cap, then hard-caps.
+  // 4. Actively draining large scene gets active-progress 120-frame (2.0 s) cap, then hard-caps.
   state.Reset();
   for (uint32_t f = 0U; f < 3U; ++f) {
-    (void)state.Observe({.UpperBlackout = true, .PackActive = true, .PendingPackLoads = 100U});
+    (void)state.Observe({.UpperBlackout = true, .PackActive = true, .PendingPackLoads = 200U});
   }
-  uint32_t extendedHeld = 0U;
-  for (uint32_t f = 0U; f < 60U; ++f) {
-    const auto r = state.Observe({.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 100U - f});
+  uint32_t activeHeld = 0U;
+  for (uint32_t f = 0U; f < 150U; ++f) {
+    const auto r = state.Observe({.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 200U - f});
     if (r.HoldBlackCurtain) {
-      ++extendedHeld;
+      ++activeHeld;
     } else {
       break;
     }
   }
-  Require(extendedHeld == TransitionCurtainDrainState::kExtendedMaxHoldFrames - 1U && !state.Holding(),
-          "actively draining burst caps cleanly at kExtendedMaxHoldFrames (45 frames / 750 ms)");
+  Require(activeHeld == TransitionCurtainDrainState::kActiveDrainMaxHoldFrames - 1U && !state.Holding(),
+          "actively draining burst caps cleanly at kActiveDrainMaxHoldFrames (120 frames / 2.0 s)");
 
   // 4b. When cold pack decodes finish right near kDefaultMaxHoldFrames (frame 35)
   //     while GPU uploads are still draining (PendingPackLoads == 0, PendingGpuUploads == true),
-  //     the cap must stay at kExtendedMaxHoldFrames instead of snapping back to 36 and
+  //     the cap must stay extended instead of snapping back to 36 and
   //     revealing un-uploaded textures!
   state.Reset();
   for (uint32_t f = 0U; f < 3U; ++f) {
@@ -7482,6 +7482,62 @@ void TestTransitionCurtainDrainState() {
         {.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 0U, .PendingGpuUploads = false});
     Require(!rClean2.HoldBlackCurtain && rClean2.CurtainAlpha < 1.0F,
             "curtain lifts cleanly on 2nd clean frame after GPU uploads drain");
+  }
+
+  // 4c. Active drain that stalls mid-way falls back to kExtendedMaxHoldFrames
+  //     once kMaxDrainStallFrames elapses without decode or GPU progress.
+  state.Reset();
+  for (uint32_t f = 0U; f < 3U; ++f) {
+    (void)state.Observe({.UpperBlackout = true, .PackActive = true, .PendingPackLoads = 40U});
+  }
+  uint32_t stalledAfterProgressHeld = 0U;
+  for (uint32_t f = 0U; f < 100U; ++f) {
+    // Make 4 frames of decode progress, then stall indefinitely at 36 pending.
+    const uint32_t pending = f < 5U ? (40U - f) : 36U;
+    const auto r = state.Observe({.UpperBlackout = false, .PackActive = true, .PendingPackLoads = pending});
+    if (r.HoldBlackCurtain) {
+      ++stalledAfterProgressHeld;
+    } else {
+      break;
+    }
+  }
+  Require(stalledAfterProgressHeld == TransitionCurtainDrainState::kExtendedMaxHoldFrames - 1U &&
+              !state.Holding(),
+          "active drain that stalls falls back cleanly to kExtendedMaxHoldFrames (45 frames)");
+
+  // 4d. GPU-upload-only progress (PendingPackLoads == 0, PendingGpuUploads == true,
+  //     CompletedGpuUploads advancing) stays held past 45 frames and lifts cleanly once done.
+  state.Reset();
+  for (uint32_t f = 0U; f < 3U; ++f) {
+    (void)state.Observe({.UpperBlackout = true,
+                         .PackActive = true,
+                         .PendingPackLoads = 0U,
+                         .PendingGpuUploads = true,
+                         .CompletedGpuUploads = 100U});
+  }
+  for (uint32_t f = 0U; f < 60U; ++f) {
+    const auto r = state.Observe({.UpperBlackout = false,
+                                  .PackActive = true,
+                                  .PendingPackLoads = 0U,
+                                  .PendingGpuUploads = true,
+                                  .CompletedGpuUploads = 100U + f});
+    Require(r.HoldBlackCurtain && r.CurtainAlpha == 1.0F,
+            "GPU upload progress via CompletedGpuUploads keeps active drain extended past 45 frames");
+  }
+  {
+    const auto rClean1 = state.Observe({.UpperBlackout = false,
+                                        .PackActive = true,
+                                        .PendingPackLoads = 0U,
+                                        .PendingGpuUploads = false,
+                                        .CompletedGpuUploads = 160U});
+    Require(rClean1.HoldBlackCurtain, "1st clean confirmation frame after GPU drain stays held");
+    const auto rClean2 = state.Observe({.UpperBlackout = false,
+                                        .PackActive = true,
+                                        .PendingPackLoads = 0U,
+                                        .PendingGpuUploads = false,
+                                        .CompletedGpuUploads = 160U});
+    Require(!rClean2.HoldBlackCurtain && rClean2.CurtainAlpha < 1.0F,
+            "curtain lifts cleanly on 2nd clean frame after extended GPU upload drain");
   }
 
   // 5. Threshold must be strictly >= 0.99F so partially visible fade-in frames
@@ -19933,6 +19989,57 @@ int main() {
               "Wave 56-4: docked 4.5x bloom caps at 96x160 with proportional DRS sub-rect scaling");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 56 EarlySubmit + DirectCopyMsaa + DockedBloomCap: ok");
+  }
+  // Zero-pop-in curtain strip bypass, curtain strip budget, GPU-resident hash
+  // refcount registry, and monotonic completed replacement upload counter.
+  {
+    using namespace Fast::Deko3d;
+    static_assert(!ShouldBypassPicaStripUploadForCurtain(false, false, false));
+    static_assert(ShouldBypassPicaStripUploadForCurtain(true, false, false));
+    static_assert(ShouldBypassPicaStripUploadForCurtain(false, true, false));
+    static_assert(ShouldBypassPicaStripUploadForCurtain(false, false, true));
+    static_assert(kPicaStripFrameCurtainBudgetNs == 8'000'000ULL);
+    static_assert(kPicaStripMaxLargeStripsCurtain == 16U);
+
+    PicaStripFrameBudget curtainStripBudget{};
+    curtainStripBudget.Reset(/*boosted=*/true, kPicaStripFrameCurtainBudgetNs,
+                             kPicaStripStagingSlotBytes, 0U, kPicaStripMaxLargeStripsCurtain);
+    Require(curtainStripBudget.MaxNs == kPicaStripFrameCurtainBudgetNs &&
+                curtainStripBudget.MaxLargeStrips == kPicaStripMaxLargeStripsCurtain &&
+                curtainStripBudget.MaxTotalStrips == kPicaStripMaxTotalStripsPerFrame * 2U,
+            "curtain strip frame budget enables boosted 32 total / 16 large strips / 8 ms ceiling");
+
+    const uint64_t beforeUploads = CompletedReplacementUploadsCount();
+    RecordCompletedReplacementUpload();
+    RecordCompletedReplacementUpload();
+    Require(CompletedReplacementUploadsCount() == beforeUploads + 2U,
+            "RecordCompletedReplacementUpload increments CompletedReplacementUploadsCount monotonically");
+
+    ClearReplacementHashesGpuResident();
+    constexpr uint64_t kHashA = 0x1122334455667788ULL;
+    constexpr uint64_t kHashB = 0x8877665544332211ULL;
+    Require(!IsReplacementHashGpuResident(0U) && !IsReplacementHashGpuResident(kHashA),
+            "empty GPU-resident replacement hash registry reports false");
+    NoteReplacementHashGpuResident(0U);
+    Require(!IsReplacementHashGpuResident(0U), "zero hash is ignored by GPU-resident registry");
+    NoteReplacementHashGpuResident(kHashA);
+    NoteReplacementHashGpuResident(kHashA);
+    NoteReplacementHashGpuResident(kHashB);
+    Require(IsReplacementHashGpuResident(kHashA) && IsReplacementHashGpuResident(kHashB),
+            "registered replacement hashes report GPU-resident");
+    ReleaseReplacementHashGpuResident(kHashA);
+    Require(IsReplacementHashGpuResident(kHashA),
+            "refcounted GPU-resident hash stays resident until final owner releases");
+    ReleaseReplacementHashGpuResident(kHashA);
+    Require(!IsReplacementHashGpuResident(kHashA) && IsReplacementHashGpuResident(kHashB),
+            "GPU-resident hash clears once refcount reaches zero without affecting siblings");
+    ReleaseReplacementHashGpuResident(kHashA);
+    Require(!IsReplacementHashGpuResident(kHashA) && IsReplacementHashGpuResident(kHashB),
+            "extra release on absent hash is a safe no-op");
+    ClearReplacementHashesGpuResident();
+    Require(!IsReplacementHashGpuResident(kHashB),
+            "ClearReplacementHashesGpuResident empties all remaining hashes cleanly");
+    std::puts("sm3dl_deko3d_backend_tests: Phase A CurtainStripBypass + GpuResidentHashes + UploadCounter: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

@@ -789,6 +789,16 @@ class AzaharTexturePackRuntime final {
         uint64_t expectedGeneration,
         std::vector<std::shared_ptr<const AzaharTextureReplacement>>& out,
         size_t maxCount = 64U) const;
+    // Collects up to `maxCount` already-decoded replacements in
+    // `expectedGeneration` across both boot-prewarm entries (prioritized first)
+    // and any other cached decoded replacements (e.g. title scene prewarmers or
+    // on-demand background decodes), excluding entries awaiting native
+    // alpha-glyph patching or alpha-RGB repair, so GPU backends can pre-upload
+    // them during opaque blackouts and transition curtain drains.
+    void CollectReadyPrewarmReplacements(
+        uint64_t expectedGeneration,
+        std::vector<std::shared_ptr<const AzaharTextureReplacement>>& out,
+        size_t maxCount = 128U) const;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);

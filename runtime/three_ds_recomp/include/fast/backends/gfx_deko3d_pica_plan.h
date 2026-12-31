@@ -5100,7 +5100,7 @@ constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
 constexpr uint64_t kNormalReplacementBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 32ULL << 20;
 constexpr uint64_t kTransitionSyncPackBytesPerFrame = 12ULL << 20;
-constexpr uint64_t kTransitionCurtainDrainPackBytesPerFrame = 16ULL << 20;
+constexpr uint64_t kTransitionCurtainDrainPackBytesPerFrame = 32ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live 3D world gameplay textures decode asynchronously without blocking (0 ms).
 // Mid-gameplay 2D UI draws cap synchronous waits to <= 2 ms so active 60 FPS
@@ -5109,10 +5109,10 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // per frame and uploads to <= 4 ms per frame so animated slides stay locked
 // 60 FPS while cached/prewarmed small UI sheets still resolve same-frame.
 // Opaque fullscreen blackouts (UpperSolidBlackoutActive / curtain drains)
-// strictly time-slice per-frame uploads (<= 2.5-3.0 ms, <= 12-16 MiB) and
-// sync waits (<= 6 ms) so EVERY fade/curtain frame stays under 16.67 ms (60 Hz)
-// and DSP audio never conceals or glitches while workers drain replacements
-// smoothly across consecutive 16.7 ms frames.
+// strictly time-slice per-frame uploads (<= 10 ms, <= 32 MiB) and sync waits
+// (<= 6 ms) so EVERY fade/curtain frame stays under 16.67 ms (60 Hz) and DSP
+// audio never conceals or glitches while workers drain replacements rapidly
+// across consecutive 16.7 ms frames.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
 constexpr uint32_t kLive2dUiPackWaitBudgetMs = 2U;
 constexpr uint64_t kLive2dUiPackFrameWaitBudgetNs = 2'000'000ULL;
@@ -5129,7 +5129,7 @@ constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 6'000'000ULL;
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
 constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 4'000'000ULL;
 constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 2'500'000ULL;
-constexpr uint64_t kTransitionCurtainDrainPackUploadBudgetNs = 3'000'000ULL;
+constexpr uint64_t kTransitionCurtainDrainPackUploadBudgetNs = 10'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr bool AllowsLive2dUiSyncWait(uint8_t waitedFrames) noexcept {
@@ -5353,22 +5353,25 @@ struct TransitionCurtainDrainSignals {
     bool PendingGpuUploads = false;  // Decoded pack replacements still draining to GPU
     bool UpperFading = false;        // Translucent fade-in/out (>= 0.15F): keep drain boost active
     bool Upper3dSceneSeen = true;    // Current upper frame drew 3D scene geometry (false on 0-draw/clear-only gaps)
+    uint64_t CompletedGpuUploads = 0U; // Monotonic count of completed HD GPU replacement uploads
 };
 
 struct TransitionCurtainDrainResult {
     bool HoldBlackCurtain = false; // Cover swapchain with solid black curtain this frame
-    bool DrainBoostActive = false; // Boost GPU upload budget (8 ms/frame) & extra decode worker
+    bool DrainBoostActive = false; // Boost GPU upload budget (10 ms/frame) & extra decode worker
     float CurtainAlpha = 0.0F;     // 1.0 during solid hold; smoothly ramps to 0.0 on lift
 };
 
 class TransitionCurtainDrainState {
   public:
     static constexpr float kBlackoutFadeAlphaThreshold = 0.99F;
-    static constexpr uint32_t kMinBlackoutFrames = 2U;        // >= 2 truly opaque black frames qualify
-    static constexpr uint32_t kDefaultMaxHoldFrames = 36U;    // 600 ms at 60 Hz
-    static constexpr uint32_t kExtendedMaxHoldFrames = 45U;   // 750 ms when pending is actively draining or in 0-draw gap
-    static constexpr uint32_t kCleanReadyFramesRequired = 2U; // Require 2 consecutive clean 3D frames before lifting
-    static constexpr uint32_t kLiftFadeFrames = 4U;           // 66 ms smooth reveal once drained
+    static constexpr uint32_t kMinBlackoutFrames = 2U;         // >= 2 truly opaque black frames qualify
+    static constexpr uint32_t kDefaultMaxHoldFrames = 36U;     // 600 ms at 60 Hz when stalled / no progress
+    static constexpr uint32_t kExtendedMaxHoldFrames = 45U;    // 750 ms for 0-draw gap or stalled-after-progress
+    static constexpr uint32_t kActiveDrainMaxHoldFrames = 120U; // 2.0 s hard cap while actively decoding/uploading
+    static constexpr uint32_t kMaxDrainStallFrames = 24U;      // 400 ms without decode/GPU progress -> stalled cap
+    static constexpr uint32_t kCleanReadyFramesRequired = 2U;  // Require 2 consecutive clean 3D frames before lifting
+    static constexpr uint32_t kLiftFadeFrames = 4U;            // 66 ms smooth reveal once drained
     static constexpr uint32_t kCooldownFrames = 20U;
 
     // True when a qualified opaque blackout has been observed and the next
@@ -5402,7 +5405,9 @@ class TransitionCurtainDrainState {
             mGapHoldFrames = 0U;
             mCooldown = 0U;
             mLastPendingLoads = sig.PendingPackLoads;
+            mLastCompletedGpuUploads = sig.CompletedGpuUploads;
             mDrainingProgressFrames = 0U;
+            mStallFrames = 0U;
             return {false, anyPending, 0.0F};
         }
 
@@ -5431,6 +5436,7 @@ class TransitionCurtainDrainState {
                     mBlackoutFrames = 0U;
                     mCleanReadyFrames = 0U;
                     mGapHoldFrames = 0U;
+                    mStallFrames = 0U;
                     mCooldown = kCooldownFrames;
                     mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
                     const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
@@ -5439,15 +5445,22 @@ class TransitionCurtainDrainState {
             } else {
                 mCleanReadyFrames = 0U;
             }
-            if (sig.PendingPackLoads < mLastPendingLoads) {
+            const bool madeProgress =
+                (sig.PendingPackLoads < mLastPendingLoads) ||
+                (sig.CompletedGpuUploads > mLastCompletedGpuUploads);
+            if (madeProgress) {
                 ++mDrainingProgressFrames;
+                mStallFrames = 0U;
+            } else {
+                ++mStallFrames;
             }
             mLastPendingLoads = sig.PendingPackLoads;
+            mLastCompletedGpuUploads = sig.CompletedGpuUploads;
             ++mHeldFrames;
             const uint32_t cap =
-                (mDrainingProgressFrames >= 2U)
-                    ? kExtendedMaxHoldFrames
-                    : kDefaultMaxHoldFrames;
+                (mDrainingProgressFrames >= 2U && mStallFrames < kMaxDrainStallFrames)
+                    ? kActiveDrainMaxHoldFrames
+                    : ((mDrainingProgressFrames >= 2U) ? kExtendedMaxHoldFrames : kDefaultMaxHoldFrames);
             if (mHeldFrames >= cap) {
                 mHolding = false;
                 mSawBlackout = false;
@@ -5455,6 +5468,7 @@ class TransitionCurtainDrainState {
                 mBlackoutFrames = 0U;
                 mCleanReadyFrames = 0U;
                 mGapHoldFrames = 0U;
+                mStallFrames = 0U;
                 mCooldown = kCooldownFrames;
                 mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
                 const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
@@ -5488,6 +5502,7 @@ class TransitionCurtainDrainState {
                 mBlackoutFrames = 0U;
                 mGapHoldFrames = 0U;
                 mCleanReadyFrames = 0U;
+                mStallFrames = 0U;
                 mCooldown = kCooldownFrames;
                 mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
                 const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
@@ -5499,7 +5514,9 @@ class TransitionCurtainDrainState {
                 mCleanReadyFrames = (!anyPending && sig.Upper3dSceneSeen) ? 1U : 0U;
                 mGapHoldFrames = 0U;
                 mLastPendingLoads = sig.PendingPackLoads;
+                mLastCompletedGpuUploads = sig.CompletedGpuUploads;
                 mDrainingProgressFrames = 0U;
+                mStallFrames = 0U;
                 return {true, true, 1.0F};
             }
             mSawBlackout = false;
@@ -5507,6 +5524,7 @@ class TransitionCurtainDrainState {
             mBlackoutFrames = 0U;
             mGapHoldFrames = 0U;
             mCleanReadyFrames = 0U;
+            mStallFrames = 0U;
         }
 
         if (mCooldown > 0U) {
@@ -5526,7 +5544,9 @@ class TransitionCurtainDrainState {
         mLiftRemaining = 0U;
         mCooldown = 0U;
         mLastPendingLoads = 0U;
+        mLastCompletedGpuUploads = 0U;
         mDrainingProgressFrames = 0U;
+        mStallFrames = 0U;
     }
 
     [[nodiscard]] constexpr bool Holding() const noexcept { return mHolding; }
@@ -5543,7 +5563,9 @@ class TransitionCurtainDrainState {
     uint32_t mLiftRemaining = 0U;
     uint32_t mCooldown = 0U;
     uint32_t mLastPendingLoads = 0U;
+    uint64_t mLastCompletedGpuUploads = 0U;
     uint32_t mDrainingProgressFrames = 0U;
+    uint32_t mStallFrames = 0U;
 };
 
 // Starboard-wide Black-Curtain HD Readiness Hold tracker: active strictly
@@ -10204,8 +10226,10 @@ inline constexpr uint32_t kPicaStripStagingRingSlots = 3U;
 inline constexpr uint32_t kPicaStripStagingAlignment = 256U;
 inline constexpr uint64_t kPicaStripFrameBudgetNs = 1'000'000ULL;
 inline constexpr uint64_t kPicaStripFrameBoostBudgetNs = 2'000'000ULL;
+inline constexpr uint64_t kPicaStripFrameCurtainBudgetNs = 8'000'000ULL;
 inline constexpr uint32_t kPicaStripMaxLargeStripsPerFrame = 2U;
 inline constexpr uint32_t kPicaStripMaxLargeStripsBoost = 4U;
+inline constexpr uint32_t kPicaStripMaxLargeStripsCurtain = 16U;
 inline constexpr uint32_t kPicaStripLargeStripBytes = 512U << 10;
 inline constexpr uint32_t kPicaStripMaxTotalStripsPerFrame = 16U;
 inline constexpr uint64_t kPicaStripAbandonIdleFrames = 180U;
@@ -10259,6 +10283,15 @@ inline constexpr size_t kPicaMaxPendingStripUploads = 8U;
     const uint64_t minBytes = is2dUi ? kPicaStripUploadMinBytes : kPicaWorldStripUploadMinBytes;
     return totalStagingBytes >= minBytes ||
            (width >= kPicaStripUploadMinDim && height >= kPicaStripUploadMinDim);
+}
+
+// During opaque blackouts or transition curtain drains, bypass the 2 MiB/frame
+// multi-frame strip queue and upload directly via pooled large staging under
+// the expanded 32 MiB / 10 ms per-frame curtain budget so HD room textures
+// finish uploading before the curtain lifts.
+[[nodiscard]] constexpr bool ShouldBypassPicaStripUploadForCurtain(
+    bool curtainDrain, bool curtainHdDrain, bool opaqueBlackout) noexcept {
+    return curtainDrain || curtainHdDrain || opaqueBlackout;
 }
 
 // Computes the horizontal strip height (in texel rows) for a single mip level:

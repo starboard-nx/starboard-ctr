@@ -4213,6 +4213,12 @@ bool NativeA32WindowSession::RunFrame() {
         (!Fast::Deko3dRendererSelected() || Fast::Deko3d::TexturePackActiveNow());
     const bool loadingPhaseForCurtain =
         !preparationScreen.Done() || holdPreservedTopAfterSavestateLoad;
+    const uint32_t pendingTitlePrewarmJobsPre =
+        (packActiveForCurtain && transitionCheatsPost.PendingScenePrewarmJobs != nullptr)
+            ? transitionCheatsPost.PendingScenePrewarmJobs()
+            : 0U;
+    const uint32_t pendingPackLoadsPreDrain =
+        packActiveForCurtain ? (packRuntime.PendingLoadsCount() + pendingTitlePrewarmJobsPre) : 0U;
     // On the single frame exiting a qualified opaque blackout (or while
     // confirming final GPU upload completion on an active hold), pre-enable
     // transition curtain drain boost before draining the render stream so
@@ -4222,21 +4228,30 @@ bool NativeA32WindowSession::RunFrame() {
         packActiveForCurtain && !loadingPhaseForCurtain && !settingsMenuOpen &&
         !upperBlackoutNow &&
         (transitionCurtainDrain.PendingBlackoutExit() ||
-         (transitionCurtainDrain.Holding() && packRuntime.PendingLoadsCount() == 0U));
+         (transitionCurtainDrain.Holding() && pendingPackLoadsPreDrain == 0U));
     if (needRenderDrainForCurtain) {
       packRuntime.SetTransitionCurtainDrainActive(true);
       renderStream.Drain();
     }
+    const uint32_t pendingTitlePrewarmJobsPost =
+        (packActiveForCurtain && transitionCheatsPost.PendingScenePrewarmJobs != nullptr)
+            ? transitionCheatsPost.PendingScenePrewarmJobs()
+            : 0U;
     const Fast::Deko3d::TransitionCurtainDrainSignals curtainSignals{
         .UpperBlackout = upperBlackoutNow,
         .StageOrModeChanged = stageOrModeChangedPre || stageChangedPost || modeChangedPost,
         .LoadingPhase = loadingPhaseForCurtain,
         .PackActive = packActiveForCurtain,
-        .PendingPackLoads = packActiveForCurtain ? packRuntime.PendingLoadsCount() : 0U,
+        .PendingPackLoads = packActiveForCurtain
+                                ? (packRuntime.PendingLoadsCount() + pendingTitlePrewarmJobsPost)
+                                : 0U,
         .PendingGpuUploads = packActiveForCurtain &&
                              Fast::Deko3d::HasPendingReplacementUploads(),
         .UpperFading = upperFadeAlphaNow >= 0.15F,
         .Upper3dSceneSeen = upper3dSceneSeenNow,
+        .CompletedGpuUploads = packActiveForCurtain
+                                   ? Fast::Deko3d::CompletedReplacementUploadsCount()
+                                   : 0U,
     };
     const auto curtainState = transitionCurtainDrain.Observe(curtainSignals);
     lastFrameTransitionCurtainAlpha = curtainState.CurtainAlpha;

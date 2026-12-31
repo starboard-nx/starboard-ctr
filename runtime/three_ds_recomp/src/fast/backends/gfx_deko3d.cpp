@@ -533,18 +533,27 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
 
 void GfxRenderingAPIDeko3d::EndFrame() {
     if (mDeviceReady) {
-        mResources.PublishPendingReplacementUploads();
         if (mDevice.FrameOpen()) {
             mTargets.ForEach([&](const Deko3d::PicaColorTargetKey&, Deko3d::PicaTarget& target) {
                 if (target.MsaaColorDirty || target.Pending1xColorClear) [[unlikely]] {
                     ResolvePicaTargetMsaaIfDirty(target, false);
                 }
             });
-            if (mResourcesFrame == mDevice.Frame() && mResourcesFrame < 180U &&
-                (mPartFrame != mDevice.Frame() || mDrawsThisFrame <= 16U)) {
-                mResources.PreUploadBootReplacements(1'500'000ULL, 2ULL << 20);
+            if (mResourcesFrame == mDevice.Frame()) {
+                const bool curtainPreupload =
+                    Deko3dOpaqueBlackoutActive() ||
+                    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().TransitionCurtainDrainActive();
+                if (curtainPreupload) {
+                    mResources.PreUploadBootReplacements(8'000'000ULL, 24ULL << 20,
+                                                         /*includeScenePrewarm=*/true,
+                                                         /*bypassStripQueue=*/true);
+                } else if (mResourcesFrame < 180U &&
+                           (mPartFrame != mDevice.Frame() || mDrawsThisFrame <= 16U)) {
+                    mResources.PreUploadBootReplacements(1'500'000ULL, 2ULL << 20);
+                }
             }
         }
+        mResources.PublishPendingReplacementUploads();
     }
     // Called before the window backend's pacing (Interpreter::EndFrame).
     // config/deko3d_early_tail: the scanout and the overlay go to the GPU

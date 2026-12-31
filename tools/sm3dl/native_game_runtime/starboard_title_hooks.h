@@ -321,6 +321,11 @@ struct TitleCheatsProvider {
     // >= 0.99 when the guest fader holds a full-screen opaque transition blackout
     // even if a small corner loading indicator is drawn over the black clear).
     float (*GuestFadeAlpha)() noexcept = nullptr;
+    // Optional count of title-managed asynchronous scene texture-pack prewarm
+    // jobs currently pending or in flight (0 when idle). Included in the
+    // black-curtain transition drain signal so room transitions wait for both
+    // title prewarmers and core pack workers before lifting the black curtain.
+    uint32_t (*PendingScenePrewarmJobs)() noexcept = nullptr;
 };
 
 // Optional 1-frame-lagged asynchronous GPU depth-probe callbacks for titles

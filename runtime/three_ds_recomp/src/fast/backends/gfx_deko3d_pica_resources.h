@@ -276,18 +276,20 @@ class PicaResources {
     // commands and releases what the policy no longer keeps.
     void BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs = 0U);
     // Uploads a small time/byte-bounded slice of already-predecoded boot-seed
-    // HD texture pack replacements during idle early frames (e.g. logo screen)
-    // so the first heavy title/stage reveal adopts them in microseconds instead
-    // of stalling on a 17+ MiB first-frame upload burst.
+    // (or, during opaque blackouts / curtain drains, all ready scene-prewarm)
+    // HD texture pack replacements so the first heavy title/stage reveal adopts
+    // them in microseconds instead of stalling on a first-frame upload burst.
     void PreUploadBootReplacements(uint64_t budgetNs = 1'500'000ULL,
-                                   uint64_t budgetBytes = 2ULL << 20);
+                                   uint64_t budgetBytes = 2ULL << 20,
+                                   bool includeScenePrewarm = false,
+                                   bool bypassStripQueue = false);
     // Publishes whether any pack resolve or GPU replacement upload remained
     // pending during this frame's PICA draws so the transition curtain sees
     // the exact state of the frame just recorded before swap/present.
     void PublishPendingReplacementUploads() const noexcept {
         const bool liveStripPending = HasLivePendingStripUploads();
         if (mHadPicaDrawThisFrame || mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame ||
-            liveStripPending) {
+            mPreUploadCheckedThisFrame || liveStripPending) {
             SetPendingReplacementUploads(mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame ||
                                          liveStripPending);
         }
@@ -518,6 +520,7 @@ class PicaResources {
         bool LastSamplerValid = false;
         bool ColorTransformMatched = false;
         bool OpaqueAlpha = false;
+        uint64_t GpuResidentRegisteredHash = 0U;
     };
 
     // Non-copyable / non-movable in-place GPU ScaleForce render target stored
@@ -814,6 +817,26 @@ class PicaResources {
                          uint32_t width, uint32_t height, DkGpuAddr source);
     void Destroy(Texture& texture) noexcept;
     void RetireImage(Texture& texture, uint64_t retiredFrame);
+    static void MarkReplacementGpuResident(Texture& texture) noexcept {
+        const uint64_t desired = (texture.ReplacementWidth != 0U) ? texture.PackHash : 0U;
+        if (texture.GpuResidentRegisteredHash == desired) {
+            return;
+        }
+        if (texture.GpuResidentRegisteredHash != 0U) {
+            ReleaseReplacementHashGpuResident(texture.GpuResidentRegisteredHash);
+            texture.GpuResidentRegisteredHash = 0U;
+        }
+        if (desired != 0U) {
+            NoteReplacementHashGpuResident(desired);
+            texture.GpuResidentRegisteredHash = desired;
+        }
+    }
+    static void ReleaseReplacementGpuResident(Texture& texture) noexcept {
+        if (texture.GpuResidentRegisteredHash != 0U) {
+            ReleaseReplacementHashGpuResident(texture.GpuResidentRegisteredHash);
+            texture.GpuResidentRegisteredHash = 0U;
+        }
+    }
     void CollectRetiredImages(uint64_t frame);
     bool TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
     bool PrepareCachedGeometry(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
@@ -1047,6 +1070,7 @@ class PicaResources {
     bool mHadPicaDrawThisFrame = false;
     bool mAnyPackPendingThisFrame = false;
     bool mReplacementUploadDeferredThisFrame = false;
+    bool mPreUploadCheckedThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
     struct PreUploadedReplacement {
         Texture Tex{};
@@ -1090,11 +1114,13 @@ class PicaResources {
     }
     void PollStripStagingRing() noexcept;
     void AbandonPendingStripUpload(PendingStripUpload& entry, bool retireForGpu) noexcept;
+    void AbandonPendingStripUploadBySourceId(uint64_t sourceId, bool retireForGpu) noexcept;
     void ClearPendingStripUploads(bool retireForGpu) noexcept;
     bool EnqueuePendingStripUpload(
         const std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr,
         DkImageFormat dkFormat, uint32_t levels, uint32_t elemBytes, bool isBootPreUpload);
-    void AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLargeStrips, bool allowBootEntries);
+    void AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLargeStrips, bool allowBootEntries,
+                                    bool boosted = false);
     void ClearPreUploadedReplacements(bool retireForGpu) noexcept;
     std::unordered_map<uint64_t, PreUploadedReplacement> mPreUploadedReplacements;
     std::unordered_set<uint64_t> mPreUploadAttemptedSourceIds;

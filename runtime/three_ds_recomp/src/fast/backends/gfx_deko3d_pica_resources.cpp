@@ -918,6 +918,7 @@ void PicaResources::Shutdown() noexcept {
     }
     mTextures.clear();
     ClearPreUploadedReplacements(/*retireForGpu=*/false);
+    ClearReplacementHashesGpuResident();
     mPreUploadedReplacementScratch.clear();
     mPendingScaleForceJobs.clear();
     for (ScaleForceTarget& slot : mScaleForceDynamicSlots) {
@@ -1040,6 +1041,7 @@ void PicaResources::Shutdown() noexcept {
     mHadPicaDrawThisFrame = false;
     mAnyPackPendingThisFrame = false;
     mReplacementUploadDeferredThisFrame = false;
+    mPreUploadCheckedThisFrame = false;
     mPendingWarmStagingBytes.clear();
     mWarmTopUpExhausted = false;
     mToppedUpWarmSlabThisFrame = false;
@@ -1849,6 +1851,7 @@ void PicaResources::UploadLevel(const Texture& texture, uint32_t level, uint32_t
 }
 
 void PicaResources::Destroy(Texture& texture) noexcept {
+    ReleaseReplacementGpuResident(texture);
     FreeImageBlock(texture.Allocation);
     texture.Allocation = {};
     if (texture.ImageSlot >= kReservedImages && texture.ImageSlot < kMaxImages) {
@@ -1858,6 +1861,7 @@ void PicaResources::Destroy(Texture& texture) noexcept {
 }
 
 void PicaResources::RetireImage(Texture& texture, uint64_t retiredFrame) {
+    ReleaseReplacementGpuResident(texture);
     if (texture.Allocation.Valid() ||
         (texture.ImageSlot >= kReservedImages && texture.ImageSlot < kMaxImages)) {
         mRetiredImages.push_back({texture.Allocation, texture.ImageSlot, retiredFrame});
@@ -2160,6 +2164,7 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
     mHadPicaDrawThisFrame = false;
     mAnyPackPendingThisFrame = false;
     mReplacementUploadDeferredThisFrame = false;
+    mPreUploadCheckedThisFrame = false;
     mReplacementBytesThisFrame = 0U;
     mUpscaleBytesThisFrame = 0U;
     mReplacementUploadNsThisFrame = 0U;
@@ -2277,6 +2282,7 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
         ClearSubTilePackImages(/*retireForGpu=*/true);
         for (auto& [key, tex] : mTextures) {
             if (tex.ImageSlot != kFallbackColorImage) {
+                ReleaseReplacementGpuResident(tex);
                 tex.PackPending = true;
                 tex.PackNeedsResolve = true;
             }
@@ -2297,6 +2303,7 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
             // Pack B transitions directly without flashing base textures first.
             for (auto& [key, tex] : mTextures) {
                 if (tex.ImageSlot != kFallbackColorImage) {
+                    ReleaseReplacementGpuResident(tex);
                     tex.PackPending = true;
                     tex.PackNeedsResolve = true;
                 }
@@ -2364,7 +2371,7 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
         }
     }
     if (!mPreUploadedReplacements.empty()) {
-        constexpr uint64_t kPreUploadExpireFrames = 600U;
+        constexpr uint64_t kPreUploadExpireFrames = 3600U;
         for (auto it = mPreUploadedReplacements.begin(); it != mPreUploadedReplacements.end();) {
             if (mFrame > it->second.Tex.LastUsedFrame + kPreUploadExpireFrames) {
                 mTextureBytes -= std::min(mTextureBytes, it->second.Tex.Bytes);
@@ -2410,12 +2417,16 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
         Evict();
     }
     if (!mPendingStripUploads.empty() && mFrameTexturePackActive) {
-        const bool stripBoosted =
-            TexturePackLivePreviewBoost() || Deko3dOpaqueBlackoutActive() || hiddenTransitionSync;
-        AdvancePendingStripUploads(
-            stripBoosted ? kPicaStripFrameBoostBudgetNs : kPicaStripFrameBudgetNs,
-            stripBoosted ? kPicaStripMaxLargeStripsBoost : kPicaStripMaxLargeStripsPerFrame,
-            /*allowBootEntries=*/true);
+        const bool curtainOpaque = Deko3dOpaqueBlackoutActive() || packRuntime.TransitionCurtainDrainActive();
+        const bool stripBoosted = TexturePackLivePreviewBoost() || curtainOpaque || hiddenTransitionSync;
+        const uint64_t stripBudgetNs =
+            curtainOpaque ? kPicaStripFrameCurtainBudgetNs
+                          : (stripBoosted ? kPicaStripFrameBoostBudgetNs : kPicaStripFrameBudgetNs);
+        const uint32_t stripMaxLarge =
+            curtainOpaque ? kPicaStripMaxLargeStripsCurtain
+                          : (stripBoosted ? kPicaStripMaxLargeStripsBoost : kPicaStripMaxLargeStripsPerFrame);
+        AdvancePendingStripUploads(stripBudgetNs, stripMaxLarge, /*allowBootEntries=*/true,
+                                   /*boosted=*/stripBoosted);
     }
     // Pre-pass dynamic ScaleForce hoist: advance one active progressive band
     // (or pending HD sub-tile pack retry) at Frame Start so EnsureFrame() runs
@@ -5619,6 +5630,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 // Packs were toggled or reordered and this texture still comes
                 // from the file this image was made from: keep the image.
                 entry.PackPending = false;
+                MarkReplacementGpuResident(entry);
                 ++mStats.TexturePackUnchangedKeeps;
                 return replacementEntryHandle(entry);
             }
@@ -6578,6 +6590,20 @@ void PicaResources::ClearPendingStripUploads(bool retireForGpu) noexcept {
     mPendingStripUploads.clear();
 }
 
+void PicaResources::AbandonPendingStripUploadBySourceId(uint64_t sourceId, bool retireForGpu) noexcept {
+    if (sourceId == 0U || mPendingStripUploads.empty()) {
+        return;
+    }
+    for (size_t i = 0U; i < mPendingStripUploads.size();) {
+        if (mPendingStripUploads[i].SourceId == sourceId) {
+            AbandonPendingStripUpload(mPendingStripUploads[i], retireForGpu);
+            mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+}
+
 bool PicaResources::EnqueuePendingStripUpload(
     const std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr,
     DkImageFormat dkFormat, uint32_t levels, uint32_t elemBytes, bool isBootPreUpload) {
@@ -6722,7 +6748,8 @@ bool PicaResources::EnqueuePendingStripUpload(
     return true;
 }
 
-void PicaResources::AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLargeStrips, bool allowBootEntries) {
+void PicaResources::AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLargeStrips, bool allowBootEntries,
+                                               bool boosted) {
     if (mPendingStripUploads.empty() || mDevice == nullptr || !mDevice->FrameOpen() || budgetNs == 0U) {
         return;
     }
@@ -6832,7 +6859,7 @@ void PicaResources::AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLa
     const uint32_t slotBaseOffset = ringSlot * kPicaStripStagingSlotBytes;
     const uint32_t blockSize = dkMemBlockGetSize(mStripStagingBlock);
     PicaStripFrameBudget frameBudget{};
-    frameBudget.Reset(/*boosted=*/false, budgetNs, kPicaStripStagingSlotBytes,
+    frameBudget.Reset(boosted, budgetNs, kPicaStripStagingSlotBytes,
                       mStripStagingTracker.SlotUsedBytes(ringSlot), maxLargeStrips);
 
     // 2. Advance live-demand entries first (pass 0), then boot pre-uploads (pass 1).
@@ -6912,15 +6939,18 @@ void PicaResources::AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLa
                     mPreUploadedReplacements.erase(oldIt);
                     mStats.TextureBytes = mTextureBytes;
                 }
+                MarkReplacementGpuResident(entry.Tex);
                 mPreUploadedReplacements.emplace(
                     entry.SourceId,
                     PreUploadedReplacement{entry.Tex, entry.Generation, entry.ReplacementFormat,
                                            entry.ColorTransformApplied});
+                entry.Tex.GpuResidentRegisteredHash = 0U;
                 entry.Tex.Allocation = {};
                 entry.Tex.ImageSlot = 0U;
                 entry.Replacement.reset();
                 entry.Phase = PicaStripUploadPhase::Completed;
                 ++mStats.StripUploadsCompleted;
+                RecordCompletedReplacementUpload();
                 mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
                 continue;
             }
@@ -6950,10 +6980,14 @@ void PicaResources::ClearPreUploadedReplacements(bool retireForGpu) noexcept {
     mStats.TextureBytes = mTextureBytes;
 }
 
-void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budgetBytes) {
+void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budgetBytes,
+                                              bool includeScenePrewarm, bool bypassStripQueue) {
     if (!mFrameTexturePackActive || mDevice == nullptr || !mDevice->FrameOpen() || budgetNs == 0U ||
         budgetBytes == 0U) {
         return;
+    }
+    if (includeScenePrewarm) {
+        mPreUploadCheckedThisFrame = true;
     }
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     if (!packRuntime.IsIndexReady() || !packRuntime.HasIndexedTextures()) {
@@ -6971,11 +7005,19 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
     constexpr size_t kMaxPreUploadedTextures = 256U;
     constexpr uint64_t kMaxSinglePreUploadBytes = 24ULL << 20;
     if (mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
-        mTextureBytes + (8ULL << 20) >= mBudgetBytes ||
-        (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame) >= budgetNs) {
+        mTextureBytes + (8ULL << 20) >= mBudgetBytes) {
         return;
     }
-    packRuntime.CollectReadyBootPrewarmReplacements(packGen, mPreUploadedReplacementScratch, kMaxPreUploadedTextures);
+    const uint64_t priorFrameUploadNs = mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame;
+    if (!includeScenePrewarm && priorFrameUploadNs >= budgetNs) {
+        return;
+    }
+    if (includeScenePrewarm) {
+        packRuntime.CollectReadyPrewarmReplacements(packGen, mPreUploadedReplacementScratch, kMaxPreUploadedTextures);
+    } else {
+        packRuntime.CollectReadyBootPrewarmReplacements(packGen, mPreUploadedReplacementScratch,
+                                                        kMaxPreUploadedTextures);
+    }
     if (mPreUploadedReplacementScratch.empty()) {
         return;
     }
@@ -6984,16 +7026,26 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
     const auto startTime = std::chrono::steady_clock::now();
     uint64_t uploadedBytes = 0U;
     uint32_t uploadedCount = 0U;
+    bool deferredRemaining = false;
+    const uint64_t maxDirectBytes = bypassStripQueue ? kMaxSinglePreUploadBytes : (16ULL << 20);
     for (const auto& replacementPtr : mPreUploadedReplacementScratch) {
         if (replacementPtr == nullptr || mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
             mTextureBytes + (8ULL << 20) >= mBudgetBytes) {
             break;
         }
         const auto& replacement = *replacementPtr;
-        if (replacement.SourceId == 0U || replacement.Generation != packGen || replacement.PendingAlphaGlyphPatch) {
+        if (replacement.SourceId == 0U || replacement.Generation != packGen ||
+            replacement.PendingAlphaGlyphPatch || replacement.PendingNativeAlphaRgbRepair) {
             continue;
         }
-        if (mPreUploadAttemptedSourceIds.contains(replacement.SourceId)) {
+        if (mPreUploadedReplacements.contains(replacement.SourceId)) {
+            continue;
+        }
+        if (includeScenePrewarm) {
+            if (IsReplacementHashGpuResident(replacement.NativeHash)) {
+                continue;
+            }
+        } else if (mPreUploadAttemptedSourceIds.contains(replacement.SourceId)) {
             continue;
         }
         if (ctActiveTransform && !replacement.ColorTransformApplied) {
@@ -7005,7 +7057,9 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         const uint32_t srcBlockBytes = replacement.BlockBytes();
         const uint64_t srcBaseBytes = replacement.ExpectedLevelBytes(replacement.Width, replacement.Height);
         if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes == 0U || srcBaseBytes > UINT32_MAX) {
-            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            if (!includeScenePrewarm) {
+                mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            }
             continue;
         }
         DkImageFormat dkFormat = DkImageFormat_RGBA8_Unorm;
@@ -7036,7 +7090,9 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         };
         uint32_t stagingBytes = planPreUploadMips(levels);
         if (stagingBytes == 0U) {
-            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            if (!includeScenePrewarm) {
+                mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            }
             continue;
         }
         const auto* extraMips = replacement.ExtraMipsPtr();
@@ -7057,31 +7113,43 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             }
         }
         if (stagingBytes == 0U || stagingBytes > kMaxSinglePreUploadBytes) {
-            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            if (!includeScenePrewarm) {
+                mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            }
             continue;
         }
-        if (!mStripStagingFailed &&
+        if (!bypassStripQueue && !mStripStagingFailed &&
             ShouldUsePicaStripReplacementUpload(replacement.Width, replacement.Height, stagingBytes,
                                                 /*hasRenderThreadTransform=*/false, /*expandToRgba8=*/false,
                                                 replacement.SourceId, replacement.UiTexture)) {
             if (EnqueuePendingStripUpload(replacementPtr, dkFormat, levels,
                                           isBlockCompressed ? srcBlockBytes : srcBpp, /*isBootPreUpload=*/true)) {
+                if (!includeScenePrewarm) {
+                    mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+                }
+            }
+            continue;
+        }
+        if (stagingBytes > maxDirectBytes) {
+            if (!includeScenePrewarm) {
                 mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
             }
             continue;
         }
-        if (stagingBytes > (16ULL << 20)) {
-            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
-            continue;
-        }
         const uint64_t elapsedNs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
-        if (uploadedCount > 0U && (elapsedNs >= budgetNs || uploadedBytes + stagingBytes > budgetBytes)) {
+        if ((uploadedCount == 0U && priorFrameUploadNs >= budgetNs) ||
+            (uploadedCount > 0U &&
+             (priorFrameUploadNs + elapsedNs >= budgetNs || uploadedBytes + stagingBytes > budgetBytes))) {
+            deferredRemaining = true;
             break;
         }
-        mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+        if (!includeScenePrewarm) {
+            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+        }
         Texture texture;
         if (!CreateImage(texture, dkFormat, replacement.Width, replacement.Height, levels)) {
+            deferredRemaining = true;
             break;
         }
         void* stagingCpu = nullptr;
@@ -7093,6 +7161,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
                                      &stagingFlushOffset)) {
                 Destroy(texture);
                 ++mStats.StreamFailures;
+                deferredRemaining = true;
                 break;
             }
         } else {
@@ -7100,6 +7169,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             if (staging.Cpu == nullptr) {
                 Destroy(texture);
                 ++mStats.StreamFailures;
+                deferredRemaining = true;
                 break;
             }
             stagingCpu = staging.Cpu;
@@ -7122,6 +7192,9 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         for (uint32_t level = 0U; level < levels; ++level) {
             UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
         }
+        if (bypassStripQueue) {
+            AbandonPendingStripUploadBySourceId(replacement.SourceId, /*retireForGpu=*/true);
+        }
         WriteReplacementImageDescriptor(texture, replacement.Format, /*expandToRgba8=*/false);
         texture.ReplacementWidth = replacement.Width;
         texture.ReplacementHeight = replacement.Height;
@@ -7131,6 +7204,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         texture.ColorTransformMatched = replacement.ColorTransformApplied;
         texture.OpaqueAlpha = replacement.OpaqueAlpha;
         texture.LastUsedFrame = mFrame;
+        MarkReplacementGpuResident(texture);
         mTextureBytes += texture.Bytes;
         mStats.TextureBytes = mTextureBytes;
         mStats.TextureUploadBytes += stagingBytes;
@@ -7139,21 +7213,24 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             replacement.SourceId,
             PreUploadedReplacement{texture, packGen, static_cast<uint8_t>(replacement.Format),
                                    replacement.ColorTransformApplied});
+        RecordCompletedReplacementUpload();
         uploadedBytes += stagingBytes;
         ++uploadedCount;
-        const uint64_t afterNs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
-        if (afterNs >= budgetNs || uploadedBytes >= budgetBytes) {
-            break;
-        }
     }
     mPreUploadedReplacementScratch.clear();
+    if (includeScenePrewarm && deferredRemaining) {
+        NoteReplacementUploadDeferredThisFrame();
+    }
     if (!mPendingStripUploads.empty()) {
         const uint64_t elapsedNs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
-        if (elapsedNs < budgetNs) {
-            const uint64_t remainingNs = std::min<uint64_t>(budgetNs - elapsedNs, kPicaStripFrameBudgetNs);
-            AdvancePendingStripUploads(remainingNs, kPicaStripMaxLargeStripsPerFrame, /*allowBootEntries=*/true);
+        if (priorFrameUploadNs + elapsedNs < budgetNs) {
+            const uint64_t stripCapNs = bypassStripQueue ? kPicaStripFrameCurtainBudgetNs : kPicaStripFrameBudgetNs;
+            const uint32_t stripMaxLarge =
+                bypassStripQueue ? kPicaStripMaxLargeStripsCurtain : kPicaStripMaxLargeStripsPerFrame;
+            const uint64_t remainingNs = std::min<uint64_t>(budgetNs - (priorFrameUploadNs + elapsedNs), stripCapNs);
+            AdvancePendingStripUploads(remainingNs, stripMaxLarge, /*allowBootEntries=*/true,
+                                       /*boosted=*/bypassStripQueue);
         }
     }
 }
@@ -7355,6 +7432,7 @@ DkResHandle PicaResources::UploadReplacement(
             const uint64_t retiredHash = replacement.NativeHash;
             const bool keepPending = replacement.PendingAlphaGlyphPatch || upgradePending;
             texture.PackHash = retiredHash;
+            MarkReplacementGpuResident(texture);
             texture.PackNeedsResolve = false;
             texture.PackPending = keepPending;
             ++mStats.TextureReplacements;
@@ -7385,8 +7463,10 @@ DkResHandle PicaResources::UploadReplacement(
         }
     }
     const bool curtainDrain = !livePreviewBoosted && packRuntime.TransitionCurtainDrainActive();
+    const bool curtainOpaque = !livePreviewBoosted && opaqueBlackout;
+    const bool curtainFastUpload = curtainDrain || curtainHdDrain || curtainOpaque;
     const bool transitionUploadBoost =
-        !livePreviewBoosted && (packRuntime.SceneTransitionUploadBoost() || curtainDrain || curtainHdDrain);
+        !livePreviewBoosted && (packRuntime.SceneTransitionUploadBoost() || curtainFastUpload);
     const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
     const bool preferSyncUi = preferSyncPack && is2dUi;
     // Account for mandatory native texture creation and sync-pack wait time on
@@ -7402,7 +7482,7 @@ DkResHandle PicaResources::UploadReplacement(
     const uint64_t replacementBytesPerFrame =
         livePreviewBoosted
             ? kBoostedReplacementBytesPerFrame
-            : (curtainDrain
+            : (curtainFastUpload
                    ? kTransitionCurtainDrainPackBytesPerFrame
                    : (transitionUploadBoost ? kTransitionSyncPackBytesPerFrame
                                             : (preferSyncUi ? kPreferSyncUiPackBytesPerFrame
@@ -7410,20 +7490,25 @@ DkResHandle PicaResources::UploadReplacement(
     const uint64_t replacementUploadBudgetNs =
         livePreviewBoosted
             ? kBoostedReplacementUploadBudgetNs
-            : (curtainDrain
+            : (curtainFastUpload
                    ? kTransitionCurtainDrainPackUploadBudgetNs
                    : (transitionUploadBoost ? kTransitionSyncPackUploadBudgetNs
                                             : (preferSyncUi ? kPreferSyncUiPackUploadBudgetNs
                                                             : kNormalReplacementUploadBudgetNs)));
     // Large replacements (>= 512x512, or >= 512 KiB 2D UI / >= 256 KiB 3D world)
     // stream incrementally via multi-frame horizontal strips + async block
-    // allocation instead of stalling a single frame; enqueue directly without
-    // being blocked by the single-shot byte/time gate.
-    const bool useStripUpload =
+    // allocation during visible gameplay. During opaque blackouts / curtain
+    // drains, bypass the 2 MiB/frame strip queue and upload directly via pooled
+    // large staging under the 32 MiB / 10 ms per-frame curtain budget so every
+    // room texture finishes before the curtain lifts.
+    const bool bypassStripForCurtain =
+        ShouldBypassPicaStripUploadForCurtain(curtainDrain, curtainHdDrain, opaqueBlackout);
+    const bool wouldUseStripUpload =
         !mStripStagingFailed &&
         ShouldUsePicaStripReplacementUpload(replacement.Width, replacement.Height, stagingBytes,
                                             runRenderThreadColorTransform, expandToRgba8,
                                             replacement.SourceId, is2dUi);
+    const bool useStripUpload = wouldUseStripUpload && !bypassStripForCurtain;
     if (useStripUpload) {
         if (mTexturePackTrace && mTexturePackUploadTraced.insert(replacement.NativeHash).second) {
             Log("texpack-up: hash=%016llX native=%ux%u repl=%ux%u rfmt=%u levels=%u ui=%d",
@@ -7442,7 +7527,7 @@ DkResHandle PicaResources::UploadReplacement(
         return 0U;
     }
     const bool bypassUploadCap =
-        curtainHdDrain ||
+        (curtainHdDrain && !wouldUseStripUpload) ||
         ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, stagingBytes,
                                          usedUploadNsThisFrame);
     const uint64_t usedBytesFull =
@@ -7499,6 +7584,10 @@ DkResHandle PicaResources::UploadReplacement(
 
     Texture texture;
     if (!CreateImage(texture, dkFormat, replacement.Width, replacement.Height, levels)) {
+        NoteReplacementUploadDeferredThisFrame();
+        if (deferredOut != nullptr) {
+            *deferredOut = true;
+        }
         return 0U;
     }
     // Reuse a warm pooled CPU-cached large staging block for >2 MiB uploads so
@@ -7512,6 +7601,10 @@ DkResHandle PicaResources::UploadReplacement(
                                  &stagingFlushOffset)) {
             Destroy(texture);
             ++mStats.StreamFailures;
+            NoteReplacementUploadDeferredThisFrame();
+            if (deferredOut != nullptr) {
+                *deferredOut = true;
+            }
             return 0U;
         }
     } else {
@@ -7519,6 +7612,10 @@ DkResHandle PicaResources::UploadReplacement(
         if (staging.Cpu == nullptr) {
             Destroy(texture);
             ++mStats.StreamFailures;
+            NoteReplacementUploadDeferredThisFrame();
+            if (deferredOut != nullptr) {
+                *deferredOut = true;
+            }
             return 0U;
         }
         stagingCpu = staging.Cpu;
@@ -7577,6 +7674,9 @@ DkResHandle PicaResources::UploadReplacement(
     for (uint32_t level = 0U; level < levels; ++level) {
         UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
     }
+    if (bypassStripForCurtain) {
+        AbandonPendingStripUploadBySourceId(replacement.SourceId, /*retireForGpu=*/true);
+    }
     const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
         view, replacement.Width, replacement.Height, levels, mSamplerPolicy,
         PromotePicaAnisoForOpaqueAlpha(anisoClass, view.Slot, alphaTestCutout, texture.OpaqueAlpha),
@@ -7602,8 +7702,10 @@ DkResHandle PicaResources::UploadReplacement(
     const bool pendingAlphaPatch = replacement.PendingAlphaGlyphPatch;
     const bool keepPending = pendingAlphaPatch || upgradePending;
     texture.PackHash = retiredHash;
+    MarkReplacementGpuResident(texture);
     texture.PackNeedsResolve = false;
     texture.PackPending = keepPending;
+    RecordCompletedReplacementUpload();
     uint32_t finalImageSlot = texture.ImageSlot;
     Texture* storedPtr = nullptr;
     if (const auto existing = mTextures.find(key); existing != mTextures.end()) {
