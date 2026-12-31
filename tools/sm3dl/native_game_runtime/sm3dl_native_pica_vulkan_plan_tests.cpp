@@ -210,7 +210,34 @@ void TestFactoredCmbUniformInterpolation() {
     changed=after;changed.VertexShader.Uniforms.Floats[93][3]=4;scalar(before,changed);
     changed=after;changed.VertexBindings[0].Bytes[0]=1;scalar(before,changed);
     changed=after;changed.VertexBindings[0].Bytes.clear();scalar(before,changed);
-    changed=after;changed.VertexShader.Uniforms.Floats[4][0]=0;scalar(before,changed);
+    // Singular ModelView (c4..c6) fails factored CMB motion, so c4..c6 keeps
+    // its scalar fallback while valid active palette slots fall back to
+    // per-bone rigid SLERP (avoiding chord-shrinking linear floats).
+    changed=after;changed.VertexShader.Uniforms.Floats[4][0]=0;
+    {
+        const auto actual=sample(before,changed,0.5F);
+        for (size_t r=0;r<96;++r) {
+            if (r>=20 && r<50) continue;
+            for (size_t c=0;c<4;++c) {
+                const float x=before.VertexShader.Uniforms.Floats[r][c];
+                const float y=changed.VertexShader.Uniforms.Floats[r][c];
+                const float expected=(r<89 || r==90 || r==91) ? x+(y-x)*0.5F : y;
+                Require(near(actual[r][c],expected),
+                        "singular ModelView fallback altered ModelView or non-palette rows");
+            }
+        }
+        for (size_t slot=0;slot<10;++slot) {
+            const size_t first=20+3*slot;
+            Require(near(actual[first][0],0.0F) && near(std::abs(actual[first][1]),1.0F),
+                    "valid palette slot did not fall back to rigid SLERP on singular ModelView");
+            for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) {
+                float dot=0.0F;
+                for (size_t k=0;k<3;++k) dot+=actual[first+i][k]*actual[first+j][k];
+                Require(near(dot,i==j ? 1.0F : 0.0F),
+                        "per-bone SLERP fallback lost orthogonality");
+            }
+        }
+    }
     for(size_t i=0;i<10;++i) before.VertexShader.Uniforms.Floats[20+3*i][0]=-1;
     scalar(before,after); // all reference candidates reflected
     // Indexed 16-bit fetch uses BaseVertex; smooth skinning consumes exactly
@@ -1803,6 +1830,37 @@ int main() {
     directionsAfter->Lights[1].Color = {0,1,0};
     plan.LightBinding.SceneDirectionals = directionsBefore;
     cachedPlan.LightBinding.SceneDirectionals = directionsAfter;
+    // Untransformed shaders (ProgramWords present, Hooks.Transform unavailable)
+    // deliberately skip per-vertex blending; verify that guard first, then
+    // attach a 3D ModelViewProjection3x4 transform hook (rows c8..c17, disjoint
+    // from c0 and c0x59) so subsequent tests exercise full per-vertex blending.
+    {
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan untransformedInterpolated;
+        Require(Sm3dlNativeGame::InterpolateSm3dlPicaVisualDraw(
+                    plan, cachedPlan, 0.5F, untransformedInterpolated) &&
+                    ReadFloat(untransformedInterpolated.VertexBindings[0].Bytes, 0U) ==
+                        6.0F &&
+                    ReadFloat(untransformedInterpolated.VertexBindings[1].Bytes, 16U) ==
+                        12.0F,
+                "untransformed shader unexpectedly blended per-vertex attributes");
+    }
+    if (plan.VertexShader.TemporalProgram != nullptr) {
+        auto transformedProgram =
+            std::make_shared<Sm3dlNativeGame::Sm3dlPicaTemporalVertexProgram>(
+                *plan.VertexShader.TemporalProgram);
+        transformedProgram->Hooks.Transform.Operation =
+            Fast::Renderer3ds::PicaVertexTransformOperation::ModelViewProjection3x4;
+        transformedProgram->Hooks.Transform.ProjectionFirstUniform = 8U;
+        transformedProgram->Hooks.Transform.ProjectionRowCount = 4U;
+        transformedProgram->Hooks.Transform.ViewFirstUniform = 12U;
+        transformedProgram->Hooks.Transform.ViewRowCount = 3U;
+        transformedProgram->Hooks.Transform.ModelFirstUniform = 15U;
+        transformedProgram->Hooks.Transform.ModelRowCount = 3U;
+        transformedProgram->Hooks.Transform.PositionInputRegister = 0U;
+        transformedProgram->Hooks.Transform.NormalInputRegister = 1U;
+        plan.VertexShader.TemporalProgram = transformedProgram;
+        cachedPlan.VertexShader.TemporalProgram = transformedProgram;
+    }
     Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan interpolated;
     Require(Sm3dlNativeGame::AreSm3dlPicaVisualDrawsCompatible(
                 plan, cachedPlan) &&
