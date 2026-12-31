@@ -2500,6 +2500,81 @@ inline constexpr int kDisplayScreenScaleDefaultIndex = 4;
                : "Graphics, HD textures, HUD, and display";
 }
 
+// Canonical base System sidebar subtitle (matches existing built-in i18n keys
+// verbatim when no side-by-side code patch is installed).
+[[nodiscard]] inline const char* ResolveBaseSystemCategoryNote(
+    bool showSysMii, bool hasMultiLanguage) noexcept {
+    if (showSysMii) {
+        return hasMultiLanguage
+                   ? "Language, Mii selection, updates, and settings reset"
+                   : "Mii selection, updates, and settings reset";
+    }
+    return hasMultiLanguage
+               ? "Language, software updates, and settings reset"
+               : "Software updates and settings reset";
+}
+
+// Canonical English System sidebar subtitle key when a side-by-side code patch
+// is available (before substituting any title-specific CodePatchSettingLabel).
+[[nodiscard]] inline const char* ResolveCodePatchSystemCategoryNoteKey(
+    bool showSysMii, bool hasMultiLanguage) noexcept {
+    if (showSysMii) {
+        return hasMultiLanguage
+                   ? "Language, code patches, Mii, updates, and settings reset"
+                   : "Code patches, Mii, updates, and settings reset";
+    }
+    return hasMultiLanguage
+               ? "Language, code patches, updates, and settings reset"
+               : "Code patches, updates, and settings reset";
+}
+
+// Formats the English System sidebar subtitle. When codePatchAvailable is
+// false, returns the exact canonical base string unchanged. When true,
+// reflects the title's custom codePatchLabel (or generic "code patches"
+// fallback for empty / "Code Patch" / "Code patch").
+[[nodiscard]] inline std::string FormatEnglishSystemCategoryNote(
+    bool showSysMii, bool hasMultiLanguage,
+    bool codePatchAvailable, std::string_view codePatchLabel) {
+    if (!codePatchAvailable) {
+        return ResolveBaseSystemCategoryNote(showSysMii, hasMultiLanguage);
+    }
+    const bool isDefault = codePatchLabel.empty() ||
+                           codePatchLabel == "Code Patch" ||
+                           codePatchLabel == "Code patch";
+    if (isDefault) {
+        return ResolveCodePatchSystemCategoryNoteKey(showSysMii, hasMultiLanguage);
+    }
+    const std::string label(codePatchLabel);
+    if (showSysMii) {
+        return hasMultiLanguage
+                   ? ("Language, " + label + ", Mii, updates, and settings reset")
+                   : (label + ", Mii, updates, and settings reset");
+    }
+    return hasMultiLanguage
+               ? ("Language, " + label + ", updates, and settings reset")
+               : (label + ", updates, and settings reset");
+}
+
+// Builds the System -> code_patch_enabled toggle row. Marked non-resettable so
+// Reset tab (System) and Reset all settings never silently disable an
+// installed side-by-side code patch on next launch.
+[[nodiscard]] inline Row BuildCodePatchEnabledRow(
+    std::string_view label, bool activeAtBoot, bool enabled) {
+    Row row;
+    row.Key = row.File = "code_patch_enabled";
+    row.Label = label.empty() ? std::string("Code Patch") : std::string(label);
+    row.When = Applies::NextStart;
+    row.Values = {
+        {"Off", std::nullopt, 0U},
+        {"On", std::string("1"), 0U},
+    };
+    row.Configured = activeAtBoot ? 1 : 0;
+    row.Current = enabled ? 1 : 0;
+    row.DefaultValue = 0;
+    row.Resettable = false;
+    return row;
+}
+
 // Pure helpers for Display > Graphics Texture upscaling stepper (`Off` / `2x` / `4x`),
 // backed by config/gpu_scaleforce, config/gpu_scaleforce_2d, and config/gpu_scaleforce_scale.
 [[nodiscard]] inline int ParseTextureUpscalingMenuIndex(
@@ -3117,6 +3192,37 @@ struct RewindFilmstripLayout {
            row.Current != row.Configured;
 }
 
+// True when an installed code_patch_enabled row is visible and differs from its
+// boot-time state, meaning a restart is pending to apply the change.
+[[nodiscard]] inline bool HasPendingCodePatchRestart(const Menu& menu) noexcept {
+    const Row* row = menu.Find("code_patch_enabled");
+    return row != nullptr && !row->Hidden && row->Current != row->Configured;
+}
+
+// True while viewing the System tab (main page, sub-page, or sidebar highlight
+// on System) and a code-patch toggle change is pending restart.
+[[nodiscard]] inline bool ShouldShowSystemCodePatchRestartBanner(
+    const Menu& menu) noexcept {
+    if (!HasPendingCodePatchRestart(menu)) {
+        return false;
+    }
+    const auto& cats = menu.Categories();
+    const size_t activeCat = menu.ActiveCategory();
+    return activeCat < cats.size() && cats[activeCat] == "System";
+}
+
+// True when pressing X anywhere inside the System tab should offer and trigger
+// one-tap Switch self-reload for a pending code-patch change, even after cursor
+// focus moves off the code_patch_enabled row.
+[[nodiscard]] inline bool ShouldOfferCodePatchQuickRestartInView(
+    const Menu& menu, bool switchSelfReloadSupported,
+    bool reloadUnavailable = false) noexcept {
+    if (!switchSelfReloadSupported || reloadUnavailable || menu.SidebarFocused()) {
+        return false;
+    }
+    return ShouldShowSystemCodePatchRestartBanner(menu);
+}
+
 // Normalized [0, 1] zero-anchor fraction for signed sliders (such as "-20%"..
 // "0%".."+20%" brightness) whose neutral origin sits inside the track rather
 // than at the left edge. Returns nullopt for unsigned sliders (0%..100%).
@@ -3197,6 +3303,43 @@ struct RewindFilmstripLayout {
         return "Restart the game to apply " + std::string(codePatchLabel) + " change";
     }
     return std::string(canonicalKey);
+}
+
+// Appends an optional title-provided code-patch variant tag to the active value
+// label when enabled (e.g. "On" -> "On (HD HUD)"). Returns baseValue unchanged
+// when disabled or when variantLabel is empty.
+[[nodiscard]] inline std::string FormatCodePatchValueLabel(
+    std::string_view baseValue, bool isOn, std::string_view variantLabel) {
+    if (!isOn || variantLabel.empty()) {
+        return std::string(baseValue);
+    }
+    std::string out;
+    out.reserve(baseValue.size() + variantLabel.size() + 3U);
+    out.append(baseValue);
+    out.append(" (");
+    out.append(variantLabel);
+    out.push_back(')');
+    return out;
+}
+
+// Appends an optional title-provided code-patch variant tag to the
+// code_patch_enabled footer note (e.g. "... - HD HUD") without introducing
+// nested parentheses. Returns baseNote unchanged when variantLabel is empty
+// or already present in baseNote.
+[[nodiscard]] inline std::string AppendCodePatchVariantToNote(
+    std::string_view baseNote, std::string_view variantLabel) {
+    if (variantLabel.empty() || baseNote.empty()) {
+        return std::string(baseNote);
+    }
+    if (baseNote.find(variantLabel) != std::string_view::npos) {
+        return std::string(baseNote);
+    }
+    std::string out;
+    out.reserve(baseNote.size() + variantLabel.size() + 3U);
+    out.append(baseNote);
+    out.append(" - ");
+    out.append(variantLabel);
+    return out;
 }
 
 // Vertical layout metrics for a Multi-Option Stepper capsule. Always centers

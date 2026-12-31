@@ -185,6 +185,13 @@ struct TitleSettingsProvider {
     // Optional extra UTF-8 glyph corpus (e.g. title native-menu chrome labels)
     // included when building the CJK / Cyrillic Switch font atlas.
     const char* (*ExtraGlyphText)(std::string_view langCode) noexcept = nullptr;
+    // Optional short variant/status label for an installed side-by-side code
+    // patch (e.g. active patch build variant or companion layout overlay).
+    // Receives the raw `variant` string from patches/code_patch/patch.json
+    // (empty when absent) and whether the code patch is active in the current
+    // boot; return nullptr or "" to omit.
+    const char* (*CodePatchVariantLabel)(std::string_view patchJsonVariant,
+                                         bool activeAtBoot) noexcept = nullptr;
 };
 
 [[nodiscard]] constexpr const TitleSettingCategoryStyle* FindTitleSettingCategoryStyle(
@@ -210,6 +217,18 @@ struct TitleSettingsProvider {
                                                                   std::string_view fallback) noexcept {
     const TitleSettingCategoryStyle* style = FindTitleSettingCategoryStyle(provider, category);
     return style != nullptr && !style->Note.empty() ? style->Note : fallback;
+}
+
+// Short variant/status label for an installed code patch, or empty when omitted.
+[[nodiscard]] inline std::string_view TitleCodePatchVariantLabel(
+    const TitleSettingsProvider& provider,
+    std::string_view patchJsonVariant,
+    bool activeAtBoot) noexcept {
+    if (provider.CodePatchVariantLabel == nullptr) {
+        return {};
+    }
+    const char* label = provider.CodePatchVariantLabel(patchJsonVariant, activeAtBoot);
+    return label != nullptr ? std::string_view(label) : std::string_view{};
 }
 
 struct TextureHashAlias {

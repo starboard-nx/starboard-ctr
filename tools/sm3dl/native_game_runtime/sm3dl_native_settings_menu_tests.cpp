@@ -8026,6 +8026,257 @@ int main() {
                 "Wave 50: ResetSubPage('hud') must reset built-in + title HUD rows without affecting other pages");
     }
 
+    // Generic code-patch Settings UX polish:
+    // 1. code_patch_enabled is non-resettable (Reset tab / Reset all never silently turn it off).
+    // 2. System sidebar subtitle reflects code patch availability / custom label in English while
+    //    keeping existing non-English translations intact.
+    // 3. Optional TitleSettingsProvider::CodePatchVariantLabel seam + value/note formatting.
+    // 4. Persistent pending-restart banner & quick-restart cue across the entire System tab.
+    {
+        // 1. BuildCodePatchEnabledRow + ResetCategory / ResetAllVisible protection.
+        const Row defaultCp = BuildCodePatchEnabledRow("", false, false);
+        Require(defaultCp.Key == "code_patch_enabled" && defaultCp.File == "code_patch_enabled" &&
+                    defaultCp.Label == "Code Patch" && defaultCp.When == Applies::NextStart &&
+                    !defaultCp.Resettable && !defaultCp.CanReset() && !defaultCp.CanResetInGroup(),
+                "CodePatch UX: default code_patch_enabled row must be non-resettable NextStart with default label");
+
+        std::vector<Row> rows;
+        rows.push_back(BuildDisplayBrightnessRow(std::string("-10")));
+        {
+            Row lang;
+            lang.Key = lang.File = "language";
+            lang.Label = "Language";
+            lang.When = Applies::NextStart;
+            lang.Values = {{"Auto", std::nullopt, 0U}, {"English", std::string("en"), 0U}};
+            lang.Configured = lang.Current = 1; // mutated away from default 0
+            lang.DefaultValue = 0;
+            lang.Resettable = true;
+            rows.push_back(std::move(lang));
+        }
+        rows.push_back(BuildCodePatchEnabledRow("Custom Patch", /*activeAtBoot=*/true, /*enabled=*/true));
+        {
+            Row updLink = MakeSubPageLinkRow("subpage_updates", "Updates", "updates");
+            rows.push_back(std::move(updLink));
+            Row autoUpd;
+            autoUpd.Key = autoUpd.File = "auto_update_check";
+            autoUpd.Label = "Auto-check on launch";
+            autoUpd.Values = {{"off", std::string("0"), 0U}, {"on", std::nullopt, 0U}};
+            autoUpd.Configured = autoUpd.Current = 1;
+            autoUpd.DefaultValue = 1;
+            autoUpd.Resettable = true;
+            rows.push_back(std::move(autoUpd));
+        }
+        {
+            Row resetAll;
+            resetAll.Key = "reset_all_settings";
+            resetAll.Label = "Reset all settings";
+            resetAll.Values = {{"Reset", std::nullopt, 0U}};
+            resetAll.Configured = resetAll.Current = 0;
+            resetAll.Resettable = false;
+            rows.push_back(std::move(resetAll));
+        }
+
+        StandardPlacementProfile prof{};
+        prof.HasMultiLanguage = true;
+        prof.HasCodePatch = true;
+        prof.HasSwitchUpdater = true;
+        std::vector<TitleRowPlacement> noTitleRows;
+        Menu menu(ApplyRowPlacements(std::move(rows), BuildStandardRowPlacements(prof, noTitleRows), false));
+
+        const Row* cp = menu.Find("code_patch_enabled");
+        Require(cp != nullptr && cp->Label == "Custom Patch" && cp->Current == 1 &&
+                    cp->Configured == 1 && !cp->Resettable && !cp->CanReset(),
+                "CodePatch UX: installed active code patch row preserves custom label and non-resettable flag");
+
+        size_t sysCat = menu.Categories().size();
+        for (size_t c = 0U; c < menu.Categories().size(); ++c) {
+            if (menu.Categories()[c] == "System") {
+                sysCat = c;
+                break;
+            }
+        }
+        Require(sysCat < menu.Categories().size(), "CodePatch UX: System category must exist");
+
+        // ResetCategory(System) resets language but MUST NOT turn code_patch_enabled off.
+        const auto sysReset = menu.ResetCategory(sysCat);
+        Require(sysReset.size() == 1U && menu.Find("language")->Current == 0 &&
+                    menu.Find("code_patch_enabled")->Current == 1,
+                "CodePatch UX: ResetCategory(System) must leave code_patch_enabled enabled");
+
+        // Re-mutate language, then ResetAllVisible must reset Display + language without touching code_patch_enabled.
+        Require(menu.SetRowValue("language", 1).has_value(), "CodePatch UX: language setup mutation");
+        const auto allReset = menu.ResetAllVisible();
+        Require(allReset.size() == 2U && menu.Find("display_brightness")->Current == 4 &&
+                    menu.Find("language")->Current == 0 &&
+                    menu.Find("code_patch_enabled")->Current == 1,
+                "CodePatch UX: ResetAllVisible must never silently turn off code_patch_enabled");
+
+        // System tab containing only code_patch_enabled + reset_all_settings must report no resettable rows.
+        {
+            std::vector<Row> onlyCpRows;
+            onlyCpRows.push_back(BuildCodePatchEnabledRow("Custom Patch", true, true));
+            Row rst;
+            rst.Key = "reset_all_settings";
+            rst.Label = "Reset all settings";
+            rst.Values = {{"Reset", std::nullopt, 0U}};
+            rst.Resettable = false;
+            onlyCpRows.push_back(std::move(rst));
+            StandardPlacementProfile minProf{};
+            minProf.HasCodePatch = true;
+            Menu minMenu(ApplyRowPlacements(std::move(onlyCpRows), BuildStandardRowPlacements(minProf, noTitleRows), false));
+            Require(!minMenu.HasResettableInActiveCategory(),
+                    "CodePatch UX: System tab with only code_patch_enabled and reset_all_settings has no resettable rows");
+        }
+
+        // 2. System sidebar subtitle helper (English + existing non-English preservation + title TranslateText).
+        Require(FormatEnglishSystemCategoryNote(false, true, false, "Custom Patch") ==
+                    "Language, software updates, and settings reset" &&
+                    FormatEnglishSystemCategoryNote(false, false, false, "Custom Patch") ==
+                        "Software updates and settings reset" &&
+                    FormatEnglishSystemCategoryNote(true, true, false, "Custom Patch") ==
+                        "Language, Mii selection, updates, and settings reset" &&
+                    FormatEnglishSystemCategoryNote(true, false, false, "Custom Patch") ==
+                        "Mii selection, updates, and settings reset",
+                "CodePatch UX: System subtitle stays exact canonical base when no code patch is installed");
+        Require(FormatEnglishSystemCategoryNote(false, true, true, "Code Patch") ==
+                    "Language, code patches, updates, and settings reset" &&
+                    FormatEnglishSystemCategoryNote(false, false, true, "") ==
+                        "Code patches, updates, and settings reset" &&
+                    FormatEnglishSystemCategoryNote(true, true, true, "Code patch") ==
+                        "Language, code patches, Mii, updates, and settings reset" &&
+                    FormatEnglishSystemCategoryNote(true, false, true, "") ==
+                        "Code patches, Mii, updates, and settings reset",
+                "CodePatch UX: System subtitle uses generic code patches fallback for default/empty label");
+        Require(FormatEnglishSystemCategoryNote(false, true, true, "Custom Patch") ==
+                    "Language, Custom Patch, updates, and settings reset" &&
+                    FormatEnglishSystemCategoryNote(false, false, true, "Custom Patch") ==
+                        "Custom Patch, updates, and settings reset" &&
+                    FormatEnglishSystemCategoryNote(true, true, true, "Custom Patch") ==
+                        "Language, Custom Patch, Mii, updates, and settings reset" &&
+                    FormatEnglishSystemCategoryNote(true, false, true, "Custom Patch") ==
+                        "Custom Patch, Mii, updates, and settings reset",
+                "CodePatch UX: System subtitle reflects custom title CodePatchSettingLabel in English");
+
+        // All 11 non-English languages keep existing base System subtitles + translate new "Restart required".
+        constexpr const char* kNonEnLangs[] = {
+            "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+        };
+        for (const char* lang : kNonEnLangs) {
+            Require(Sm3dlNativeGame::TranslateUiText(ResolveBaseSystemCategoryNote(false, true), lang) != nullptr &&
+                        Sm3dlNativeGame::TranslateUiText(ResolveBaseSystemCategoryNote(false, false), lang) != nullptr &&
+                        Sm3dlNativeGame::TranslateUiText(ResolveBaseSystemCategoryNote(true, true), lang) != nullptr &&
+                        Sm3dlNativeGame::TranslateUiText(ResolveBaseSystemCategoryNote(true, false), lang) != nullptr,
+                    "CodePatch UX: existing non-English System sidebar subtitles remain intact across all 11 languages");
+            const char* reqTr = Sm3dlNativeGame::TranslateUiText("Restart required", lang);
+            Require(reqTr != nullptr && reqTr[0] != '\0',
+                    "CodePatch UX: 'Restart required' header pill translates across all 11 non-English languages");
+        }
+        Require(std::string_view(Sm3dlNativeGame::TranslateUiCStr("Restart required", "en")) == "Restart required",
+                "CodePatch UX: 'Restart required' passes through cleanly in English");
+
+        // 3. Generic TitleSettingsProvider::CodePatchVariantLabel seam + value/note formatting.
+        {
+            StarboardCtr::TitleSettingsProvider emptyProv{};
+            Require(StarboardCtr::TitleCodePatchVariantLabel(emptyProv, "hd_hud", true).empty(),
+                    "CodePatch UX: default null CodePatchVariantLabel callback returns empty");
+
+            StarboardCtr::TitleSettingsProvider customProv{};
+            customProv.CodePatchVariantLabel = [](std::string_view rawVariant, bool activeAtBoot) noexcept -> const char* {
+                if (rawVariant == "hd_hud") {
+                    return activeAtBoot ? "HD HUD" : "HD HUD (next start)";
+                }
+                if (rawVariant == "base") {
+                    return "Base";
+                }
+                return nullptr;
+            };
+            Require(StarboardCtr::TitleCodePatchVariantLabel(customProv, "hd_hud", true) == "HD HUD" &&
+                        StarboardCtr::TitleCodePatchVariantLabel(customProv, "hd_hud", false) == "HD HUD (next start)" &&
+                        StarboardCtr::TitleCodePatchVariantLabel(customProv, "base", true) == "Base" &&
+                        StarboardCtr::TitleCodePatchVariantLabel(customProv, "", true).empty(),
+                    "CodePatch UX: TitleCodePatchVariantLabel forwards patch.json variant and boot state cleanly");
+
+            Require(FormatCodePatchValueLabel("On", true, "HD HUD") == "On (HD HUD)" &&
+                        FormatCodePatchValueLabel("Off", false, "HD HUD") == "Off" &&
+                        FormatCodePatchValueLabel("On", true, "") == "On",
+                    "CodePatch UX: FormatCodePatchValueLabel appends variant only when On and non-empty");
+            Require(AppendCodePatchVariantToNote("Custom Patch is active (restart required to change)", "HD HUD") ==
+                        "Custom Patch is active (restart required to change) - HD HUD" &&
+                        AppendCodePatchVariantToNote("Custom Patch is active - HD HUD", "HD HUD") ==
+                            "Custom Patch is active - HD HUD" &&
+                        AppendCodePatchVariantToNote("Custom Patch is active", "") == "Custom Patch is active",
+                    "CodePatch UX: AppendCodePatchVariantToNote formats cleanly without duplicate suffixes or nested parens");
+        }
+
+        // 4. Persistent pending-restart banner & quick-restart cue across the entire System tab.
+        Require(!HasPendingCodePatchRestart(menu) &&
+                    !ShouldShowSystemCodePatchRestartBanner(menu) &&
+                    !ShouldOfferCodePatchQuickRestartInView(menu, true, false),
+                "CodePatch UX: unchanged code_patch_enabled shows no pending-restart banner or prompt");
+
+        // Toggle code_patch_enabled Off (boot was On -> pending restart).
+        Require(menu.SetRowValue("code_patch_enabled", 0).has_value(), "CodePatch UX: toggle code_patch_enabled off");
+        Require(HasPendingCodePatchRestart(menu), "CodePatch UX: toggling code_patch_enabled marks restart pending");
+
+        // On Display tab (cat 0): banner & quick-restart stay scoped to System tab.
+        Require(menu.Categories()[menu.ActiveCategory()] == "Display" &&
+                    !ShouldShowSystemCodePatchRestartBanner(menu) &&
+                    !ShouldOfferCodePatchQuickRestartInView(menu, true, false),
+                "CodePatch UX: System restart banner and X Restart stay scoped to System tab");
+
+        // Switch sidebar highlight to System: banner is visible on System header, X quick-restart waits until entering list.
+        menu.SetOpen(true);
+        Buttons bDown{};
+        bDown.Down = true;
+        Buttons bNone{};
+        for (size_t step = 0U; step < sysCat; ++step) {
+            (void)menu.Update(bDown, 0.05);
+            (void)menu.Update(bNone, 0.05);
+        }
+        Require(menu.ActiveCategory() == sysCat && menu.SidebarFocused() &&
+                    ShouldShowSystemCodePatchRestartBanner(menu) &&
+                    !ShouldOfferCodePatchQuickRestartInView(menu, true, false),
+                "CodePatch UX: System sidebar highlight shows persistent header banner without premature X quick-restart");
+
+        // Enter System list: cursor starts on Language (NOT code_patch_enabled!), yet BOTH banner and X quick-restart stay active!
+        Buttons bRight{};
+        bRight.Right = true;
+        (void)menu.Update(bRight, 0.05);
+        (void)menu.Update(bNone, 0.05);
+        Require(!menu.SidebarFocused() && menu.Rows()[menu.Selected()].Key == "language" &&
+                    ShouldShowSystemCodePatchRestartBanner(menu) &&
+                    ShouldOfferCodePatchQuickRestartInView(menu, true, false) &&
+                    !ShouldOfferCodePatchQuickRestartInView(menu, false, false) &&
+                    !ShouldOfferCodePatchQuickRestartInView(menu, true, true),
+                "CodePatch UX: moving cursor off code_patch_enabled onto Language keeps System restart banner and X Restart active");
+
+        // Move down past code_patch_enabled onto Updates and Reset all settings: restart cue persists across every System row!
+        (void)menu.Update(bDown, 0.05);
+        (void)menu.Update(bNone, 0.05);
+        Require(menu.Rows()[menu.Selected()].Key == "code_patch_enabled" &&
+                    ShouldOfferCodePatchQuickRestartInView(menu, true, false),
+                "CodePatch UX: X Restart active on code_patch_enabled row");
+        (void)menu.Update(bDown, 0.05);
+        (void)menu.Update(bNone, 0.05);
+        Require(menu.Rows()[menu.Selected()].Key == "subpage_updates" &&
+                    ShouldShowSystemCodePatchRestartBanner(menu) &&
+                    ShouldOfferCodePatchQuickRestartInView(menu, true, false),
+                "CodePatch UX: X Restart and banner persist on Updates row");
+        (void)menu.Update(bDown, 0.05);
+        (void)menu.Update(bNone, 0.05);
+        Require(menu.Rows()[menu.Selected()].Key == "reset_all_settings" &&
+                    ShouldShowSystemCodePatchRestartBanner(menu) &&
+                    ShouldOfferCodePatchQuickRestartInView(menu, true, false),
+                "CodePatch UX: X Restart and banner persist on Reset all settings row");
+
+        // Toggle code_patch_enabled back to On (matching boot state): pending-restart banner & X Restart clear immediately.
+        Require(menu.SetRowValue("code_patch_enabled", 1).has_value() &&
+                    !HasPendingCodePatchRestart(menu) &&
+                    !ShouldShowSystemCodePatchRestartBanner(menu) &&
+                    !ShouldOfferCodePatchQuickRestartInView(menu, true, false),
+                "CodePatch UX: reverting code_patch_enabled to boot state clears restart banner and X Restart");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -1868,21 +1868,11 @@ std::vector<Row> MakeRows() {
         }
     }
     if (Get().CodePatchAvailable) {
-        Row row;
-        row.Key = row.File = "code_patch_enabled";
-        row.Label = Get().CodePatchLabel.empty() ? "Code Patch" : Get().CodePatchLabel;
-        row.When = Applies::NextStart;
-        row.Values = {
-            {"Off", std::nullopt, 0U},
-            {"On", std::string("1"), 0U},
-        };
         const auto text = ReadSetting("code_patch_enabled", "SM3DL_CODE_PATCH_ENABLED");
         const bool enabled = ParseCodePatchEnabledConfig(
             text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt);
-        row.Configured = Get().CodePatchActiveAtBoot ? 1 : 0;
-        row.Current = enabled ? 1 : 0;
-        row.DefaultValue = 0;
-        rows.push_back(std::move(row));
+        rows.push_back(BuildCodePatchEnabledRow(
+            Get().CodePatchLabel, Get().CodePatchActiveAtBoot, enabled));
     }
     {
         Row row;
@@ -3776,11 +3766,13 @@ void SetGameLanguageContext(std::vector<GameLanguage> available,
     }
 }
 
-void SetCodePatchContext(bool available, bool activeAtBoot, std::string label) {
+void SetCodePatchContext(bool available, bool activeAtBoot, std::string label,
+                         std::string variant) {
     State& state = Get();
     state.CodePatchAvailable = available;
     state.CodePatchActiveAtBoot = available && activeAtBoot;
     state.CodePatchLabel = label.empty() ? std::string("Code Patch") : std::move(label);
+    state.CodePatchVariant = available ? std::move(variant) : std::string{};
 }
 
 void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart, uint32_t codeEnd) {
@@ -5168,7 +5160,8 @@ bool Sample(Buttons buttons) {
                     }
                 } else {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-                    if (xEdge && ShouldOfferCodePatchQuickRestart(rows[sel], true)) {
+                    if (xEdge && ShouldOfferCodePatchQuickRestartInView(
+                                     state.TheMenu, true, state.CodePatchReloadUnavailable)) {
                         std::string err;
                         if (ScheduleSwitchNroReload(state.SelfNroPath.c_str(), &err)) {
                             state.UpdaterRestartRequested.store(true, std::memory_order_release);

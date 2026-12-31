@@ -1448,7 +1448,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                 StarboardCtr::GetTitleHooks().Settings, categories[c]));
             const char* catLabel = TranslateUiCStr(catLabelText.c_str(), uiLang);
             const bool showSysBadge =
-                (categories[c] == "System") && (updaterHasAvailable || updaterRestartReady);
+                (categories[c] == "System") &&
+                (updaterHasAvailable || updaterRestartReady || HasPendingCodePatchRestart(state.TheMenu));
             const float badgeR = showSysBadge ? std::max(3.5F, std::round(catH * 0.095F)) : 0.0F;
             const float badgeReserve = showSysBadge ? (badgeR * 2.0F + 8.0F) : 0.0F;
             const float availLabelW = std::max(24.0F, maxCatLabelW - badgeReserve);
@@ -1587,17 +1588,51 @@ void DrawMenuImpl(State& state, float width, float height) {
                                     std::round(hdrMidY - dSz * 0.50F)),
                              active ? kSelectedText : kNoteText, lbl);
             }
-        } else if (metrics.ShowHeaderCounter && !listedRows.empty()) {
-            // Only show a subtle scroll position indicator when a tab actually overflows.
-            char countBuf[32];
-            std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu",
-                          selectedSlot + 1U, listedRows.size());
-            const float cntSz = std::round(height * 0.0205F);
-            const float cntW = TextWidth(BodyFont(fonts, cntSz), cntSz, countBuf);
-            titleMaxW = std::max(80.0F, (headerRight - cntW) - rowLeft - contentPadX * 0.45F);
-            DrawBodyText(list, fonts, cntSz,
-                         ImVec2(std::round(headerRight - cntW), std::round(hdrMidY - cntSz * 0.50F)),
-                         ScaleAlpha(kNoteText, 0.78F), countBuf);
+        } else {
+            float rightEdge = headerRight;
+            if (metrics.ShowHeaderCounter && !listedRows.empty()) {
+                // Only show a subtle scroll position indicator when a tab actually overflows.
+                char countBuf[32];
+                std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu",
+                              selectedSlot + 1U, listedRows.size());
+                const float cntSz = std::round(height * 0.0205F);
+                const float cntW = TextWidth(BodyFont(fonts, cntSz), cntSz, countBuf);
+                DrawBodyText(list, fonts, cntSz,
+                             ImVec2(std::round(rightEdge - cntW), std::round(hdrMidY - cntSz * 0.50F)),
+                             ScaleAlpha(kNoteText, 0.78F), countBuf);
+                rightEdge = std::round(rightEdge - cntW - contentPadX * 0.35F);
+            }
+            if (ShouldShowSystemCodePatchRestartBanner(state.TheMenu)) {
+                const char* restartLbl = TranslateUiCStr("Restart required", uiLang);
+                const float pillH = std::round(headerH * 0.50F);
+                const float pillTxtSz = std::round(height * 0.0190F);
+                const float dotR = std::max(3.5F, std::round(pillH * 0.14F));
+                const float padX = std::round(pillH * 0.42F);
+                const float dotGap = std::round(pillH * 0.28F);
+                const float maxPillW = std::max(96.0F, contentW * 0.44F);
+                const float maxTxtW = std::max(40.0F, maxPillW - padX * 2.0F - dotR * 2.0F - dotGap);
+                const float rawTxtW = TextWidth(BodyFont(fonts, pillTxtSz), pillTxtSz, restartLbl);
+                const float drawTxtSz =
+                    rawTxtW > maxTxtW ? std::max(10.0F, pillTxtSz * (maxTxtW / rawTxtW)) : pillTxtSz;
+                const float txtW = TextWidth(BodyFont(fonts, drawTxtSz), drawTxtSz, restartLbl);
+                const float pillW = std::round(padX * 2.0F + dotR * 2.0F + dotGap + txtW);
+                const ImVec2 pMax(std::round(rightEdge), std::round(hdrMidY + pillH * 0.5F));
+                const ImVec2 pMin(std::round(rightEdge - pillW), std::round(hdrMidY - pillH * 0.5F));
+                const float pRad = pillH * 0.48F;
+                list->AddRectFilled(pMin, pMax, kControlSurfaceSel, pRad);
+                list->AddRect(pMin, pMax, WithAlpha(kSelectRim, 210), pRad, 0, 1.4F);
+                const float dotCx = std::round(pMin.x + padX + dotR);
+                list->AddCircleFilled(ImVec2(dotCx, hdrMidY), dotR + 2.0F, WithAlpha(kOn, 64), 16);
+                list->AddCircleFilled(ImVec2(dotCx, hdrMidY), dotR, kOn, 16);
+                DrawBodyText(list, fonts, drawTxtSz,
+                             ImVec2(std::round(dotCx + dotR + dotGap),
+                                    std::round(hdrMidY - drawTxtSz * 0.50F)),
+                             kSelectedText, restartLbl);
+                rightEdge = pMin.x;
+            }
+            if (rightEdge < headerRight) {
+                titleMaxW = std::max(80.0F, rightEdge - rowLeft - contentPadX * 0.45F);
+            }
         }
 
         if (inSubPage) {
@@ -2164,6 +2199,16 @@ void DrawMenuImpl(State& state, float width, float height) {
                             ScaleAlpha(kSelectRim, 0.72F), barTrackW * 0.5F);
     }
 
+    // Optional title-provided variant tag for an installed code patch (empty by default).
+    std::string codePatchVariant;
+    if (state.CodePatchAvailable) {
+        const std::string_view rawVariant = StarboardCtr::TitleCodePatchVariantLabel(
+            hooks.Settings, state.CodePatchVariant, state.CodePatchActiveAtBoot);
+        if (!rawVariant.empty()) {
+            codePatchVariant = TranslateUiDynamic(rawVariant, uiLang);
+        }
+    }
+
     for (size_t slot = firstVisibleSlot; slot < visibleEndSlot; ++slot) {
         const size_t index = listedRows[slot];
         const Row& row = rows[index];
@@ -2274,6 +2319,10 @@ void DrawMenuImpl(State& state, float width, float height) {
             }
         } else {
             chipText = TranslateUiCStr(value.Name.c_str(), uiLang);
+        }
+        if (row.Key == "code_patch_enabled" && !codePatchVariant.empty()) {
+            dynamicChipText = FormatCodePatchValueLabel(chipText, row.Current == 1, codePatchVariant);
+            chipText = dynamicChipText.c_str();
         }
         bool missingTexturePack = false;
         if (row.Key == "hd_textures" && !HasTexturePacksInstalled(discoveredTexturePacks)) {
@@ -2663,6 +2712,7 @@ void DrawMenuImpl(State& state, float width, float height) {
     if (sidebarFocused && activeCat < categories.size()) {
         const std::string& cat = categories[activeCat];
         const char* catNote = "Press A or Right to adjust settings in this category";
+        std::string resolvedCatNote;
         if (cat == "Display") {
             catNote = ResolveDisplayCategoryNote(state.TheMenu);
         } else if (cat == "Performance") {
@@ -2690,14 +2740,29 @@ void DrawMenuImpl(State& state, float width, float height) {
             catNote = "Save, load, overwrite, or delete snapshot slots";
         } else if (cat == "System") {
             const bool showSysMii = hooks.ShowMiiSettings && hooks.ShowSystemMiiSettings;
-            if (showSysMii) {
-                catNote = state.AvailableLanguages.size() > 1U
-                              ? "Language, Mii selection, updates, and settings reset"
-                              : "Mii selection, updates, and settings reset";
+            const bool hasMultiLang = state.AvailableLanguages.size() > 1U;
+            const char* baseNote = ResolveBaseSystemCategoryNote(showSysMii, hasMultiLang);
+            const std::string_view explicitTitleNote =
+                StarboardCtr::TitleSettingCategoryNote(hooks.Settings, cat, "");
+            if (!explicitTitleNote.empty()) {
+                resolvedCatNote = TranslateUiDynamic(explicitTitleNote, uiLang);
+            } else if (state.CodePatchAvailable) {
+                const char* patchKey =
+                    ResolveCodePatchSystemCategoryNoteKey(showSysMii, hasMultiLang);
+                if (const char* tr = TranslateUiText(patchKey, uiLang); tr != nullptr) {
+                    resolvedCatNote = tr;
+                } else if (uiLang.empty() || uiLang == "en") {
+                    const std::string_view patchLabel =
+                        !state.CodePatchLabel.empty()
+                            ? std::string_view(state.CodePatchLabel)
+                            : hooks.Identity.CodePatchSettingLabel;
+                    resolvedCatNote = FormatEnglishSystemCategoryNote(
+                        showSysMii, hasMultiLang, true, patchLabel);
+                } else {
+                    resolvedCatNote = TranslateUiDynamic(baseNote, uiLang);
+                }
             } else {
-                catNote = state.AvailableLanguages.size() > 1U
-                              ? "Language, software updates, and settings reset"
-                              : "Software updates and settings reset";
+                resolvedCatNote = TranslateUiDynamic(baseNote, uiLang);
             }
         } else if (cat == "Developer") {
             catNote = "Texture pack cache and developer options";
@@ -2710,9 +2775,13 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float textStartX = rowLeft + accentW + std::round(noteSize * 0.55F);
         const float maxNoteW = std::max(40.0F, rowRight - textStartX);
         // A title may word the line for its own category.
-        const std::string titleNote(StarboardCtr::TitleSettingCategoryNote(
-            StarboardCtr::GetTitleHooks().Settings, cat, catNote));
-        const std::string translatedCatNote = TranslateUiDynamic(titleNote, uiLang);
+        const std::string translatedCatNote =
+            !resolvedCatNote.empty()
+                ? resolvedCatNote
+                : TranslateUiDynamic(
+                      std::string(StarboardCtr::TitleSettingCategoryNote(
+                          StarboardCtr::GetTitleHooks().Settings, cat, catNote)),
+                      uiLang);
         catNote = translatedCatNote.c_str();
         const float rawNoteW = TextWidth(BodyFont(fonts, noteSize), noteSize, catNote);
         const float drawNoteSz = rawNoteW > maxNoteW ? std::max(10.0F, noteSize * (maxNoteW / rawNoteW)) : noteSize;
@@ -2864,6 +2933,10 @@ void DrawMenuImpl(State& state, float width, float height) {
             } else {
                 translatedNote = TranslateUiDynamic(note, uiLang);
             }
+            if (rows[selected].Key == "code_patch_enabled" && !codePatchVariant.empty()) {
+                translatedNote = SettingsMenu::AppendCodePatchVariantToNote(
+                    translatedNote, codePatchVariant);
+            }
             const char* drawNote = translatedNote.c_str();
             const float accentW = std::max(3.0F, std::round(height * 0.0032F));
             const float accentH = std::round(noteSize * 0.92F);
@@ -2931,15 +3004,15 @@ void DrawMenuImpl(State& state, float width, float height) {
                 change = "Reset";
             } else if (rows[selected].Key == "update_version") {
                 change = "Choose";
-            } else if (rows[selected].Key == "code_patch_enabled") {
-#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-                isCodePatchRestartRow = ShouldOfferCodePatchQuickRestart(rows[selected], true);
-#endif
             } else if (rows[selected].IsSlider) {
                 isSliderRow = true;
                 change = "Adjust";
             }
             selectedCanReset = rows[selected].CanReset();
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+            isCodePatchRestartRow = ShouldOfferCodePatchQuickRestartInView(
+                state.TheMenu, true, state.CodePatchReloadUnavailable);
+#endif
         }
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)

@@ -977,6 +977,7 @@ int main(int argc, char** argv) {
             launch.CodePatchActive = patchPlan.Active;
             launch.CodePatchLabel = Sm3dlNativeGame::ResolveCodePatchSettingLabel(
                 titleId.CodePatchSettingLabel, patchPlan.PatchName);
+            launch.CodePatchVariant = patchPlan.PatchVariant;
             launch.CodePatchRomFsDirectory = patchPlan.CompanionRomFsDir;
             if (patchPlan.Active) {
                 defaultProcessManifest = patchPlan.ManifestPath.string();
@@ -1134,6 +1135,7 @@ int main(int argc, char** argv) {
             launch.CodePatchActive = patchPlan.Active;
             launch.CodePatchLabel = Sm3dlNativeGame::ResolveCodePatchSettingLabel(
                 activeTitleId.CodePatchSettingLabel, patchPlan.PatchName);
+            launch.CodePatchVariant = patchPlan.PatchVariant;
             launch.CodePatchRomFsDirectory = patchPlan.CompanionRomFsDir;
             if (patchPlan.Active) {
                 launch.A32ProcessManifestPath = patchPlan.ManifestPath;
