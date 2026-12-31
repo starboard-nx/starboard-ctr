@@ -302,6 +302,10 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
                      DeferredRead reader);
     bool DeferWritesBatch(std::span<const std::pair<uint32_t, size_t>> ranges,
                           DeferredBatchRead reader);
+    // Discards deferred writes in [address, address + size) without invoking
+    // their readback callbacks (used when a subsequent GPU draw or memory fill
+    // supersedes a previously deferred GPU copy range).
+    void DiscardDeferredWrites(uint32_t address, size_t size) const;
     bool MaterializeDeferredWrites() const;
     // Synchronous, read-only view: callers must finish consuming it before
     // executing guest code, device work, or another memory operation.
@@ -959,7 +963,6 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     mutable std::unique_ptr<GpuPageTrackState> mGpuPageTrack =
         std::make_unique<GpuPageTrackState>();
     bool ResolveDeferredRead(uint32_t address, size_t size) const;
-    void DiscardDeferredWrites(uint32_t address, size_t size) const;
     void ReleaseDeferredPageTraps() const;
 };
 

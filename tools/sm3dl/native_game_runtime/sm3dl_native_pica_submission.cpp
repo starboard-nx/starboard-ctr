@@ -1970,6 +1970,33 @@ void Sm3dlNativePicaSubmissionQueue::CollectLiveCopyReferences(
     }
 }
 
+bool Sm3dlNativePicaSubmissionQueue::HasLiveRawCopyProducer(
+    uint64_t completionId) const {
+    if (completionId == 0U ||
+        !mHasRawCopyProducers.load(std::memory_order_acquire)) {
+        return false;
+    }
+    BatchAwareQueueLock guard(this, mQueueMutex);
+    for (const auto& producer : mRawCopyProducers) {
+        if (producer.CompletionId == completionId && !producer.Owned.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Sm3dlNativePicaSubmissionQueue::TakeInvalidatedRawCopyRanges(
+    std::vector<std::pair<uint32_t, size_t>>& out) {
+    out.clear();
+    if (!mHasInvalidatedRawCopyRanges.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard invalidGuard(mInvalidatedRawCopyMutex);
+    out.swap(mInvalidatedRawCopyRanges);
+    mInvalidatedRawCopyRanges.clear();
+    mHasInvalidatedRawCopyRanges.store(false, std::memory_order_release);
+}
+
 bool Sm3dlNativePicaSubmissionQueue::IsNonRenderTargetRawCopyInput(
     uint32_t physicalAddress) const noexcept {
     if (physicalAddress == 0U ||
@@ -2219,11 +2246,12 @@ void Sm3dlNativePicaSubmissionQueue::InvalidateRawCopyRange(
     if (mRawCopyProducers.empty()) {
         return;
     }
-    InvalidateRawCopyOwnership(physicalAddress, byteCount);
+    InvalidateRawCopyOwnership(physicalAddress, byteCount,
+                               /*recordDeferredDiscard=*/true);
 }
 
 void Sm3dlNativePicaSubmissionQueue::InvalidateRawCopyOwnership(
-    uint32_t physicalAddress, size_t byteCount) {
+    uint32_t physicalAddress, size_t byteCount, bool recordDeferredDiscard) {
     if (byteCount == 0U || mRawCopyProducers.empty()) {
         return;
     }
@@ -2255,6 +2283,11 @@ void Sm3dlNativePicaSubmissionQueue::InvalidateRawCopyOwnership(
     RefreshRawCopySpanCache();
     mHasRawCopyProducers.store(!mRawCopyProducers.empty(),
                                std::memory_order_release);
+    if (recordDeferredDiscard) {
+        std::lock_guard invalidGuard(mInvalidatedRawCopyMutex);
+        mInvalidatedRawCopyRanges.emplace_back(physicalAddress, byteCount);
+        mHasInvalidatedRawCopyRanges.store(true, std::memory_order_release);
+    }
 }
 
 void Sm3dlNativePicaSubmissionQueue::RefreshRawCopySpanCache() {
@@ -4067,7 +4100,8 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
             Fast::Renderer3ds::PicaColorFormatBytes(framebuffer.ColorFormat);
         if (colorTarget != 0U && colorBytes != 0U &&
             OverlapsAnyRawCopyProducer(colorTarget, colorBytes)) {
-            InvalidateRawCopyOwnership(colorTarget, colorBytes);
+            InvalidateRawCopyOwnership(colorTarget, colorBytes,
+                                       /*recordDeferredDiscard=*/true);
         }
     }
     const bool batchStamps = mCommandListBatchDepth > 0U;
@@ -4712,7 +4746,8 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
             if (mHasRawCopyProducers.load(std::memory_order_acquire)) [[unlikely]] {
                 const size_t fillBytes = static_cast<size_t>(item.End - item.Start);
                 if (OverlapsAnyRawCopyProducer(item.Start, fillBytes)) {
-                    InvalidateRawCopyOwnership(item.Start, fillBytes);
+                    InvalidateRawCopyOwnership(item.Start, fillBytes,
+                                               /*recordDeferredDiscard=*/true);
                 }
             }
         }
@@ -5528,6 +5563,11 @@ bool Sm3dlNativePicaSubmissionQueue::RestoreState(
         RefreshRawCopySpanCache();
         mHasRawCopyProducers.store(!mRawCopyProducers.empty(),
                                    std::memory_order_release);
+        {
+            std::lock_guard invalidGuard(mInvalidatedRawCopyMutex);
+            mInvalidatedRawCopyRanges.clear();
+            mHasInvalidatedRawCopyRanges.store(false, std::memory_order_release);
+        }
         return true;
     } catch (const std::exception& exception) {
         if (error != nullptr) {

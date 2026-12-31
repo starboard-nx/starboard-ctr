@@ -1480,6 +1480,39 @@ void TestDirectTargetCopyDisplayTransferAndPoTDirectBind() {
     Require(ResolveCopyConsumer(consumer128, 2U, 1U, [&](const ProducerKey&) { return &meta; }, res128, &err) &&
                 !res128.DirectBind,
             "smaller 128x128 consumer over 256x200 direct target copy must not DirectBind");
+
+    // Wave 56C: DirectTargetCopy span readback (256x200x4 = 204,800 B) and
+    // exact-namespace lookup when both ns 2 (presentation) and ns 3 (reduced)
+    // hold a producer for the same CompletionId.
+    std::vector<uint8_t> nativeBytes(plan.OutputSpan.ByteCount, uint8_t{0U});
+    for (size_t i = 0U; i < nativeBytes.size(); ++i) {
+        nativeBytes[i] = static_cast<uint8_t>((i * 131U + 17U) & 0xFFU);
+    }
+    std::vector<uint8_t> readBack(plan.OutputSpan.ByteCount, uint8_t{0U});
+    Require(ReadMaterializedCopySpanBytes(meta, nativeBytes, xfer.OutputPhysicalAddress, readBack) &&
+                readBack == nativeBytes,
+            "ReadMaterializedCopySpanBytes must materialize full 256x200 DirectTargetCopy span");
+    struct MultiNsSurface {
+        CopySurfaceMeta Meta;
+    };
+    std::map<ProducerKey, uint64_t> producers;
+    std::map<uint64_t, MultiNsSurface> surfaces;
+    CopySurfaceMeta metaNs3 = meta;
+    metaNs3.Identity = 9002U;
+    metaNs3.Namespace = 3U;
+    surfaces[9001U] = {meta};
+    surfaces[9002U] = {metaNs3};
+    producers[{2U, xfer.CompletionId, xfer.AfterDrawSubmissionId}] = 9001U;
+    producers[{3U, xfer.CompletionId, xfer.AfterDrawSubmissionId}] = 9002U;
+    Require(!FindCopyProducerIdentity(
+                 producers, surfaces,
+                 ProducerKey{1U, xfer.CompletionId, xfer.AfterDrawSubmissionId})
+                 .has_value(),
+            "querying ns 1 when ns 2 and ns 3 both hold the producer is ambiguous");
+    Require(FindCopyProducerIdentity(
+                producers, surfaces,
+                ProducerKey{2U, xfer.CompletionId, xfer.AfterDrawSubmissionId}) == 9001U,
+            "querying presentation ns 2 directly resolves uniquely even when ns 3 also holds a copy");
 }
 
 } // namespace

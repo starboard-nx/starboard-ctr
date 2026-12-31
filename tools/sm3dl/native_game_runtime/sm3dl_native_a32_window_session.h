@@ -338,6 +338,7 @@ private:
   };
   bool DrainSubmittedPicaWork(std::string *errorOut,
                               DrainSubmittedPicaWorkResult *resultOut = nullptr);
+  void DiscardInvalidatedRawCopyDeferredWrites();
   void ArmLazyRawCopyReadback(
       const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer);
   bool FlushNativeDependencies();

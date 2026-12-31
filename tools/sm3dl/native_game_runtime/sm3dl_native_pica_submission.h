@@ -1063,6 +1063,15 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // must keep alive; a superseded or CPU-overwritten producer is absent.
     void CollectLiveCopyReferences(
         std::vector<Fast::Renderer3ds::PicaTextureCopyReference>& out) const;
+    // True when completionId still owns at least one physical span in
+    // mRawCopyProducers (not yet superseded by a later GPU draw, memory fill,
+    // newer copy, or CPU write).
+    [[nodiscard]] bool HasLiveRawCopyProducer(uint64_t completionId) const;
+    // Drains physical ranges whose raw-copy ownership was invalidated by a GPU
+    // draw, GPU memory fill, or filter suppression so the guest thread can
+    // discard obsolete deferred writes on NativeA32Memory.
+    void TakeInvalidatedRawCopyRanges(
+        std::vector<std::pair<uint32_t, size_t>>& out);
     // True when physicalAddress overlaps an active GPU raw-copy producer and is
     // not a known colour render target (so a DisplayTransfer reading from it is
     // an offscreen copy-display-transfer rather than an LCD scanout transfer).
@@ -1374,7 +1383,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
                                  std::string* error,
                                  bool outputLinear = false);
     void InvalidateRawCopyOwnership(uint32_t physicalAddress,
-                                    size_t byteCount);
+                                    size_t byteCount,
+                                    bool recordDeferredDiscard = false);
     void RefreshRawCopySpanCache();
     [[nodiscard]] bool OverlapsAnyRawCopyProducer(uint32_t physicalAddress,
                                                   size_t byteCount) const noexcept;
@@ -1495,6 +1505,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     mutable std::mutex mPendingMutex;
     std::atomic<bool> mHasPending{false};
     std::atomic<bool> mHasRawCopyProducers{false};
+    // Leaf mutex (never acquires another mutex) protecting
+    // mInvalidatedRawCopyRanges so InvalidateRawCopyOwnership can safely record
+    // ranges regardless of whether mPendingMutex is already held.
+    mutable std::mutex mInvalidatedRawCopyMutex;
+    std::atomic<bool> mHasInvalidatedRawCopyRanges{false};
+    std::vector<std::pair<uint32_t, size_t>> mInvalidatedRawCopyRanges;
     std::atomic<uint64_t> mRawCopyCaptures{0U};
     std::atomic<uint64_t> mRawCopyB2lCaptures{0U};
     std::vector<Sm3dlPicaHardwareRegisterWrite> mHardwareWrites;

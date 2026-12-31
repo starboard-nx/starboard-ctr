@@ -742,6 +742,20 @@ void NativeA32WindowSession::Finish() {
   // shader-source cache with no build still running. A run that closed
   // itself first completes what it submitted (nothing is released yet).
   if (scriptedExit.load() && !renderStream.ShutdownRequested()) renderStream.Drain();
+  // Materialize any live deferred GPU copy writes (e.g. DirectTargetCopy / raw
+  // TextureCopy) while the render stream and GPU backend are still alive,
+  // before StopRendering() sets renderStream.ShutdownRequested(). Otherwise
+  // WriteNativeA32WindowRuntimeSummary()'s StateFingerprint()/ContentFingerprint()
+  // calls would fail trying to read back GPU copies after shutdown.
+  (void)hostServices.SynchronizePicaAsync(process.Memory());
+  DiscardInvalidatedRawCopyDeferredWrites();
+  if (!renderStream.ShutdownRequested() && process.Memory().HasDeferredWrites()) {
+    if (!process.Memory().MaterializeDeferredWrites()) {
+      std::fprintf(stderr,
+                   "SM3DL_SHUTDOWN_DEFERRED_MATERIALIZE_FAILED error=%s\n",
+                   renderError.c_str());
+    }
+  }
   if (cpuTopTextureId != 0U && !renderStream.ShutdownRequested()) {
     renderStream.Run([&] {
       if (cpuTopTextureId != 0U) {

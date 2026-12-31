@@ -2472,10 +2472,39 @@ void NativeA32WindowSession::PinGpuCopyResources(const Sm3dlNativeGame::Sm3dlPic
   }
 }
 
+void NativeA32WindowSession::DiscardInvalidatedRawCopyDeferredWrites() {
+  if (!submissionQueueStorage.has_value() ||
+      !picaMemoryViewStorage.has_value() || !processStorage.has_value()) {
+    return;
+  }
+  std::vector<std::pair<uint32_t, size_t>> invalidatedRanges;
+  submissionQueueStorage->TakeInvalidatedRawCopyRanges(invalidatedRanges);
+  if (invalidatedRanges.empty()) {
+    return;
+  }
+  auto &memory = processStorage->Memory();
+  const auto &picaMemoryView = *picaMemoryViewStorage;
+  for (const auto &[physicalAddress, byteCount] : invalidatedRanges) {
+    if (byteCount == 0U) {
+      continue;
+    }
+    (void)picaMemoryView.ForEachGuestAlias(
+        physicalAddress, byteCount,
+        [&](uint32_t guestAddress, size_t size) {
+          memory.DiscardDeferredWrites(guestAddress, size);
+          return true;
+        });
+  }
+}
+
 void NativeA32WindowSession::ArmLazyRawCopyReadback(
     const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer) {
   if (!picaMemoryViewStorage.has_value() || !processStorage.has_value() ||
       apiPointer == nullptr || !apiPointer->SupportsPicaRawCopyReadback()) {
+    return;
+  }
+  if (submissionQueueStorage.has_value() &&
+      !submissionQueueStorage->HasLiveRawCopyProducer(transfer.CompletionId)) {
     return;
   }
   const uint64_t dependencyNamespace =
@@ -2559,6 +2588,15 @@ void NativeA32WindowSession::ArmLazyRawCopyReadback(
             !renderStream.InCommand() && !fromQueueLockedThread) {
           hostServicesStorage->SynchronizePicaAsync(processStorage->Memory());
         }
+        // Discard any deferred ranges superseded by subsequent GPU draws or
+        // memory fills; if this producer is no longer live (e.g. a later color
+        // target draw overwrote its VRAM and unpinned its copy surface), its
+        // old bytes are obsolete and must not fail materialization.
+        DiscardInvalidatedRawCopyDeferredWrites();
+        if (submissionQueueStorage.has_value() &&
+            !submissionQueueStorage->HasLiveRawCopyProducer(completionId)) {
+          return true;
+        }
         std::vector<std::pair<uint32_t, std::span<uint8_t>>> physicalSpans;
         physicalSpans.reserve(batchSpans.size());
         for (const auto &[guestAddress, bytes] : batchSpans) {
@@ -2572,6 +2610,7 @@ void NativeA32WindowSession::ArmLazyRawCopyReadback(
         auto preCollectedGuestRefs = CollectGuestCopyReferences();
         auto &renderApi = *apiPointer;
         const auto executeAndReadAll = [&]() -> bool {
+          bool executedInDependencyNs = false;
           Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazySample;
           if (picaPresentationScheduler.ViewUnexecutedRawCopyWork(
                   completionId, lazySample)) {
@@ -2599,10 +2638,26 @@ void NativeA32WindowSession::ArmLazyRawCopyReadback(
               return false;
             }
             lastDependencyFlushNamespace = dependencyNamespace;
+            executedInDependencyNs = true;
           }
+          // When skipNativeReplay ran the copy only in the presentation
+          // namespace (ns 2) during Present, query ns 2 directly first so a
+          // reduced-resolution copy in ns 3 cannot make cross-namespace lookup
+          // from ns 1 ambiguous, while still falling back to dependencyNs.
+          const uint64_t primaryReadNs =
+              (!executedInDependencyNs && skipNativeReplay)
+                  ? kVisualInterpolationRenderTargetNamespace
+                  : dependencyNamespace;
+          const uint64_t fallbackReadNs =
+              (primaryReadNs == kVisualInterpolationRenderTargetNamespace)
+                  ? kNativeDependencyRenderTargetNamespace
+                  : kVisualInterpolationRenderTargetNamespace;
           for (const auto &[physicalAddress, bytes] : physicalSpans) {
             if (!renderApi.ReadPicaRawTextureCopyBytes(
-                    dependencyNamespace, completionId, afterDrawId,
+                    primaryReadNs, completionId, afterDrawId,
+                    physicalAddress, bytes, &renderError) &&
+                !renderApi.ReadPicaRawTextureCopyBytes(
+                    fallbackReadNs, completionId, afterDrawId,
                     physicalAddress, bytes, &renderError)) {
               return false;
             }

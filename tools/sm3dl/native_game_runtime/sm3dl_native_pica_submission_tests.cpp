@@ -3110,10 +3110,30 @@ int main() {
         Require(clearedAfterCpuWrite,
                 "full guest CPU write must invalidate DirectTargetCopy ownership so sampler reads CPU bytes");
 
-        // 5. Re-submit DirectTargetCopy, then overwrite with MemoryFill -> invalidates ownership.
+        // 5. Re-submit DirectTargetCopy, arm lazy deferred writes, then overwrite
+        //    with MemoryFill -> must drop live producer, record invalidated range,
+        //    and let DiscardDeferredWrites clear the deferred entry without invoking
+        //    a stale GPU readback callback so fingerprinting succeeds cleanly.
         Require(q.SubmitDisplayTransfer(directXfer, &deferred, &err) && deferred,
                 "second direct-RT DisplayTransfer must re-register producer");
-        (void)q.TakePendingDisplayTransfers();
+        const auto secondSubs = q.TakePendingDisplayTransfers();
+        Require(secondSubs.size() == 1U && secondSubs[0].DirectTargetCopy,
+                "second direct-RT DisplayTransfer must produce a DirectTargetCopy submission");
+        const uint64_t secondCompId = secondSubs[0].CompletionId;
+        Require(q.HasLiveRawCopyProducer(secondCompId),
+                "fresh DirectTargetCopy must be live before overwrite");
+        bool staleFillCallbackCalled = false;
+        const std::array<std::pair<uint32_t, size_t>, 1> fillDeferredRanges{{
+            {kGuestBase + kOutOff, 256U * 200U * 4U},
+        }};
+        Require(mem.DeferWritesBatch(
+                    fillDeferredRanges,
+                    [&](std::span<const std::pair<uint32_t, std::span<uint8_t>>>) -> bool {
+                        staleFillCallbackCalled = true;
+                        return false;
+                    }),
+                "arming deferred write for second DirectTargetCopy must succeed");
+        Require(mem.HasDeferredWrites(), "deferred write must be armed");
         Sm3dlNativeGame::Sm3dlPicaMemoryFillCommand fillCmd{};
         fillCmd.Fills[0].StartAddress = kGuestBase + kOutOff;
         fillCmd.Fills[0].EndAddress = kGuestBase + kOutOff + 256U * 200U * 4U;
@@ -3122,6 +3142,28 @@ int main() {
         bool fillDeferred = false;
         Require(q.SubmitMemoryFill(fillCmd, &fillDeferred, &err), err);
         (void)q.TakePendingMemoryFills();
+        Require(!q.HasLiveRawCopyProducer(secondCompId),
+                "MemoryFill over DirectTargetCopy output must drop live producer");
+        std::vector<std::pair<uint32_t, size_t>> invalidatedRanges;
+        q.TakeInvalidatedRawCopyRanges(invalidatedRanges);
+        Require(invalidatedRanges.size() == 1U &&
+                    invalidatedRanges[0].first == kPhysBase + kOutOff &&
+                    invalidatedRanges[0].second == 256U * 200U * 4U,
+                "MemoryFill over DirectTargetCopy must record invalidated physical range");
+        for (const auto& [physAddr, byteCount] : invalidatedRanges) {
+            (void)view.ForEachGuestAlias(
+                physAddr, byteCount, [&](uint32_t guestAddr, size_t sz) {
+                    mem.DiscardDeferredWrites(guestAddr, sz);
+                    return true;
+                });
+        }
+        Require(!mem.HasDeferredWrites() && !staleFillCallbackCalled,
+                "discarding GPU-invalidated range must clear deferred writes without reading GPU");
+        (void)mem.StateFingerprint();
+        (void)mem.ContentFingerprint();
+        q.TakeInvalidatedRawCopyRanges(invalidatedRanges);
+        Require(invalidatedRanges.empty(),
+                "TakeInvalidatedRawCopyRanges must drain pending ranges");
         Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
         draws = q.TakePendingDraws();
         bool clearedAfterFill = false;
@@ -3131,6 +3173,91 @@ int main() {
             }
         }
         Require(clearedAfterFill, "MemoryFill over DirectTargetCopy output must invalidate ownership");
+
+        // 5b. DirectTargetCopy followed by a GPU color-target draw to the same VRAM
+        //     address must also drop live producer + record invalidated range so
+        //     deferred writes are discarded (never orphaned past copy retirement).
+        constexpr uint32_t kSubOutOff = 0x2C0000U;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransfer subXfer{};
+        subXfer.InputAddress = kGuestBase + kRtOff;
+        subXfer.OutputAddress = kGuestBase + kSubOutOff;
+        subXfer.InputSize = (400U << 16U) | 512U;
+        subXfer.OutputSize = (400U << 16U) | 512U;
+        subXfer.Flags = 0x02000020U;
+        Require(q.SubmitDisplayTransfer(subXfer, &deferred, &err) && deferred,
+                "sub-target DirectTargetCopy must register producer");
+        const auto subSubs = q.TakePendingDisplayTransfers();
+        Require(subSubs.size() == 1U && subSubs[0].DirectTargetCopy,
+                "sub-target transfer must be DirectTargetCopy");
+        const uint64_t subCompId = subSubs[0].CompletionId;
+        Require(q.HasLiveRawCopyProducer(subCompId),
+                "sub-target DirectTargetCopy must be live before draw overwrite");
+        bool staleDrawCallbackCalled = false;
+        const std::array<std::pair<uint32_t, size_t>, 1> drawDeferredRanges{{
+            {kGuestBase + kSubOutOff, 256U * 200U * 4U},
+        }};
+        Require(mem.DeferWritesBatch(
+                    drawDeferredRanges,
+                    [&](std::span<const std::pair<uint32_t, std::span<uint8_t>>>) -> bool {
+                        staleDrawCallbackCalled = true;
+                        return false;
+                    }),
+                "arming deferred write for sub-target DirectTargetCopy must succeed");
+        auto overwriteDraw = makeDraw(false);
+        overwriteDraw.Registers[0x107U] = 0x0F00U; // RGBA color write mask
+        overwriteDraw.Registers[0x113U] = 0x000FU; // color buffer write enable
+        overwriteDraw.Registers[0x11DU] = (kPhysBase + kSubOutOff) >> 3U;
+        overwriteDraw.Registers[0x11EU] = (199U << 12U) | 256U;
+        Require(q.SubmitDrawPacket(overwriteDraw, &err), err);
+        (void)q.TakePendingDraws();
+        Require(!q.HasLiveRawCopyProducer(subCompId),
+                "GPU draw targeting DirectTargetCopy VRAM must drop live producer");
+        q.TakeInvalidatedRawCopyRanges(invalidatedRanges);
+        Require(invalidatedRanges.size() == 1U &&
+                    invalidatedRanges[0].first == kPhysBase + kSubOutOff &&
+                    invalidatedRanges[0].second == 256U * 200U * 4U,
+                "GPU draw targeting DirectTargetCopy VRAM must record invalidated range");
+        for (const auto& [physAddr, byteCount] : invalidatedRanges) {
+            (void)view.ForEachGuestAlias(
+                physAddr, byteCount, [&](uint32_t guestAddr, size_t sz) {
+                    mem.DiscardDeferredWrites(guestAddr, sz);
+                    return true;
+                });
+        }
+        Require(!mem.HasDeferredWrites() && !staleDrawCallbackCalled,
+                "discarding draw-invalidated range must clear deferred writes cleanly");
+
+        // 5c. Live DirectTargetCopy materialized BEFORE render shutdown succeeds
+        //     and lets post-shutdown StateFingerprint()/ContentFingerprint() run
+        //     without invoking the shutdown-gated GPU callback.
+        Require(q.SubmitDisplayTransfer(directXfer, &deferred, &err) && deferred,
+                "live DirectTargetCopy before shutdown must register producer");
+        const auto liveSubs = q.TakePendingDisplayTransfers();
+        Require(liveSubs.size() == 1U && liveSubs[0].DirectTargetCopy &&
+                    q.HasLiveRawCopyProducer(liveSubs[0].CompletionId),
+                "live DirectTargetCopy producer must remain live");
+        bool renderShutdown = false;
+        int liveReadbackCalls = 0;
+        Require(mem.DeferWritesBatch(
+                    fillDeferredRanges,
+                    [&](std::span<const std::pair<uint32_t, std::span<uint8_t>>> spans) -> bool {
+                        if (renderShutdown) return false;
+                        ++liveReadbackCalls;
+                        for (const auto& [addr, bytes] : spans) {
+                            (void)addr;
+                            std::fill(bytes.begin(), bytes.end(), uint8_t{0x3CU});
+                        }
+                        return true;
+                    }),
+                "arming live deferred write must succeed");
+        Require(mem.MaterializeDeferredWrites() && !mem.HasDeferredWrites() &&
+                    liveReadbackCalls == 1,
+                "pre-shutdown MaterializeDeferredWrites must materialize live DirectTargetCopy once");
+        renderShutdown = true;
+        const uint64_t stateFp = mem.StateFingerprint();
+        const uint64_t contentFp = mem.ContentFingerprint();
+        Require(stateFp != 0U && contentFp != 0U && liveReadbackCalls == 1,
+                "post-shutdown StateFingerprint()/ContentFingerprint() must succeed without re-reading GPU");
 
         // 6. Standard LCD scanout (dontSwizzle=0) must NOT set DirectTargetCopy.
         Sm3dlNativeGame::Sm3dlPicaDisplayTransfer lcdXfer{};

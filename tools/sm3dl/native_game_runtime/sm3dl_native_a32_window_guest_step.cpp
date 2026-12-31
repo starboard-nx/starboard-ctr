@@ -971,6 +971,7 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
   auto &memoryFills = drainedMemoryFills;
   submissionQueue.TakePendingAll(draws, completions, displayTransfers,
                                  memoryFills);
+  DiscardInvalidatedRawCopyDeferredWrites();
   const void *activeHudTagSource = nullptr;
   uint64_t activeHudTagEpoch = 0U;
   if (singleScreenComposerStorage.has_value()) {
