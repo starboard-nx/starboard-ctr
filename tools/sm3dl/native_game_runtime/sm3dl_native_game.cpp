@@ -963,32 +963,51 @@ int main(int argc, char** argv) {
                     patchCfgText = std::move(line);
                 }
             }
+            std::optional<std::string> hdHudCfgText;
+            if (Sm3dlNativeGame::SwitchBootConfigFilePresent("code_patch_hd_hud")) {
+                if (std::ifstream f(titleId.SwitchConfigPath("code_patch_hd_hud")); f) {
+                    std::string line;
+                    std::getline(f, line);
+                    hdHudCfgText = std::move(line);
+                }
+            }
             const bool patchEnabled = Sm3dlNativeGame::ParseCodePatchEnabledConfig(
                 patchCfgText.has_value() ? std::optional<std::string_view>(*patchCfgText) : std::nullopt);
+            const bool hdHudEnabled = Sm3dlNativeGame::ParseCodePatchEnabledConfig(
+                hdHudCfgText.has_value() ? std::optional<std::string_view>(*hdHudCfgText) : std::nullopt);
             const auto patchPlan = Sm3dlNativeGame::ResolveCtrCodePatchPlan({
                 .VanillaGameDir = std::filesystem::path(titleId.SwitchPath("game")),
                 .ManifestFilename = titleId.ProcessManifestFilename,
                 .PluginFilename = titleId.PluginFilename,
                 .ConfigEnabled = patchEnabled,
                 .RequirePluginFile = true,
+                .HdHudConfigEnabled = hdHudEnabled,
             });
             launch.VanillaGameDirectory = patchPlan.BaseGameDir;
             launch.CodePatchAvailable = patchPlan.Available;
             launch.CodePatchActive = patchPlan.Active;
+            launch.CodePatchHdHudAvailable = patchPlan.HdHudToggleable;
+            launch.CodePatchHdHudActive = patchPlan.HdHudActive;
             launch.CodePatchLabel = Sm3dlNativeGame::ResolveCodePatchSettingLabel(
                 titleId.CodePatchSettingLabel, patchPlan.PatchName);
             launch.CodePatchVariant = patchPlan.PatchVariant;
             launch.CodePatchRomFsDirectory = patchPlan.CompanionRomFsDir;
+            launch.CodePatchTextureDirectories = patchPlan.CompanionTextureDirs;
+            Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetAdditionalLoadDirectories(
+                launch.CodePatchTextureDirectories);
             if (patchPlan.Active) {
                 defaultProcessManifest = patchPlan.ManifestPath.string();
                 codePatchSelectedPlugin = patchPlan.PluginPath;
                 std::fprintf(stderr,
-                             "SM3DL_CODE_PATCH active=1 available=1 manifest=%s plugin=%s romfs=%s\n",
+                             "SM3DL_CODE_PATCH active=1 available=1 hdhud=%d hdhud_avail=%d manifest=%s plugin=%s romfs=%s tex_roots=%zu\n",
+                             patchPlan.HdHudActive ? 1 : 0,
+                             patchPlan.HdHudToggleable ? 1 : 0,
                              patchPlan.ManifestPath.string().c_str(),
                              patchPlan.PluginPath.string().c_str(),
                              patchPlan.CompanionRomFsDir.empty()
                                  ? "(none)"
-                                 : patchPlan.CompanionRomFsDir.string().c_str());
+                                 : patchPlan.CompanionRomFsDir.string().c_str(),
+                             patchPlan.CompanionTextureDirs.size());
             } else if (patchPlan.Available) {
                 std::fprintf(stderr, "SM3DL_CODE_PATCH active=0 available=1 (vanilla)\n");
             }
@@ -1110,8 +1129,14 @@ int main(int argc, char** argv) {
             if (const char* envVal = std::getenv("SM3DL_CODE_PATCH_ENABLED"); envVal != nullptr) {
                 envText = std::string(envVal);
             }
+            std::optional<std::string> hdHudEnvText;
+            if (const char* envVal = std::getenv("SM3DL_CODE_PATCH_HD_HUD"); envVal != nullptr) {
+                hdHudEnvText = std::string(envVal);
+            }
             const bool patchEnabled = Sm3dlNativeGame::ParseCodePatchEnabledConfig(
                 envText.has_value() ? std::optional<std::string_view>(*envText) : std::nullopt);
+            const bool hdHudEnabled = Sm3dlNativeGame::ParseCodePatchEnabledConfig(
+                hdHudEnvText.has_value() ? std::optional<std::string_view>(*hdHudEnvText) : std::nullopt);
             const auto& activeTitleId = StarboardCtr::GetTitleIdentity();
 #if defined(_WIN32)
             const std::string_view activePluginName = activeTitleId.WindowsPluginFilename;
@@ -1129,14 +1154,20 @@ int main(int argc, char** argv) {
                 .PluginFilename = activePluginName,
                 .ConfigEnabled = patchEnabled,
                 .RequirePluginFile = kRequirePatchPlugin,
+                .HdHudConfigEnabled = hdHudEnabled,
             });
             launch.VanillaGameDirectory = patchPlan.BaseGameDir;
             launch.CodePatchAvailable = patchPlan.Available;
             launch.CodePatchActive = patchPlan.Active;
+            launch.CodePatchHdHudAvailable = patchPlan.HdHudToggleable;
+            launch.CodePatchHdHudActive = patchPlan.HdHudActive;
             launch.CodePatchLabel = Sm3dlNativeGame::ResolveCodePatchSettingLabel(
                 activeTitleId.CodePatchSettingLabel, patchPlan.PatchName);
             launch.CodePatchVariant = patchPlan.PatchVariant;
             launch.CodePatchRomFsDirectory = patchPlan.CompanionRomFsDir;
+            launch.CodePatchTextureDirectories = patchPlan.CompanionTextureDirs;
+            Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetAdditionalLoadDirectories(
+                launch.CodePatchTextureDirectories);
             if (patchPlan.Active) {
                 launch.A32ProcessManifestPath = patchPlan.ManifestPath;
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)

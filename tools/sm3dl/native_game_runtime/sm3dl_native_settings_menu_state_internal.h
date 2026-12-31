@@ -348,6 +348,7 @@ struct State {
     std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack> TexPackPreGrabOrder;
     std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack> TexPackItems;
     std::vector<float> TexPackTogglePos;
+    float TexPackHdHudTogglePos = 0.0F;
     int TexPackSelected = 0;
     int TexPackScroll = 0;
     bool TexPackPrevA = false;
@@ -467,6 +468,9 @@ struct State {
     std::string SelectedUiLanguageCode = "en";
     bool CodePatchAvailable = false;
     bool CodePatchActiveAtBoot = false;
+    bool CodePatchHdHudAvailable = false;
+    bool CodePatchHdHudActiveAtBoot = false;
+    bool CodePatchHdHudEnabled = false;
     std::string CodePatchLabel = "Code Patch";
     std::string CodePatchVariant;
     bool CodePatchReloadUnavailable = false;

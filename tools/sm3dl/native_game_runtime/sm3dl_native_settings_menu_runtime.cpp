@@ -791,6 +791,7 @@ void OpenTexturePacksScreen(State& state,
     for (size_t i = 0U; i < state.TexPackItems.size(); ++i) {
         state.TexPackTogglePos[i] = state.TexPackItems[i].Enabled ? 1.0F : 0.0F;
     }
+    state.TexPackHdHudTogglePos = state.CodePatchHdHudEnabled ? 1.0F : 0.0F;
     state.TexPackSelected = 0;
     state.TexPackScroll = 0;
     state.TexPackOpen = true;
@@ -1873,6 +1874,15 @@ std::vector<Row> MakeRows() {
             text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt);
         rows.push_back(BuildCodePatchEnabledRow(
             Get().CodePatchLabel, Get().CodePatchActiveAtBoot, enabled));
+        if (Get().CodePatchHdHudAvailable) {
+            const auto hdHudText = ReadSetting("code_patch_hd_hud", "SM3DL_CODE_PATCH_HD_HUD");
+            Get().CodePatchHdHudEnabled = ParseCodePatchEnabledConfig(
+                hdHudText.has_value() ? std::optional<std::string_view>(*hdHudText) : std::nullopt);
+        } else {
+            Get().CodePatchHdHudEnabled = false;
+        }
+    } else {
+        Get().CodePatchHdHudEnabled = false;
     }
     {
         Row row;
@@ -3598,7 +3608,10 @@ void CycleTexturePackQuality(State& state, int delta) {
 }
 
 void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
-    const int itemCount = static_cast<int>(state.TexPackItems.size());
+    const bool showHdHud = SettingsMenu::ShouldShowCodePatchHdHudInTexturePacks(
+        state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable);
+    const int packCount = static_cast<int>(state.TexPackItems.size());
+    const int itemCount = packCount + (showHdHud ? 1 : 0);
     if (itemCount <= 0) {
         state.TexPackOpen = false;
         state.TexPackWaitRelease = false;
@@ -3662,6 +3675,7 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
     state.TexPackPrevRight = buttons.Right;
 
     state.TexPackSelected = std::clamp(state.TexPackSelected, 0, itemCount - 1);
+    const bool focusedIsHdHud = showHdHud && (state.TexPackSelected == packCount);
 
     if (state.TexPackGrabbed) {
         if (bEdge || buttons.Key) {
@@ -3688,9 +3702,9 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
                 StarboardCtr::HdRumble::TriggerPreset(
                     StarboardCtr::HdRumblePreset::SettingsConfirm, 0.55F, 0.55F, true);
             }
-        } else if (moveStep && itemCount > 1) {
+        } else if (moveStep && packCount > 1) {
             const int target = state.TexPackSelected + dir;
-            if (target >= 0 && target < itemCount) {
+            if (target >= 0 && target < packCount) {
                 const size_t cur = static_cast<size_t>(state.TexPackSelected);
                 const size_t dst = static_cast<size_t>(target);
                 std::swap(state.TexPackItems[cur], state.TexPackItems[dst]);
@@ -3713,9 +3727,32 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
         state.PrevMenuHdTexturesA = true;
         state.LogLines.push_back("texture_packs=close");
         FlushPendingTexturePackFile(state);
-    } else if (lEdge || rEdge || leftEdge || rightEdge) {
+    } else if ((lEdge || rEdge || leftEdge || rightEdge) && packCount > 0) {
         CycleTexturePackQuality(state, (rEdge || rightEdge) ? 1 : -1);
     } else if (xEdge) {
+        const bool pendingHdHudRestart = SettingsMenu::HasPendingCodePatchHdHudRestart(
+            state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable,
+            state.CodePatchHdHudActiveAtBoot, state.CodePatchHdHudEnabled);
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        if (pendingHdHudRestart && !state.CodePatchReloadUnavailable) {
+            FlushPendingTexturePackFile(state);
+            std::string err;
+            if (ScheduleSwitchNroReload(state.SelfNroPath.c_str(), &err)) {
+                state.UpdaterRestartRequested.store(true, std::memory_order_release);
+                state.TexPackOpen = false;
+                state.TheMenu.SetOpen(false);
+                SetStatusToast(state, "Restarting...", 3.0F);
+                state.LogLines.push_back("code_patch_hd_hud=restart");
+            } else {
+                state.CodePatchReloadUnavailable = true;
+                SetStatusToast(state, "Restart manually to apply", 4.0F);
+                state.LogLines.push_back("code_patch_hd_hud=manual_relaunch");
+            }
+            return;
+        }
+#else
+        (void)pendingHdHudRestart;
+#endif
         bool anyDisabled = false;
         for (const auto& item : state.TexPackItems) {
             if (!item.Enabled) {
@@ -3723,10 +3760,10 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
                 break;
             }
         }
-        if (itemCount >= 2 || anyDisabled) {
+        if (packCount >= 2 || anyDisabled) {
             ResetTexturePackPreferences(state, true);
         }
-    } else if (yEdge && itemCount >= 2) {
+    } else if (yEdge && !focusedIsHdHud && packCount >= 2) {
         state.TexPackGrabbed = true;
         state.TexPackPreGrabOrder = state.TexPackItems;
         state.TexPackPreGrabSelected = state.TexPackSelected;
@@ -3736,9 +3773,22 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
         state.TexPackSelected =
             (state.TexPackSelected + (dir > 0 ? 1 : (itemCount - 1))) % itemCount;
     } else if (aEdge) {
-        const size_t idx = static_cast<size_t>(state.TexPackSelected);
-        state.TexPackItems[idx].Enabled = !state.TexPackItems[idx].Enabled;
-        SaveAndApplyTexturePackPreferences(state);
+        if (focusedIsHdHud) {
+            state.CodePatchHdHudEnabled = !state.CodePatchHdHudEnabled;
+            state.CodePatchReloadUnavailable = false;
+            if (!state.ConfigDirectory.empty()) {
+                WriteSettingFile(state.ConfigDirectory + "code_patch_hd_hud",
+                                 std::string(state.CodePatchHdHudEnabled ? "1" : "0"));
+            }
+            StarboardCtr::HdRumble::TriggerPreset(
+                StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
+            state.LogLines.push_back(std::string("code_patch_hd_hud=") +
+                                     (state.CodePatchHdHudEnabled ? "on" : "off"));
+        } else {
+            const size_t idx = static_cast<size_t>(state.TexPackSelected);
+            state.TexPackItems[idx].Enabled = !state.TexPackItems[idx].Enabled;
+            SaveAndApplyTexturePackPreferences(state);
+        }
     }
 }
 
@@ -3767,10 +3817,13 @@ void SetGameLanguageContext(std::vector<GameLanguage> available,
 }
 
 void SetCodePatchContext(bool available, bool activeAtBoot, std::string label,
-                         std::string variant) {
+                         std::string variant, bool hdHudAvailable,
+                         bool hdHudActiveAtBoot) {
     State& state = Get();
     state.CodePatchAvailable = available;
     state.CodePatchActiveAtBoot = available && activeAtBoot;
+    state.CodePatchHdHudAvailable = available && hdHudAvailable;
+    state.CodePatchHdHudActiveAtBoot = available && activeAtBoot && hdHudActiveAtBoot;
     state.CodePatchLabel = label.empty() ? std::string("Code Patch") : std::move(label);
     state.CodePatchVariant = available ? std::move(variant) : std::string{};
 }
@@ -4919,7 +4972,9 @@ bool Sample(Buttons buttons) {
             const bool aEdge = buttons.A && !state.PrevMenuHdTexturesA;
             state.PrevMenuHdTexturesA = buttons.A;
             auto discovered = Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().DiscoveredPacks();
-            if (!discovered.empty()) {
+            const bool showHdHud = SettingsMenu::ShouldShowCodePatchHdHudInTexturePacks(
+                state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable);
+            if (!discovered.empty() || showHdHud) {
                 if (aEdge) {
                     OpenTexturePacksScreen(state, std::move(discovered));
                     state.PrevMenuX = buttons.X;
@@ -5160,18 +5215,25 @@ bool Sample(Buttons buttons) {
                     }
                 } else {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-                    if (xEdge && ShouldOfferCodePatchQuickRestartInView(
-                                     state.TheMenu, true, state.CodePatchReloadUnavailable)) {
+                    const bool offerSystemCodePatchRestart = ShouldOfferCodePatchQuickRestartInView(
+                        state.TheMenu, true, state.CodePatchReloadUnavailable);
+                    const bool offerDisplayHdHudRestart = ShouldOfferCodePatchHdHudQuickRestartInView(
+                        state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable,
+                        state.CodePatchHdHudActiveAtBoot, state.CodePatchHdHudEnabled,
+                        true, state.CodePatchReloadUnavailable);
+                    if (xEdge && (offerSystemCodePatchRestart || offerDisplayHdHudRestart)) {
                         std::string err;
                         if (ScheduleSwitchNroReload(state.SelfNroPath.c_str(), &err)) {
                             state.UpdaterRestartRequested.store(true, std::memory_order_release);
                             state.TheMenu.SetOpen(false);
                             SetStatusToast(state, "Restarting...", 3.0F);
-                            state.LogLines.push_back("code_patch_enabled=restart");
+                            state.LogLines.push_back(
+                                offerDisplayHdHudRestart ? "code_patch_hd_hud=restart" : "code_patch_enabled=restart");
                         } else {
                             state.CodePatchReloadUnavailable = true;
                             SetStatusToast(state, "Restart manually to apply", 4.0F);
-                            state.LogLines.push_back("code_patch_enabled=manual_relaunch");
+                            state.LogLines.push_back(offerDisplayHdHudRestart ? "code_patch_hd_hud=manual_relaunch"
+                                                                              : "code_patch_enabled=manual_relaunch");
                         }
                         return true;
                     }

@@ -1464,6 +1464,132 @@ void TestDualPayloadCodePatchPlannerAndRomFsPrecedence() {
             "code patch companion RomFS overrides base romfs.bin");
     Require(shared.has_value() && (*shared)[0] == 0x44U,
             "user mods/ strictly override code patch companion RomFS");
+
+    // 7. Code-patch-scoped textures/ root & dual-variant patches/code_patch_hdhud/ slot.
+    const std::filesystem::path patchTexDir = patchDir / "textures";
+    std::filesystem::create_directories(patchTexDir / "HD HUD");
+    {
+        const auto offPlan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = false,
+            .RequirePluginFile = true,
+            .HdHudConfigEnabled = true,
+        });
+        Require(offPlan.Available && !offPlan.Active && offPlan.CompanionTextureDirs.empty(),
+                "disabled code patch must not expose patches/code_patch/textures/");
+
+        const auto onPlan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = true,
+            .RequirePluginFile = true,
+        });
+        Require(onPlan.Active && onPlan.CompanionTextureDirs.size() == 1U &&
+                    onPlan.CompanionTextureDirs[0] == patchTexDir.lexically_normal(),
+                "active code patch exposes patches/code_patch/textures/");
+    }
+
+    // Add companion dual-variant HD HUD code-patch slot alongside base code_patch/.
+    const std::filesystem::path hdHudDir = gameDir / "patches" / "code_patch_hdhud";
+    const std::filesystem::path hdHudRomFsDir = hdHudDir / "romfs";
+    const std::filesystem::path hdHudTexDir = hdHudDir / "textures";
+    std::filesystem::create_directories(hdHudRomFsDir / "layout");
+    std::filesystem::create_directories(hdHudTexDir / "HD HUD Bonus");
+    WriteBytes(hdHudDir / manifestName, dummyManifest);
+    const std::vector<uint8_t> hdHudPluginBytes{'E', 'L', 'F', '3'};
+    const std::vector<uint8_t> hdHudCodeBytes{0xCCU, 0xDDU};
+    const std::vector<uint8_t> hdHudLayoutBytes{0x55U};
+    WriteBytes(hdHudDir / pluginName, hdHudPluginBytes);
+    WriteBytes(hdHudDir / "code.bin", hdHudCodeBytes);
+    WriteBytes(hdHudRomFsDir / "layout" / "hud.bin", hdHudLayoutBytes);
+    {
+        std::ofstream meta(patchDir / "patch.json");
+        meta << R"({"name":"Example Patch","variant":"base","has_romfs":false})";
+    }
+    {
+        std::ofstream meta(hdHudDir / "patch.json");
+        meta << R"({"name":"Example Patch HD HUD","variant":"hd_hud","has_romfs":true})";
+    }
+
+    // 7a. Both slots exist + code_patch_enabled=0 -> vanilla, HdHudToggleable=true, no textures.
+    {
+        const auto plan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = false,
+            .RequirePluginFile = true,
+            .HdHudConfigEnabled = true,
+        });
+        Require(plan.Available && !plan.Active && plan.HdHudAvailable && plan.HdHudToggleable &&
+                    !plan.HdHudActive && plan.CompanionTextureDirs.empty() &&
+                    plan.ManifestPath == gameDir / manifestName,
+                "dual-variant disabled code patch boots vanilla and hides patch textures");
+    }
+
+    // 7b. Both slots exist + code_patch_enabled=1 + code_patch_hd_hud=0 (default) -> base code_patch/.
+    {
+        const auto plan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = true,
+            .RequirePluginFile = true,
+            .HdHudConfigEnabled = false,
+        });
+        Require(plan.Available && plan.Active && plan.HdHudAvailable && plan.HdHudToggleable &&
+                    !plan.HdHudActive && plan.ManifestPath == patchDir / manifestName &&
+                    plan.PluginPath == patchDir / pluginName &&
+                    plan.CodeBinPath == patchDir / "code.bin" &&
+                    plan.CompanionTextureDirs.size() == 1U &&
+                    plan.CompanionTextureDirs[0] == patchTexDir.lexically_normal(),
+                "dual-variant defaults to base code_patch/ when code_patch_hd_hud is 0");
+    }
+
+    // 7c. Both slots exist + code_patch_enabled=1 + code_patch_hd_hud=1 -> code_patch_hdhud/.
+    {
+        const auto plan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = true,
+            .RequirePluginFile = true,
+            .HdHudConfigEnabled = true,
+        });
+        Require(plan.Available && plan.Active && plan.HdHudAvailable && plan.HdHudToggleable &&
+                    plan.HdHudActive && plan.ManifestPath == hdHudDir / manifestName &&
+                    plan.PluginPath == hdHudDir / pluginName &&
+                    plan.CodeBinPath == hdHudDir / "code.bin" &&
+                    plan.CompanionRomFsDir == hdHudRomFsDir &&
+                    plan.CompanionTextureDirs.size() == 2U &&
+                    plan.CompanionTextureDirs[0] == hdHudTexDir.lexically_normal() &&
+                    plan.CompanionTextureDirs[1] == patchTexDir.lexically_normal(),
+                "dual-variant activates code_patch_hdhud/ when code_patch_hd_hud is 1 and exposes both texture roots");
+    }
+
+    // 7d. Standalone code_patch_hdhud/ (base code_patch/ absent): active when code_patch_enabled=1 even if hd_hud=0.
+    std::error_code rmEc;
+    std::filesystem::remove_all(patchDir, rmEc);
+    {
+        const auto plan = ResolveCtrCodePatchPlan({
+            .VanillaGameDir = gameDir,
+            .ManifestFilename = manifestName,
+            .PluginFilename = pluginName,
+            .ConfigEnabled = true,
+            .RequirePluginFile = true,
+            .HdHudConfigEnabled = false,
+        });
+        Require(plan.Available && plan.Active && plan.HdHudAvailable && !plan.HdHudToggleable &&
+                    plan.HdHudActive && plan.ManifestPath == hdHudDir / manifestName &&
+                    plan.PluginPath == hdHudDir / pluginName &&
+                    plan.CompanionRomFsDir == hdHudRomFsDir &&
+                    plan.CompanionTextureDirs.size() == 1U &&
+                    plan.CompanionTextureDirs[0] == hdHudTexDir.lexically_normal(),
+                "standalone code_patch_hdhud/ activates automatically when code_patch_enabled is 1");
+    }
 }
 
 void TestBootRomFsWarmPlannerAndSharedRuntimeBacking() {

@@ -609,6 +609,12 @@ std::string LocalizeSubPageSummary(
                std::to_string(tokens.size() - 2U);
     }
     if (key == "hd_textures") {
+        const bool showHdHud = ShouldShowCodePatchHdHudInTexturePacks(
+            state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable);
+        const bool pendingHdHudRestart = HasPendingCodePatchHdHudRestart(
+            state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable,
+            state.CodePatchHdHudActiveAtBoot, state.CodePatchHdHudEnabled);
+        if (outBadgeDot != nullptr) *outBadgeDot = pendingHdHudRestart;
         int qualityMode = 2;
         if (const Row* hdRow = state.TheMenu.Find("hd_textures"); hdRow != nullptr) {
             qualityMode = std::clamp(hdRow->Current, 0, 2);
@@ -617,8 +623,16 @@ std::string LocalizeSubPageSummary(
         for (const auto& pack : discoveredTexturePacks) {
             if (pack.Enabled) ++enabledCount;
         }
+        if (discoveredTexturePacks.empty() && showHdHud) {
+            return state.CodePatchHdHudEnabled
+                       ? std::string("HD HUD")
+                       : std::string(TranslateUiView("Off", uiLang));
+        }
         const auto parts = ResolveHdTexturesSubPageSummary(
             qualityMode, enabledCount, discoveredTexturePacks.size());
+        if (parts.EnabledCount == 0U && showHdHud && state.CodePatchHdHudEnabled) {
+            return std::string("HD HUD");
+        }
         std::string out(TranslateUiView(parts.QualityToken, uiLang));
         if (parts.EnabledCount > 0U && parts.TotalCount >= 2U) {
             out += " (";
@@ -654,15 +668,31 @@ std::string LocalizeSubPageSummary(
     return {};
 }
 
+bool IsToggleOnValueName(std::string_view name) noexcept {
+    return name == "on" || name == "On";
+}
+
+bool IsToggleOffValueName(std::string_view name) noexcept {
+    return name == "off" || name == "Off";
+}
+
 bool IsOnOffBooleanRow(const Row& row) {
     if (row.Values.size() != 2U) return false;
     if (row.Values[0].SwatchRgba32 != 0U || row.Values[1].SwatchRgba32 != 0U) return false;
-    return (row.Values[0].Name == "off" && row.Values[1].Name == "on") ||
-           (row.Values[0].Name == "on" && row.Values[1].Name == "off");
+    return (IsToggleOffValueName(row.Values[0].Name) && IsToggleOnValueName(row.Values[1].Name)) ||
+           (IsToggleOnValueName(row.Values[0].Name) && IsToggleOffValueName(row.Values[1].Name));
 }
 
 void DrawTexturePacksScreen(State& state, float width, float height) {
-    if (state.TexPackItems.empty()) return;
+    const bool showHdHud = ShouldShowCodePatchHdHudInTexturePacks(
+        state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable);
+    const int packCount = static_cast<int>(state.TexPackItems.size());
+    const int totalItems = packCount + (showHdHud ? 1 : 0);
+    if (totalItems <= 0) return;
+
+    const bool pendingHdHudRestart = HasPendingCodePatchHdHudRestart(
+        state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable,
+        state.CodePatchHdHudActiveAtBoot, state.CodePatchHdHudEnabled);
 
     const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
     const ImU32 kShadow = theme.Shadow;
@@ -695,21 +725,22 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
     }
     const bool masterOff = (qualityMode == 0);
 
-    const int totalItems = static_cast<int>(state.TexPackItems.size());
-    int enabledCount = 0;
+    int enabledPacks = 0;
     for (const auto& item : state.TexPackItems) {
-        if (item.Enabled) ++enabledCount;
+        if (item.Enabled) ++enabledPacks;
     }
+    const int enabledCount = enabledPacks + (showHdHud && state.CodePatchHdHudEnabled ? 1 : 0);
 
     constexpr int kMaxVisible = 5;
     const int visCount = std::max(1, std::min(totalItems, kMaxVisible));
+    const bool showQualityBar = (packCount > 0);
 
     // Backdrop dim over the underlying Settings menu.
     list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height), IM_COL32(0, 0, 0, 140));
 
     const float modalW = std::round(std::min(width * 0.78F, height * 1.38F));
     const float modalHdrH = std::round(height * 0.068F);
-    const float qualityBarH = std::round(height * 0.064F);
+    const float qualityBarH = showQualityBar ? std::round(height * 0.064F) : 0.0F;
     const float sectionHdrH = std::round(height * 0.036F);
     const float modalPad = std::round(height * 0.018F);
     const float listPadY = std::round(height * 0.012F);
@@ -747,12 +778,14 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
                         ImDrawFlags_RoundCornersBottom);
     list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH - 1.0F),
                         ImVec2(mMax.x, mMin.y + modalHdrH + 0.5F), kDivider);
-    list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH + qualityBarH - 1.0F),
-                        ImVec2(mMax.x, mMin.y + modalHdrH + qualityBarH + 0.5F), kDivider);
+    if (showQualityBar) {
+        list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH + qualityBarH - 1.0F),
+                            ImVec2(mMax.x, mMin.y + modalHdrH + qualityBarH + 0.5F), kDivider);
+    }
     list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH - 1.0F),
                         ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
 
-    // Header: "HD textures" on left, pack summary pill on right.
+    // Header: "HD textures" on left, "Restart required" or pack summary pill on right.
     const std::string_view uiLang = state.SelectedUiLanguageCode;
     const float hdrTextSz = std::round(height * 0.0285F);
     DrawBodyText(list, fonts, hdrTextSz,
@@ -761,18 +794,27 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
                  kSelectedText, TranslateUiCStr("HD textures", uiLang));
     {
         std::string summaryText;
-        if (totalItems == 1 && enabledCount == 1) {
+        bool showActiveDot = false;
+        if (pendingHdHudRestart) {
+            summaryText = TranslateUiCStr("Restart required", uiLang);
+            showActiveDot = true;
+        } else if (packCount == 0 && showHdHud) {
+            summaryText = state.CodePatchHdHudEnabled ? std::string("HD HUD")
+                                                      : std::string(TranslateUiCStr("Off", uiLang));
+            showActiveDot = state.CodePatchHdHudEnabled;
+        } else if (totalItems == 1 && enabledCount == 1) {
             summaryText = TranslateUiCStr("1 pack", uiLang);
+            showActiveDot = !masterOff;
         } else {
             summaryText = TranslateUiDynamic(
                 std::to_string(enabledCount) + " / " + std::to_string(totalItems) + " active", uiLang);
+            showActiveDot = (!masterOff && enabledPacks > 0) || (showHdHud && state.CodePatchHdHudEnabled);
         }
-        const bool showActiveDot = (!masterOff && enabledCount > 0);
         const float stSz = std::round(height * 0.0205F);
         const float pillH = std::round(modalHdrH * 0.58F);
         const float dotR = showActiveDot ? std::max(3.5F, pillH * 0.14F) : 0.0F;
         const float dotSpace = showActiveDot ? (dotR * 2.0F + pillH * 0.24F) : 0.0F;
-        const float maxStW = std::max(60.0F, modalW * 0.42F - dotSpace);
+        const float maxStW = std::max(60.0F, modalW * 0.44F - dotSpace);
         const float rawW = TextWidth(BodyFont(fonts, stSz), stSz, summaryText.c_str());
         const float drawSz = rawW > maxStW ? std::max(10.0F, stSz * (maxStW / rawW)) : stSz;
         const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, summaryText.c_str());
@@ -780,10 +822,20 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
         const float hdrMidY = mMin.y + modalHdrH * 0.5F;
         const ImVec2 pMax(std::round(mMax.x - contentPadX), std::round(hdrMidY + pillH * 0.5F));
         const ImVec2 pMin(std::round(pMax.x - pillW), std::round(hdrMidY - pillH * 0.5F));
-        list->AddRectFilled(pMin, pMax, showActiveDot ? WithAlpha(kOn, 32) : kControlSurface, pillH * 0.48F);
-        list->AddRect(pMin, pMax, showActiveDot ? WithAlpha(kOn, 185) : kDivider, pillH * 0.48F, 0, 1.0F);
+        const ImU32 pillBg = pendingHdHudRestart
+                                 ? kControlSurfaceSel
+                                 : (showActiveDot ? WithAlpha(kOn, 32) : kControlSurface);
+        const ImU32 pillBorder = pendingHdHudRestart
+                                     ? WithAlpha(kSelectRim, 210)
+                                     : (showActiveDot ? WithAlpha(kOn, 185) : kDivider);
+        list->AddRectFilled(pMin, pMax, pillBg, pillH * 0.48F);
+        list->AddRect(pMin, pMax, pillBorder, pillH * 0.48F, 0, pendingHdHudRestart ? 1.4F : 1.0F);
         const float startX = (pMin.x + pMax.x - (txtW + dotSpace)) * 0.5F;
         if (showActiveDot) {
+            if (pendingHdHudRestart) {
+                list->AddCircleFilled(ImVec2(std::round(startX + dotR), hdrMidY), dotR + 2.0F,
+                                      WithAlpha(kOn, 64), 16);
+            }
             list->AddCircleFilled(ImVec2(std::round(startX + dotR), hdrMidY), dotR, kOn, 16);
         }
         DrawBodyText(list, fonts, drawSz,
@@ -791,8 +843,8 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
                      showActiveDot ? kSelectedText : kNoteText, summaryText.c_str());
     }
 
-    // Top Quality Bar: [L]  Off  |  Half  |  Full  [R]
-    {
+    // Top Quality Bar: [L]  Off  |  Half  |  Full  [R] (shown when PNG packs exist)
+    if (showQualityBar) {
         const float barTop = mMin.y + modalHdrH;
         const float barMidY = barTop + qualityBarH * 0.5F;
         const float barAlpha = state.TexPackGrabbed ? 0.55F : 1.0F;
@@ -865,7 +917,7 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
         DrawBodyText(list, fonts, secSz,
                      ImVec2(std::round(listLeft), std::round(secMidY - secSz * 0.50F)),
                      ScaleAlpha(kNoteText, 0.80F), TranslateUiCStr("INSTALLED PACKS", uiLang));
-        if (totalItems >= 2) {
+        if (packCount >= 2) {
             const char* rightHint = TranslateUiCStr(
                 state.TexPackGrabbed ? "Reordering priority..." : "Highest priority at top", uiLang);
             const float rhW = TextWidth(BodyFont(fonts, secSz), secSz, rightHint);
@@ -893,8 +945,16 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
             }
         }
     }
+    if (showHdHud) {
+        const float target = state.CodePatchHdHudEnabled ? 1.0F : 0.0F;
+        state.TexPackHdHudTogglePos += (target - state.TexPackHdHudTogglePos) * smooth;
+        if (std::fabs(target - state.TexPackHdHudTogglePos) < 0.01F) {
+            state.TexPackHdHudTogglePos = target;
+        }
+    }
 
     const int cursor = std::clamp(state.TexPackSelected, 0, totalItems - 1);
+    const bool focusedIsHdHud = showHdHud && (cursor == packCount);
     int scrollTop = std::clamp(state.TexPackScroll, 0, std::max(0, totalItems - visCount));
     if (cursor < scrollTop) scrollTop = cursor;
     if (cursor >= scrollTop + visCount) scrollTop = cursor - visCount + 1;
@@ -917,15 +977,17 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
     const float maxStateLblW = std::max(TextWidth(BodyFont(fonts, stateSz), stateSz, TranslateUiCStr("On", uiLang)),
                                         TextWidth(BodyFont(fonts, stateSz), stateSz, TranslateUiCStr("Off", uiLang)));
     const float rankColW = std::max(std::round(itemH * 0.72F),
-                                    TextWidth(BodyFont(fonts, rankSz), rankSz, "#99") + std::round(itemH * 0.30F));
+                                    TextWidth(BodyFont(fonts, rankSz), rankSz, "HUD") + std::round(itemH * 0.30F));
 
     float iy = listTop;
     for (int vi = 0; vi < visCount; ++vi) {
         const int idx = scrollTop + vi;
         if (idx >= totalItems) break;
-        const auto& entry = state.TexPackItems[static_cast<size_t>(idx)];
+        const bool isHdHudRow = showHdHud && (idx == packCount);
         const bool isFocused = (idx == cursor);
-        const bool isGrabbed = isFocused && state.TexPackGrabbed;
+        const bool isGrabbed = !isHdHudRow && isFocused && state.TexPackGrabbed;
+        const bool entryEnabled =
+            isHdHudRow ? state.CodePatchHdHudEnabled : state.TexPackItems[static_cast<size_t>(idx)].Enabled;
         const float rowY = std::round(iy);
         const float iMidY = rowY + itemH * 0.5F;
 
@@ -965,65 +1027,83 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
                                 kSelectRim, focusBarW * 0.5F);
         }
 
-        // Left Rank Column (#1, #2, ...; with vector up/down reorder arrows when grabbed).
+        // Left Rank Column (#1, #2, ...; or "HUD" badge for companion HD HUD code-patch toggle).
         const float rankLeft = std::round(listLeft + std::max(0.0F, focusBarInset + focusBarW + itemH * 0.08F - focusPadX));
         const float rankCenterX = rankLeft + rankColW * 0.5F;
-        char rankBuf[16];
-        std::snprintf(rankBuf, sizeof(rankBuf), "#%d", idx + 1);
-        const float rankTxtW = TextWidth(BodyFont(fonts, rankSz), rankSz, rankBuf);
-        if (isGrabbed) {
-            const float triH = std::max(5.0F, std::round(itemH * 0.11F));
-            const float triW = triH * 1.45F;
-            const float triGap = std::max(3.5F, std::round(itemH * 0.065F));
-            const bool canUp = (idx > 0);
-            const bool canDown = (idx + 1 < totalItems);
-            const ImU32 upCol = canUp ? kSelectRim : ScaleAlpha(kNoteText, 0.28F);
-            const ImU32 downCol = canDown ? kSelectRim : ScaleAlpha(kNoteText, 0.28F);
-            const float upBaseY = std::round(iMidY - rankSz * 0.52F - triGap);
-            list->AddTriangleFilled(ImVec2(rankCenterX, upBaseY - triH),
-                                    ImVec2(rankCenterX - triW * 0.5F, upBaseY),
-                                    ImVec2(rankCenterX + triW * 0.5F, upBaseY), upCol);
+        if (isHdHudRow) {
+            const char* hudTag = "HUD";
+            const float tagTxtW = TextWidth(BodyFont(fonts, rankSz), rankSz, hudTag);
+            const float badgeH = std::round(itemH * 0.42F);
+            const float badgeW = std::min(rankColW, std::max(badgeH * 1.48F, tagTxtW + badgeH * 0.56F));
+            const ImVec2 bMin(std::round(rankCenterX - badgeW * 0.5F), std::round(iMidY - badgeH * 0.5F));
+            const ImVec2 bMax(std::round(rankCenterX + badgeW * 0.5F), std::round(iMidY + badgeH * 0.5F));
+            list->AddRectFilled(bMin, bMax, entryEnabled ? kSelectRim : kControlSurface, badgeH * 0.45F);
+            if (!entryEnabled) {
+                list->AddRect(bMin, bMax, kDivider, badgeH * 0.45F, 0, 1.0F);
+            }
             DrawBodyText(list, fonts, rankSz,
-                         ImVec2(std::round(rankCenterX - rankTxtW * 0.5F),
+                         ImVec2(std::round(rankCenterX - tagTxtW * 0.5F),
                                 std::round(iMidY - rankSz * 0.50F)),
-                         kSelectRim, rankBuf);
-            const float downBaseY = std::round(iMidY + rankSz * 0.52F + triGap);
-            list->AddTriangleFilled(ImVec2(rankCenterX, downBaseY + triH),
-                                    ImVec2(rankCenterX - triW * 0.5F, downBaseY),
-                                    ImVec2(rankCenterX + triW * 0.5F, downBaseY), downCol);
+                         entryEnabled ? ContrastTextOn(kSelectRim) : ScaleAlpha(kNoteText, 0.84F), hudTag);
         } else {
-            const bool isTopActive = (idx == 0 && entry.Enabled && !masterOff);
-            if (isTopActive) {
-                const float badgeH = std::round(itemH * 0.42F);
-                const float badgeW = std::min(rankColW, std::max(badgeH * 1.42F, rankTxtW + badgeH * 0.68F));
-                const ImVec2 bMin(std::round(rankCenterX - badgeW * 0.5F), std::round(iMidY - badgeH * 0.5F));
-                const ImVec2 bMax(std::round(rankCenterX + badgeW * 0.5F), std::round(iMidY + badgeH * 0.5F));
-                list->AddRectFilled(bMin, bMax, kSelectRim, badgeH * 0.45F);
+            char rankBuf[16];
+            std::snprintf(rankBuf, sizeof(rankBuf), "#%d", idx + 1);
+            const float rankTxtW = TextWidth(BodyFont(fonts, rankSz), rankSz, rankBuf);
+            if (isGrabbed) {
+                const float triH = std::max(5.0F, std::round(itemH * 0.11F));
+                const float triW = triH * 1.45F;
+                const float triGap = std::max(3.5F, std::round(itemH * 0.065F));
+                const bool canUp = (idx > 0);
+                const bool canDown = (idx + 1 < packCount);
+                const ImU32 upCol = canUp ? kSelectRim : ScaleAlpha(kNoteText, 0.28F);
+                const ImU32 downCol = canDown ? kSelectRim : ScaleAlpha(kNoteText, 0.28F);
+                const float upBaseY = std::round(iMidY - rankSz * 0.52F - triGap);
+                list->AddTriangleFilled(ImVec2(rankCenterX, upBaseY - triH),
+                                        ImVec2(rankCenterX - triW * 0.5F, upBaseY),
+                                        ImVec2(rankCenterX + triW * 0.5F, upBaseY), upCol);
                 DrawBodyText(list, fonts, rankSz,
                              ImVec2(std::round(rankCenterX - rankTxtW * 0.5F),
                                     std::round(iMidY - rankSz * 0.50F)),
-                             ContrastTextOn(kSelectRim), rankBuf);
+                             kSelectRim, rankBuf);
+                const float downBaseY = std::round(iMidY + rankSz * 0.52F + triGap);
+                list->AddTriangleFilled(ImVec2(rankCenterX, downBaseY + triH),
+                                        ImVec2(rankCenterX - triW * 0.5F, downBaseY),
+                                        ImVec2(rankCenterX + triW * 0.5F, downBaseY), downCol);
             } else {
-                const ImU32 rankInk = entry.Enabled
-                                          ? (isFocused ? kSelectedText : ScaleAlpha(kNoteText, 0.88F))
-                                          : ScaleAlpha(kNoteText, 0.48F);
-                DrawBodyText(list, fonts, rankSz,
-                             ImVec2(std::round(rankCenterX - rankTxtW * 0.5F),
-                                    std::round(iMidY - rankSz * 0.50F)),
-                             rankInk, rankBuf);
+                const bool isTopActive = (idx == 0 && entryEnabled && !masterOff);
+                if (isTopActive) {
+                    const float badgeH = std::round(itemH * 0.42F);
+                    const float badgeW = std::min(rankColW, std::max(badgeH * 1.42F, rankTxtW + badgeH * 0.68F));
+                    const ImVec2 bMin(std::round(rankCenterX - badgeW * 0.5F), std::round(iMidY - badgeH * 0.5F));
+                    const ImVec2 bMax(std::round(rankCenterX + badgeW * 0.5F), std::round(iMidY + badgeH * 0.5F));
+                    list->AddRectFilled(bMin, bMax, kSelectRim, badgeH * 0.45F);
+                    DrawBodyText(list, fonts, rankSz,
+                                 ImVec2(std::round(rankCenterX - rankTxtW * 0.5F),
+                                        std::round(iMidY - rankSz * 0.50F)),
+                                 ContrastTextOn(kSelectRim), rankBuf);
+                } else {
+                    const ImU32 rankInk = entryEnabled
+                                              ? (isFocused ? kSelectedText : ScaleAlpha(kNoteText, 0.88F))
+                                              : ScaleAlpha(kNoteText, 0.48F);
+                    DrawBodyText(list, fonts, rankSz,
+                                 ImVec2(std::round(rankCenterX - rankTxtW * 0.5F),
+                                        std::round(iMidY - rankSz * 0.50F)),
+                                 rankInk, rankBuf);
+                }
             }
         }
 
-        // Right Column: Tactile Switch Toggle (dimmed gently when master quality is Off).
-        const float toggleAlpha = masterOff ? 0.46F : 1.0F;
-        const float t = state.TexPackTogglePos[static_cast<size_t>(idx)];
+        // Right Column: Tactile Switch Toggle (HD HUD stays full brightness even if PNG quality is Off).
+        const float toggleAlpha = (!isHdHudRow && masterOff) ? 0.46F : 1.0F;
+        const float t = isHdHudRow ? state.TexPackHdHudTogglePos
+                                   : state.TexPackTogglePos[static_cast<size_t>(idx)];
         const ImVec2 tMin(std::round(listRight - trackW), std::round(iMidY - trackH * 0.5F));
         const ImVec2 tMax(std::round(listRight), std::round(iMidY + trackH * 0.5F));
         const float tRad = trackH * 0.5F;
         const ImU32 trackCol = ScaleAlpha(LerpColour(kOff, kOn, t), toggleAlpha);
         list->AddRectFilled(tMin, tMax, trackCol, tRad);
         list->AddRect(tMin, tMax,
-                      ScaleAlpha(entry.Enabled ? IM_COL32(255, 255, 255, 42) : WithAlpha(kBadgeBorder, 32), toggleAlpha),
+                      ScaleAlpha(entryEnabled ? IM_COL32(255, 255, 255, 42) : WithAlpha(kBadgeBorder, 32), toggleAlpha),
                       tRad, 0, 1.0F);
         const float thumbR = trackH * 0.385F;
         const float thumbX = tMin.x + tRad + t * (trackW - trackH);
@@ -1031,9 +1111,9 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
                               ScaleAlpha(IM_COL32(0, 0, 0, 58), toggleAlpha), 24);
         list->AddCircleFilled(ImVec2(thumbX, iMidY), thumbR, ScaleAlpha(kThumbFill, toggleAlpha), 24);
 
-        const char* stateLabel = TranslateUiCStr(entry.Enabled ? "On" : "Off", uiLang);
+        const char* stateLabel = TranslateUiCStr(entryEnabled ? "On" : "Off", uiLang);
         const float stLblW = TextWidth(BodyFont(fonts, stateSz), stateSz, stateLabel);
-        const ImU32 stCol = ScaleAlpha(entry.Enabled ? kOn : kNoteText, toggleAlpha);
+        const ImU32 stCol = ScaleAlpha(entryEnabled ? kOn : kNoteText, toggleAlpha);
         DrawBodyText(list, fonts, stateSz,
                      ImVec2(std::round(tMin.x - stateGap - stLblW), std::round(iMidY - stateSz * 0.50F)),
                      stCol, stateLabel);
@@ -1043,19 +1123,33 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
         const float controlsLeft = tMin.x - stateGap - maxStateLblW;
         const float maxTextW = std::max(80.0F, controlsLeft - itemH * 0.28F - textLeft);
 
-        const std::string& displayName = entry.DisplayName.empty() ? entry.Id : entry.DisplayName;
+        std::string displayName;
+        std::string metaLine;
+        if (isHdHudRow) {
+            displayName = "HD HUD";
+            const std::string& patchLbl =
+                state.CodePatchLabel.empty() ? std::string("Code Patch") : state.CodePatchLabel;
+            if (pendingHdHudRestart) {
+                metaLine = patchLbl + "  -  " + TranslateUiCStr("Restart required", uiLang);
+            } else {
+                metaLine = patchLbl + " (" + TranslateUiCStr("Restart required", uiLang) + ")";
+            }
+        } else {
+            const auto& entry = state.TexPackItems[static_cast<size_t>(idx)];
+            displayName = entry.DisplayName.empty() ? entry.Id : entry.DisplayName;
+            metaLine = FormatTexturePackMetaLine(entry, uiLang);
+        }
         const float rawNameW = TextWidth(BodyFont(fonts, nameSz), nameSz, displayName.c_str());
         const float drawNameSz = rawNameW > maxTextW ? std::max(11.0F, nameSz * (maxTextW / rawNameW)) : nameSz;
-        const float nameAlpha = entry.Enabled ? (masterOff ? 0.72F : 1.0F) : 0.52F;
+        const float nameAlpha = entryEnabled ? ((!isHdHudRow && masterOff) ? 0.72F : 1.0F) : 0.52F;
         const ImU32 nameCol = ScaleAlpha(isFocused ? kSelectedText : kText, nameAlpha);
         DrawBodyText(list, fonts, drawNameSz,
                      ImVec2(textLeft, std::round(rowY + itemH * 0.31F - drawNameSz * 0.50F)),
                      nameCol, displayName.c_str());
 
-        const std::string metaLine = FormatTexturePackMetaLine(entry, uiLang);
         const float rawMetaW = TextWidth(BodyFont(fonts, metaSz), metaSz, metaLine.c_str());
         const float drawMetaSz = rawMetaW > maxTextW ? std::max(10.0F, metaSz * (maxTextW / rawMetaW)) : metaSz;
-        const float metaAlpha = entry.Enabled ? (masterOff ? 0.65F : 0.90F) : 0.48F;
+        const float metaAlpha = entryEnabled ? ((!isHdHudRow && masterOff) ? 0.65F : 0.90F) : 0.48F;
         DrawBodyText(list, fonts, drawMetaSz,
                      ImVec2(textLeft, std::round(rowY + itemH * 0.70F - drawMetaSz * 0.50F)),
                      ScaleAlpha(kNoteText, metaAlpha), metaLine.c_str());
@@ -1084,10 +1178,25 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
     const float footLeft = mMin.x + contentPadX;
     const float footRight = mMax.x - contentPadX;
     {
+        std::string dynamicDesc;
         const char* descText = nullptr;
         if (state.TexPackGrabbed) {
             descText = TranslateUiCStr("Move pack up or down in priority, then press A to place", uiLang);
-        } else if (totalItems >= 2) {
+        } else if (pendingHdHudRestart) {
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+            descText = TranslateUiCStr(
+                state.CodePatchReloadUnavailable ? "Restart the game manually to apply HD HUD change"
+                                                 : "Press X to restart now and apply HD HUD change",
+                uiLang);
+#else
+            descText = TranslateUiCStr("Restart the game to apply HD HUD change", uiLang);
+#endif
+        } else if (focusedIsHdHud) {
+            const std::string& patchLbl =
+                state.CodePatchLabel.empty() ? std::string("Code Patch") : state.CodePatchLabel;
+            dynamicDesc = patchLbl + " HD HUD (" + TranslateUiCStr("Restart required", uiLang) + ")";
+            descText = dynamicDesc.c_str();
+        } else if (packCount >= 2) {
             descText = TranslateUiCStr("Top pack overrides lower packs.", uiLang);
         } else {
             descText = TranslateUiCStr("Add more packs as subfolders in textures/.", uiLang);
@@ -1120,19 +1229,34 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
         };
         std::array<TexPrompt, 5> prompts{};
         size_t promptCount = 0U;
+        bool anyPackDisabled = false;
+        for (const auto& item : state.TexPackItems) {
+            if (!item.Enabled) {
+                anyPackDisabled = true;
+                break;
+            }
+        }
+        bool offerModalHdHudRestart = false;
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        offerModalHdHudRestart = pendingHdHudRestart && !state.CodePatchReloadUnavailable;
+#endif
         if (state.TexPackGrabbed) {
             prompts[promptCount++] = {"", TranslateUiCStr("Move", uiLang), BadgeKind::VerticalStep};
             prompts[promptCount++] = {"A", TranslateUiCStr("Drop", uiLang), BadgeKind::Circle};
             prompts[promptCount++] = {"B", TranslateUiCStr("Cancel", uiLang), BadgeKind::Circle};
-        } else if (totalItems >= 2) {
-            prompts[promptCount++] = {"A", TranslateUiCStr("Toggle", uiLang), BadgeKind::Circle};
-            prompts[promptCount++] = {"Y", TranslateUiCStr("Reorder", uiLang), BadgeKind::Circle};
-            prompts[promptCount++] = {"L/R", TranslateUiCStr("Quality", uiLang), BadgeKind::WideCap};
-            prompts[promptCount++] = {"X", TranslateUiCStr("Reset", uiLang), BadgeKind::Circle};
-            prompts[promptCount++] = {"B", TranslateUiCStr("Back", uiLang), BadgeKind::Circle};
         } else {
             prompts[promptCount++] = {"A", TranslateUiCStr("Toggle", uiLang), BadgeKind::Circle};
-            prompts[promptCount++] = {"L/R", TranslateUiCStr("Quality", uiLang), BadgeKind::WideCap};
+            if (!focusedIsHdHud && packCount >= 2) {
+                prompts[promptCount++] = {"Y", TranslateUiCStr("Reorder", uiLang), BadgeKind::Circle};
+            }
+            if (showQualityBar) {
+                prompts[promptCount++] = {"L/R", TranslateUiCStr("Quality", uiLang), BadgeKind::WideCap};
+            }
+            if (offerModalHdHudRestart) {
+                prompts[promptCount++] = {"X", TranslateUiCStr("Restart", uiLang), BadgeKind::Circle};
+            } else if (packCount >= 2 || anyPackDisabled) {
+                prompts[promptCount++] = {"X", TranslateUiCStr("Reset", uiLang), BadgeKind::Circle};
+            }
             prompts[promptCount++] = {"B", TranslateUiCStr("Back", uiLang), BadgeKind::Circle};
         }
 
@@ -1240,6 +1364,13 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
     }
     const auto& discoveredTexturePacks = sCachedDiscoveredPacks;
+    const bool showCodePatchHdHudInPacks = ShouldShowCodePatchHdHudInTexturePacks(
+        state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable);
+    const bool pendingHdHudRestart = HasPendingCodePatchHdHudRestart(
+        state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable,
+        state.CodePatchHdHudActiveAtBoot, state.CodePatchHdHudEnabled);
+    const bool hasTexturePackMenuItems =
+        !discoveredTexturePacks.empty() || showCodePatchHdHudInPacks;
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     const std::optional<SwitchUpdaterUiSnapshot> updaterSnap =
@@ -1448,8 +1579,9 @@ void DrawMenuImpl(State& state, float width, float height) {
                 StarboardCtr::GetTitleHooks().Settings, categories[c]));
             const char* catLabel = TranslateUiCStr(catLabelText.c_str(), uiLang);
             const bool showSysBadge =
-                (categories[c] == "System") &&
-                (updaterHasAvailable || updaterRestartReady || HasPendingCodePatchRestart(state.TheMenu));
+                ((categories[c] == "System") &&
+                 (updaterHasAvailable || updaterRestartReady || HasPendingCodePatchRestart(state.TheMenu))) ||
+                ((categories[c] == "Display") && pendingHdHudRestart);
             const float badgeR = showSysBadge ? std::max(3.5F, std::round(catH * 0.095F)) : 0.0F;
             const float badgeReserve = showSysBadge ? (badgeR * 2.0F + 8.0F) : 0.0F;
             const float availLabelW = std::max(24.0F, maxCatLabelW - badgeReserve);
@@ -1602,7 +1734,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                              ScaleAlpha(kNoteText, 0.78F), countBuf);
                 rightEdge = std::round(rightEdge - cntW - contentPadX * 0.35F);
             }
-            if (ShouldShowSystemCodePatchRestartBanner(state.TheMenu)) {
+            if (ShouldShowSystemCodePatchRestartBanner(state.TheMenu) ||
+                ShouldShowDisplayHdHudRestartBanner(
+                    state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable,
+                    state.CodePatchHdHudActiveAtBoot, state.CodePatchHdHudEnabled)) {
                 const char* restartLbl = TranslateUiCStr("Restart required", uiLang);
                 const float pillH = std::round(headerH * 0.50F);
                 const float pillTxtSz = std::round(height * 0.0190F);
@@ -1825,7 +1960,7 @@ void DrawMenuImpl(State& state, float width, float height) {
         state.MenuAnim.TogglePos.resize(rows.size());
         for (size_t i = 0U; i < rows.size(); ++i) {
             const bool isOn = rows[i].Current >= 0 && static_cast<size_t>(rows[i].Current) < rows[i].Values.size() &&
-                              rows[i].Values[static_cast<size_t>(rows[i].Current)].Name == "on";
+                              IsToggleOnValueName(rows[i].Values[static_cast<size_t>(rows[i].Current)].Name);
             state.MenuAnim.TogglePos[i] = isOn ? 1.0F : 0.0F;
         }
     } else {
@@ -1855,7 +1990,7 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
         for (size_t i = 0U; i < rows.size(); ++i) {
             const bool isOn = rows[i].Current >= 0 && static_cast<size_t>(rows[i].Current) < rows[i].Values.size() &&
-                              rows[i].Values[static_cast<size_t>(rows[i].Current)].Name == "on";
+                              IsToggleOnValueName(rows[i].Values[static_cast<size_t>(rows[i].Current)].Name);
             const float target = isOn ? 1.0F : 0.0F;
             if (snapToggles) {
                 state.MenuAnim.TogglePos[i] = target;
@@ -2199,16 +2334,6 @@ void DrawMenuImpl(State& state, float width, float height) {
                             ScaleAlpha(kSelectRim, 0.72F), barTrackW * 0.5F);
     }
 
-    // Optional title-provided variant tag for an installed code patch (empty by default).
-    std::string codePatchVariant;
-    if (state.CodePatchAvailable) {
-        const std::string_view rawVariant = StarboardCtr::TitleCodePatchVariantLabel(
-            hooks.Settings, state.CodePatchVariant, state.CodePatchActiveAtBoot);
-        if (!rawVariant.empty()) {
-            codePatchVariant = TranslateUiDynamic(rawVariant, uiLang);
-        }
-    }
-
     for (size_t slot = firstVisibleSlot; slot < visibleEndSlot; ++slot) {
         const size_t index = listedRows[slot];
         const Row& row = rows[index];
@@ -2238,7 +2363,7 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
 
         // 0. Native Switch / iOS `>` Drill-Down Sub-Page Row (live concise summary + crisp vector chevron).
-        if (IsSubPageNavStyleRow(row, !discoveredTexturePacks.empty())) {
+        if (IsSubPageNavStyleRow(row, hasTexturePackMenuItems)) {
             bool badgeDot = false;
             const std::string summary = LocalizeSubPageSummary(
                 state, row.Key, uiLang, updaterHasAvailable, updaterRestartReady,
@@ -2320,12 +2445,9 @@ void DrawMenuImpl(State& state, float width, float height) {
         } else {
             chipText = TranslateUiCStr(value.Name.c_str(), uiLang);
         }
-        if (row.Key == "code_patch_enabled" && !codePatchVariant.empty()) {
-            dynamicChipText = FormatCodePatchValueLabel(chipText, row.Current == 1, codePatchVariant);
-            chipText = dynamicChipText.c_str();
-        }
         bool missingTexturePack = false;
-        if (row.Key == "hd_textures" && !HasTexturePacksInstalled(discoveredTexturePacks)) {
+        if (row.Key == "hd_textures" && !HasTexturePacksInstalled(discoveredTexturePacks) &&
+            !showCodePatchHdHudInPacks) {
             missingTexturePack = true;
             chipText = TranslateUiCStr("No pack", uiLang);
         }
@@ -2488,7 +2610,7 @@ void DrawMenuImpl(State& state, float width, float height) {
         // 3. Tactile Switch Toggle (on / off booleans).
         if (IsOnOffBooleanRow(row)) {
             const float t = state.MenuAnim.TogglePos[index];
-            const bool isOn = value.Name == "on";
+            const bool isOn = IsToggleOnValueName(value.Name);
             const float trackH = std::round(std::clamp(rowH * 0.48F, 20.0F, 34.0F));
             const float trackW = std::round(trackH * 1.88F);
             const ImVec2 tMin(controlRight - trackW, std::round(midY - trackH * 0.5F));
@@ -2799,13 +2921,23 @@ void DrawMenuImpl(State& state, float width, float height) {
             note = "Turn on Show HUD to adjust this setting";
         }
         if (rows[selected].Key == "hd_textures") {
-            if (!HasTexturePacksInstalled(discoveredTexturePacks)) {
+            if (pendingHdHudRestart) {
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+                dynamicNote = state.CodePatchReloadUnavailable
+                                  ? "Restart the game manually to apply HD HUD change"
+                                  : "Press X to restart now and apply HD HUD change";
+#else
+                dynamicNote = "Restart the game to apply HD HUD change";
+#endif
+            } else if (!HasTexturePacksInstalled(discoveredTexturePacks) && !showCodePatchHdHudInPacks) {
 #if defined(__SWITCH__)
                 dynamicNote = "No pack found in " + hooks.Identity.SwitchPath("textures/");
 #else
                 dynamicNote = "No pack found in textures/";
 #endif
-            } else if (discoveredTexturePacks.size() >= 2U) {
+            } else if (!HasTexturePacksInstalled(discoveredTexturePacks) && showCodePatchHdHudInPacks) {
+                dynamicNote = "Manage HD HUD or add texture packs in textures/";
+            } else if (discoveredTexturePacks.size() >= 2U || showCodePatchHdHudInPacks) {
                 dynamicNote = "Manage texture packs, quality, and priority";
             } else if (discoveredTexturePacks.size() == 1U) {
                 dynamicNote = "Manage texture pack and quality";
@@ -2933,10 +3065,6 @@ void DrawMenuImpl(State& state, float width, float height) {
             } else {
                 translatedNote = TranslateUiDynamic(note, uiLang);
             }
-            if (rows[selected].Key == "code_patch_enabled" && !codePatchVariant.empty()) {
-                translatedNote = SettingsMenu::AppendCodePatchVariantToNote(
-                    translatedNote, codePatchVariant);
-            }
             const char* drawNote = translatedNote.c_str();
             const float accentW = std::max(3.0F, std::round(height * 0.0032F));
             const float accentH = std::round(noteSize * 0.92F);
@@ -2992,7 +3120,7 @@ void DrawMenuImpl(State& state, float width, float height) {
                 change = "Rewind";
             } else if (rows[selected].Key == "autosave_interval_sec") {
                 change = "Custom";
-            } else if (rows[selected].Key == "hd_textures" && !discoveredTexturePacks.empty()) {
+            } else if (rows[selected].Key == "hd_textures" && hasTexturePackMenuItems) {
                 isHdTexturesManageRow = true;
             } else if (rows[selected].Key == "edit_miis") {
                 change = (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested) ? "Opening..." : "Open";
@@ -3010,8 +3138,13 @@ void DrawMenuImpl(State& state, float width, float height) {
             }
             selectedCanReset = rows[selected].CanReset();
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-            isCodePatchRestartRow = ShouldOfferCodePatchQuickRestartInView(
-                state.TheMenu, true, state.CodePatchReloadUnavailable);
+            isCodePatchRestartRow =
+                ShouldOfferCodePatchQuickRestartInView(
+                    state.TheMenu, true, state.CodePatchReloadUnavailable) ||
+                ShouldOfferCodePatchHdHudQuickRestartInView(
+                    state.TheMenu, state.CodePatchActiveAtBoot, state.CodePatchHdHudAvailable,
+                    state.CodePatchHdHudActiveAtBoot, state.CodePatchHdHudEnabled,
+                    true, state.CodePatchReloadUnavailable);
 #endif
         }
     }
@@ -3060,7 +3193,9 @@ void DrawMenuImpl(State& state, float width, float height) {
         if (!sidebarFocused && selectedCanReset) {
             prompts[promptCount++] = {"Y", "Reset", false};
         }
-        if (!sidebarFocused && anyResettableInView) {
+        if (!sidebarFocused && isCodePatchRestartRow) {
+            prompts[promptCount++] = {"X", "Restart", false};
+        } else if (!sidebarFocused && anyResettableInView) {
             prompts[promptCount++] = {"X", resetScopeLabel, false};
         }
         prompts[promptCount++] = {"B", close, false};

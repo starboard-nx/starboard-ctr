@@ -7908,3 +7908,129 @@ TEST(Sm3dlAzaharTexturePack, RowBandedCustomUiMipGenMatchesFullImageBitExact) {
         }
     }
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, ExtraLoadDirectoriesDiscoverCodePatchCompanionPacksAndInvalidateDiskCache) {
+    using namespace Sm3dl::Renderer;
+
+    const std::filesystem::path primaryRoot = Root / "textures";
+    const std::filesystem::path patchTexRoot = Root / "game" / "patches" / "code_patch" / "textures";
+    const std::filesystem::path mainPackDir = primaryRoot / "Main Pack";
+    const std::filesystem::path hdHudPackDir = patchTexRoot / "HD HUD";
+    const std::filesystem::path prewarmCache = Root / "shadercache" / "pack_boot_prewarm.txt";
+    std::filesystem::create_directories(mainPackDir);
+    std::filesystem::create_directories(hdHudPackDir);
+
+    WriteTextFile(mainPackDir / "pack.json", R"({"name":"Main Pack","use_new_hash":true})");
+    WriteTextFile(hdHudPackDir / "pack.json", R"({"name":"HD HUD","use_new_hash":true})");
+
+    const std::array<uint8_t, 16> natMain{
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01};
+    const std::array<uint8_t, 16> natHud{
+        0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18,
+        0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F, 0x90};
+    const uint64_t hashMain = AzaharCityHash64(natMain);
+    const uint64_t hashHud = AzaharCityHash64(natHud);
+
+    const std::vector<uint8_t> redPx{255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255};
+    const std::vector<uint8_t> bluePx{0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255};
+    WriteAzaharTexturePng(mainPackDir / MakeAzaharTextureFilename(2U, 2U, hashMain, 0U, 0U), 2U, 2U, redPx);
+    WriteAzaharTexturePng(hdHudPackDir / MakeAzaharTextureFilename(2U, 2U, hashHud, 0U, 0U), 2U, 2U, bluePx);
+
+    // 1. Code patch OFF (no extra roots): only Main Pack is discovered; HD HUD is absent.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = primaryRoot,
+            .PrewarmCachePath = prewarmCache,
+        });
+        ASSERT_TRUE(rt.WaitForIndexReady(5000U));
+        const auto packs = rt.DiscoveredPacks();
+        ASSERT_EQ(packs.size(), 1U);
+        EXPECT_EQ(packs[0].Id, "Main Pack");
+        EXPECT_EQ(packs[0].DisplayName, "Main Pack");
+
+        const auto hudRes = rt.ResolveAndMaybeDump({
+            .Width = 2U, .Height = 2U, .NativeFormat = 0U, .NativeBytes = natHud, .UiTexture = true,
+        });
+        EXPECT_EQ(hudRes, nullptr);
+    }
+
+    // 2. Code patch ON (SetAdditionalLoadDirectories): disk cache from step 1 MUST NOT hide HD HUD!
+    {
+        AzaharTexturePackRuntime rt;
+        rt.SetAdditionalLoadDirectories({patchTexRoot});
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = primaryRoot,
+            .PrewarmCachePath = prewarmCache,
+        });
+        ASSERT_TRUE(rt.WaitForIndexReady(5000U));
+        const auto packs = rt.DiscoveredPacks();
+        ASSERT_EQ(packs.size(), 2U);
+        EXPECT_EQ(packs[0].Id, "HD HUD");
+        EXPECT_EQ(packs[1].Id, "Main Pack");
+        EXPECT_EQ(rt.Snapshot().DiskIndexCacheHits, 0U);
+
+        const auto hudRes = rt.ResolveAndMaybeDump({
+            .Width = 2U, .Height = 2U, .NativeFormat = 0U, .NativeBytes = natHud, .UiTexture = true,
+        });
+        ASSERT_NE(hudRes, nullptr);
+        EXPECT_EQ(hudRes->Width, 2U);
+    }
+
+    // 3. Re-booting with the same extra root hits pack_index.v1.cache cleanly!
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = primaryRoot,
+            .ExtraLoadDirectories = {patchTexRoot},
+            .PrewarmCachePath = prewarmCache,
+        });
+        ASSERT_TRUE(rt.WaitForIndexReady(5000U));
+        EXPECT_EQ(rt.DiscoveredPacks().size(), 2U);
+        EXPECT_EQ(rt.Snapshot().DiskIndexCacheHits, 1U);
+    }
+
+    // 4. Clearing additional roots live removes HD HUD cleanly and invalidates the 2-root cache.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.SetAdditionalLoadDirectories({patchTexRoot});
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = primaryRoot,
+            .PrewarmCachePath = prewarmCache,
+        });
+        ASSERT_TRUE(rt.WaitForIndexReady(5000U));
+        ASSERT_EQ(rt.DiscoveredPacks().size(), 2U);
+
+        rt.SetAdditionalLoadDirectories({});
+        ASSERT_TRUE(rt.WaitForIndexReady(5000U));
+        const auto afterClear = rt.DiscoveredPacks();
+        ASSERT_EQ(afterClear.size(), 1U);
+        EXPECT_EQ(afterClear[0].Id, "Main Pack");
+    }
+
+    // 5. Missing primary textures/ root still discovers packs inside ExtraLoadDirectories!
+    {
+        const std::filesystem::path missingPrimary = Root / "does_not_exist_textures";
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = missingPrimary,
+            .ExtraLoadDirectories = {patchTexRoot},
+        });
+        ASSERT_TRUE(rt.WaitForIndexReady(5000U));
+        const auto packs = rt.DiscoveredPacks();
+        ASSERT_EQ(packs.size(), 1U);
+        EXPECT_EQ(packs[0].Id, "HD HUD");
+        EXPECT_EQ(packs[0].DisplayName, "HD HUD");
+    }
+}

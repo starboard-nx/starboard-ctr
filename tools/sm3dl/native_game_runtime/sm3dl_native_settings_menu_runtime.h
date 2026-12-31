@@ -248,10 +248,14 @@ void SetGameLanguageContext(std::vector<GameLanguage> available,
                             std::string activeUiCode = {},
                             std::string autoUiCode = {});
 // Configures optional side-by-side code patch availability, active boot state,
-// display label, and optional patch.json variant before Init() so System exposes
-// the toggle ONLY when a code patch is installed.
+// display label, optional patch.json variant, and optional companion HD HUD
+// dual-variant toggle state before Init() so System exposes the toggle ONLY
+// when a code patch is installed and Display -> HD textures exposes HD HUD
+// ONLY when the code patch is On and the companion HD HUD slot is installed.
 void SetCodePatchContext(bool available, bool activeAtBoot, std::string label = {},
-                         std::string variant = {});
+                         std::string variant = {},
+                         bool hdHudAvailable = false,
+                         bool hdHudActiveAtBoot = false);
 // Records / queries the active precompiled shader pack recipe version loaded
 // at boot (e.g. 7, 9, or 10; 0 when no precompiled pack is active).
 void SetActiveShaderPackRecipeVersion(uint32_t recipeVersion) noexcept;

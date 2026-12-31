@@ -40,9 +40,12 @@ struct Sm3dlNativeGameLaunch {
     std::filesystem::path VanillaGameDirectory;
     bool CodePatchAvailable = false;
     bool CodePatchActive = false;
+    bool CodePatchHdHudAvailable = false;
+    bool CodePatchHdHudActive = false;
     std::string CodePatchLabel;
     std::string CodePatchVariant;
     std::filesystem::path CodePatchRomFsDirectory;
+    std::vector<std::filesystem::path> CodePatchTextureDirectories;
     std::filesystem::path ControlConfigPath;
     std::filesystem::path SaveDataDirectory;
     std::filesystem::path AudioPcmDumpPath;

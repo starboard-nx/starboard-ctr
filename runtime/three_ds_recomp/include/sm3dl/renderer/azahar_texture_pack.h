@@ -241,6 +241,9 @@ struct AzaharTexturePackConfiguration {
     uint64_t TitleId = kSm3dlEuropeanTitleId;
     std::filesystem::path UserDirectory;
     std::filesystem::path LoadDirectory;
+    // Optional extra discovery roots scanned alongside LoadDirectory (e.g.
+    // code-patch-scoped companion texture packs when a code patch is active).
+    std::vector<std::filesystem::path> ExtraLoadDirectories;
     std::filesystem::path DumpDirectory;
     // Optional path for persisting hashes observed while PreferSyncUiPackDecode()
     // is active so subsequent boots pre-decode intro/title/menu textures in the
@@ -764,6 +767,11 @@ class AzaharTexturePackRuntime final {
     // Unlisted packs default to enabled and follow alphabetically.
     // Triggers a live index rebuild when already configured.
     void SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences);
+    // Sets optional runtime-scoped extra discovery roots (merged with
+    // AzaharTexturePackConfiguration::ExtraLoadDirectories, deduplicated) so
+    // code-patch-scoped companion texture packs appear only when active.
+    void SetAdditionalLoadDirectories(std::vector<std::filesystem::path> directories);
+    [[nodiscard]] std::vector<std::filesystem::path> AdditionalLoadDirectories() const;
     [[nodiscard]] std::vector<AzaharDiscoveredTexturePack> DiscoveredPacks() const;
     // Registers optional alternate -> canonical 64-bit texture hash aliases.
     // Exact pack entries always take precedence over aliases; dumps stay unaliased.

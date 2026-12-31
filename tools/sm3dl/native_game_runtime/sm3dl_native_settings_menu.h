@@ -3223,6 +3223,68 @@ struct RewindFilmstripLayout {
     return ShouldShowSystemCodePatchRestartBanner(menu);
 }
 
+// True when Display -> HD textures should list the optional companion HD HUD
+// code-patch toggle (installed game/patches/code_patch_hdhud/ alongside base
+// game/patches/code_patch/ AND code patch is currently On). Hidden completely
+// when the code patch is Off or when no companion HD HUD slot is installed.
+[[nodiscard]] inline bool ShouldShowCodePatchHdHudInTexturePacks(
+    const Menu& menu, bool codePatchActiveAtBoot,
+    bool codePatchHdHudAvailable) noexcept {
+    if (!codePatchHdHudAvailable) {
+        return false;
+    }
+    if (const Row* cpRow = menu.Find("code_patch_enabled");
+        cpRow != nullptr && !cpRow->Hidden) {
+        return cpRow->Current == 1;
+    }
+    return codePatchActiveAtBoot;
+}
+
+// True when the companion HD HUD code-patch toggle is visible and differs from
+// its boot-time state, requiring a restart to switch code-patch slots.
+[[nodiscard]] inline bool HasPendingCodePatchHdHudRestart(
+    const Menu& menu, bool codePatchActiveAtBoot,
+    bool codePatchHdHudAvailable, bool codePatchHdHudActiveAtBoot,
+    bool codePatchHdHudEnabled) noexcept {
+    if (!ShouldShowCodePatchHdHudInTexturePacks(
+            menu, codePatchActiveAtBoot, codePatchHdHudAvailable)) {
+        return false;
+    }
+    const bool bootEffective = codePatchActiveAtBoot && codePatchHdHudActiveAtBoot;
+    return codePatchHdHudEnabled != bootEffective;
+}
+
+// True while viewing the Display tab and a companion HD HUD toggle change is
+// pending restart.
+[[nodiscard]] inline bool ShouldShowDisplayHdHudRestartBanner(
+    const Menu& menu, bool codePatchActiveAtBoot,
+    bool codePatchHdHudAvailable, bool codePatchHdHudActiveAtBoot,
+    bool codePatchHdHudEnabled) noexcept {
+    if (!HasPendingCodePatchHdHudRestart(
+            menu, codePatchActiveAtBoot, codePatchHdHudAvailable,
+            codePatchHdHudActiveAtBoot, codePatchHdHudEnabled)) {
+        return false;
+    }
+    const auto& cats = menu.Categories();
+    const size_t activeCat = menu.ActiveCategory();
+    return activeCat < cats.size() && cats[activeCat] == "Display";
+}
+
+// True when pressing X inside Display should offer one-tap Switch self-reload
+// for a pending companion HD HUD code-patch toggle change.
+[[nodiscard]] inline bool ShouldOfferCodePatchHdHudQuickRestartInView(
+    const Menu& menu, bool codePatchActiveAtBoot,
+    bool codePatchHdHudAvailable, bool codePatchHdHudActiveAtBoot,
+    bool codePatchHdHudEnabled, bool switchSelfReloadSupported,
+    bool reloadUnavailable = false) noexcept {
+    if (!switchSelfReloadSupported || reloadUnavailable || menu.SidebarFocused()) {
+        return false;
+    }
+    return ShouldShowDisplayHdHudRestartBanner(
+        menu, codePatchActiveAtBoot, codePatchHdHudAvailable,
+        codePatchHdHudActiveAtBoot, codePatchHdHudEnabled);
+}
+
 // Normalized [0, 1] zero-anchor fraction for signed sliders (such as "-20%"..
 // "0%".."+20%" brightness) whose neutral origin sits inside the track rather
 // than at the left edge. Returns nullopt for unsigned sliders (0%..100%).
@@ -3423,6 +3485,27 @@ struct HdTexturesSummaryParts {
     const auto parts = ResolveHdTexturesSubPageSummary(
         qualityMode, enabledPackCount, totalPackCount);
     if (parts.EnabledCount == 0U || parts.TotalCount <= 1U) {
+        return parts.QualityToken;
+    }
+    return std::string(parts.QualityToken) + " (" +
+           std::to_string(parts.EnabledCount) + "/" +
+           std::to_string(parts.TotalCount) + ")";
+}
+
+// Concise English summary for `Display -> HD textures >` when an optional
+// companion HD HUD code-patch toggle is exposed alongside texture packs.
+[[nodiscard]] inline std::string FormatHdTexturesSubPageSummaryWithHdHud(
+    int qualityMode, size_t enabledPackCount, size_t totalPackCount,
+    bool showCodePatchHdHud, bool codePatchHdHudEnabled) {
+    if (totalPackCount == 0U && showCodePatchHdHud) {
+        return codePatchHdHudEnabled ? "HD HUD" : "Off";
+    }
+    const auto parts = ResolveHdTexturesSubPageSummary(
+        qualityMode, enabledPackCount, totalPackCount);
+    if (parts.EnabledCount == 0U) {
+        return (showCodePatchHdHud && codePatchHdHudEnabled) ? "HD HUD" : "Off";
+    }
+    if (parts.TotalCount <= 1U) {
         return parts.QualityToken;
     }
     return std::string(parts.QualityToken) + " (" +

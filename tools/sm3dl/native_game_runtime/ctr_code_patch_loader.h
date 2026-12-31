@@ -15,7 +15,15 @@
 //     <gameDir>/patches/code_patch/<process_manifest_filename>
 //     <gameDir>/patches/code_patch/patch.json   (optional metadata)
 //     <gameDir>/patches/code_patch/romfs/...    (optional companion RomFS overlay)
-// - Toggle file: config/code_patch_enabled ("1" = patch slot, "0"/absent = vanilla).
+//     <gameDir>/patches/code_patch/textures/... (optional patch-scoped texture packs)
+// - Optional dual-variant HD HUD companion patch slot:
+//     <gameDir>/patches/code_patch_hdhud/...    (same slot layout; selected when
+//                                                code_patch_enabled=1 and
+//                                                code_patch_hd_hud=1, or automatically
+//                                                when only code_patch_hdhud/ exists)
+// - Toggle files:
+//     config/code_patch_enabled ("1" = patch active, "0"/absent = vanilla)
+//     config/code_patch_hd_hud  ("1" = HD HUD slot, "0"/absent = base slot when both exist)
 
 #include <cctype>
 #include <filesystem>
@@ -23,6 +31,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -70,19 +79,34 @@ struct CtrCodePatchResolveInputs {
     std::string_view PluginFilename{};
     bool ConfigEnabled = false;
     bool RequirePluginFile = true;
+    // Parsed from config/code_patch_hd_hud (default false when both base
+    // patches/code_patch/ and companion patches/code_patch_hdhud/ exist).
+    bool HdHudConfigEnabled = false;
 };
 
 struct CtrCodePatchPlan {
     bool Available = false;
     bool Active = false;
+    // True when <gameDir>/patches/code_patch_hdhud/ is a valid installed slot.
+    bool HdHudAvailable = false;
+    // True when BOTH patches/code_patch/ AND patches/code_patch_hdhud/ are
+    // installed so HD HUD can be toggled cleanly inside Display -> HD textures.
+    bool HdHudToggleable = false;
+    // True when Active == true and either patches/code_patch_hdhud/ is active
+    // or a single-slot patches/code_patch/ carries variant == "hd_hud".
+    bool HdHudActive = false;
     std::filesystem::path BaseGameDir;
     std::filesystem::path ManifestPath;
     std::filesystem::path PluginPath;
     std::filesystem::path CodeBinPath;
-    // Populated ONLY when Active == true and <gameDir>/patches/code_patch/romfs
+    // Populated ONLY when Active == true and the active patch slot's romfs/
     // exists as a directory (layered below user mods/).
     std::filesystem::path CompanionRomFsDir;
-    // Optional metadata from patches/code_patch/patch.json.
+    // Populated ONLY when Active == true with any existing patch-scoped
+    // textures/ roots (e.g. patches/code_patch/textures/ and active slot's
+    // textures/) so companion texture packs appear only while the patch is On.
+    std::vector<std::filesystem::path> CompanionTextureDirs;
+    // Optional metadata from the selected patch slot's patch.json.
     std::string PatchName;
     std::string PatchVariant;
     bool HasRomFsFlag = false;
@@ -116,53 +140,80 @@ struct CtrCodePatchPlan {
         return plan;
     }
 
-    const std::filesystem::path patchDir =
-        in.VanillaGameDir / "patches" / "code_patch";
-    const std::filesystem::path patchManifest =
-        patchDir / std::filesystem::path(in.ManifestFilename);
-    const std::filesystem::path patchPlugin =
-        in.PluginFilename.empty()
-            ? std::filesystem::path{}
-            : (patchDir / std::filesystem::path(in.PluginFilename));
+    const auto isValidSlot = [&](const std::filesystem::path& dir) -> bool {
+        const std::filesystem::path manifest =
+            dir / std::filesystem::path(in.ManifestFilename);
+        const std::filesystem::path plugin =
+            in.PluginFilename.empty()
+                ? std::filesystem::path{}
+                : (dir / std::filesystem::path(in.PluginFilename));
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(manifest, ec) || ec) {
+            return false;
+        }
+        if (in.RequirePluginFile) {
+            ec.clear();
+            if (plugin.empty() || !std::filesystem::is_regular_file(plugin, ec) || ec) {
+                return false;
+            }
+        }
+        return true;
+    };
 
-    std::error_code ec;
-    const bool hasPatchManifest =
-        std::filesystem::is_regular_file(patchManifest, ec) && !ec;
-    ec.clear();
-    const bool hasPatchPlugin =
-        !in.RequirePluginFile ||
-        (!patchPlugin.empty() && std::filesystem::is_regular_file(patchPlugin, ec) && !ec);
-
-    if (!hasPatchManifest || !hasPatchPlugin) {
-        return plan;
-    }
-
-    plan.Available = true;
-
-    // Optional metadata file: patches/code_patch/patch.json.
-    const std::filesystem::path patchJsonPath = patchDir / "patch.json";
-    ec.clear();
-    if (std::filesystem::is_regular_file(patchJsonPath, ec) && !ec) {
+    const auto readPatchMetadata = [](const std::filesystem::path& dir,
+                                      std::string& nameOut,
+                                      std::string& variantOut,
+                                      bool& hasRomFsOut) {
+        const std::filesystem::path patchJsonPath = dir / "patch.json";
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(patchJsonPath, ec) || ec) {
+            return;
+        }
         try {
             if (std::ifstream metaStream(patchJsonPath); metaStream) {
                 const auto meta = nlohmann::json::parse(metaStream, nullptr, false);
                 if (meta.is_object()) {
                     if (const auto it = meta.find("name");
                         it != meta.end() && it->is_string()) {
-                        plan.PatchName = it->get<std::string>();
+                        nameOut = it->get<std::string>();
                     }
                     if (const auto it = meta.find("variant");
                         it != meta.end() && it->is_string()) {
-                        plan.PatchVariant = it->get<std::string>();
+                        variantOut = it->get<std::string>();
                     }
                     if (const auto it = meta.find("has_romfs");
                         it != meta.end() && it->is_boolean()) {
-                        plan.HasRomFsFlag = it->get<bool>();
+                        hasRomFsOut = it->get<bool>();
                     }
                 }
             }
         } catch (...) {
         }
+    };
+
+    const std::filesystem::path baseDir =
+        in.VanillaGameDir / "patches" / "code_patch";
+    const std::filesystem::path hdHudDir =
+        in.VanillaGameDir / "patches" / "code_patch_hdhud";
+
+    const bool hasBase = isValidSlot(baseDir);
+    const bool hasHdHud = isValidSlot(hdHudDir);
+    if (!hasBase && !hasHdHud) {
+        return plan;
+    }
+
+    plan.Available = true;
+    plan.HdHudAvailable = hasHdHud;
+    plan.HdHudToggleable = hasBase && hasHdHud;
+
+    const bool useHdHudSlot = hasHdHud && (!hasBase || in.HdHudConfigEnabled);
+    const std::filesystem::path& selectedDir = useHdHudSlot ? hdHudDir : baseDir;
+
+    readPatchMetadata(selectedDir, plan.PatchName, plan.PatchVariant, plan.HasRomFsFlag);
+    if (plan.PatchName.empty() && hasBase && selectedDir != baseDir) {
+        std::string fallbackVariant;
+        bool fallbackHasRomFs = false;
+        readPatchMetadata(baseDir, plan.PatchName, fallbackVariant, fallbackHasRomFs);
     }
 
     if (!in.ConfigEnabled) {
@@ -170,19 +221,38 @@ struct CtrCodePatchPlan {
     }
 
     plan.Active = true;
-    plan.ManifestPath = patchManifest;
-    if (!patchPlugin.empty()) {
-        plan.PluginPath = patchPlugin;
+    plan.HdHudActive = useHdHudSlot || (plan.PatchVariant == "hd_hud");
+    plan.ManifestPath = selectedDir / std::filesystem::path(in.ManifestFilename);
+    if (!in.PluginFilename.empty()) {
+        plan.PluginPath = selectedDir / std::filesystem::path(in.PluginFilename);
     }
-    const std::filesystem::path patchCodeBin = patchDir / "code.bin";
-    ec.clear();
+    const std::filesystem::path patchCodeBin = selectedDir / "code.bin";
+    std::error_code ec;
     if (std::filesystem::is_regular_file(patchCodeBin, ec) && !ec) {
         plan.CodeBinPath = patchCodeBin;
     }
-    const std::filesystem::path patchRomFsDir = patchDir / "romfs";
+    const std::filesystem::path patchRomFsDir = selectedDir / "romfs";
     ec.clear();
     if (std::filesystem::is_directory(patchRomFsDir, ec) && !ec) {
         plan.CompanionRomFsDir = patchRomFsDir;
+    }
+
+    const auto maybePushTextureDir = [&](const std::filesystem::path& dir) {
+        const std::filesystem::path texDir = (dir / "textures").lexically_normal();
+        std::error_code texEc;
+        if (!std::filesystem::is_directory(texDir, texEc) || texEc) {
+            return;
+        }
+        for (const auto& existing : plan.CompanionTextureDirs) {
+            if (existing == texDir) {
+                return;
+            }
+        }
+        plan.CompanionTextureDirs.push_back(texDir);
+    };
+    maybePushTextureDir(selectedDir);
+    if (selectedDir != baseDir) {
+        maybePushTextureDir(baseDir);
     }
     return plan;
 }

@@ -566,6 +566,28 @@ bool PicaResources::Init(Device& device) {
                     }
                 }
             }
+            if (!enablePack) {
+                for (const auto& extraDir :
+                     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().AdditionalLoadDirectories()) {
+                    std::error_code extraEc;
+                    if (!std::filesystem::is_directory(extraDir, extraEc) || extraEc) {
+                        continue;
+                    }
+                    for (std::filesystem::directory_iterator it(extraDir, extraEc), end; !extraEc && it != end;
+                         it.increment(extraEc)) {
+                        const std::string name = it->path().filename().string();
+                        if (!name.empty() && name[0] != '.' && name != "__MACOSX") {
+                            enablePack = true;
+                            packDir = defaultDir;
+                            autoDetected = true;
+                            break;
+                        }
+                    }
+                    if (enablePack) {
+                        break;
+                    }
+                }
+            }
         }
         if (enablePack) {
             mTexturePack = true;
@@ -1343,6 +1365,21 @@ bool DetectEarlyTexturePackDir(std::filesystem::path& packDirOut) {
     std::error_code ec;
     if (std::filesystem::is_directory(defaultDir, ec) && !ec) {
         for (std::filesystem::directory_iterator it(defaultDir, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (!name.empty() && name[0] != '.' && name != "__MACOSX") {
+                packDirOut = defaultDir;
+                return true;
+            }
+        }
+    }
+    for (const auto& extraDir :
+         ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().AdditionalLoadDirectories()) {
+        std::error_code extraEc;
+        if (!std::filesystem::is_directory(extraDir, extraEc) || extraEc) {
+            continue;
+        }
+        for (std::filesystem::directory_iterator it(extraDir, extraEc), end; !extraEc && it != end;
+             it.increment(extraEc)) {
             const std::string name = it->path().filename().string();
             if (!name.empty() && name[0] != '.' && name != "__MACOSX") {
                 packDirOut = defaultDir;

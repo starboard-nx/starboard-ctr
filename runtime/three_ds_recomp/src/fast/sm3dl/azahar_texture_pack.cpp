@@ -1031,6 +1031,23 @@ AzaharTexturePackConfiguration NormalizeConfiguration(AzaharTexturePackConfigura
     if (!configuration.LoadDirectory.empty()) {
         configuration.LoadDirectory = configuration.LoadDirectory.lexically_normal();
     }
+    if (!configuration.ExtraLoadDirectories.empty()) {
+        std::vector<std::filesystem::path> normalizedExtra;
+        normalizedExtra.reserve(configuration.ExtraLoadDirectories.size());
+        for (auto& dir : configuration.ExtraLoadDirectories) {
+            if (dir.empty()) {
+                continue;
+            }
+            std::filesystem::path norm = dir.lexically_normal();
+            if (!configuration.LoadDirectory.empty() && norm == configuration.LoadDirectory) {
+                continue;
+            }
+            if (std::find(normalizedExtra.begin(), normalizedExtra.end(), norm) == normalizedExtra.end()) {
+                normalizedExtra.push_back(std::move(norm));
+            }
+        }
+        configuration.ExtraLoadDirectories = std::move(normalizedExtra);
+    }
     if (!configuration.DumpDirectory.empty()) {
         configuration.DumpDirectory = configuration.DumpDirectory.lexically_normal();
     }
@@ -1898,6 +1915,39 @@ bool ComputePackTreeFingerprint(const std::filesystem::path& loadDirectory, uint
     }
 }
 
+bool ComputeMultiRootPackTreeFingerprint(const std::filesystem::path& loadDirectory,
+                                         std::span<const std::filesystem::path> extraLoadDirectories,
+                                         uint64_t& fingerprintOut) noexcept {
+    if (extraLoadDirectories.empty()) {
+        return ComputePackTreeFingerprint(loadDirectory, fingerprintOut);
+    }
+    uint64_t combined = 0x5A3D91F2C4E78B13ULL;
+    const uint64_t rootCount = 1ULL + static_cast<uint64_t>(extraLoadDirectories.size());
+    combined = PackCacheFnv1a64Update(combined, &rootCount, sizeof(rootCount));
+    bool anyExisting = false;
+    const auto mixRoot = [&](const std::filesystem::path& root) noexcept {
+        PackCacheHashString(combined, root.generic_string());
+        uint64_t rootFp = 0U;
+        const bool ok = !root.empty() && ComputePackTreeFingerprint(root, rootFp);
+        const uint8_t present = ok ? 1U : 0U;
+        combined = PackCacheFnv1a64Update(combined, &present, sizeof(present));
+        if (ok) {
+            combined = PackCacheFnv1a64Update(combined, &rootFp, sizeof(rootFp));
+            anyExisting = true;
+        }
+    };
+    mixRoot(loadDirectory);
+    for (const auto& extra : extraLoadDirectories) {
+        mixRoot(extra);
+    }
+    if (!anyExisting) {
+        fingerprintOut = 0U;
+        return false;
+    }
+    fingerprintOut = combined;
+    return true;
+}
+
 std::filesystem::path DerivePackIndexCachePath(const std::filesystem::path& prewarmCachePath) {
     if (prewarmCachePath.empty()) {
         return {};
@@ -2220,8 +2270,11 @@ bool LoadPackScanDiskCache(const std::filesystem::path& cachePath,
     }
 }
 
-PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::string* error) {
-    PackScan scan;
+void ScanSinglePackRoot(const std::filesystem::path& loadDirectory, bool isExtraRoot,
+                        std::unordered_set<std::string>& seenIds, PackScan& scan, std::string* error) {
+    if (loadDirectory.empty()) {
+        return;
+    }
     std::vector<std::filesystem::path> directFiles;
     std::vector<std::filesystem::path> directDirs;
     std::optional<std::filesystem::path> rootPackJson;
@@ -2229,17 +2282,17 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
     {
         struct stat rootSt{};
         if (::stat(loadDirectory.c_str(), &rootSt) != 0) {
-            return scan;
+            return;
         }
         if (!S_ISDIR(rootSt.st_mode)) {
-            return scan;
+            return;
         }
         DIR* dir = ::opendir(loadDirectory.c_str());
         if (dir == nullptr) {
-            if (error != nullptr) {
+            if (!isExtraRoot && error != nullptr) {
                 *error = "unable to scan Azahar texture pack: opendir failed";
             }
-            return scan;
+            return;
         }
         while (const dirent* ent = ::readdir(dir)) {
             const char* rawName = ent->d_name;
@@ -2281,13 +2334,13 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
 #else
     std::error_code directoryError;
     if (!std::filesystem::exists(loadDirectory, directoryError) || directoryError) {
-        if (directoryError && error != nullptr) {
+        if (!isExtraRoot && directoryError && error != nullptr) {
             *error = "unable to inspect Azahar texture pack: " + directoryError.message();
         }
-        return scan;
+        return;
     }
     if (!std::filesystem::is_directory(loadDirectory, directoryError) || directoryError) {
-        return scan;
+        return;
     }
 
     std::error_code scanError;
@@ -2310,14 +2363,47 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
         }
     }
     if (scanError) {
-        if (error != nullptr) {
+        if (!isExtraRoot && error != nullptr) {
             *error = "unable to scan Azahar texture pack: " + scanError.message();
         }
-        return scan;
+        return;
     }
 #endif
     std::sort(directFiles.begin(), directFiles.end());
     std::sort(directDirs.begin(), directDirs.end());
+
+    const auto makeUniquePackId = [&](std::string candidateId) -> std::string {
+        if (seenIds.insert(candidateId).second) {
+            return candidateId;
+        }
+        std::string suffixed = candidateId + "_patch";
+        if (seenIds.insert(suffixed).second) {
+            return suffixed;
+        }
+        for (size_t n = 2U; n < 1024U; ++n) {
+            std::string numbered = candidateId + "_patch_" + std::to_string(n);
+            if (seenIds.insert(numbered).second) {
+                return numbered;
+            }
+        }
+        return suffixed;
+    };
+    const auto makeRootPackId = [&]() -> std::string {
+        if (!isExtraRoot) {
+            return makeUniquePackId(".");
+        }
+        const std::string leaf = loadDirectory.filename().string();
+        const std::string parent = loadDirectory.parent_path().filename().string();
+        std::string base;
+        if (!parent.empty() && !leaf.empty()) {
+            base = parent + "_" + leaf;
+        } else if (!leaf.empty()) {
+            base = leaf;
+        } else {
+            base = "code_patch_textures";
+        }
+        return makeUniquePackId(std::move(base));
+    };
 
     const auto indexCandidate = [&](PackCandidate& candidate) {
         if (candidate.HasPackJson) {
@@ -2459,7 +2545,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
     auto& candidates = scan.Candidates;
     if (rootPackJson.has_value()) {
         PackCandidate rootCandidate;
-        rootCandidate.Id = ".";
+        rootCandidate.Id = makeRootPackId();
         rootCandidate.Root = loadDirectory;
         rootCandidate.PackJsonPath = *rootPackJson;
         rootCandidate.HasPackJson = true;
@@ -2472,7 +2558,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
             const auto childPackJson = FindPackJsonInCollectedFiles(childDir, childFiles);
             if (childPackJson.has_value()) {
                 PackCandidate child;
-                child.Id = childDir.filename().string();
+                child.Id = makeUniquePackId(childDir.filename().string());
                 child.Root = childDir;
                 child.PackJsonPath = *childPackJson;
                 child.HasPackJson = true;
@@ -2504,7 +2590,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
             const auto childPackJson = FindPackJsonInCollectedFiles(childDir, childFiles);
             if (childPackJson.has_value() || HasPackAssetFiles(childFiles)) {
                 PackCandidate child;
-                child.Id = childDir.filename().string();
+                child.Id = makeUniquePackId(childDir.filename().string());
                 child.Root = childDir;
                 if (childPackJson.has_value()) {
                     child.PackJsonPath = *childPackJson;
@@ -2518,7 +2604,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
         }
         if (HasPackAssetFiles(directFiles)) {
             PackCandidate rootOnly;
-            rootOnly.Id = ".";
+            rootOnly.Id = makeRootPackId();
             rootOnly.Root = loadDirectory;
             rootOnly.HasPackJson = false;
             rootOnly.Files = std::move(directFiles);
@@ -2526,8 +2612,29 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
             candidates.push_back(std::move(rootOnly));
         }
     }
+}
+
+PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory,
+                            std::span<const std::filesystem::path> extraLoadDirectories,
+                            std::string* error) {
+    PackScan scan;
+    std::unordered_set<std::string> seenIds;
+    ScanSinglePackRoot(loadDirectory, false, seenIds, scan, error);
+    if (error != nullptr && !error->empty()) {
+        return scan;
+    }
+    for (const auto& extraDir : extraLoadDirectories) {
+        if (extraDir.empty() || extraDir == loadDirectory) {
+            continue;
+        }
+        std::string extraError;
+        ScanSinglePackRoot(extraDir, true, seenIds, scan, &extraError);
+        if (!extraError.empty() && scan.PackWarning.empty()) {
+            scan.PackWarning = std::move(extraError);
+        }
+    }
     // Only the hashes are kept: the file lists are not needed again.
-    for (auto& candidate : candidates) {
+    for (auto& candidate : scan.Candidates) {
         candidate.Files.clear();
         candidate.Files.shrink_to_fit();
     }
@@ -2637,6 +2744,7 @@ MultiPackIndexResult IndexScannedPacks(const PackScan& scan,
 // validates a fast zero-stat directory-tree fingerprint against pack_index.v1.cache
 // before falling back to a full scan and rewriting the cache.
 MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDirectory,
+                                           std::span<const std::filesystem::path> extraLoadDirectories,
                                            const std::vector<AzaharTexturePackPreference>& preferences,
                                            std::string* error,
                                            std::shared_ptr<const PackScan>* cachedScan = nullptr,
@@ -2650,7 +2758,8 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
         return IndexScannedPacks(**cachedScan, preferences);
     }
     uint64_t treeFingerprint = 0U;
-    const bool haveFingerprint = !diskCachePath.empty() && ComputePackTreeFingerprint(loadDirectory, treeFingerprint);
+    const bool haveFingerprint = !diskCachePath.empty() &&
+                                 ComputeMultiRootPackTreeFingerprint(loadDirectory, extraLoadDirectories, treeFingerprint);
     if (haveFingerprint && !bypassDiskCache) {
         PackScan cached;
         if (LoadPackScanDiskCache(diskCachePath, treeFingerprint, cached)) {
@@ -2665,7 +2774,7 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
             return result;
         }
     }
-    auto scan = std::make_shared<PackScan>(ScanPackCandidates(loadDirectory, error));
+    auto scan = std::make_shared<PackScan>(ScanPackCandidates(loadDirectory, extraLoadDirectories, error));
     if (error != nullptr && !error->empty()) {
         MultiPackIndexResult failed;
         failed.PackWarning = scan->PackWarning;
@@ -5283,6 +5392,70 @@ class AzaharTexturePackRuntime::Impl {
         ClearTexCacheQueue();
     }
 
+    void SetAdditionalLoadDirectories(std::vector<std::filesystem::path> directories) {
+        std::vector<std::filesystem::path> normalized;
+        normalized.reserve(directories.size());
+        for (auto& dir : directories) {
+            if (dir.empty()) {
+                continue;
+            }
+            std::filesystem::path norm = dir.lexically_normal();
+            if (std::find(normalized.begin(), normalized.end(), norm) == normalized.end()) {
+                normalized.push_back(std::move(norm));
+            }
+        }
+        {
+            std::scoped_lock lock(mMutex);
+            if (normalized == mAdditionalLoadDirectories) {
+                return;
+            }
+            mAdditionalLoadDirectories = std::move(normalized);
+            if (!mConfigured) {
+                return;
+            }
+            InvalidateScanLocked();
+            BumpGenerationLocked();
+            ++mMaterialRevision;
+            mIndexReady = false;
+            mIndexReadyAtomic.store(false, std::memory_order_release);
+            mHasModernTexturesAtomic.store(false, std::memory_order_release);
+            mHasLegacyTexturesAtomic.store(false, std::memory_order_release);
+            mHasIndexedTexturesAtomic.store(false, std::memory_order_release);
+            mDiscoveredPacks.clear();
+            mModernIndex.clear();
+            mLegacyIndex.clear();
+            mModernTextureShapes.clear();
+            mModernHasUnclassifiedShape = false;
+            mLegacyTextureShapes.clear();
+            mLegacyHasUnclassifiedShape = false;
+            mHasAutoHashTextures = false;
+            mMaterialIndex.clear();
+            mReplacementCache.clear();
+            mProactivePrewarmJobs.clear();
+            mProactiveResidentSizes.clear();
+            mProactiveResidentBytes = 0U;
+            mBackgroundPrewarmResidentSizes.clear();
+            mBackgroundPrewarmResidentBytes = 0U;
+            mOverlayResidentSizes.clear();
+            mOverlayResidentBytes = 0U;
+            SyncProactivePendingLocked();
+            SyncLoadedTexturesLocked();
+            mMaterialCache.clear();
+            mPendingLoadGenerations.clear();
+            mPendingAlphaPatchHashes.clear();
+            mPendingMaterialGenerations.clear();
+            mFailedLoadHashes.clear();
+            mFailedMaterialHashes.clear();
+            RequestRebuildLocked();
+        }
+        ClearTexCacheQueue();
+    }
+
+    std::vector<std::filesystem::path> AdditionalLoadDirectories() const {
+        std::scoped_lock lock(mMutex);
+        return mAdditionalLoadDirectories;
+    }
+
     std::vector<AzaharDiscoveredTexturePack> DiscoveredPacks() const {
         std::scoped_lock lock(mMutex);
         return mDiscoveredPacks;
@@ -7081,8 +7254,29 @@ class AzaharTexturePackRuntime::Impl {
         mCachedScan.reset();
         ++mScanEpoch;
     }
+    std::vector<std::filesystem::path> EffectiveExtraLoadDirectoriesLocked() const {
+        std::vector<std::filesystem::path> extra;
+        extra.reserve(mConfiguration.ExtraLoadDirectories.size() + mAdditionalLoadDirectories.size());
+        const auto addDir = [&](const std::filesystem::path& dir) {
+            if (dir.empty() || dir == mLoadDirectory) {
+                return;
+            }
+            if (std::find(extra.begin(), extra.end(), dir) == extra.end()) {
+                extra.push_back(dir);
+            }
+        };
+        for (const auto& dir : mConfiguration.ExtraLoadDirectories) {
+            addDir(dir);
+        }
+        for (const auto& dir : mAdditionalLoadDirectories) {
+            addDir(dir);
+        }
+        return extra;
+    }
     void Rebuild(const AzaharTexturePackConfiguration& configuration, uint64_t serial,
-                 const std::filesystem::path& loadDirectory, const std::filesystem::path& dumpDirectory,
+                 const std::filesystem::path& loadDirectory,
+                 const std::vector<std::filesystem::path>& extraLoadDirectories,
+                 const std::filesystem::path& dumpDirectory,
                  const std::vector<AzaharTexturePackPreference>& packPreferences,
                  std::shared_ptr<const PackScan> scan, uint64_t scanEpoch,
                  const std::filesystem::path& prewarmCachePath, bool shouldLoadPrewarm,
@@ -7095,7 +7289,7 @@ class AzaharTexturePackRuntime::Impl {
         std::vector<BootPrewarmEntry> prewarmEntries;
         try {
             const std::filesystem::path diskCachePath = DerivePackIndexCachePath(prewarmCachePath);
-            indexed = DiscoverAndIndexPacks(loadDirectory, packPreferences, &error, &scan,
+            indexed = DiscoverAndIndexPacks(loadDirectory, extraLoadDirectories, packPreferences, &error, &scan,
                                             diskCachePath, bypassDiskIndexCache, &diskCacheHit);
             if (!error.empty()) throw std::runtime_error(error);
             if (configuration.DumpTextures) {
@@ -7901,6 +8095,7 @@ class AzaharTexturePackRuntime::Impl {
             std::vector<std::shared_ptr<const AzaharTextureReplacement>> retired;
             AzaharTexturePackConfiguration configuration;
             std::filesystem::path loadDirectory, dumpDirectory, prewarmCachePath;
+            std::vector<std::filesystem::path> extraLoadDirectories;
             std::vector<AzaharTexturePackPreference> packPreferences;
             std::vector<BootPrewarmEntry> prewarmToWrite;
             std::shared_ptr<const PackScan> scan;
@@ -7938,6 +8133,7 @@ class AzaharTexturePackRuntime::Impl {
                     rebuild = mRebuildSerial;
                     configuration = mConfiguration;
                     loadDirectory = mLoadDirectory;
+                    extraLoadDirectories = EffectiveExtraLoadDirectoriesLocked();
                     dumpDirectory = mDumpDirectory;
                     prewarmCachePath = mPrewarmCachePath;
                     shouldLoadPrewarm = !mBootPrewarmQueued;
@@ -8026,8 +8222,8 @@ class AzaharTexturePackRuntime::Impl {
             }
 #endif
             if (rebuild != 0) {
-                Rebuild(configuration, rebuild, loadDirectory, dumpDirectory, packPreferences, std::move(scan),
-                        scanEpoch, prewarmCachePath, shouldLoadPrewarm, bypassDiskIndexCache);
+                Rebuild(configuration, rebuild, loadDirectory, extraLoadDirectories, dumpDirectory, packPreferences,
+                        std::move(scan), scanEpoch, prewarmCachePath, shouldLoadPrewarm, bypassDiskIndexCache);
                 continue;
             }
             if (loading) { Load(load); continue; }
@@ -9216,6 +9412,7 @@ class AzaharTexturePackRuntime::Impl {
     std::string mPreviewSeamStatus;
     AzaharTexturePackConfiguration mConfiguration;
     std::filesystem::path mLoadDirectory, mDumpDirectory, mPrewarmCachePath;
+    std::vector<std::filesystem::path> mAdditionalLoadDirectories;
     std::vector<BootPrewarmEntry> mBootPrewarmSeeds;
     std::vector<BootPrewarmEntry> mObservedBootPrewarm;
     std::vector<BootPrewarmEntry> mSavedBootPrewarm;
@@ -9338,6 +9535,14 @@ bool AzaharTexturePackRuntime::TransitionCurtainDrainActive() const noexcept {
 
 void AzaharTexturePackRuntime::SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {
     mImpl->SetPackPreferences(std::move(preferences));
+}
+
+void AzaharTexturePackRuntime::SetAdditionalLoadDirectories(std::vector<std::filesystem::path> directories) {
+    mImpl->SetAdditionalLoadDirectories(std::move(directories));
+}
+
+std::vector<std::filesystem::path> AzaharTexturePackRuntime::AdditionalLoadDirectories() const {
+    return mImpl->AdditionalLoadDirectories();
 }
 
 std::vector<AzaharDiscoveredTexturePack> AzaharTexturePackRuntime::DiscoveredPacks() const {

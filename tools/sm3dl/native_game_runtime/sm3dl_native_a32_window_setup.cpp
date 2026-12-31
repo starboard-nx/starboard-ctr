@@ -1777,7 +1777,8 @@ void NativeA32WindowSession::Setup() {
   Sm3dlNativeGame::SettingsMenuRuntime::SetSavestateLibrary(savestateLibrary);
   Sm3dlNativeGame::SettingsMenuRuntime::SetCodePatchContext(
       launch.CodePatchAvailable, launch.CodePatchActive, launch.CodePatchLabel,
-      launch.CodePatchVariant);
+      launch.CodePatchVariant, launch.CodePatchHdHudAvailable,
+      launch.CodePatchHdHudActive);
   Sm3dlNativeGame::SettingsMenuRuntime::Init(manifest->RomFsImagePath,
                                              manifest->RomFsImageOffset,
                                              manifest->RomFsImageSize);

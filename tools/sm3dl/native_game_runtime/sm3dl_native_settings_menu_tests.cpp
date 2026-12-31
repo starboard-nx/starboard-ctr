@@ -8275,6 +8275,65 @@ int main() {
                     !ShouldShowSystemCodePatchRestartBanner(menu) &&
                     !ShouldOfferCodePatchQuickRestartInView(menu, true, false),
                 "CodePatch UX: reverting code_patch_enabled to boot state clears restart banner and X Restart");
+
+        // 5. Companion HD HUD entry inside Display -> HD textures:
+        //    - Visible ONLY when code patch is On AND code_patch_hdhud is installed.
+        //    - Completely hidden when code patch is Off (even if config/code_patch_hd_hud was 1).
+        //    - Toggling away from boot state triggers Display Restart required banner & X Restart.
+        Require(ShouldShowCodePatchHdHudInTexturePacks(menu, /*codePatchActiveAtBoot=*/true, /*hdHudAvail=*/true),
+                "CodePatch HD HUD: shown in Display -> HD textures when code patch is On and hdhud slot installed");
+        Require(!ShouldShowCodePatchHdHudInTexturePacks(menu, /*codePatchActiveAtBoot=*/true, /*hdHudAvail=*/false),
+                "CodePatch HD HUD: hidden when no companion hdhud slot is installed");
+
+        // Boot was Base (hdHudActiveAtBoot=false): enabled=false -> no pending restart; enabled=true -> pending!
+        Require(!HasPendingCodePatchHdHudRestart(menu, true, true, false, false) &&
+                    HasPendingCodePatchHdHudRestart(menu, true, true, false, true),
+                "CodePatch HD HUD: toggling HD HUD away from boot state marks restart pending");
+
+        // Currently on System tab: Display banner must NOT fire while viewing System tab.
+        Require(!ShouldShowDisplayHdHudRestartBanner(menu, true, true, false, true) &&
+                    !ShouldOfferCodePatchHdHudQuickRestartInView(menu, true, true, false, true, true, false),
+                "CodePatch HD HUD: Display restart banner stays scoped to Display tab");
+
+        // Navigate back to Display tab (cat 0) and enter Display list.
+        Buttons bBack{};
+        bBack.B = true;
+        Buttons bUp{};
+        bUp.Up = true;
+        (void)menu.Update(bBack, 0.05);
+        (void)menu.Update(bNone, 0.05);
+        for (size_t step = 0U; step < sysCat; ++step) {
+            (void)menu.Update(bUp, 0.05);
+            (void)menu.Update(bNone, 0.05);
+        }
+        Require(menu.Categories()[menu.ActiveCategory()] == "Display" && menu.SidebarFocused() &&
+                    ShouldShowDisplayHdHudRestartBanner(menu, true, true, false, true) &&
+                    !ShouldOfferCodePatchHdHudQuickRestartInView(menu, true, true, false, true, true, false),
+                "CodePatch HD HUD: Display sidebar highlight shows persistent banner without premature X Restart");
+        (void)menu.Update(bRight, 0.05);
+        (void)menu.Update(bNone, 0.05);
+        Require(!menu.SidebarFocused() &&
+                    ShouldShowDisplayHdHudRestartBanner(menu, true, true, false, true) &&
+                    ShouldOfferCodePatchHdHudQuickRestartInView(menu, true, true, false, true, true, false) &&
+                    !ShouldOfferCodePatchHdHudQuickRestartInView(menu, true, true, false, true, false, false) &&
+                    !ShouldOfferCodePatchHdHudQuickRestartInView(menu, true, true, false, true, true, true),
+                "CodePatch HD HUD: Display list enables banner and X Restart when HD HUD change is pending");
+
+        // Turning code_patch_enabled Off immediately hides HD HUD and clears Display HD HUD restart banner!
+        Require(menu.SetRowValue("code_patch_enabled", 0).has_value() &&
+                    !ShouldShowCodePatchHdHudInTexturePacks(menu, true, true) &&
+                    !HasPendingCodePatchHdHudRestart(menu, true, true, false, true) &&
+                    !ShouldShowDisplayHdHudRestartBanner(menu, true, true, false, true),
+                "CodePatch HD HUD: turning code patch Off hides HD HUD completely and clears Display HD HUD banner");
+
+        // Summary formatting for Display -> HD textures > with and without PNG packs.
+        Require(FormatHdTexturesSubPageSummaryWithHdHud(2, 0U, 0U, true, false) == "Off" &&
+                    FormatHdTexturesSubPageSummaryWithHdHud(2, 0U, 0U, true, true) == "HD HUD" &&
+                    FormatHdTexturesSubPageSummaryWithHdHud(0, 1U, 1U, true, true) == "HD HUD" &&
+                    FormatHdTexturesSubPageSummaryWithHdHud(0, 1U, 1U, true, false) == "Off" &&
+                    FormatHdTexturesSubPageSummaryWithHdHud(2, 1U, 1U, true, true) == "Full" &&
+                    FormatHdTexturesSubPageSummaryWithHdHud(1, 1U, 2U, true, true) == "Half (1/2)",
+                "CodePatch HD HUD: Display -> HD textures summary formats cleanly with or without PNG packs");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
