@@ -197,6 +197,9 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     bool SubmitPicaRawTextureCopy(
         const GfxNativePicaDisplayTransferView& transfer,
         std::string* error);
+    bool SubmitPicaDirectTargetCopyDisplayTransfer(
+        const GfxNativePicaDisplayTransferView& transfer,
+        std::string* error);
     void InvalidateLegacyStateAfterPica() noexcept;
     // The PICA path leaves its VAO bound (config/gl_state_cache); legacy
     // calls that use vertex arrays restore the legacy one first.

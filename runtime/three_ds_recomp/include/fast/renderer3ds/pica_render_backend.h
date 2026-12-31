@@ -346,6 +346,11 @@ struct PicaDisplayTransferView {
     // output as a copy producer under this transfer's CompletionId, so the
     // consumers sample it without a guest-memory round trip.
     std::span<const PicaTextureCopyReference> InputCopyReferences;
+    // True for a tiled -> tiled display transfer directly out of a live GPU
+    // color render target (dontSwizzle=1, non-LCD output): the backend blits
+    // directly from the color target (resolving MSAA if dirty) into a copy
+    // surface and registers it under this transfer's CompletionId.
+    bool DirectTargetCopy = false;
 };
 
 struct PicaPhysicalMemoryWrite {

@@ -557,6 +557,18 @@ class PicaTargets {
     // and registers it as the transfer's copy producer (no CPU readback).
     bool CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, bool* targetRebound,
                                     std::string* error);
+    // Returns true when this DirectTargetCopy CompletionId was already captured
+    // from an unchanged source target version.
+    bool CheckHandledDirectTargetCopy(const GfxNativePicaDisplayTransferView& transfer,
+                                      bool& needsGuestComplete);
+    // A tiled -> tiled display transfer directly out of a live color render
+    // target: blits/downsamples sourceTarget into a pooled CopySurface (with
+    // optional vertical PoT padding for zero-copy DirectBind) and registers it
+    // under transfer.CompletionId.
+    bool CaptureDirectTargetCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer,
+                                                const PicaColorTargetKey& sourceKey, PicaTarget& sourceTarget,
+                                                const PicaRawCopy::DirectTargetCopyDisplayTransferPlan& plan,
+                                                bool* targetRebound, std::string* error);
     bool ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId, uint64_t afterDrawSubmissionId,
                           uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
     // unprocessed3d (optional): set to whether the copy holds a 3D scene the

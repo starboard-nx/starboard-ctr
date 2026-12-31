@@ -438,6 +438,82 @@ inline bool PlanCopyDisplayTransfer(const Renderer3ds::PicaDisplayTransferView& 
     return true;
 }
 
+// A tiled -> tiled display transfer (dontSwizzle=1, optional 2x1 / 2x2 box
+// downscale) whose source is a live GPU color render target rather than a
+// previous TextureCopy producer. The backend blits/downsamples directly from
+// the live render target into a CopySurface registered at OutputPhysicalAddress.
+struct DirectTargetCopyDisplayTransferPlan {
+    uint8_t FramebufferFormat = 0;
+    uint32_t HorizontalShift = 0;
+    uint32_t VerticalShift = 0;
+    uint16_t InputWidth = 0;
+    uint16_t InputHeight = 0;
+    uint16_t OutputWidth = 0;
+    uint16_t OutputHeight = 0;
+    Renderer3ds::PicaRawCopySpan OutputSpan;
+    bool FlipVertically = false;
+    bool Linear = false;
+};
+
+inline bool PlanDirectTargetCopyDisplayTransfer(const Renderer3ds::PicaDisplayTransferView& transfer,
+                                                DirectTargetCopyDisplayTransferPlan& out,
+                                                std::string* error = nullptr) {
+    out = {};
+    const auto fail = [&](const char* message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    if (!transfer.DirectTargetCopy) {
+        return fail("display transfer is not marked as a direct target copy");
+    }
+    if (transfer.TextureCopyBytes != 0U || !transfer.InputCopyReferences.empty()) {
+        return fail("direct target copy conflicts with raw/chained copy fields");
+    }
+    if (transfer.CompletionId == 0U || transfer.InputPhysicalAddress == 0U ||
+        transfer.OutputPhysicalAddress == 0U || transfer.InputLineOffset != 0U) {
+        return fail("direct target copy transfer is incomplete");
+    }
+    const uint32_t flags = transfer.Flags;
+    const bool flipVertically = (flags & 1U) != 0U;
+    const bool inputLinear = (flags & 2U) != 0U;
+    const bool cropInputLines = (flags & 4U) != 0U;
+    const bool textureCopy = (flags & 8U) != 0U;
+    const bool dontSwizzle = (flags & 0x20U) != 0U;
+    const uint32_t inputFormat = (flags >> 8U) & 7U;
+    const uint32_t outputFormat = (flags >> 12U) & 7U;
+    const uint32_t scaling = (flags >> 24U) & 3U;
+    if (inputLinear || !dontSwizzle || cropInputLines || textureCopy ||
+        scaling > 2U || inputFormat > 4U || inputFormat != outputFormat) {
+        return fail("only same-format tiled-to-tiled transfers run as direct target copies");
+    }
+    out.HorizontalShift = scaling != 0U ? 1U : 0U;
+    out.VerticalShift = scaling == 2U ? 1U : 0U;
+    const uint32_t inputWidth = transfer.InputWidth;
+    const uint32_t inputHeight = transfer.InputHeight;
+    const uint32_t expectedOutW = inputWidth >> out.HorizontalShift;
+    const uint32_t expectedOutH = inputHeight >> out.VerticalShift;
+    if (inputWidth == 0U || inputHeight == 0U || (inputWidth & 7U) != 0U || (inputHeight & 7U) != 0U ||
+        expectedOutW == 0U || expectedOutH == 0U || (expectedOutW & 7U) != 0U || (expectedOutH & 7U) != 0U ||
+        transfer.OutputWidth != expectedOutW || transfer.OutputHeight != expectedOutH) {
+        return fail("direct target copy display transfer extent is not tile aligned");
+    }
+    out.FramebufferFormat = FramebufferFormatFromTransferFormat(static_cast<uint8_t>(inputFormat));
+    out.InputWidth = static_cast<uint16_t>(inputWidth);
+    out.InputHeight = static_cast<uint16_t>(inputHeight);
+    out.OutputWidth = static_cast<uint16_t>(expectedOutW);
+    out.OutputHeight = static_cast<uint16_t>(expectedOutH);
+    out.OutputSpan = {transfer.OutputPhysicalAddress, transfer.OutputPhysicalAddress,
+                      expectedOutW * expectedOutH * ColorBytesPerPixel(out.FramebufferFormat)};
+    out.FlipVertically = flipVertically;
+    out.Linear = scaling != 0U;
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
 struct RawCopyPoTPaddingPlan {
     bool Enabled = false;
     uint16_t PaddedTextureWidth = 0;
@@ -459,6 +535,46 @@ struct RawCopyPoTPaddingPlan {
         p <<= 1U;
     }
     return p;
+}
+
+// Plans the GPU copy-surface dimensions and optional vertical PoT padding for a
+// DirectTargetCopyDisplayTransferPlan (e.g. a 256x200 downsample stored inside
+// a 256x256 PICA texture, letting consumers take DirectBind with zero derived
+// allocation or extra barrier). Downsamples cap at native output dimensions to
+// keep bloom/glare pyramids lightweight on mobile GPUs; 1:1 copies preserve
+// scaled source resolution.
+[[nodiscard]] inline RawCopyPoTPaddingPlan PlanDirectTargetCopyImageLayout(
+    const DirectTargetCopyDisplayTransferPlan& plan,
+    uint32_t sourceContentImageWidth, uint32_t sourceContentImageHeight) noexcept {
+    RawCopyPoTPaddingPlan out{};
+    if (plan.OutputWidth == 0U || plan.OutputHeight == 0U ||
+        sourceContentImageWidth == 0U || sourceContentImageHeight == 0U) {
+        return out;
+    }
+    const bool isDownsample = (plan.HorizontalShift > 0U || plan.VerticalShift > 0U);
+    const uint32_t scaledW = std::max<uint32_t>(1U, sourceContentImageWidth >> plan.HorizontalShift);
+    const uint32_t scaledH = std::max<uint32_t>(1U, sourceContentImageHeight >> plan.VerticalShift);
+    const uint32_t contentW = isDownsample ? std::min<uint32_t>(scaledW, plan.OutputWidth) : scaledW;
+    const uint32_t contentH = isDownsample ? std::min<uint32_t>(scaledH, plan.OutputHeight) : scaledH;
+    out.ContentImageWidth = contentW;
+    out.ContentImageHeight = contentH;
+    out.PaddedImageWidth = contentW;
+    out.PaddedImageHeight = contentH;
+    if (IsPicaCopyPowerOfTwo(plan.OutputWidth) && !IsPicaCopyPowerOfTwo(plan.OutputHeight)) {
+        const uint32_t paddedH = NextPicaCopyPowerOfTwo(plan.OutputHeight);
+        if (paddedH > plan.OutputHeight && paddedH <= 1024U && IsPicaCopyPowerOfTwo(paddedH)) {
+            const uint64_t paddedImgH =
+                (uint64_t{paddedH} * contentH + plan.OutputHeight - 1U) / plan.OutputHeight;
+            if (paddedImgH >= contentH && paddedImgH <= 4096U) {
+                out.Enabled = true;
+                out.PaddedTextureWidth = plan.OutputWidth;
+                out.PaddedTextureHeight = static_cast<uint16_t>(paddedH);
+                out.PaddedImageWidth = contentW;
+                out.PaddedImageHeight = static_cast<uint32_t>(paddedImgH);
+            }
+        }
+    }
+    return out;
 }
 
 // Plans zero-copy PoT-padded capture directly into PicaCopySurface when a full

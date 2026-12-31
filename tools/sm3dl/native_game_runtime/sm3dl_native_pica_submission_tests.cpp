@@ -2987,6 +2987,171 @@ int main() {
                 "Wave 31B: steady-state raw copy must bind newer producer for texA and keep texB fast-cached");
     }
 
+    // Direct-RT tiled-to-tiled DisplayTransfer (dontSwizzle=1, non-LCD):
+    // 512x400 RGBA8 known color RT -> 256x200 tiled VRAM buffer (flags=0x02000020)
+    // must register as a GPU copy producer so 256x256 texture samplers attach
+    // CopyReferences, while CPU writes and MemoryFill invalidate ownership cleanly.
+    {
+        constexpr uint32_t kPhysBase = 0x24000000U;
+        constexpr uint32_t kGuestBase = 0x17000000U;
+        constexpr uint32_t kMemSize = 0x00400000U;
+        constexpr uint32_t kRtOff = 0x00000000U;       // 512x400 RGBA8 = 0xC8000 B
+        constexpr uint32_t kDepthOff = 0x00100000U;
+        constexpr uint32_t kOutOff = 0x00200000U;      // 256x200 output (sampled as 256x256 = 0x40000 B)
+        constexpr uint32_t kLcdOff = 0x00280000U;      // LCD destination
+        constexpr uint32_t kVtxOff = 0x00380000U;
+
+        Sm3dlNativeGame::NativeA32Memory mem;
+        std::string err;
+        Require(mem.MapRegion({"direct_rt_copy_ram", kGuestBase, kMemSize, true, true, {}}, &err), err);
+        std::vector<uint8_t> vtx(36U, 0x22U);
+        Require(mem.WriteBytes(kGuestBase + kVtxOff, vtx), "seed vertex buffer");
+
+        Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView view(
+            mem, {{kPhysBase, kGuestBase, kMemSize}});
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue q(view, true);
+        q.SetGpuRawTextureCopies(true);
+        q.SetGpuRawCopyDisplayTransfers(true);
+        mem.SetWriteObserver([&](uint32_t addr, size_t sz) { q.NotifyGuestWrite(addr, sz); });
+        q.BindGuestWriteObservation([&](uint32_t addr, size_t sz) { return mem.ObserveWrites(addr, sz); });
+
+        const auto makeDraw = [&](bool sampleOutput256) {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket p{};
+            p.Registers[0x11DU] = (kPhysBase + kRtOff) >> 3U;
+            p.Registers[0x11CU] = (kPhysBase + kDepthOff) >> 3U;
+            p.Registers[0x11EU] = (399U << 12U) | 512U;
+            p.Registers[0x117U] = 0U; // RGBA8
+            p.Registers[0x200U] = kPhysBase >> 3U;
+            p.Registers[0x201U] = 0x0000000BU;
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = kVtxOff;
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (12U << 16U) | (1U << 28U);
+            p.Registers[0x228U] = 3U;
+            p.Registers[0x22AU] = 0U;
+            if (sampleOutput256) {
+                p.Registers[0x080U] = 1U; // TEX0
+                p.Registers[0x082U] = (256U << 16U) | 256U;
+                p.Registers[0x085U] = (kPhysBase + kOutOff) >> 3U;
+                p.Registers[0x08EU] = 0U; // RGBA8
+            }
+            return p;
+        };
+
+        // 1. Draw into 512x400 RT so kPhysBase + kRtOff is a known color RT.
+        Require(q.SubmitDrawPacket(makeDraw(false), &err), err);
+        (void)q.TakePendingDraws();
+
+        // 2. Submit tiled-to-tiled 512x400 -> 256x200 DisplayTransfer (flags=0x02000020).
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransfer directXfer{};
+        directXfer.InputAddress = kGuestBase + kRtOff;
+        directXfer.OutputAddress = kGuestBase + kOutOff;
+        directXfer.InputSize = (400U << 16U) | 512U;
+        directXfer.OutputSize = (400U << 16U) | 512U; // pre-shift; scaling=2 shifts to 256x200
+        directXfer.Flags = 0x02000020U;
+        bool deferred = false;
+        Require(q.SubmitDisplayTransfer(directXfer, &deferred, &err) && deferred,
+                "direct-RT tiled-to-tiled DisplayTransfer must defer to GPU: " + err);
+        const auto xfers = q.TakePendingDisplayTransfers();
+        Require(xfers.size() == 1U && xfers[0].DirectTargetCopy &&
+                    xfers[0].IsCopyProducerTransfer() && xfers[0].SignalInterrupt &&
+                    xfers[0].Transfer.TextureCopyBytes == 0U && xfers[0].InputCopyReferences.empty() &&
+                    xfers[0].InputPhysicalAddress == kPhysBase + kRtOff &&
+                    xfers[0].OutputPhysicalAddress == kPhysBase + kOutOff,
+                "direct-RT tiled-to-tiled transfer must set DirectTargetCopy=true and SignalInterrupt=true");
+        const uint64_t producerId = xfers[0].CompletionId;
+
+        // 3. Draw sampling 256x256 RGBA8 at kOutOff attaches CopyReferences covering 256*200*4 bytes.
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        auto draws = q.TakePendingDraws();
+        Require(draws.size() == 1U, "expected 1 consumer draw after direct target copy");
+        bool sawCopyRef = false;
+        for (const auto& r : draws[0].Resources) {
+            if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture && r.Slot == 0U) {
+                sawCopyRef = r.CopyReferences.size() == 1U &&
+                             r.CopyReferences[0].CompletionId == producerId &&
+                             r.CopyReferences[0].PhysicalAddress == kPhysBase + kOutOff &&
+                             r.CopyReferences[0].ByteCount == 256U * 200U * 4U;
+            }
+        }
+        Require(sawCopyRef,
+                "256x256 texture sampler over 256x200 direct target copy must attach exact CopyReferences");
+
+        // 4. Partial guest CPU write punches out only the overwritten bytes;
+        //    full guest CPU overwrite clears CopyReferences completely.
+        const std::array<uint8_t, 16> cpuPatch{1U, 2U, 3U, 4U};
+        Require(mem.WriteBytes(kGuestBase + kOutOff + 64U, cpuPatch), "partial guest CPU overwrite of output");
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        draws = q.TakePendingDraws();
+        bool punchedOutAfterPartialWrite = false;
+        for (const auto& r : draws[0].Resources) {
+            if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture && r.Slot == 0U) {
+                punchedOutAfterPartialWrite =
+                    r.CopyReferences.size() == 2U &&
+                    r.CopyReferences[0].PhysicalAddress == kPhysBase + kOutOff &&
+                    r.CopyReferences[0].ByteCount == 64U &&
+                    r.CopyReferences[1].PhysicalAddress == kPhysBase + kOutOff + 80U &&
+                    r.CopyReferences[1].ByteCount == 256U * 200U * 4U - 80U;
+            }
+        }
+        Require(punchedOutAfterPartialWrite,
+                "partial guest CPU write must punch out overwritten byte range from DirectTargetCopy ownership");
+
+        std::vector<uint8_t> fullCpuPatch(256U * 200U * 4U, 0x55U);
+        Require(mem.WriteBytes(kGuestBase + kOutOff, fullCpuPatch), "full guest CPU overwrite of output");
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        draws = q.TakePendingDraws();
+        bool clearedAfterCpuWrite = false;
+        for (const auto& r : draws[0].Resources) {
+            if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture && r.Slot == 0U) {
+                clearedAfterCpuWrite = r.CopyReferences.empty();
+            }
+        }
+        Require(clearedAfterCpuWrite,
+                "full guest CPU write must invalidate DirectTargetCopy ownership so sampler reads CPU bytes");
+
+        // 5. Re-submit DirectTargetCopy, then overwrite with MemoryFill -> invalidates ownership.
+        Require(q.SubmitDisplayTransfer(directXfer, &deferred, &err) && deferred,
+                "second direct-RT DisplayTransfer must re-register producer");
+        (void)q.TakePendingDisplayTransfers();
+        Sm3dlNativeGame::Sm3dlPicaMemoryFillCommand fillCmd{};
+        fillCmd.Fills[0].StartAddress = kGuestBase + kOutOff;
+        fillCmd.Fills[0].EndAddress = kGuestBase + kOutOff + 256U * 200U * 4U;
+        fillCmd.Fills[0].Value = 0U;
+        fillCmd.Fills[0].Control = 0x00000201U;
+        bool fillDeferred = false;
+        Require(q.SubmitMemoryFill(fillCmd, &fillDeferred, &err), err);
+        (void)q.TakePendingMemoryFills();
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        draws = q.TakePendingDraws();
+        bool clearedAfterFill = false;
+        for (const auto& r : draws[0].Resources) {
+            if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture && r.Slot == 0U) {
+                clearedAfterFill = r.CopyReferences.empty();
+            }
+        }
+        Require(clearedAfterFill, "MemoryFill over DirectTargetCopy output must invalidate ownership");
+
+        // 6. Standard LCD scanout (dontSwizzle=0) must NOT set DirectTargetCopy.
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransfer lcdXfer{};
+        lcdXfer.InputAddress = kGuestBase + kRtOff;
+        lcdXfer.OutputAddress = kGuestBase + kLcdOff;
+        lcdXfer.InputSize = (400U << 16U) | 512U;
+        lcdXfer.OutputSize = (400U << 16U) | 240U;
+        lcdXfer.Flags = 0x00000000U;
+        Require(q.SubmitDisplayTransfer(lcdXfer, &deferred, &err) && deferred, err);
+        const auto lcdSubs = q.TakePendingDisplayTransfers();
+        Require(lcdSubs.size() == 1U && !lcdSubs[0].DirectTargetCopy,
+                "standard LCD DisplayTransfer (dontSwizzle=0) must not be marked DirectTargetCopy");
+
+        // 7. When SetGpuRawCopyDisplayTransfers(false), tiled-to-tiled transfer is NOT marked DirectTargetCopy.
+        q.SetGpuRawCopyDisplayTransfers(false);
+        Require(q.SubmitDisplayTransfer(directXfer, &deferred, &err), err);
+        const auto offSubs = q.TakePendingDisplayTransfers();
+        Require(offSubs.empty() || !offSubs[0].DirectTargetCopy,
+                "DirectTargetCopy must stay disabled when SetGpuRawCopyDisplayTransfers(false)");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

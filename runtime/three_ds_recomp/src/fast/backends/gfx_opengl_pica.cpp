@@ -4897,16 +4897,24 @@ void main() {
         };
         // GPU lean (gfx_opengl_pica_gpu_lean.h): an identity blend or the
         // logic op COPY becomes "both off"; same pixels, no raster op.
+        const auto resolvedSrcRgb =
+            Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.SourceRgb, draw.FramebufferColorFormat);
+        const auto resolvedDstRgb =
+            Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.DestRgb, draw.FramebufferColorFormat);
+        const auto resolvedSrcAlpha =
+            Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.SourceAlpha, draw.FramebufferColorFormat);
+        const auto resolvedDstAlpha =
+            Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.DestAlpha, draw.FramebufferColorFormat);
         PicaGlGpuLean::BlendState blendState;
         blendState.Enabled = draw.Blend.Enabled;
         if (draw.Blend.Enabled) {
             blendState.EquationRgb = ToPicaGlBlendEquation(draw.Blend.EquationRgb);
             blendState.EquationAlpha =
                 ToPicaGlBlendEquation(draw.Blend.EquationAlpha);
-            blendState.SourceRgb = ToPicaGlBlendFactor(draw.Blend.SourceRgb);
-            blendState.DestRgb = ToPicaGlBlendFactor(draw.Blend.DestRgb);
-            blendState.SourceAlpha = ToPicaGlBlendFactor(draw.Blend.SourceAlpha);
-            blendState.DestAlpha = ToPicaGlBlendFactor(draw.Blend.DestAlpha);
+            blendState.SourceRgb = ToPicaGlBlendFactor(resolvedSrcRgb);
+            blendState.DestRgb = ToPicaGlBlendFactor(resolvedDstRgb);
+            blendState.SourceAlpha = ToPicaGlBlendFactor(resolvedSrcAlpha);
+            blendState.DestAlpha = ToPicaGlBlendFactor(resolvedDstAlpha);
         } else {
             blendState.LogicOp = ToPicaGlLogic(draw.LogicOperation);
         }
@@ -4945,10 +4953,10 @@ void main() {
                     glBlendEquationSeparate(equation[0], equation[1]);
                 }
                 const std::array<uint32_t, 4> factors{
-                    ToPicaGlBlendFactor(draw.Blend.SourceRgb),
-                    ToPicaGlBlendFactor(draw.Blend.DestRgb),
-                    ToPicaGlBlendFactor(draw.Blend.SourceAlpha),
-                    ToPicaGlBlendFactor(draw.Blend.DestAlpha)};
+                    ToPicaGlBlendFactor(resolvedSrcRgb),
+                    ToPicaGlBlendFactor(resolvedDstRgb),
+                    ToPicaGlBlendFactor(resolvedSrcAlpha),
+                    ToPicaGlBlendFactor(resolvedDstAlpha)};
                 if (gl.Change(gl.BlendFunc, factors)) {
                     glBlendFuncSeparate(factors[0], factors[1], factors[2],
                                         factors[3]);
@@ -5295,8 +5303,8 @@ void main() {
         }
 #if !defined(__SWITCH__)
         if (!skipDraw && program.AlphaZeroDropLocation >= 0) {
-            const Deko3d::PicaOutputMergerPlan merger =
-                Deko3d::PlanPicaOutputMerger(draw.Blend, draw.LogicOperation, draw.ColorWriteMask);
+            const Deko3d::PicaOutputMergerPlan merger = Deko3d::PlanPicaOutputMerger(
+                draw.Blend, draw.LogicOperation, draw.ColorWriteMask, draw.FramebufferColorFormat);
             const bool drop = merger.BlendEnable && merger.AlphaZeroKeepsDestination && !draw.DepthWriteEnabled &&
                               !draw.Stencil.Enabled && draw.FragmentOperationMode == 0U;
             glProgramUniform1i(program.Handle, program.AlphaZeroDropLocation, drop ? 1 : 0);
@@ -5721,6 +5729,243 @@ bool GfxRenderingAPIOGL::SubmitPicaRawTextureCopy(
 #endif
 }
 
+bool GfxRenderingAPIOGL::SubmitPicaDirectTargetCopyDisplayTransfer(
+    const GfxNativePicaDisplayTransferView& transfer,
+    std::string* error) {
+#if defined(USE_OPENGLES) || defined(__APPLE__)
+    SetPicaGlError(error, "native PICA requires OpenGL 4.3");
+    return false;
+#else
+    try {
+        if (!mNativePica) {
+            throw std::runtime_error("PICA OpenGL backend is not initialized");
+        }
+        BeginPicaGlFrame(*mNativePica, mFrameCount);
+        const PicaRawCopy::ProducerKey producerKey{
+            transfer.RenderTargetNamespace,
+            transfer.CompletionId,
+            transfer.AfterDrawSubmissionId,
+        };
+        const auto previous = mNativePica->HandledRawCopies.find(
+            {transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress});
+        const auto existingProducer =
+            mNativePica->CopyProducers.find(producerKey);
+        if (previous != mNativePica->HandledRawCopies.end() &&
+            previous->second.first == transfer.CompletionId &&
+            existingProducer != mNativePica->CopyProducers.end()) {
+            const auto hit =
+                mNativePica->CopySurfaces.find(existingProducer->second);
+            const bool surfaceFound = hit != mNativePica->CopySurfaces.end();
+            const auto liveSrc =
+                surfaceFound ? mNativePica->Targets.find(hit->second.SourceKey)
+                             : mNativePica->Targets.end();
+            if (surfaceFound &&
+                (liveSrc == mNativePica->Targets.end() ||
+                 liveSrc->second.Version == hit->second.SourceVersion)) {
+                hit->second.Meta.LastUsedFrame = mNativePica->Frame;
+                if (transfer.MaterializeGuest && !previous->second.second) {
+                    if (mPhysicalMemoryComplete &&
+                        !mPhysicalMemoryComplete(transfer.CompletionId)) {
+                        throw std::runtime_error(
+                            "direct target copy display transfer completion failed");
+                    }
+                    previous->second.second = true;
+                }
+                return true;
+            }
+        }
+
+        PicaRawCopy::DirectTargetCopyDisplayTransferPlan plan;
+        std::string planError;
+        if (!PicaRawCopy::PlanDirectTargetCopyDisplayTransfer(
+                transfer, plan, &planError)) {
+            throw std::runtime_error(planError);
+        }
+
+        const uint32_t scaling = (transfer.Flags >> 24U) & 3U;
+        auto source = mNativePica->Targets.end();
+        uint32_t bestTier = 0U;
+        for (auto it = mNativePica->Targets.begin();
+             it != mNativePica->Targets.end(); ++it) {
+            if (it->first.Namespace != transfer.RenderTargetNamespace ||
+                it->first.ColorAddress != transfer.InputPhysicalAddress) {
+                continue;
+            }
+            const uint32_t tier = Fast::Deko3d::PicaTransferTargetMatchTier(
+                it->first.Width, it->first.Height, transfer.InputWidth,
+                transfer.InputHeight, transfer.InputLineOffset,
+                transfer.OutputHeight, scaling);
+            if (source == mNativePica->Targets.end() || tier > bestTier ||
+                (tier == bestTier &&
+                 it->second.WriteSerial > source->second.WriteSerial)) {
+                source = it;
+                bestTier = tier;
+            }
+        }
+        if (source == mNativePica->Targets.end()) {
+            throw std::runtime_error(
+                "direct target copy display transfer source is missing");
+        }
+        GlPerf::Mark(GlPerf::Stage::Transfer);
+        ApplyPendingPicaFills(*mNativePica, source->first, source->second);
+        const auto& sourceKey = source->first;
+        const auto& sourceTarget = source->second;
+        if (sourceTarget.Width == 0U || sourceTarget.Height == 0U ||
+            sourceTarget.Framebuffer == 0U) {
+            throw std::runtime_error(
+                "direct target copy source target has no framebuffer");
+        }
+
+        uint32_t srcW = sourceTarget.Width;
+        uint32_t srcH = sourceTarget.Height;
+        uint32_t srcY = 0U;
+        if (plan.InputWidth != sourceKey.Width ||
+            plan.InputHeight != sourceKey.Height) {
+            const uint32_t copyNativeW =
+                std::min<uint32_t>(plan.InputWidth, sourceKey.Width);
+            const uint32_t copyNativeH =
+                std::min<uint32_t>(plan.InputHeight, sourceKey.Height);
+            srcW = std::clamp<uint32_t>(
+                static_cast<uint32_t>(
+                    (uint64_t{copyNativeW} * sourceTarget.Width +
+                     sourceKey.Width / 2U) /
+                    sourceKey.Width),
+                1U, sourceTarget.Width);
+            srcH = std::clamp<uint32_t>(
+                static_cast<uint32_t>(
+                    (uint64_t{copyNativeH} * sourceTarget.Height +
+                     sourceKey.Height / 2U) /
+                    sourceKey.Height),
+                1U, sourceTarget.Height);
+            srcY = sourceTarget.Height - srcH;
+        }
+        const PicaRawCopy::RawCopyPoTPaddingPlan layout =
+            PicaRawCopy::PlanDirectTargetCopyImageLayout(plan, srcW, srcH);
+        const uint32_t contentW = layout.ContentImageWidth;
+        const uint32_t contentH = layout.ContentImageHeight;
+        const uint32_t allocImgW = layout.PaddedImageWidth;
+        const uint32_t allocImgH = layout.PaddedImageHeight;
+        const bool carriesAlpha =
+            PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat);
+
+        PicaGlCopySurface surface;
+        const uint64_t identity = mNativePica->NextCopySurfaceIdentity++;
+        surface.SourceKey = sourceKey;
+        surface.SourceVersion = sourceTarget.Version;
+        surface.Meta.Identity = identity;
+        surface.Meta.Namespace = transfer.RenderTargetNamespace;
+        surface.Meta.CompletionId = transfer.CompletionId;
+        surface.Meta.AfterDrawSubmissionId = transfer.AfterDrawSubmissionId;
+        surface.Meta.DestinationAddress = transfer.OutputPhysicalAddress;
+        surface.Meta.SourceAddress = transfer.OutputPhysicalAddress;
+        surface.Meta.SourceWidth = plan.OutputWidth;
+        surface.Meta.SourceHeight = plan.OutputHeight;
+        surface.Meta.SourceFormat = plan.FramebufferFormat;
+        surface.Meta.ImageWidth = allocImgW;
+        surface.Meta.ImageHeight = allocImgH;
+        if (layout.Enabled) {
+            surface.Meta.ContentImageWidth = contentW;
+            surface.Meta.ContentImageHeight = contentH;
+            surface.Meta.PaddedTextureWidth = layout.PaddedTextureWidth;
+            surface.Meta.PaddedTextureHeight = layout.PaddedTextureHeight;
+        }
+        surface.Meta.CapturedFrame = mNativePica->Frame;
+        surface.Meta.LastUsedFrame = mNativePica->Frame;
+        surface.Meta.Spans.push_back(plan.OutputSpan);
+
+        try {
+            (void)TakePicaGlOutOfMemory();
+            glGenTextures(1, &surface.Texture);
+            glBindTexture(GL_TEXTURE_2D, surface.Texture);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
+                         static_cast<GLsizei>(allocImgW),
+                         static_cast<GLsizei>(allocImgH), 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+            if (!carriesAlpha) {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+            }
+            surface.LastWrapS = 0U;
+            surface.LastWrapT = 0U;
+            surface.LastMinLinear = 0U;
+            surface.LastMagLinear = 0U;
+
+            glGenFramebuffers(1, &surface.Framebuffer);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, surface.Framebuffer);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                   GL_TEXTURE_2D, surface.Texture, 0);
+            if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) !=
+                GL_FRAMEBUFFER_COMPLETE) {
+                throw std::runtime_error(
+                    "PICA OpenGL direct target copy framebuffer is incomplete");
+            }
+            if (TakePicaGlOutOfMemory()) {
+                throw std::runtime_error(
+                    "PICA OpenGL direct target copy allocation ran out of memory");
+            }
+            glDrawBuffer(GL_COLOR_ATTACHMENT0);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            if (layout.Enabled) {
+                glClearColor(0.0F, 0.0F, 0.0F, carriesAlpha ? 0.0F : 1.0F);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, sourceTarget.Framebuffer);
+            const GLenum glFilter = plan.Linear ? GL_LINEAR : GL_NEAREST;
+            const GLint blitSrcY0 = static_cast<GLint>(
+                plan.FlipVertically ? srcY : (srcY + srcH));
+            const GLint blitSrcY1 = static_cast<GLint>(
+                plan.FlipVertically ? (srcY + srcH) : srcY);
+            glBlitFramebuffer(0, blitSrcY0, static_cast<GLint>(srcW), blitSrcY1,
+                              0, 0, static_cast<GLint>(contentW),
+                              static_cast<GLint>(contentH), GL_COLOR_BUFFER_BIT,
+                              glFilter);
+            if (layout.Enabled && allocImgH > contentH) {
+                const uint32_t padBottom =
+                    std::min<uint32_t>(8U, allocImgH - contentH);
+                const GLint edgeY = static_cast<GLint>(
+                    plan.FlipVertically ? (srcY + srcH - 1U) : srcY);
+                glBlitFramebuffer(0, edgeY, static_cast<GLint>(srcW), edgeY + 1,
+                                  0, static_cast<GLint>(contentH),
+                                  static_cast<GLint>(contentW),
+                                  static_cast<GLint>(contentH + padBottom),
+                                  GL_COLOR_BUFFER_BIT, glFilter);
+            }
+        } catch (...) {
+            glDeleteFramebuffers(1, &surface.Framebuffer);
+            glDeleteTextures(1, &surface.Texture);
+            throw;
+        }
+
+        mNativePica->CopySurfaces.emplace(identity, std::move(surface));
+        mNativePica->CopyProducers[producerKey] = identity;
+        if (transfer.MaterializeGuest && mPhysicalMemoryComplete &&
+            !mPhysicalMemoryComplete(transfer.CompletionId)) {
+            throw std::runtime_error(
+                "direct target copy display transfer completion failed");
+        }
+        mNativePica->HandledRawCopies.insert_or_assign(
+            {transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress},
+            std::pair{transfer.CompletionId, transfer.MaterializeGuest});
+        mNativePica->Gl.Invalidate();
+        InvalidateLegacyStateAfterPica();
+        return true;
+    } catch (const std::exception& exception) {
+        if (mNativePica) {
+            mNativePica->Gl.Invalidate();
+        }
+        InvalidateLegacyStateAfterPica();
+        SetPicaGlError(error, exception.what());
+        return false;
+    }
+#endif
+}
+
 bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
     const GfxNativePicaDisplayTransferView& transfer,
     std::string* error) {
@@ -5735,6 +5980,9 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
 #endif
     if (transfer.TextureCopyBytes != 0U) {
         return SubmitPicaRawTextureCopy(transfer, error);
+    }
+    if (transfer.DirectTargetCopy) {
+        return SubmitPicaDirectTargetCopyDisplayTransfer(transfer, error);
     }
     try {
         if (!mNativePica || transfer.InputPhysicalAddress == 0U ||

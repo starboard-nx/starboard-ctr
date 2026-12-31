@@ -315,7 +315,7 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
     size_t executedTransfers = 0U;
     for (size_t index = 0U; index < mPendingDisplayTransfers.size(); ++index) {
         const auto& transfer = mPendingDisplayTransfers[index];
-        if (transfer.Transfer.TextureCopyBytes != 0U && !transfer.SignalInterrupt &&
+        if (transfer.IsCopyProducerTransfer() && !transfer.SignalInterrupt &&
             transfer.CompletionId <= mDependencyExecutedThroughCompletionId) {
             executedThroughDraw = transfer.AfterDrawSubmissionId;
             executedTransfers = index + 1U;
@@ -396,7 +396,7 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
     // pass from making a later accumulated top-first frame look bottom-first.
     uint64_t earliestSnapshotDraw = topTransfer.AfterDrawSubmissionId;
     for (const auto& transfer : mPendingDisplayTransfers) {
-        if (transfer.Transfer.TextureCopyBytes == 0U &&
+        if (!transfer.IsCopyProducerTransfer() &&
             transfer.CompletionId != topTransfer.CompletionId &&
             transfer.InputPhysicalAddress == topTransfer.InputPhysicalAddress &&
             transfer.AfterDrawSubmissionId < earliestSnapshotDraw &&
@@ -450,7 +450,7 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
     // display framebuffer, each followed by at least one draw.
     std::vector<const Sm3dlPicaDisplayTransferSubmission*> boundaries;
     for (const auto& transfer : mPendingDisplayTransfers) {
-        if (transfer.Transfer.TextureCopyBytes != 0U ||
+        if (transfer.IsCopyProducerTransfer() ||
             transfer.CompletionId == topTransfer.CompletionId ||
             transfer.InputPhysicalAddress != topTransfer.InputPhysicalAddress ||
             transfer.AfterDrawSubmissionId >= topTransfer.AfterDrawSubmissionId ||
@@ -607,7 +607,7 @@ bool Sm3dlPicaVisualFrameAccumulator::HasPendingRawCopyCompletion() const {
         mPendingDisplayTransfers.begin(), mPendingDisplayTransfers.end(),
         [](const Sm3dlPicaDisplayTransferSubmission& transfer) {
             return transfer.SignalInterrupt &&
-                   transfer.Transfer.TextureCopyBytes != 0U;
+                   transfer.IsCopyProducerTransfer();
         });
 }
 
@@ -619,8 +619,7 @@ bool Sm3dlPicaVisualFrameAccumulator::ViewDependencyWork(
     uint64_t lastDraw = 0U;
     for (size_t index = 0U; index < mPendingDisplayTransfers.size(); ++index) {
         const auto& transfer = mPendingDisplayTransfers[index];
-        if (transfer.Transfer.TextureCopyBytes == 0U &&
-            transfer.InputCopyReferences.empty()) {
+        if (!transfer.IsCopyProducerTransfer()) {
             continue;
         }
         if (!transfer.SignalInterrupt) {
@@ -685,8 +684,7 @@ bool Sm3dlPicaVisualFrameAccumulator::ViewUnexecutedRawCopyWork(
     std::optional<size_t> targetIndex;
     for (size_t index = 0U; index < mPendingDisplayTransfers.size(); ++index) {
         const auto& transfer = mPendingDisplayTransfers[index];
-        if (transfer.Transfer.TextureCopyBytes == 0U &&
-            transfer.InputCopyReferences.empty()) {
+        if (!transfer.IsCopyProducerTransfer()) {
             continue;
         }
         if (transfer.CompletionId <= mDependencyExecutedThroughCompletionId) {
@@ -758,8 +756,7 @@ void Sm3dlPicaVisualFrameAccumulator::CompleteDependencyWork(
     std::optional<uint64_t> throughCompletionId,
     uint64_t executedNamespace) {
     for (auto& transfer : mPendingDisplayTransfers) {
-        if ((transfer.Transfer.TextureCopyBytes != 0U ||
-             !transfer.InputCopyReferences.empty()) &&
+        if (transfer.IsCopyProducerTransfer() &&
             (!throughCompletionId.has_value() ||
              transfer.CompletionId <= *throughCompletionId)) {
             transfer.SignalInterrupt = false;

@@ -1136,8 +1136,7 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
     const bool directLazyRawCopy =
         skipNativeReplay && apiPointer != nullptr &&
         !apiPointer->PicaNativeNamespaceObservable() &&
-        (transfer.Transfer.TextureCopyBytes != 0U ||
-         !transfer.InputCopyReferences.empty());
+        transfer.IsCopyProducerTransfer();
     if (directLazyRawCopy) {
       if (apiPointer->SupportsPicaRawCopyReadback()) {
         ArmLazyRawCopyReadback(transfer);
@@ -1160,7 +1159,7 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
     } else {
       auto captured = transfer;
       if (transfer.SignalInterrupt && transfer.Transfer.TextureCopyBytes == 0U &&
-          !transfer.InputCopyReferences.empty()) {
+          (!transfer.InputCopyReferences.empty() || transfer.DirectTargetCopy)) {
         captured.SignalInterrupt = false;
       }
       picaPresentationScheduler.Capture(captured);

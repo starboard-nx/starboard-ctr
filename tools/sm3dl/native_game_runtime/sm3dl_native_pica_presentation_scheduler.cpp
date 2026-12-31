@@ -325,8 +325,7 @@ void Sm3dlPicaPresentationScheduler::PlanBottomSkip(
          outputExtent(transfer.OutputPhysicalAddress, transfer.Transfer.OutputSize,
                       transfer.Transfer.Flags, transfer.Transfer.TextureCopyBytes),
          SameTransfer(transfer, sample.TopTransfer) ||
-             transfer.Transfer.TextureCopyBytes != 0U ||
-             !transfer.InputCopyReferences.empty(),
+             transfer.IsCopyProducerTransfer(),
          transfer.AfterDrawSubmissionId,
          transfer.CompletionId});
   }
@@ -565,7 +564,7 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     const uint32_t outW = (transfer.Transfer.OutputSize & 0xFFFFU) >> hShift;
     const uint32_t outH = (transfer.Transfer.OutputSize >> 16U) >> vShift;
     const bool isRaw = transfer.Transfer.TextureCopyBytes != 0U;
-    const bool isCopyTransfer = !transfer.InputCopyReferences.empty();
+    const bool isCopyTransfer = !transfer.InputCopyReferences.empty() || transfer.DirectTargetCopy;
     const bool inputLinear = (transfer.Transfer.Flags & 2U) != 0U;
     const bool isUpperLcd =
         !isRaw && !isCopyTransfer && !inputLinear && !dontSwizzle && scaling <= 2U &&
@@ -611,7 +610,7 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     rec.IsTop = isTop;
     rec.IsUpperLcd = isUpperLcd;
     rec.IsLowerLcd = isLowerLcd;
-    rec.IsRawCopy = isRaw;
+    rec.IsRawCopy = isRaw || transfer.DirectTargetCopy;
     rec.MaterializeGuest = false;
     mDeadUpperTransfers.push_back(rec);
   }
@@ -2092,8 +2091,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   };
   const auto isUpperLcdTransferOf =
       [](const Sm3dlPicaDisplayTransferSubmission &transfer) noexcept -> bool {
-    if (transfer.Transfer.TextureCopyBytes != 0U ||
-        !transfer.InputCopyReferences.empty()) {
+    if (transfer.IsCopyProducerTransfer()) {
       return false;
     }
     const bool inputLinear = (transfer.Transfer.Flags & 2U) != 0U;
@@ -2269,7 +2267,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   };
   const auto transferColorOverwrittenLater = [&](const Sm3dlPicaDisplayTransferSubmission& transfer,
                                                  size_t nextDrawPos, size_t nextFillIdx) noexcept -> bool {
-    if (transfer.Transfer.TextureCopyBytes != 0U || transfer.InputPhysicalAddress == 0U) {
+    if (transfer.IsCopyProducerTransfer() || transfer.InputPhysicalAddress == 0U) {
       return false;
     }
     const auto formatBpp = [](uint32_t fmt) noexcept -> uint64_t {
@@ -2375,8 +2373,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     const uint32_t transferOutHeight =
         (transfer.Transfer.OutputSize >> 16U) >> transferVertShift;
     const bool isLowerLcdTransfer =
-        transfer.Transfer.TextureCopyBytes == 0U &&
-        transfer.InputCopyReferences.empty() &&
+        !transfer.IsCopyProducerTransfer() &&
         !transferInputLinear && !transferDontSwizzle && transferScaling <= 1U &&
         (transferOutWidth == 240U || transferOutWidth == 256U) &&
         transferOutHeight > 0U && transferOutHeight <= 320U;
@@ -2467,7 +2464,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // only the GPU version; they never publish a second guest write.
     const bool materializeGuest =
         kind == Sm3dlPicaPresentationExecutionKind::DependencyFlush &&
-        transfer.Transfer.TextureCopyBytes != 0U && transfer.SignalInterrupt;
+        transfer.IsCopyProducerTransfer() && transfer.SignalInterrupt;
     const bool sharedColorTarget =
         transferColorOverwrittenLater(transfer, nextDrawPos, nextFillIdx);
     if (!SubmitSm3dlPicaVulkanDisplayTransfer(backend, transfer, false, error,
@@ -2617,7 +2614,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           continue;
         }
         const auto &xfer = transfers[i];
-        if (xfer.Transfer.TextureCopyBytes == 0U &&
+        if (!xfer.IsCopyProducerTransfer() &&
             xfer.InputPhysicalAddress != 0U &&
             xfer.InputPhysicalAddress != effectiveTop.InputPhysicalAddress) {
           backend.DiscardSupersededPrimarySnapshot(
@@ -2878,7 +2875,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     uint64_t maxRawCompletionId = 0U;
     for (const auto& t : transfers) {
-      if (t.Transfer.TextureCopyBytes != 0U && t.CompletionId > maxRawCompletionId) {
+      if (t.IsCopyProducerTransfer() && t.CompletionId > maxRawCompletionId) {
         maxRawCompletionId = t.CompletionId;
       }
     }
@@ -2962,7 +2959,7 @@ bool Sm3dlPicaPresentationScheduler::HasUncapturedRawCopy(
     std::span<const Sm3dlPicaDisplayTransferSubmission> transfers,
     uint64_t renderTargetNamespace) const {
   const auto isCopyProducer = [](const Sm3dlPicaDisplayTransferSubmission &t) noexcept {
-    return t.Transfer.TextureCopyBytes != 0U || !t.InputCopyReferences.empty();
+    return t.IsCopyProducerTransfer();
   };
   for (size_t i = 0U; i < transfers.size(); ++i) {
     const auto &transfer = transfers[i];

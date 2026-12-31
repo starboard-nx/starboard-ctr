@@ -3468,6 +3468,9 @@ bool CtrSingleScreenComposer::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransf
         }
         return mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed);
     }
+    if ((transfer.Flags & 0x20U) != 0U) {
+        return mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed);
+    }
     const uint32_t outputHeight = TransferHeight(transfer.OutputSize);
     if (outputHeight == static_cast<uint32_t>(kCtrUpperScreenWidth)) {
         mUpper2dLayoutSeenThisFrame = false;

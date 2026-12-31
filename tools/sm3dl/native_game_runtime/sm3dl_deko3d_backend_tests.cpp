@@ -19690,6 +19690,88 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 55 EarlySubmit + 3-part Auto + DepthOnly reuse: ok");
   }
+  {
+    using namespace Fast::Deko3d;
+    using BF = Fast::Renderer3ds::NativeBlendFactor;
+    using BE = Fast::Renderer3ds::NativeBlendEquation;
+    using LO = Fast::Renderer3ds::PicaLogicOperation;
+
+    // RGB8 (1) and RGB565 (3) color targets lack destination alpha: PICA hardware
+    // substitutes 1.0, so DestAlpha -> One and OneMinusDestAlpha -> Zero.
+    for (const uint8_t noAlphaFmt : {uint8_t{1U}, uint8_t{3U}}) {
+      Require(ResolvePicaBlendFactorForColorFormat(BF::DestAlpha, noAlphaFmt) == BF::One &&
+                  ResolvePicaBlendFactorForColorFormat(BF::OneMinusDestAlpha, noAlphaFmt) == BF::Zero &&
+                  ResolvePicaBlendFactorForColorFormat(BF::SourceAlpha, noAlphaFmt) == BF::SourceAlpha &&
+                  ResolvePicaBlendFactorForColorFormat(BF::OneMinusSourceAlpha, noAlphaFmt) == BF::OneMinusSourceAlpha,
+              "RGB8/RGB565 must remap DestAlpha->One and OneMinusDestAlpha->Zero only");
+
+      Fast::Renderer3ds::NativeBlendState dstAlphaId{};
+      dstAlphaId.Enabled = true;
+      dstAlphaId.EquationRgb = BE::Add;
+      dstAlphaId.EquationAlpha = BE::Add;
+      dstAlphaId.SourceRgb = BF::DestAlpha;
+      dstAlphaId.DestRgb = BF::OneMinusDestAlpha;
+      dstAlphaId.SourceAlpha = BF::DestAlpha;
+      dstAlphaId.DestAlpha = BF::OneMinusDestAlpha;
+      const PicaOutputMergerPlan foldedId = PlanPicaOutputMerger(dstAlphaId, LO::Copy, 0x0FU, noAlphaFmt);
+      Require(!foldedId.BlendEnable && foldedId.ColorMask == 0x0FU && foldedId.LogicOp == kDekoLogicOpCopy,
+              "RGB8/RGB565 Add(DestAlpha, OneMinusDestAlpha) must fold to identity write");
+
+      Fast::Renderer3ds::NativeBlendState dstAlphaNoop = dstAlphaId;
+      dstAlphaNoop.SourceRgb = BF::OneMinusDestAlpha;
+      dstAlphaNoop.DestRgb = BF::DestAlpha;
+      dstAlphaNoop.SourceAlpha = BF::OneMinusDestAlpha;
+      dstAlphaNoop.DestAlpha = BF::DestAlpha;
+      const PicaOutputMergerPlan foldedNoop = PlanPicaOutputMerger(dstAlphaNoop, LO::Copy, 0x0FU, noAlphaFmt);
+      Require(foldedNoop.ColorMask == 0U && !foldedNoop.BlendEnable,
+              "RGB8/RGB565 Add(OneMinusDestAlpha, DestAlpha) must fold to zero-mask no-op");
+
+      Fast::Renderer3ds::NativeBlendState additiveDstAlpha = dstAlphaId;
+      additiveDstAlpha.SourceRgb = BF::SourceAlpha;
+      additiveDstAlpha.DestRgb = BF::DestAlpha;
+      additiveDstAlpha.SourceAlpha = BF::Zero;
+      additiveDstAlpha.DestAlpha = BF::DestAlpha;
+      const PicaOutputMergerPlan foldedAdd = PlanPicaOutputMerger(additiveDstAlpha, LO::Copy, 0x0FU, noAlphaFmt);
+      Require(foldedAdd.BlendEnable && foldedAdd.AlphaZeroKeepsDestination,
+              "RGB8/RGB565 Add(SrcAlpha, DestAlpha) must see resolved DestAlpha==One for AlphaZeroKeepsDestination");
+    }
+
+    // Alpha-carrying formats (RGBA8=0, RGBA5551=2, RGBA4=4) must keep DestAlpha intact.
+    for (const uint8_t alphaFmt : {uint8_t{0U}, uint8_t{2U}, uint8_t{4U}}) {
+      Require(ResolvePicaBlendFactorForColorFormat(BF::DestAlpha, alphaFmt) == BF::DestAlpha &&
+                  ResolvePicaBlendFactorForColorFormat(BF::OneMinusDestAlpha, alphaFmt) == BF::OneMinusDestAlpha,
+              "RGBA formats must preserve DestAlpha and OneMinusDestAlpha");
+      Fast::Renderer3ds::NativeBlendState dstAlphaId{};
+      dstAlphaId.Enabled = true;
+      dstAlphaId.EquationRgb = BE::Add;
+      dstAlphaId.EquationAlpha = BE::Add;
+      dstAlphaId.SourceRgb = BF::DestAlpha;
+      dstAlphaId.DestRgb = BF::OneMinusDestAlpha;
+      dstAlphaId.SourceAlpha = BF::DestAlpha;
+      dstAlphaId.DestAlpha = BF::OneMinusDestAlpha;
+      const PicaOutputMergerPlan kept = PlanPicaOutputMerger(dstAlphaId, LO::Copy, 0x0FU, alphaFmt);
+      Require(kept.BlendEnable && kept.ColorMask == 0x0FU,
+              "RGBA formats must keep DestAlpha blending enabled");
+    }
+
+    // Mid-frame direct-target-copy MSAA resolve clears MsaaColorDirty while
+    // keeping MsaaActive=true & Saw3dDrawSinceClear=true: fused 2x MSAA post
+    // stays eligible via msaaColorLive.
+    const auto computeMsaaColorLive = [](bool dirty, bool active, bool pendingClear, bool saw3d) noexcept {
+      return dirty || (active && !pendingClear && saw3d);
+    };
+    const bool liveAfterMidFrameResolve = computeMsaaColorLive(false, true, false, true);
+    const bool deadWhenPendingClear = computeMsaaColorLive(false, true, true, true);
+    const bool deadWhenExitedMsaa = computeMsaaColorLive(false, false, false, true);
+    Require(CanUseFusedMsaa2xPostPass(2U, true, true, liveAfterMidFrameResolve, false, true, false, false,
+                                      true, false, false, false, 2U, true, false, false, true, true) &&
+                !CanUseFusedMsaa2xPostPass(2U, true, true, deadWhenPendingClear, false, true, false, false,
+                                           true, false, false, false, 2U, true, false, false, true, true) &&
+                !CanUseFusedMsaa2xPostPass(2U, true, true, deadWhenExitedMsaa, false, true, false, false,
+                                           true, false, false, false, 2U, true, false, false, true, true),
+            "fused 2x MSAA post must remain eligible after mid-frame non-exiting MSAA resolve");
+    std::puts("sm3dl_deko3d_backend_tests: RGB8/RGB565 DestAlpha remap + MSAA live post: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

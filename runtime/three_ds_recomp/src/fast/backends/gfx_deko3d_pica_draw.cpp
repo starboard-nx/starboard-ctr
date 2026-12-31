@@ -2132,7 +2132,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     // GPU lean of the GL backend: fold identity (One, Zero) and no-op
     // ((Zero, One) / LogicOp::NoOp) output-merger states before resolving
     // shaders, textures, geometry, or streaming uniform buffers.
-    PicaOutputMergerPlan merger = PlanPicaOutputMerger(draw.Blend, draw.LogicOperation, draw.ColorWriteMask);
+    PicaOutputMergerPlan merger = PlanPicaOutputMerger(
+        draw.Blend, draw.LogicOperation, draw.ColorWriteMask, draw.FramebufferColorFormat);
     const bool stencilWrites = draw.Stencil.Enabled && draw.Stencil.WriteMask != 0U &&
                                !(draw.Stencil.Fail == Renderer3ds::PicaStencilAction::Keep &&
                                  draw.Stencil.DepthFail == Renderer3ds::PicaStencilAction::Keep &&
@@ -3413,19 +3414,23 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
 
     // Output merger: blend, else the logic op (COPY = off).
     if (merger.BlendEnable) {
+        const auto srcRgb = Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.SourceRgb, draw.FramebufferColorFormat);
+        const auto dstRgb = Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.DestRgb, draw.FramebufferColorFormat);
+        const auto srcAlpha = Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.SourceAlpha, draw.FramebufferColorFormat);
+        const auto dstAlpha = Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.DestAlpha, draw.FramebufferColorFormat);
         const uint64_t blendKey = Deko3d::PackPicaBlendStateKey(
             static_cast<uint8_t>(draw.Blend.EquationRgb), static_cast<uint8_t>(draw.Blend.EquationAlpha),
-            static_cast<uint8_t>(draw.Blend.SourceRgb), static_cast<uint8_t>(draw.Blend.DestRgb),
-            static_cast<uint8_t>(draw.Blend.SourceAlpha), static_cast<uint8_t>(draw.Blend.DestAlpha));
+            static_cast<uint8_t>(srcRgb), static_cast<uint8_t>(dstRgb),
+            static_cast<uint8_t>(srcAlpha), static_cast<uint8_t>(dstAlpha));
         if (!mDrawState.BlendStateValid || mDrawState.BlendKey != blendKey) {
             DkBlendState blend{};
             dkBlendStateDefaults(&blend);
             blend.colorBlendOp = static_cast<DkBlendOp>(DekoBlendOp(draw.Blend.EquationRgb));
             blend.alphaBlendOp = static_cast<DkBlendOp>(DekoBlendOp(draw.Blend.EquationAlpha));
-            blend.srcColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.SourceRgb));
-            blend.dstColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.DestRgb));
-            blend.srcAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.SourceAlpha));
-            blend.dstAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.DestAlpha));
+            blend.srcColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(srcRgb));
+            blend.dstColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(dstRgb));
+            blend.srcAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(srcAlpha));
+            blend.dstAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(dstAlpha));
             dkCmdBufBindBlendState(cmd, 0, &blend);
             mDrawState.BlendStateValid = true;
             mDrawState.BlendKey = blendKey;
@@ -4109,14 +4114,18 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         ApplyDkViewport(cmd, static_cast<float>(viewport.X), static_cast<float>(viewport.Y),
                         static_cast<float>(viewport.Width), static_cast<float>(viewport.Height),
                         viewport.Near, viewport.Far);
+        const auto srcRgb = Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.SourceRgb, draw.FramebufferColorFormat);
+        const auto dstRgb = Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.DestRgb, draw.FramebufferColorFormat);
+        const auto srcAlpha = Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.SourceAlpha, draw.FramebufferColorFormat);
+        const auto dstAlpha = Deko3d::ResolvePicaBlendFactorForColorFormat(draw.Blend.DestAlpha, draw.FramebufferColorFormat);
         DkBlendState blend{};
         dkBlendStateDefaults(&blend);
         blend.colorBlendOp = static_cast<DkBlendOp>(DekoBlendOp(draw.Blend.EquationRgb));
         blend.alphaBlendOp = static_cast<DkBlendOp>(DekoBlendOp(draw.Blend.EquationAlpha));
-        blend.srcColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.SourceRgb));
-        blend.dstColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.DestRgb));
-        blend.srcAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.SourceAlpha));
-        blend.dstAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.DestAlpha));
+        blend.srcColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(srcRgb));
+        blend.dstColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(dstRgb));
+        blend.srcAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(srcAlpha));
+        blend.dstAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(dstAlpha));
         dkCmdBufBindBlendState(cmd, 0, &blend);
         if (merger.UsesConstantColor) {
             dkCmdBufSetBlendConst(cmd, draw.Blend.ConstantColor[0], draw.Blend.ConstantColor[1],
@@ -4340,6 +4349,99 @@ bool GfxRenderingAPIDeko3d::ReadPicaRawTextureCopyBytes(uint64_t renderTargetNam
                                      physicalAddress, bytes, error);
 }
 
+bool GfxRenderingAPIDeko3d::SubmitPicaDirectTargetCopyDisplayTransfer(
+    const GfxNativePicaDisplayTransferView& transfer, std::string* error) {
+    ++mCalls.Transfers;
+    if (!mDeviceReady) {
+        if (transfer.MaterializeGuest && mPhysicalMemoryComplete && !mPhysicalMemoryComplete(transfer.CompletionId)) {
+            if (error != nullptr) {
+                *error = "direct target copy display transfer completion failed";
+            }
+            return false;
+        }
+        return true;
+    }
+    EnsureFrame();
+    bool needsGuestComplete = false;
+    if (mTargets.CheckHandledDirectTargetCopy(transfer, needsGuestComplete)) {
+        if (needsGuestComplete && mPhysicalMemoryComplete && !mPhysicalMemoryComplete(transfer.CompletionId)) {
+            if (error != nullptr) {
+                *error = "direct target copy display transfer completion failed";
+            }
+            return false;
+        }
+        return true;
+    }
+    PicaRawCopy::DirectTargetCopyDisplayTransferPlan plan;
+    std::string why;
+    if (!PicaRawCopy::PlanDirectTargetCopyDisplayTransfer(transfer, plan, &why)) {
+        if (mCounters.PicaTransfersRejected++ < 10U) {
+            Deko3d::Log("direct target copy rejected: %s (ns %llu, %08x %ux%u -> %08x %ux%u, flags %08x)", why.c_str(),
+                        static_cast<unsigned long long>(transfer.RenderTargetNamespace), transfer.InputPhysicalAddress,
+                        transfer.InputWidth, transfer.InputHeight, transfer.OutputPhysicalAddress,
+                        transfer.OutputWidth, transfer.OutputHeight, transfer.Flags);
+        }
+        if (error != nullptr) {
+            *error = why;
+        }
+        return false;
+    }
+    const auto [sourceKey, sourceTarget] =
+        mTargets.FindColor(transfer.RenderTargetNamespace, transfer.InputPhysicalAddress, transfer.InputWidth,
+                           transfer.InputHeight, transfer.InputLineOffset, transfer.OutputHeight,
+                           (transfer.Flags >> 24U) & 3U);
+    if (sourceKey == nullptr || sourceTarget == nullptr) {
+        if (mAllowMissingSourceAfterReset) {
+            return true;
+        }
+        if (!Deko3d::ShouldTreatMissingTransferSourceAsFatal(mAllowMissingSourceAfterReset, false)) {
+            if (mCounters.PicaTransfersRejected++ < 10U) {
+                Deko3d::Log("direct target copy skipped: source is missing (ns %llu, %08x %ux%u -> %08x %ux%u)",
+                            static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                            transfer.InputPhysicalAddress, transfer.InputWidth, transfer.InputHeight,
+                            transfer.OutputPhysicalAddress, transfer.OutputWidth, transfer.OutputHeight);
+            }
+            return true;
+        }
+        if (error != nullptr) {
+            *error = "direct target copy source is missing";
+        }
+        return false;
+    }
+    ApplyPendingPicaColorFills(*sourceKey, *sourceTarget);
+    // Resolve dirty hardware MSAA into 1x ColorView while keeping MsaaActive
+    // intact (zero MSAA exit/re-enter penalty for subsequent scene/bloom draws).
+    ResolvePicaTargetMsaaIfDirty(*sourceTarget, /*exitMsaa=*/false, /*fullExtent=*/false);
+    bool targetRebound = false;
+    if (!mTargets.CaptureDirectTargetCopyDisplayTransfer(transfer, *sourceKey, *sourceTarget, plan, &targetRebound,
+                                                         &why)) {
+        if (mCounters.PicaTransfersRejected++ < 10U) {
+            Deko3d::Log("direct target copy failed: %s", why.c_str());
+        }
+        if (error != nullptr) {
+            *error = why;
+        }
+        return false;
+    }
+    if (targetRebound) {
+        mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
+        mBoundTargetIsMsaa = false;
+        mBoundDepthIsMsaa = false;
+        mDrawState.MultisampleValid = false;
+        mDrawState.ScissorValid = false;
+        mDrawState.TexturesValid = false;
+    }
+    if (transfer.MaterializeGuest && mPhysicalMemoryComplete && !mPhysicalMemoryComplete(transfer.CompletionId)) {
+        if (error != nullptr) {
+            *error = "direct target copy display transfer completion failed";
+        }
+        return false;
+    }
+    ++mCounters.PicaTransfers;
+    return true;
+}
+
 bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer,
                                                       std::string* error) {
     if (transfer.TextureCopyBytes != 0U) {
@@ -4347,6 +4449,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     if (!transfer.InputCopyReferences.empty()) {
         return SubmitPicaCopyDisplayTransfer(transfer, error);
+    }
+    if (transfer.DirectTargetCopy) {
+        return SubmitPicaDirectTargetCopyDisplayTransfer(transfer, error);
     }
     const auto reject = [&](const char* why, const PicaColorTargetKey* srcKey = nullptr) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
@@ -6319,8 +6424,11 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     // + direct half-res MSAA depth AO: eliminates standalone color resolve,
     // FxaaAlt allocation/swap, and Z24S8 depth resolve by reading
     // ColorMsaa/DepthMsaa (2DMS) directly and writing into 1x target.ColorView.
+    const bool msaaColorLive =
+        target.MsaaColorDirty ||
+        (target.MsaaActive && !target.MsaaPendingColorClear && target.Saw3dDrawSinceClear);
     bool useFusedMsaa2x = Deko3d::CanUseFusedMsaa2xPostPass(
-        target.MsaaSamples, target.MsaaMemory != nullptr, target.Memory != nullptr, target.MsaaColorDirty,
+        target.MsaaSamples, target.MsaaMemory != nullptr, target.Memory != nullptr, msaaColorLive,
         target.PostArmedByComposite, usePostShader, needBloomImage, wantEdgeAa,
         mScanoutPostMsaaFragment != nullptr, wantAo, wantDepthCas, hasMatchingDepth,
         sceneDepth != nullptr ? sceneDepth->MsaaSamples : 1U,

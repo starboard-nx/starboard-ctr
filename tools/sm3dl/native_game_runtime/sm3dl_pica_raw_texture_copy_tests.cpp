@@ -1262,6 +1262,210 @@ void TestCrossNamespaceCopyConsumerFallback() {
             "missing producer must fail cleanly");
 }
 
+void TestDirectTargetCopyDisplayTransferAndPoTDirectBind() {
+    gSection = "direct_target_copy_display_transfer";
+    PicaDisplayTransferView xfer{};
+    xfer.RenderTargetNamespace = 2U;
+    xfer.CompletionId = 1200U;
+    xfer.AfterDrawSubmissionId = 42U;
+    xfer.InputPhysicalAddress = 0x18237FC0U;
+    xfer.OutputPhysicalAddress = 0x18381180U;
+    xfer.InputWidth = 512U;
+    xfer.InputHeight = 400U;
+    xfer.OutputWidth = 256U;
+    xfer.OutputHeight = 200U;
+    xfer.Flags = 0x02000020U; // scaling=2 (2x2 box), dontSwizzle=1, RGBA8->RGBA8, flipY=0
+    xfer.DirectTargetCopy = true;
+
+    DirectTargetCopyDisplayTransferPlan plan{};
+    std::string err;
+    Require(PlanDirectTargetCopyDisplayTransfer(xfer, plan, &err),
+            ("512x400->256x200 direct target copy plan failed: " + err).c_str());
+    Require(plan.InputWidth == 512U && plan.InputHeight == 400U &&
+                plan.OutputWidth == 256U && plan.OutputHeight == 200U &&
+                plan.FramebufferFormat == 0U && plan.HorizontalShift == 1U &&
+                plan.VerticalShift == 1U && !plan.FlipVertically && plan.Linear &&
+                plan.OutputSpan.SourceAddress == 0x18381180U &&
+                plan.OutputSpan.DestinationAddress == 0x18381180U &&
+                plan.OutputSpan.ByteCount == 256U * 200U * 4U,
+            "direct target copy plan fields mismatch for 512x400 -> 256x200 flags=0x02000020");
+
+    // 2x1 horizontal downsample (scaling=1).
+    PicaDisplayTransferView xferH = xfer;
+    xferH.OutputWidth = 256U;
+    xferH.OutputHeight = 400U;
+    xferH.Flags = 0x01000020U;
+    DirectTargetCopyDisplayTransferPlan planH{};
+    Require(PlanDirectTargetCopyDisplayTransfer(xferH, planH, &err) &&
+                planH.HorizontalShift == 1U && planH.VerticalShift == 0U &&
+                planH.Linear && !planH.FlipVertically &&
+                planH.OutputSpan.ByteCount == 256U * 400U * 4U,
+            "direct target copy scaling=1 (2x1) plan mismatch");
+
+    // 1:1 flipped copy (scaling=0, flipY=1).
+    PicaDisplayTransferView xfer1 = xfer;
+    xfer1.InputWidth = 256U;
+    xfer1.InputHeight = 256U;
+    xfer1.OutputWidth = 256U;
+    xfer1.OutputHeight = 256U;
+    xfer1.Flags = 0x00000021U;
+    DirectTargetCopyDisplayTransferPlan plan1{};
+    Require(PlanDirectTargetCopyDisplayTransfer(xfer1, plan1, &err) &&
+                plan1.HorizontalShift == 0U && plan1.VerticalShift == 0U &&
+                !plan1.Linear && plan1.FlipVertically &&
+                plan1.OutputSpan.ByteCount == 256U * 256U * 4U,
+            "direct target copy scaling=0 flipped plan mismatch");
+
+    // Rejections: unmarked, raw copy conflict, LCD (dontSwizzle=0), linear input,
+    // crop, textureCopy flag, format mismatch, non-tile-aligned dims, bad output size.
+    auto expectReject = [&](const PicaDisplayTransferView& bad, const char* msg) {
+        DirectTargetCopyDisplayTransferPlan rejected{};
+        Require(!PlanDirectTargetCopyDisplayTransfer(bad, rejected, &err), msg);
+    };
+    {
+        auto b = xfer;
+        b.DirectTargetCopy = false;
+        expectReject(b, "unmarked direct target copy must be rejected");
+    }
+    {
+        auto b = xfer;
+        b.TextureCopyBytes = 1024U;
+        expectReject(b, "direct target copy with TextureCopyBytes must be rejected");
+    }
+    {
+        auto b = xfer;
+        b.Flags = 0x02000000U; // dontSwizzle=0
+        expectReject(b, "non-dontSwizzle transfer must be rejected as direct target copy");
+    }
+    {
+        auto b = xfer;
+        b.Flags = 0x02000022U; // inputLinear=1
+        expectReject(b, "linear-input transfer must be rejected as direct target copy");
+    }
+    {
+        auto b = xfer;
+        b.Flags = 0x02000024U; // cropInputLines=1
+        expectReject(b, "cropped-input transfer must be rejected as direct target copy");
+    }
+    {
+        auto b = xfer;
+        b.Flags = 0x02000028U; // textureCopy=1
+        expectReject(b, "textureCopy-bit transfer must be rejected as direct target copy");
+    }
+    {
+        auto b = xfer;
+        b.Flags = 0x02001020U; // RGBA8 -> RGB8 mismatch
+        expectReject(b, "format-converting transfer must be rejected as direct target copy");
+    }
+    {
+        auto b = xfer;
+        b.OutputWidth = 128U;
+        expectReject(b, "mismatched shifted output width must be rejected");
+    }
+    {
+        auto b = xfer1;
+        b.InputWidth = 250U;
+        b.OutputWidth = 250U;
+        expectReject(b, "non-tile-aligned direct target copy width must be rejected");
+    }
+
+    // Image layout planning:
+    // 1. 512x400 -> 256x200 at 3x source (1536x1200): downsampled to compact native
+    //    256x200 content inside 256x256 vertically PoT-padded image.
+    const RawCopyPoTPaddingPlan potDown = PlanDirectTargetCopyImageLayout(plan, 1536U, 1200U);
+    Require(potDown.Enabled && potDown.ContentImageWidth == 256U && potDown.ContentImageHeight == 200U &&
+                potDown.PaddedImageWidth == 256U && potDown.PaddedImageHeight == 256U &&
+                potDown.PaddedTextureWidth == 256U && potDown.PaddedTextureHeight == 256U,
+            "512x400 -> 256x200 downsample must pad vertically to 256x256 for zero-copy DirectBind");
+
+    // 2. 256x256 1:1 copy at 3x source (768x768): stays 768x768 with no padding needed.
+    const RawCopyPoTPaddingPlan copy1to1 = PlanDirectTargetCopyImageLayout(plan1, 768U, 768U);
+    Require(!copy1to1.Enabled && copy1to1.ContentImageWidth == 768U && copy1to1.ContentImageHeight == 768U &&
+                copy1to1.PaddedImageWidth == 768U && copy1to1.PaddedImageHeight == 768U,
+            "1:1 PoT direct target copy must preserve scaled source resolution without padding");
+
+    // 3. 256x200 1:1 copy at 3x source (768x600): preserves 768x600 content in 768x768 PoT image.
+    PicaDisplayTransferView xfer256x200 = xfer1;
+    xfer256x200.InputWidth = 256U;
+    xfer256x200.InputHeight = 200U;
+    xfer256x200.OutputWidth = 256U;
+    xfer256x200.OutputHeight = 200U;
+    DirectTargetCopyDisplayTransferPlan plan256x200{};
+    Require(PlanDirectTargetCopyDisplayTransfer(xfer256x200, plan256x200, &err), err.c_str());
+    const RawCopyPoTPaddingPlan copy1to1Pot = PlanDirectTargetCopyImageLayout(plan256x200, 768U, 600U);
+    Require(copy1to1Pot.Enabled && copy1to1Pot.ContentImageWidth == 768U && copy1to1Pot.ContentImageHeight == 600U &&
+                copy1to1Pot.PaddedImageWidth == 768U && copy1to1Pot.PaddedImageHeight == 768U &&
+                copy1to1Pot.PaddedTextureWidth == 256U && copy1to1Pot.PaddedTextureHeight == 256U,
+            "1:1 256x200 direct target copy must preserve 3x content inside 768x768 PoT surface");
+
+    // 4. Non-PoT width downsample (240x400 -> 120x200): stays compact 120x200 without PoT padding.
+    PicaDisplayTransferView xferNonPot = xfer;
+    xferNonPot.InputWidth = 240U;
+    xferNonPot.InputHeight = 400U;
+    xferNonPot.OutputWidth = 120U;
+    xferNonPot.OutputHeight = 200U;
+    DirectTargetCopyDisplayTransferPlan planNonPot{};
+    Require(PlanDirectTargetCopyDisplayTransfer(xferNonPot, planNonPot, &err), err.c_str());
+    const RawCopyPoTPaddingPlan noPotDown = PlanDirectTargetCopyImageLayout(planNonPot, 720U, 1200U);
+    Require(!noPotDown.Enabled && noPotDown.ContentImageWidth == 120U && noPotDown.ContentImageHeight == 200U &&
+                noPotDown.PaddedImageWidth == 120U && noPotDown.PaddedImageHeight == 200U,
+            "non-PoT output width must not enable vertical PoT padding");
+
+    // 5. Consumer resolution: a 256x256 RGBA8 sampler over the 256x200 PoT-padded
+    //    direct target copy must hit zero-copy DirectBind.
+    CopySurfaceMeta meta{};
+    meta.Identity = 9001U;
+    meta.Namespace = 2U;
+    meta.CompletionId = xfer.CompletionId;
+    meta.AfterDrawSubmissionId = xfer.AfterDrawSubmissionId;
+    meta.DestinationAddress = xfer.OutputPhysicalAddress;
+    meta.SourceAddress = xfer.OutputPhysicalAddress;
+    meta.SourceWidth = plan.OutputWidth;
+    meta.SourceHeight = plan.OutputHeight;
+    meta.SourceFormat = plan.FramebufferFormat;
+    meta.ImageWidth = potDown.PaddedImageWidth;
+    meta.ImageHeight = potDown.PaddedImageHeight;
+    meta.ContentImageWidth = potDown.ContentImageWidth;
+    meta.ContentImageHeight = potDown.ContentImageHeight;
+    meta.PaddedTextureWidth = potDown.PaddedTextureWidth;
+    meta.PaddedTextureHeight = potDown.PaddedTextureHeight;
+    meta.Spans.push_back(plan.OutputSpan);
+
+    const std::array<PicaTextureCopyReference, 1> refs{{{
+        xfer.CompletionId,
+        xfer.AfterDrawSubmissionId,
+        xfer.OutputPhysicalAddress,
+        plan.OutputSpan.ByteCount,
+    }}};
+    PicaTextureView consumer256{};
+    consumer256.PhysicalAddress = xfer.OutputPhysicalAddress;
+    consumer256.Width = 256U;
+    consumer256.Height = 256U;
+    consumer256.NativeFormat = 0U;
+    consumer256.CopyReferences = refs;
+    CopyConsumerResolution res{};
+    Require(ResolveCopyConsumer(consumer256, 2U, 1U, [&](const ProducerKey&) { return &meta; }, res, &err) &&
+                res.DirectBind && res.DirectSurfaceIdentity == 9001U &&
+                res.ImageWidth == 256U && res.ImageHeight == 256U,
+            "256x256 consumer over 256x200 direct target copy must take zero-copy DirectBind");
+
+    // A 128x128 consumer over the prefix resolves without DirectBind.
+    const std::array<PicaTextureCopyReference, 1> smallRefs{{{
+        xfer.CompletionId,
+        xfer.AfterDrawSubmissionId,
+        xfer.OutputPhysicalAddress,
+        128U * 128U * 4U,
+    }}};
+    PicaTextureView consumer128 = consumer256;
+    consumer128.Width = 128U;
+    consumer128.Height = 128U;
+    consumer128.CopyReferences = smallRefs;
+    CopyConsumerResolution res128{};
+    Require(ResolveCopyConsumer(consumer128, 2U, 1U, [&](const ProducerKey&) { return &meta; }, res128, &err) &&
+                !res128.DirectBind,
+            "smaller 128x128 consumer over 256x200 direct target copy must not DirectBind");
+}
+
 } // namespace
 
 int main() {
@@ -1276,6 +1480,7 @@ int main() {
     TestSortedCopyReferenceIdentityAndMultiSpanFastPath();
     TestPoTPaddedDirectBindAndLinearEncode();
     TestCrossNamespaceCopyConsumerFallback();
+    TestDirectTargetCopyDisplayTransferAndPoTDirectBind();
     std::puts("sm3dl_pica_raw_texture_copy_tests: ok");
     return 0;
 }

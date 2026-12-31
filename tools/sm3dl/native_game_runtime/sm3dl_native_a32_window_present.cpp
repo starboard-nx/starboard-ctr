@@ -2521,7 +2521,7 @@ void NativeA32WindowSession::ArmLazyRawCopyReadback(
         break;
       }
     }
-  } else if (!transfer.InputCopyReferences.empty()) {
+  } else if (!transfer.InputCopyReferences.empty() || transfer.DirectTargetCopy) {
     const uint64_t outBytes =
         Sm3dlNativeGame::Sm3dlPicaDisplayTransferOutputBytes(transfer.Transfer);
     if (outBytes == 0U || outBytes > 0x7FFFFFFFULL) {
@@ -2636,7 +2636,7 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
     auto &process = *processStorage;
     const bool installLazyReadback = api.SupportsPicaRawCopyReadback();
     for (const auto &transfer : dependencySampleScratch.DisplayTransfers) {
-      if (transfer.Transfer.TextureCopyBytes != 0U) {
+      if (transfer.IsCopyProducerTransfer()) {
         if (installLazyReadback) {
           ArmLazyRawCopyReadback(transfer);
         }

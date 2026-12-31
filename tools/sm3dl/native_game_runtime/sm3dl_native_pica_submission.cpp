@@ -4295,6 +4295,23 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
             return true;
         }
     }
+    if (mGpuRawCopyDisplayTransfers && !silent && transfer.TextureCopyBytes == 0U &&
+        inputPhysicalOverride == 0U && inputPhysical.has_value() &&
+        mKnownColorRenderTargets.contains(inputTarget)) {
+        bool handled = false;
+        if (!TrySubmitDirectTargetCopyDisplayTransfer(transfer, inputTarget, inputLineOffset, handled, error)) {
+            return false;
+        }
+        if (handled) {
+            if (deferredToGpu != nullptr) {
+                *deferredToGpu = true;
+            }
+            if (cpuCopySuppressed != nullptr) {
+                *cpuCopySuppressed = true;
+            }
+            return true;
+        }
+    }
     if (!mDeferGpuBackedDisplayTransfers || !inputPhysical.has_value() ||
         (!mKnownColorRenderTargets.contains(inputTarget) &&
          !(transfer.TextureCopyBytes != 0U && mInvalidatedColorRenderTargets.contains(*inputPhysical)))) {
@@ -4487,6 +4504,95 @@ bool Sm3dlNativePicaSubmissionQueue::TrySubmitRawCopyDisplayTransfer(
                      inputPhysical, inputWidth, inputHeight, *outputPhysical, outputWidth,
                      outputHeight, flags, static_cast<unsigned long long>(coveredBytes),
                      static_cast<unsigned long long>(inputBytes));
+    }
+    (void)error;
+    handled = true;
+    return true;
+}
+
+bool Sm3dlNativePicaSubmissionQueue::TrySubmitDirectTargetCopyDisplayTransfer(
+    const Sm3dlPicaDisplayTransfer& transfer, uint32_t inputTarget,
+    uint16_t inputLineOffset, bool& handled, std::string* error) {
+    handled = false;
+    if (!mGpuRawTextureCopies || !mDeferGpuBackedDisplayTransfers ||
+        !mGuestWriteRegistrar || mNextSubmissionId == 1U ||
+        inputLineOffset != 0U) {
+        return true;
+    }
+    const uint32_t flags = transfer.Flags;
+    const bool inputLinear = (flags & 2U) != 0U;
+    const bool cropInputLines = (flags & 4U) != 0U;
+    const bool textureCopy = (flags & 8U) != 0U;
+    const bool dontSwizzle = (flags & 0x20U) != 0U;
+    const uint32_t inputFormat = (flags >> 8U) & 7U;
+    const uint32_t outputFormat = (flags >> 12U) & 7U;
+    const uint32_t scaling = (flags >> 24U) & 3U;
+    // Direct-RT tiled -> tiled transfers (dontSwizzle=1, optional 2x1/2x2 box
+    // downscale) target non-LCD VRAM textures (e.g. in-game bloom/glare pyramids)
+    // and must never intercept LCD scanout transfers (which have dontSwizzle=0).
+    if (inputLinear || !dontSwizzle || cropInputLines || textureCopy ||
+        scaling > 2U || inputFormat > 4U || inputFormat != outputFormat) {
+        return true;
+    }
+    const uint32_t horizontalShift = scaling != 0U ? 1U : 0U;
+    const uint32_t verticalShift = scaling == 2U ? 1U : 0U;
+    const uint32_t inputWidth = transfer.InputSize & 0xFFFFU;
+    const uint32_t inputHeight = transfer.InputSize >> 16U;
+    const uint32_t outputWidth = (transfer.OutputSize & 0xFFFFU) >> horizontalShift;
+    const uint32_t outputHeight = (transfer.OutputSize >> 16U) >> verticalShift;
+    if (inputWidth == 0U || inputHeight == 0U || (inputWidth & 7U) != 0U ||
+        (inputHeight & 7U) != 0U || outputWidth != (inputWidth >> horizontalShift) ||
+        outputHeight != (inputHeight >> verticalShift) || (outputWidth & 7U) != 0U ||
+        (outputHeight & 7U) != 0U) {
+        return true;
+    }
+    const uint64_t bytesPerPixel =
+        inputFormat == 0U ? 4U : (inputFormat == 1U ? 3U : 2U);
+    const uint64_t inputBytes = uint64_t{inputWidth} * inputHeight * bytesPerPixel;
+    const uint64_t outputBytes = uint64_t{outputWidth} * outputHeight * bytesPerPixel;
+    if (inputBytes == 0U || inputBytes > 0x7FFFFFFFULL ||
+        outputBytes == 0U || outputBytes > 0x7FFFFFFFULL) {
+        return true;
+    }
+    const auto outputPhysical =
+        mMemory.TranslateGuest(transfer.OutputAddress, static_cast<size_t>(outputBytes));
+    if (!outputPhysical.has_value() ||
+        mKnownColorRenderTargets.contains(*outputPhysical) ||
+        (uint64_t{*outputPhysical} < uint64_t{inputTarget} + inputBytes &&
+         uint64_t{inputTarget} < uint64_t{*outputPhysical} + outputBytes)) {
+        return true;
+    }
+    const uint64_t completionId = mNextCompletionId;
+    const uint64_t afterDrawSubmissionId = mNextSubmissionId - 1U;
+    const RawCopySpan destination{*outputPhysical, static_cast<uint32_t>(outputBytes)};
+    std::string registerError;
+    if (!RegisterRawCopyProducer(completionId, afterDrawSubmissionId,
+                                 std::span<const RawCopySpan>(&destination, 1U),
+                                 &registerError, false)) {
+        return true;
+    }
+    ++mNextCompletionId;
+    {
+        std::lock_guard pendingGuard(mPendingMutex);
+        MoveStagedDrawsToPendingLocked();
+        Sm3dlPicaDisplayTransferSubmission submission;
+        submission.CompletionId = completionId;
+        submission.AfterDrawSubmissionId = afterDrawSubmissionId;
+        submission.InputPhysicalAddress = inputTarget;
+        submission.OutputPhysicalAddress = *outputPhysical;
+        submission.Transfer = transfer;
+        submission.SignalInterrupt = true;
+        submission.DirectTargetCopy = true;
+        mPendingDisplayTransfers.push_back(std::move(submission));
+        mHasPending.store(true, std::memory_order_release);
+    }
+    static bool directLogged = false;
+    if (!directLogged) {
+        directLogged = true;
+        std::fprintf(stderr,
+                     "SM3DL_DIRECT_TARGET_COPY_TRANSFER first: %08x %ux%u -> %08x %ux%u flags=%08x\n",
+                     inputTarget, inputWidth, inputHeight, *outputPhysical,
+                     outputWidth, outputHeight, flags);
     }
     (void)error;
     handled = true;

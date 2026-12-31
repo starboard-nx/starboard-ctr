@@ -162,9 +162,27 @@ struct PicaOutputMergerPlan {
            factor == F::OneMinusConstantAlpha;
 }
 
+// On PICA colorbuffer formats without an alpha channel (1=RGB8, 3=RGB565),
+// destination alpha is always 1.0 in hardware even though backends back the
+// target with RGBA8_Unorm. Remap DestAlpha -> One and OneMinusDestAlpha -> Zero.
+[[nodiscard]] constexpr Renderer3ds::NativeBlendFactor ResolvePicaBlendFactorForColorFormat(
+    Renderer3ds::NativeBlendFactor factor, uint8_t framebufferColorFormat) noexcept {
+    if (framebufferColorFormat != 1U && framebufferColorFormat != 3U) {
+        return factor;
+    }
+    using F = Renderer3ds::NativeBlendFactor;
+    if (factor == F::DestAlpha) {
+        return F::One;
+    }
+    if (factor == F::OneMinusDestAlpha) {
+        return F::Zero;
+    }
+    return factor;
+}
+
 [[nodiscard]] constexpr PicaOutputMergerPlan PlanPicaOutputMerger(
     const Renderer3ds::NativeBlendState& blend, Renderer3ds::PicaLogicOperation logicOperation,
-    uint8_t colorWriteMask) noexcept {
+    uint8_t colorWriteMask, uint8_t framebufferColorFormat = 0U) noexcept {
     using E = Renderer3ds::NativeBlendEquation;
     using F = Renderer3ds::NativeBlendFactor;
     PicaOutputMergerPlan plan;
@@ -173,26 +191,30 @@ struct PicaOutputMergerPlan {
         return plan;
     }
     if (blend.Enabled) {
+        const F srcRgb = ResolvePicaBlendFactorForColorFormat(blend.SourceRgb, framebufferColorFormat);
+        const F dstRgb = ResolvePicaBlendFactorForColorFormat(blend.DestRgb, framebufferColorFormat);
+        const F srcAlpha = ResolvePicaBlendFactorForColorFormat(blend.SourceAlpha, framebufferColorFormat);
+        const F dstAlpha = ResolvePicaBlendFactorForColorFormat(blend.DestAlpha, framebufferColorFormat);
         const bool keepsDestination = blend.EquationRgb == E::Add && blend.EquationAlpha == E::Add &&
-                                      blend.SourceRgb == F::Zero && blend.DestRgb == F::One &&
-                                      blend.SourceAlpha == F::Zero && blend.DestAlpha == F::One;
+                                      srcRgb == F::Zero && dstRgb == F::One &&
+                                      srcAlpha == F::Zero && dstAlpha == F::One;
         if (keepsDestination) {
             return plan;
         }
         const bool identity = blend.EquationRgb == E::Add && blend.EquationAlpha == E::Add &&
-                              blend.SourceRgb == F::One && blend.DestRgb == F::Zero &&
-                              blend.SourceAlpha == F::One && blend.DestAlpha == F::Zero;
+                              srcRgb == F::One && dstRgb == F::Zero &&
+                              srcAlpha == F::One && dstAlpha == F::Zero;
         plan.ColorMask = mask;
         if (!identity) {
             plan.BlendEnable = true;
-            plan.UsesConstantColor = PicaBlendFactorUsesConstant(blend.SourceRgb) ||
-                                     PicaBlendFactorUsesConstant(blend.DestRgb) ||
-                                     PicaBlendFactorUsesConstant(blend.SourceAlpha) ||
-                                     PicaBlendFactorUsesConstant(blend.DestAlpha);
+            plan.UsesConstantColor = PicaBlendFactorUsesConstant(srcRgb) ||
+                                     PicaBlendFactorUsesConstant(dstRgb) ||
+                                     PicaBlendFactorUsesConstant(srcAlpha) ||
+                                     PicaBlendFactorUsesConstant(dstAlpha);
             plan.AlphaZeroKeepsDestination =
-                blend.EquationRgb == E::Add && blend.EquationAlpha == E::Add && blend.SourceRgb == F::SourceAlpha &&
-                (blend.DestRgb == F::One || blend.DestRgb == F::OneMinusSourceAlpha) &&
-                ((mask & 0x8U) == 0U || blend.DestAlpha == F::One || blend.DestAlpha == F::OneMinusSourceAlpha);
+                blend.EquationRgb == E::Add && blend.EquationAlpha == E::Add && srcRgb == F::SourceAlpha &&
+                (dstRgb == F::One || dstRgb == F::OneMinusSourceAlpha) &&
+                ((mask & 0x8U) == 0U || dstAlpha == F::One || dstAlpha == F::OneMinusSourceAlpha);
         }
         return plan;
     }

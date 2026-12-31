@@ -4605,6 +4605,113 @@ int main() {
         hookSlot = savedWarmHooks;
     }
 
+    // Direct-RT tiled-to-tiled DisplayTransfer bridge, accumulator & scheduler routing.
+    {
+        struct CaptureDirectTransferBackend final : Sm3dl::Renderer::PicaRenderBackend {
+            std::vector<Sm3dl::Renderer::PicaDisplayTransferView> SeenTransfers;
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView&, std::string*) override { return true; }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
+            bool SubmitPicaMemoryFill(const Sm3dl::Renderer::PicaMemoryFillView&, std::string*) override {
+                return true;
+            }
+            bool SubmitPicaDisplayTransfer(const Sm3dl::Renderer::PicaDisplayTransferView& transfer,
+                                           std::string*) override {
+                SeenTransfers.push_back(transfer);
+                return true;
+            }
+        } directBackend;
+
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission directSub{};
+        directSub.CompletionId = 801U;
+        directSub.AfterDrawSubmissionId = 1U;
+        directSub.InputPhysicalAddress = 0x18237FC0U;
+        directSub.OutputPhysicalAddress = 0x18381180U;
+        directSub.Transfer.InputSize = (400U << 16U) | 512U;
+        directSub.Transfer.OutputSize = (400U << 16U) | 512U;
+        directSub.Transfer.Flags = 0x02000020U; // scaling=2, dontSwizzle=1, RGBA8->RGBA8
+        directSub.SignalInterrupt = true;
+        directSub.DirectTargetCopy = true;
+
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDisplayTransfer(
+                    directBackend, directSub, false, &error, 2U, true),
+                error);
+        Require(directBackend.SeenTransfers.size() == 1U &&
+                    directBackend.SeenTransfers[0].DirectTargetCopy &&
+                    directBackend.SeenTransfers[0].InputWidth == 512U &&
+                    directBackend.SeenTransfers[0].InputHeight == 400U &&
+                    directBackend.SeenTransfers[0].OutputWidth == 256U &&
+                    directBackend.SeenTransfers[0].OutputHeight == 200U &&
+                    directBackend.SeenTransfers[0].MaterializeGuest,
+                "bridge must forward DirectTargetCopy=true with shifted 256x200 OutputWidth/OutputHeight");
+
+        // Scheduler: DirectTargetCopy participates in HasPendingRawCopyCompletion,
+        // ViewDependencyWork, HasUncapturedRawCopy, and executes cleanly under
+        // both DependencyFlush and CurrentFrame (including skipBottomScreen=true).
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler directSched;
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan dUpper = firstPlan;
+        dUpper.SubmissionId = 1U;
+        dUpper.State.Framebuffer.ColorPhysicalAddress = 0x18237FC0U;
+        dUpper.State.Framebuffer.Width = 512U;
+        dUpper.State.Framebuffer.Height = 400U;
+        dUpper.State.Framebuffer.ColorWriteEnabled = true;
+
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission topLcd{};
+        topLcd.CompletionId = 802U;
+        topLcd.AfterDrawSubmissionId = 1U;
+        topLcd.InputPhysicalAddress = 0x18237FC0U;
+        topLcd.OutputPhysicalAddress = 0x18300000U;
+        topLcd.Transfer.InputSize = (400U << 16U) | 512U;
+        topLcd.Transfer.OutputSize = (400U << 16U) | 240U;
+        topLcd.Transfer.Flags = 0x01001000U;
+        topLcd.SignalInterrupt = true;
+
+        directSched.Capture(dUpper);
+        directSched.Capture(directSub);
+        Require(directSched.HasPendingRawCopyCompletion(),
+                "HasPendingRawCopyCompletion must detect pending DirectTargetCopy");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample depSample;
+        Require(directSched.ViewDependencyWork(depSample) && depSample.DisplayTransfers.size() == 1U &&
+                    depSample.DisplayTransfers[0].DirectTargetCopy,
+                "ViewDependencyWork must surface pending DirectTargetCopy");
+        directBackend.SeenTransfers.clear();
+        directSched.BeginPresentation(1U);
+        Require(directSched.Execute(
+                    directBackend, depSample, 1U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::DependencyFlush,
+                    false, &error),
+                error);
+        Require(!directSched.HasPendingRawCopyCompletion() &&
+                    directBackend.SeenTransfers.size() == 1U &&
+                    directBackend.SeenTransfers[0].DirectTargetCopy &&
+                    directBackend.SeenTransfers[0].MaterializeGuest,
+                "DependencyFlush must execute DirectTargetCopy with MaterializeGuest=true and clear pending flag");
+
+        directSched.Capture(topLcd);
+        const auto frame = directSched.FinishFrame(topLcd);
+        Require(frame.has_value(), "FinishFrame with DirectTargetCopy must succeed");
+        Require(directSched.HasUncapturedRawCopy(frame->DisplayTransfers, 2U),
+                "HasUncapturedRawCopy must detect uncaptured DirectTargetCopy in ns 2");
+
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample presSample;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*frame, presSample), "view DirectTargetCopy frame");
+        directBackend.SeenTransfers.clear();
+        directSched.SetSkipBottomScreen(true);
+        directSched.BeginPresentation(1U);
+        Require(directSched.Execute(
+                    directBackend, presSample, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+        bool sawDirectInNs2 = false;
+        for (const auto& t : directBackend.SeenTransfers) {
+            if (t.DirectTargetCopy && t.CompletionId == 801U && !t.MaterializeGuest) {
+                sawDirectInNs2 = true;
+            }
+        }
+        Require(sawDirectInNs2 && !directSched.HasUncapturedRawCopy(frame->DisplayTransfers, 2U),
+                "CurrentFrame with skipBottomScreen=true must execute DirectTargetCopy in ns 2 without skipping it");
+    }
+
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";
     return 0;
 }

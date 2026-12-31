@@ -724,6 +724,14 @@ struct Sm3dlPicaDisplayTransferSubmission {
     // > 0: the picture shows through a circle inscribed in the presentation
     // rectangle (soft edge), blended over what is already presented.
     float PresentRoundMask = 0.0F;
+    // SetGpuRawCopyDisplayTransfers: true for a tiled -> tiled display transfer
+    // directly out of a live GPU color render target whose output is registered
+    // as a GPU copy producer (no CPU round trip).
+    bool DirectTargetCopy = false;
+
+    [[nodiscard]] bool IsCopyProducerTransfer() const noexcept {
+        return Transfer.TextureCopyBytes != 0U || !InputCopyReferences.empty() || DirectTargetCopy;
+    }
 };
 
 struct Sm3dlPicaMemoryFillSubmission {
@@ -1378,6 +1386,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool TrySubmitRawCopyDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer,
                                          uint32_t inputPhysical, bool& handled,
                                          std::string* error);
+    // SetGpuRawCopyDisplayTransfers: queues an eligible tiled -> tiled display
+    // transfer directly out of a live GPU color render target as a GPU copy
+    // producer (handled = true), or falls back to the existing transfer path.
+    bool TrySubmitDirectTargetCopyDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer,
+                                                  uint32_t inputTarget, uint16_t inputLineOffset,
+                                                  bool& handled, std::string* error);
 
     struct CertStampBatch {
         std::array<uint64_t*, 16> Targets{};
