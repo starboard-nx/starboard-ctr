@@ -11005,6 +11005,113 @@ bool InterpolateRigidTransform3x4(
     return InterpolateRigidTransform3x4Fallback(before, after, alpha, colOkB, output, absQuatDotOut);
 }
 
+// World-origin-invariant rigid interpolation for camera/view 3x4 transforms
+// V = [M3x3 | t] where t = -M3x3 * C_world. Linearly lerping view-space t
+// while SLERPing R introduces radial sag (1 - cos(dtheta/2)) * |C_world| at
+// alpha = 0.5, shaking near ground at large world coordinates. Inverting to
+// world camera position C in double precision, lerping C(alpha), and
+// reconstructing t(alpha) = -M3x3(alpha) * C(alpha) removes the sag completely.
+// When requireOriginDominance is true (single-matrix ModelView shaders without
+// a separate Model matrix), uses camera-pivot only when |C_b - C_a|^2 <
+// |t_b - t_a|^2 so orbiting camera/static world draws stay sag-free while local
+// spinning objects under a fixed camera keep linear translation.
+template <bool UseColumns>
+bool BlendCameraViewDecomposed3x4(
+    const DecomposedRigid3x4& dA, const DecomposedRigid3x4& dB,
+    float alpha, std::array<float, 4>* output,
+    bool requireOriginDominance) noexcept {
+    if (dA.Reflected != dB.Reflected) return false;
+    for (int j = 0; j < 3; ++j) {
+        if (!(std::fabs(dA.Scale[j]) > 1.0e-6F) || !(std::fabs(dB.Scale[j]) > 1.0e-6F)) {
+            return false;
+        }
+    }
+    double cA[3]{};
+    double cB[3]{};
+    if constexpr (UseColumns) {
+        for (int j = 0; j < 3; ++j) {
+            const double rtA = double(dA.R[0][j]) * double(dA.Translation[0]) +
+                               double(dA.R[1][j]) * double(dA.Translation[1]) +
+                               double(dA.R[2][j]) * double(dA.Translation[2]);
+            const double rtB = double(dB.R[0][j]) * double(dB.Translation[0]) +
+                               double(dB.R[1][j]) * double(dB.Translation[1]) +
+                               double(dB.R[2][j]) * double(dB.Translation[2]);
+            cA[j] = -rtA / double(dA.Scale[j]);
+            cB[j] = -rtB / double(dB.Scale[j]);
+        }
+    } else {
+        const double isA[3] = {double(dA.Translation[0]) / double(dA.Scale[0]),
+                               double(dA.Translation[1]) / double(dA.Scale[1]),
+                               double(dA.Translation[2]) / double(dA.Scale[2])};
+        const double isB[3] = {double(dB.Translation[0]) / double(dB.Scale[0]),
+                               double(dB.Translation[1]) / double(dB.Scale[1]),
+                               double(dB.Translation[2]) / double(dB.Scale[2])};
+        for (int j = 0; j < 3; ++j) {
+            cA[j] = -(double(dA.R[0][j]) * isA[0] + double(dA.R[1][j]) * isA[1] + double(dA.R[2][j]) * isA[2]);
+            cB[j] = -(double(dB.R[0][j]) * isB[0] + double(dB.R[1][j]) * isB[1] + double(dB.R[2][j]) * isB[2]);
+        }
+    }
+    if (!BlendDecomposedRigid3x4<UseColumns>(dA, dB, alpha, output)) {
+        return false;
+    }
+    if (requireOriginDominance) {
+        const double dc0 = cB[0] - cA[0];
+        const double dc1 = cB[1] - cA[1];
+        const double dc2 = cB[2] - cA[2];
+        const double dt0 = double(dB.Translation[0]) - double(dA.Translation[0]);
+        const double dt1 = double(dB.Translation[1]) - double(dA.Translation[1]);
+        const double dt2 = double(dB.Translation[2]) - double(dA.Translation[2]);
+        if (!(dc0 * dc0 + dc1 * dc1 + dc2 * dc2 < dt0 * dt0 + dt1 * dt1 + dt2 * dt2)) {
+            return true;
+        }
+    }
+    const double a = double(alpha);
+    const double oneMinusA = 1.0 - a;
+    const double cM[3] = {
+        oneMinusA * cA[0] + a * cB[0],
+        oneMinusA * cA[1] + a * cB[1],
+        oneMinusA * cA[2] + a * cB[2],
+    };
+    const float t0 = static_cast<float>(
+        -(double(output[0][0]) * cM[0] + double(output[0][1]) * cM[1] + double(output[0][2]) * cM[2]));
+    const float t1 = static_cast<float>(
+        -(double(output[1][0]) * cM[0] + double(output[1][1]) * cM[1] + double(output[1][2]) * cM[2]));
+    const float t2 = static_cast<float>(
+        -(double(output[2][0]) * cM[0] + double(output[2][1]) * cM[1] + double(output[2][2]) * cM[2]));
+    if (PlainFloat(t0) && PlainFloat(t1) && PlainFloat(t2)) [[likely]] {
+        output[0][3] = t0;
+        output[1][3] = t1;
+        output[2][3] = t2;
+    }
+    return true;
+}
+
+bool InterpolateCameraViewTransform3x4(
+    const std::array<float, 4>* before,
+    const std::array<float, 4>* after,
+    float alpha, std::array<float, 4>* output,
+    bool requireOriginDominance = false) noexcept {
+    if (Matrix3x3RowsEqual(before, after)) {
+        return InterpolateRigidTransform3x4(before, after, alpha, output);
+    }
+    DecomposedRigid3x4 colA, colB;
+    float colCosA = 1.0F, colCosB = 1.0F;
+    const bool colOk = TryDecomposeRigid3x4<true>(before, colA, colCosA) &&
+                       TryDecomposeRigid3x4<true>(after, colB, colCosB);
+    if (colOk && colCosA == 0.0F && colCosB == 0.0F) [[likely]] {
+        return BlendCameraViewDecomposed3x4<true>(colA, colB, alpha, output, requireOriginDominance);
+    }
+    DecomposedRigid3x4 rowA, rowB;
+    float rowCosA = 1.0F, rowCosB = 1.0F;
+    const bool rowOk = TryDecomposeRigid3x4<false>(before, rowA, rowCosA) &&
+                       TryDecomposeRigid3x4<false>(after, rowB, rowCosB);
+    if (!colOk && !rowOk) return false;
+    if (rowOk && (!colOk || std::max(rowCosA, rowCosB) < std::max(colCosA, colCosB))) {
+        return BlendCameraViewDecomposed3x4<false>(rowA, rowB, alpha, output, requireOriginDominance);
+    }
+    return colOk && BlendCameraViewDecomposed3x4<true>(colA, colB, alpha, output, requireOriginDominance);
+}
+
 inline bool BlendCachedPolarTransform3x4(
     const float qa[4], const float sa[3][3], const float transA[3], bool reflA,
     const float qb[4], const float sb[3][3], const float transB[3], bool reflB,
@@ -12505,6 +12612,36 @@ void ApplyRigidUniformMatrixGroups(
         }
         if (dp4Rows.HasView && dp4Rows.ViewFirstRow + 3U <= kRows) {
             const size_t viewFirst = dp4Rows.ViewFirstRow;
+            const bool requireOriginDominance = !dp4Rows.HasModel;
+            const auto processCameraViewGroup = [&]() noexcept -> bool {
+                if (!isFree3(viewFirst)) return false;
+                const bool changed = !Rows3Equal(&before[viewFirst], &after[viewFirst]);
+                if (!changed) {
+                    if (IsRigidTransform3x3(&before[viewFirst])) {
+                        markHandled3(viewFirst);
+                        return true;
+                    }
+                    return false;
+                }
+                if (leadMoves != nullptr &&
+                    !((*leadMoves)[viewFirst] && (*leadMoves)[viewFirst + 1U] &&
+                      (*leadMoves)[viewFirst + 2U])) {
+                    if (IsRigidTransform3x3(&before[viewFirst]) &&
+                        IsRigidTransform3x3(&after[viewFirst])) {
+                        markHandled3(viewFirst);
+                        return true;
+                    }
+                    return false;
+                }
+                if (InterpolateCameraViewTransform3x4(&before[viewFirst], &after[viewFirst], alpha,
+                                                      &vertexUniforms.Floats[viewFirst],
+                                                      requireOriginDominance)) {
+                    markModified3(viewFirst);
+                    markHandled3(viewFirst);
+                    return true;
+                }
+                return false;
+            };
             bool viewMemoHandled = false;
             if (cameraMemo != nullptr && leadMoves == nullptr &&
                 alpha > 0.0F && alpha < 1.0F && isFree3(viewFirst) &&
@@ -12520,7 +12657,7 @@ void ApplyRigidUniformMatrixGroups(
                     }
                     viewMemoHandled = true;
                 } else {
-                    const bool ok = processDirectGroup(viewFirst);
+                    const bool ok = processCameraViewGroup();
                     if (ok) {
                         std::memcpy(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst], 48U);
                         std::memcpy(cameraMemo->Dp4ViewCur.data(), &after[viewFirst], 48U);
@@ -12533,7 +12670,7 @@ void ApplyRigidUniformMatrixGroups(
                 }
             }
             if (!viewMemoHandled) {
-                (void)processDirectGroup(viewFirst);
+                (void)processCameraViewGroup();
             }
         }
         if (dp4Rows.HasModel && dp4Rows.ModelFirstRow + 3U <= kRows) {
@@ -14065,8 +14202,9 @@ void InterpolateVisualVertexUniforms(
                         alpha > 0.0F && alpha < 1.0F && RigidMatrixBlendEnabled() &&
                         viewFirst + 3U <= vertexUniforms.Floats.size() &&
                         !Rows3Equal(&before[viewFirst], &after[viewFirst]) &&
-                        InterpolateRigidTransform3x4(&before[viewFirst], &after[viewFirst], alpha,
-                                                     &vertexUniforms.Floats[viewFirst]);
+                        InterpolateCameraViewTransform3x4(&before[viewFirst], &after[viewFirst], alpha,
+                                                          &vertexUniforms.Floats[viewFirst],
+                                                          !dp4Rows.HasModel);
                     if (!useRigid) {
                         blendRowRange(viewFirst, 3U);
                     }
@@ -14476,10 +14614,10 @@ void InterpolateVisualVertexUniforms(
                     markModifiedRange(viewFirst, 3U);
                     return;
                 }
-            } else if (InterpolateRigidTransform3x4Cached(
+            } else if (InterpolateCameraViewTransform3x4(
                            &before[viewFirst], &after[viewFirst], alpha,
-                           std::bit_cast<uint32_t>(alpha),
-                           &vertexUniforms.Floats[viewFirst])) {
+                           &vertexUniforms.Floats[viewFirst],
+                           !currentProgram->HasDp4Model)) {
                 if (cameraMemo != nullptr) {
                     std::memcpy(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst], 48U);
                     std::memcpy(cameraMemo->Dp4ViewCur.data(), &after[viewFirst], 48U);
@@ -14682,6 +14820,10 @@ void InterpolateVisualVertexUniforms(
                     uint16_t TexInputRegMask = 0xFFFFU;
                     std::array<PicaVertexProgramCpuDetail::CondUniformSnap, 8> CondSnapshot{};
                     uint8_t CondSnapshotCount = 0U;
+                    std::array<uint64_t, 2> TexSliceReadMask{};
+                    std::array<PicaVertexProgramCpuDetail::CondUniformSnap, 8> TexSliceCondSnapshot{};
+                    uint8_t TexSliceCondSnapshotCount = 0U;
+                    bool TexSliceValid = false;
                     bool StaticTaint = false;
                     bool StaticTexIsolated = false;
                     bool AnyTexMapped = false;
@@ -14702,6 +14844,10 @@ void InterpolateVisualVertexUniforms(
                     uint16_t TexInputRegMask = 0xFFFFU;
                     std::array<PicaVertexProgramCpuDetail::CondUniformSnap, 8> CondSnapshot{};
                     uint8_t CondSnapshotCount = 0U;
+                    std::array<uint64_t, 2> TexSliceReadMask{};
+                    std::array<PicaVertexProgramCpuDetail::CondUniformSnap, 8> TexSliceCondSnapshot{};
+                    uint8_t TexSliceCondSnapshotCount = 0U;
+                    bool TexSliceValid = false;
                     bool StaticTaint = false;
                     bool StaticTexIsolated = false;
                     bool AnyTexMapped = false;
@@ -14732,6 +14878,10 @@ void InterpolateVisualVertexUniforms(
                 uint16_t texInputRegMask = 0xFFFFU;
                 std::array<PicaVertexProgramCpuDetail::CondUniformSnap, 8> condSnapshot{};
                 uint8_t condSnapshotCount = 0U;
+                std::array<uint64_t, 2> texSliceReadMask{};
+                std::array<PicaVertexProgramCpuDetail::CondUniformSnap, 8> texSliceCondSnapshot{};
+                uint8_t texSliceCondSnapshotCount = 0U;
+                bool texSliceValidCached = false;
                 bool staticTaint = false;
                 bool staticTexIsolated = false;
                 bool anyTexMapped = false;
@@ -14758,7 +14908,10 @@ void InterpolateVisualVertexUniforms(
                          Sm3dlPicaBytesEqualFixed16<64>(&l1Slot.RawInts, &rawInts)) &&
                         Sm3dlPicaBytesEqualFixed16<48>(&l1Slot.Sem, &outSem) &&
                         (l1Slot.CondSnapshotCount == 0U ||
-                         matchesInlineCondSnap(l1Slot.CondSnapshot, l1Slot.CondSnapshotCount, before, after));
+                         matchesInlineCondSnap(l1Slot.CondSnapshot, l1Slot.CondSnapshotCount, before, after)) &&
+                        (l1Slot.TexSliceCondSnapshotCount == 0U ||
+                         matchesInlineCondSnap(l1Slot.TexSliceCondSnapshot, l1Slot.TexSliceCondSnapshotCount,
+                                               before, after));
                     if (metaMatch) [[likely]] {
                         if (noChangedPure) [[likely]] {
                             pureRows = {0ULL, 0ULL};
@@ -14773,6 +14926,10 @@ void InterpolateVisualVertexUniforms(
                             texInputRegMask = l1Slot.TexInputRegMask;
                             condSnapshot = l1Slot.CondSnapshot;
                             condSnapshotCount = l1Slot.CondSnapshotCount;
+                            texSliceReadMask = l1Slot.TexSliceReadMask;
+                            texSliceCondSnapshot = l1Slot.TexSliceCondSnapshot;
+                            texSliceCondSnapshotCount = l1Slot.TexSliceCondSnapshotCount;
+                            texSliceValidCached = l1Slot.TexSliceValid;
                             staticTaint = l1Slot.StaticTaint;
                             staticTexIsolated = l1Slot.StaticTexIsolated;
                             anyTexMapped = l1Slot.AnyTexMapped;
@@ -14795,7 +14952,10 @@ void InterpolateVisualVertexUniforms(
                             entry.BooleanMask == current.VertexShader.Uniforms.BooleanMask &&
                             entry.Integers == ints && entry.Semantics == outSem &&
                             (entry.CondSnapshotCount == 0U ||
-                             matchesInlineCondSnap(entry.CondSnapshot, entry.CondSnapshotCount, before, after))) {
+                             matchesInlineCondSnap(entry.CondSnapshot, entry.CondSnapshotCount, before, after)) &&
+                            (entry.TexSliceCondSnapshotCount == 0U ||
+                             matchesInlineCondSnap(entry.TexSliceCondSnapshot, entry.TexSliceCondSnapshotCount,
+                                                   before, after))) {
                             pureRows = entry.PureRows;
                             texRowsMask = entry.TexRows;
                             texCoordRows = entry.TexCoordRows;
@@ -14805,6 +14965,10 @@ void InterpolateVisualVertexUniforms(
                             texInputRegMask = entry.TexInputRegMask;
                             condSnapshot = entry.CondSnapshot;
                             condSnapshotCount = entry.CondSnapshotCount;
+                            texSliceReadMask = entry.TexSliceReadMask;
+                            texSliceCondSnapshot = entry.TexSliceCondSnapshot;
+                            texSliceCondSnapshotCount = entry.TexSliceCondSnapshotCount;
+                            texSliceValidCached = entry.TexSliceValid;
                             staticTaint = entry.StaticTaint;
                             staticTexIsolated = entry.StaticTexIsolated;
                             anyTexMapped = entry.AnyTexMapped;
@@ -14857,25 +15021,6 @@ void InterpolateVisualVertexUniforms(
                                 foldedCondReads = folded.CondUniformReads;
                                 condSnapshot = folded.CondSnapshot;
                                 condSnapshotCount = folded.CondSnapshotCount;
-                                if (texOutRegCount > 0U && texOutRegCount <= 4U) {
-                                    uint16_t unionInputs = 0U;
-                                    bool allCleanSlices = true;
-                                    for (size_t k = 0U; k < texOutRegCount; ++k) {
-                                        PicaVertexProgramOutputSession sess;
-                                        if (!sess.Init(cpuIn, texOutRegs[k]) ||
-                                            !sess.HasStraightLineSlice() ||
-                                            sess.Slice()->HasMova ||
-                                            sess.Slice()->HasDynamicBranch ||
-                                            (sess.Slice()->UsesFoldedFloatConds && condSnapshotCount == 0U)) {
-                                            allCleanSlices = false;
-                                            break;
-                                        }
-                                        unionInputs |= sess.Slice()->InputRegMask;
-                                    }
-                                    if (allCleanSlices) {
-                                        texInputRegMask = unionInputs;
-                                    }
-                                }
                             } else {
                                 skipTaintMemoStore = folded.OtherUniformMismatch;
                                 std::array<std::array<float, 4>, 16> taintInput{};
@@ -14887,6 +15032,60 @@ void InterpolateVisualVertexUniforms(
                                 const auto res = EvaluatePicaVertexProgramOnCpu(cpuIn, taintInput);
                                 if (res.Completed) {
                                     resolvedTaint = &taint;
+                                }
+                            }
+                            if (resolvedTaint != nullptr && texOutRegCount > 0U && texOutRegCount <= 4U) {
+                                uint16_t unionInputs = 0U;
+                                std::array<uint64_t, 2> unionReads{};
+                                std::array<PicaVertexProgramCpuDetail::CondUniformSnap, 8> localSnap{};
+                                uint8_t localSnapCount = 0U;
+                                bool allCleanSlices = true;
+                                for (size_t k = 0U; k < texOutRegCount; ++k) {
+                                    PicaVertexProgramOutputSession sess;
+                                    if (!sess.Init(cpuIn, texOutRegs[k]) ||
+                                        !sess.HasStraightLineSlice() ||
+                                        sess.Slice()->HasMova ||
+                                        sess.Slice()->HasDynamicBranch) {
+                                        allCleanSlices = false;
+                                        break;
+                                    }
+                                    const auto* sl = sess.Slice();
+                                    if (sl->UsesFoldedFloatConds) {
+                                        if (!PicaVertexProgramCpuDetail::MatchesCondUniformSnapshot(
+                                                sl->CondUniformSnapshot, before)) {
+                                            allCleanSlices = false;
+                                            break;
+                                        }
+                                        for (const auto& sn : sl->CondUniformSnapshot) {
+                                            bool seen = false;
+                                            for (uint8_t sIdx = 0U; sIdx < localSnapCount; ++sIdx) {
+                                                if (localSnap[sIdx].Row == sn.Row) {
+                                                    seen = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!seen) {
+                                                if (localSnapCount >= localSnap.size()) {
+                                                    allCleanSlices = false;
+                                                    break;
+                                                }
+                                                localSnap[localSnapCount++] = sn;
+                                            }
+                                        }
+                                        if (!allCleanSlices) break;
+                                    }
+                                    unionInputs |= sl->InputRegMask;
+                                    unionReads[0] |= sl->StaticUniformReads[0];
+                                    unionReads[1] |= sl->StaticUniformReads[1];
+                                }
+                                if (allCleanSlices) {
+                                    texSliceValidCached = true;
+                                    texSliceReadMask = unionReads;
+                                    texSliceCondSnapshot = localSnap;
+                                    texSliceCondSnapshotCount = localSnapCount;
+                                    if (staticTexIsolated) {
+                                        texInputRegMask = unionInputs;
+                                    }
                                 }
                             }
                             if (resolvedTaint != nullptr) {
@@ -14930,7 +15129,9 @@ void InterpolateVisualVertexUniforms(
                                                  currentProgram->MainOffset, current.VertexShader.Uniforms.BooleanMask,
                                                  ints, outSem, pureRows, texRowsMask, texCoordRows, texAliased,
                                                  texOutRegs, texOutRegCount, texInputRegMask, condSnapshot,
-                                                 condSnapshotCount, staticTaint, staticTexIsolated, anyTexMapped});
+                                                 condSnapshotCount, texSliceReadMask, texSliceCondSnapshot,
+                                                 texSliceCondSnapshotCount, texSliceValidCached, staticTaint,
+                                                 staticTexIsolated, anyTexMapped});
                         }
                     }
                     if (!skipTaintMemoStore) {
@@ -14949,6 +15150,10 @@ void InterpolateVisualVertexUniforms(
                         l1Slot.TexInputRegMask = texInputRegMask;
                         l1Slot.CondSnapshot = condSnapshot;
                         l1Slot.CondSnapshotCount = condSnapshotCount;
+                        l1Slot.TexSliceReadMask = texSliceReadMask;
+                        l1Slot.TexSliceCondSnapshot = texSliceCondSnapshot;
+                        l1Slot.TexSliceCondSnapshotCount = texSliceCondSnapshotCount;
+                        l1Slot.TexSliceValid = texSliceValidCached;
                         l1Slot.StaticTaint = staticTaint;
                         l1Slot.StaticTexIsolated = staticTexIsolated;
                         l1Slot.AnyTexMapped = anyTexMapped;
@@ -15090,6 +15295,11 @@ void InterpolateVisualVertexUniforms(
                         // reached by `activePure` so unrelated changing rows on
                         // another texcoord (e.g. environment-map View*Model on
                         // texcoord2) do not invalidate scrolling UV memo hits.
+                        // When straight-line zero-MOVA texcoord output slices are
+                        // proven valid, intersect with exact slice uniform reads so
+                        // unrelated controlRows from dynamic taint (e.g. lighting or
+                        // skinning branches touching View/Model matrices) never
+                        // poison canMemoProbe.
                         std::array<uint64_t, 2> memoTexRows{};
                         for (size_t tc = 0; tc < 6U; ++tc) {
                             if (((texCoordRows[tc][0] & activePure0) | (texCoordRows[tc][1] & activePure1)) != 0U) {
@@ -15099,6 +15309,10 @@ void InterpolateVisualVertexUniforms(
                         }
                         if ((memoTexRows[0] | memoTexRows[1]) == 0U) {
                             memoTexRows = texRowsMask;
+                        }
+                        if (texSliceValidCached) {
+                            memoTexRows[0] &= texSliceReadMask[0];
+                            memoTexRows[1] &= texSliceReadMask[1];
                         }
                         std::array<uint32_t, 96> curUnchangedBits{};
                         uint8_t curUnchangedCount = 0U;
@@ -15286,12 +15500,13 @@ void InterpolateVisualVertexUniforms(
                                 if (arity >= 4U) vA[r][3] = 1.0F;
                             }
 
-                            // BW17-2 / Wave 55: Build straight-line zero-MOVA texcoord output
-                            // slices whenever available (even when the full shader has MOVA in
-                            // position/skinning!). When staticTexIsolated is true, useTexSlice
-                            // skips full-shader evals completely; when !staticTexIsolated,
-                            // texSlicesValid still enables fast slice-first screening and
-                            // zero-eval negative PureAffineFastHit caching for provenCount==0.
+                            // BW17-2 / Wave 55 / Wave 56: Only initialize texcoord slices when
+                            // taintMemo proved texOutRegs have clean straight-line zero-MOVA
+                            // slices (avoiding wasted slice builds on unsliceable shaders AND
+                            // on non-isolated pendingVerify hits). When texSlicesValid is true
+                            // on a non-isolated (e.g. MOVA-skinned) draw, run fast evalSlice
+                            // screening first and call full-program evalAt ONLY for components
+                            // that pass all texcoord slope checks.
                             static thread_local std::array<std::array<float, 4>, 96> texScratchBefore{};
                             static thread_local std::array<std::array<float, 4>, 96> texScratchAfter{};
                             std::array<PicaVertexProgramOutputSession, 4> texSessions;
@@ -15301,7 +15516,10 @@ void InterpolateVisualVertexUniforms(
                             bool texSlicesValid = false;
                             bool useTexSlice = false;
                             bool afterScratchReady = false;
-                            if (texOutRegCount > 0U && texOutRegCount <= texSessions.size()) {
+                            const bool wantTexSlices =
+                                texSliceValidCached && texOutRegCount > 0U && texOutRegCount <= texSessions.size() &&
+                                (staticTexIsolated || pendingVerifyMemoIdx >= probeMemo.size());
+                            if (wantTexSlices) {
                                 PicaVertexProgramCpuInput sliceIn{};
                                 sliceIn.Program = *currentProgram->ProgramWords;
                                 sliceIn.Swizzles = *currentProgram->SwizzleWords;
@@ -15352,21 +15570,22 @@ void InterpolateVisualVertexUniforms(
                                 }
                                 if (allOk) {
                                     texSlicesValid = true;
-                                    if (staticTexIsolated) {
-                                        for (size_t w = 0; w < 2U; ++w) {
-                                            uint64_t bits = sliceReadMask[w];
-                                            while (bits != 0ULL) {
-                                                const size_t r = w * 64U + static_cast<size_t>(std::countr_zero(bits));
-                                                bits &= bits - 1ULL;
-                                                if (r < 96U) texScratchBefore[r] = before[r];
-                                            }
+                                    for (size_t w = 0; w < 2U; ++w) {
+                                        uint64_t bits = sliceReadMask[w];
+                                        while (bits != 0ULL) {
+                                            const size_t r = w * 64U + static_cast<size_t>(std::countr_zero(bits));
+                                            bits &= bits - 1ULL;
+                                            if (r < 96U) texScratchBefore[r] = before[r];
                                         }
+                                    }
+                                    if (staticTexIsolated) {
                                         useTexSlice = true;
                                     }
                                 }
                             }
+                            const bool sliceScreenNonIsolated = !useTexSlice && texSlicesValid;
                             const auto ensureAfterScratch = [&]() noexcept {
-                                if (!useTexSlice || afterScratchReady) return;
+                                if ((!useTexSlice && !sliceScreenNonIsolated) || afterScratchReady) return;
                                 for (size_t w = 0; w < 2U; ++w) {
                                     uint64_t bits = sliceReadMask[w];
                                     while (bits != 0ULL) {
@@ -15416,7 +15635,9 @@ void InterpolateVisualVertexUniforms(
                                 }
                                 return true;
                             };
-                            const auto baseBA = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(before, vA);
+                            const auto baseBA = (useTexSlice || (sliceScreenNonIsolated && pendingVerifyMemoIdx >= probeMemo.size()))
+                                                    ? evalSlice(&texScratchBefore, vA)
+                                                    : evalAt(before, vA);
                             if (pendingVerifyMemoIdx < probeMemo.size() && baseBA.Completed) {
                                 const auto& entry = probeMemo[pendingVerifyMemoIdx];
                                 PicaVertexProgramCpuResult testBA{};
@@ -15486,9 +15707,10 @@ void InterpolateVisualVertexUniforms(
                                     if (arity >= 3U) vB[r][2] = 0.19F + 0.061F * float(r);
                                     if (arity >= 4U) vB[r][3] = 0.37F + 0.023F * float(r);
                                 }
-                                const auto baseBB = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(before, vB);
+                                const bool evalStagesWithSlice = useTexSlice || sliceScreenNonIsolated;
+                                const auto baseBB = evalStagesWithSlice ? evalSlice(&texScratchBefore, vB) : evalAt(before, vB);
                                 if (baseBB.Completed) {
-                                    if (!useTexSlice) {
+                                    if (!evalStagesWithSlice) {
                                         texScratchBefore = before;
                                     }
                                     bool fullScratchAfterReady = false;
@@ -15496,6 +15718,14 @@ void InterpolateVisualVertexUniforms(
                                     bool afterBaseCompleted = false;
                                     PicaVertexProgramCpuResult baseAA{};
                                     PicaVertexProgramCpuResult baseAB{};
+                                    bool fullNonTexReady = false;
+                                    bool fullNonTexCompleted = false;
+                                    PicaVertexProgramCpuResult fullBaseBA{};
+                                    PicaVertexProgramCpuResult fullBaseBB{};
+                                    PicaVertexProgramCpuResult fullBaseAA{};
+                                    PicaVertexProgramCpuResult fullBaseAB{};
+                                    static thread_local std::array<std::array<float, 4>, 96> fullVerifyBefore{};
+                                    static thread_local std::array<std::array<float, 4>, 96> fullVerifyAfter{};
                                     constexpr float kProbeDelta = 0.25F;
                                     // Exact necessary spread bound for the 8-sample check:
                                     // if maxS - minS <= 1e-4 * max(1, |meanS|), then since
@@ -15513,10 +15743,11 @@ void InterpolateVisualVertexUniforms(
                                         // vertex-dependent UV scales/rotations and aliased/leaking
                                         // uniforms immediately before running the remaining 6 evals.
                                         texScratchBefore[row][comp] = origB + kProbeDelta;
-                                        const auto bAp = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(texScratchBefore, vA);
-                                        const auto bBp = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(texScratchBefore, vB);
+                                        const auto bAp = evalStagesWithSlice ? evalSlice(&texScratchBefore, vA) : evalAt(texScratchBefore, vA);
+                                        const auto bBp = evalStagesWithSlice ? evalSlice(&texScratchBefore, vB) : evalAt(texScratchBefore, vB);
                                         if (!bAp.Completed || !bBp.Completed ||
-                                            !nonTexUnchanged(bAp, baseBA) || !nonTexUnchanged(bBp, baseBB)) {
+                                            (!sliceScreenNonIsolated &&
+                                             (!nonTexUnchanged(bAp, baseBA) || !nonTexUnchanged(bBp, baseBB)))) {
                                             texScratchBefore[row][comp] = origB;
                                             continue;
                                         }
@@ -15553,11 +15784,12 @@ void InterpolateVisualVertexUniforms(
 
                                         // Stage 2 (2 evals): -delta on before (vA, vB).
                                         texScratchBefore[row][comp] = origB - kProbeDelta;
-                                        const auto bAm = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(texScratchBefore, vA);
-                                        const auto bBm = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(texScratchBefore, vB);
+                                        const auto bAm = evalStagesWithSlice ? evalSlice(&texScratchBefore, vA) : evalAt(texScratchBefore, vA);
+                                        const auto bBm = evalStagesWithSlice ? evalSlice(&texScratchBefore, vB) : evalAt(texScratchBefore, vB);
                                         texScratchBefore[row][comp] = origB;
                                         if (!bAm.Completed || !bBm.Completed ||
-                                            !nonTexUnchanged(bAm, baseBA) || !nonTexUnchanged(bBm, baseBB)) {
+                                            (!sliceScreenNonIsolated &&
+                                             (!nonTexUnchanged(bAm, baseBA) || !nonTexUnchanged(bBm, baseBB)))) {
                                             continue;
                                         }
                                         std::array<double, 6> s1Arr{};
@@ -15596,7 +15828,7 @@ void InterpolateVisualVertexUniforms(
                                         // the before-side derivative check.
                                         if (!afterBaseEvaluated) {
                                             afterBaseEvaluated = true;
-                                            if (useTexSlice) {
+                                            if (evalStagesWithSlice) {
                                                 ensureAfterScratch();
                                                 baseAA = evalSlice(&texScratchAfter, vA);
                                                 baseAB = evalSlice(&texScratchAfter, vB);
@@ -15618,18 +15850,19 @@ void InterpolateVisualVertexUniforms(
 
                                         // Stage 3 (4 evals): +/-delta on after (vA, vB).
                                         texScratchAfter[row][comp] = origA + kProbeDelta;
-                                        const auto aAp = useTexSlice ? evalSlice(&texScratchAfter, vA) : evalAt(texScratchAfter, vA);
-                                        const auto aBp = useTexSlice ? evalSlice(&texScratchAfter, vB) : evalAt(texScratchAfter, vB);
+                                        const auto aAp = evalStagesWithSlice ? evalSlice(&texScratchAfter, vA) : evalAt(texScratchAfter, vA);
+                                        const auto aBp = evalStagesWithSlice ? evalSlice(&texScratchAfter, vB) : evalAt(texScratchAfter, vB);
                                         texScratchAfter[row][comp] = origA - kProbeDelta;
-                                        const auto aAm = useTexSlice ? evalSlice(&texScratchAfter, vA) : evalAt(texScratchAfter, vA);
-                                        const auto aBm = useTexSlice ? evalSlice(&texScratchAfter, vB) : evalAt(texScratchAfter, vB);
+                                        const auto aAm = evalStagesWithSlice ? evalSlice(&texScratchAfter, vA) : evalAt(texScratchAfter, vA);
+                                        const auto aBm = evalStagesWithSlice ? evalSlice(&texScratchAfter, vB) : evalAt(texScratchAfter, vB);
                                         texScratchAfter[row][comp] = origA;
 
                                         if (!aAp.Completed || !aBp.Completed || !aAm.Completed || !aBm.Completed) {
                                             continue;
                                         }
-                                        if (!nonTexUnchanged(aAp, baseAA) || !nonTexUnchanged(aBp, baseAB) ||
-                                            !nonTexUnchanged(aAm, baseAA) || !nonTexUnchanged(aBm, baseAB)) {
+                                        if (!sliceScreenNonIsolated &&
+                                            (!nonTexUnchanged(aAp, baseAA) || !nonTexUnchanged(aBp, baseAB) ||
+                                             !nonTexUnchanged(aAm, baseAA) || !nonTexUnchanged(aBm, baseAB))) {
                                             continue;
                                         }
 
@@ -15674,6 +15907,47 @@ void InterpolateVisualVertexUniforms(
                                             }
                                             cand.Slopes[tc] = static_cast<float>(meanS);
                                             anyAffected = true;
+                                        }
+                                        if (valid && anyAffected && sliceScreenNonIsolated) {
+                                            if (!fullNonTexReady) {
+                                                fullNonTexReady = true;
+                                                fullVerifyBefore = before;
+                                                fullVerifyAfter = after;
+                                                fullBaseBA = evalAt(fullVerifyBefore, vA);
+                                                fullBaseBB = evalAt(fullVerifyBefore, vB);
+                                                fullBaseAA = evalAt(fullVerifyAfter, vA);
+                                                fullBaseAB = evalAt(fullVerifyAfter, vB);
+                                                fullNonTexCompleted =
+                                                    fullBaseBA.Completed && fullBaseBB.Completed &&
+                                                    fullBaseAA.Completed && fullBaseAB.Completed;
+                                            }
+                                            if (!fullNonTexCompleted) {
+                                                afterBaseFailed = true;
+                                                provenCount = 0U;
+                                                break;
+                                            }
+                                            fullVerifyBefore[row][comp] = origB + kProbeDelta;
+                                            const auto fbAp = evalAt(fullVerifyBefore, vA);
+                                            const auto fbBp = evalAt(fullVerifyBefore, vB);
+                                            fullVerifyBefore[row][comp] = origB - kProbeDelta;
+                                            const auto fbAm = evalAt(fullVerifyBefore, vA);
+                                            const auto fbBm = evalAt(fullVerifyBefore, vB);
+                                            fullVerifyBefore[row][comp] = origB;
+                                            fullVerifyAfter[row][comp] = origA + kProbeDelta;
+                                            const auto faAp = evalAt(fullVerifyAfter, vA);
+                                            const auto faBp = evalAt(fullVerifyAfter, vB);
+                                            fullVerifyAfter[row][comp] = origA - kProbeDelta;
+                                            const auto faAm = evalAt(fullVerifyAfter, vA);
+                                            const auto faBm = evalAt(fullVerifyAfter, vB);
+                                            fullVerifyAfter[row][comp] = origA;
+                                            if (!fbAp.Completed || !fbBp.Completed || !fbAm.Completed || !fbBm.Completed ||
+                                                !faAp.Completed || !faBp.Completed || !faAm.Completed || !faBm.Completed ||
+                                                !nonTexUnchanged(fbAp, fullBaseBA) || !nonTexUnchanged(fbBp, fullBaseBB) ||
+                                                !nonTexUnchanged(fbAm, fullBaseBA) || !nonTexUnchanged(fbBm, fullBaseBB) ||
+                                                !nonTexUnchanged(faAp, fullBaseAA) || !nonTexUnchanged(faBp, fullBaseAB) ||
+                                                !nonTexUnchanged(faAm, fullBaseAA) || !nonTexUnchanged(faBm, fullBaseAB)) {
+                                                valid = false;
+                                            }
                                         }
                                         if (valid && anyAffected) {
                                             proven[provenCount++] = cand;
@@ -20099,8 +20373,9 @@ void CarryVisualUniforms(const Fast::Renderer3ds::PicaVertexTransformLayout& lay
     const auto& fromM = movedIsPrevious ? movedF : ownF;
     const auto& toM = movedIsPrevious ? ownF : movedF;
     if (!(alpha > 0.0F && alpha < 1.0F && RigidMatrixBlendEnabled() &&
-          InterpolateRigidTransform3x4(fromM.data(), toM.data(), alpha,
-                                       &floats[layout.ViewFirstUniform]))) {
+          InterpolateCameraViewTransform3x4(fromM.data(), toM.data(), alpha,
+                                            &floats[layout.ViewFirstUniform],
+                                            layout.ModelRowCount < 3U))) {
         for (size_t r = 0; r < 3; ++r) {
             for (size_t c = 0; c < 4; ++c) {
                 floats[layout.ViewFirstUniform + r][c] =
@@ -20157,7 +20432,8 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             }
             const bool rigidOk =
                 RigidMatrixBlendEnabled() &&
-                InterpolateRigidTransform3x4(vPrevF.data(), vCurF.data(), alpha, viewAlphaF.data());
+                InterpolateCameraViewTransform3x4(vPrevF.data(), vCurF.data(), alpha, viewAlphaF.data(),
+                                                  /*requireOriginDominance=*/false);
             if (!rigidOk) {
                 for (size_t r = 0U; r < 3U; ++r) {
                     for (size_t col = 0U; col < 4U; ++col) {

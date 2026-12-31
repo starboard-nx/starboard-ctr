@@ -95,6 +95,9 @@ constexpr uint64_t kScanoutPostMsaaFastNoGiVibFragmentKey = 0xDE0C3D5CA0000020UL
 constexpr uint64_t kScanoutBloomDownVertexKey = 0xDE0C3D5CA0000021ULL;
 constexpr uint64_t kScanoutBloomDownMsaaVertexKey = 0xDE0C3D5CA0000022ULL;
 #endif
+#if defined(SM3DL_HAS_DIRECT_COPY_MSAA)
+constexpr uint64_t kScanoutDirectCopyMsaaFragmentKey = 0xDE0C3D5CA0000023ULL;
+#endif
 
 std::atomic<uint64_t> gLeanSmaaPostPasses{0U};
 
@@ -440,6 +443,10 @@ void GfxRenderingAPIDeko3d::InitPica() {
         kScanoutDepthResolveFragmentKey, std::span<const uint8_t>(kScanoutDepthResolveFragmentDksh));
     mScanoutColorResolveFragment = mShaders.Embedded(
         kScanoutColorResolveFragmentKey, std::span<const uint8_t>(kScanoutColorResolveFragmentDksh));
+#if defined(SM3DL_HAS_DIRECT_COPY_MSAA)
+    mScanoutDirectCopyMsaaFragment = mShaders.Embedded(
+        kScanoutDirectCopyMsaaFragmentKey, std::span<const uint8_t>(kScanoutDirectCopyMsaaFragmentDksh));
+#endif
     mScanoutAoMsaaFragment = mShaders.Embedded(
         kScanoutAoMsaaFragmentKey, std::span<const uint8_t>(kScanoutAoMsaaFragmentDksh));
     mScanoutPostMsaaFragment = mShaders.Embedded(
@@ -4409,12 +4416,36 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDirectTargetCopyDisplayTransfer(
         return false;
     }
     ApplyPendingPicaColorFills(*sourceKey, *sourceTarget);
-    // Resolve dirty hardware MSAA into 1x ColorView while keeping MsaaActive
-    // intact (zero MSAA exit/re-enter penalty for subsequent scene/bloom draws).
-    ResolvePicaTargetMsaaIfDirty(*sourceTarget, /*exitMsaa=*/false, /*fullExtent=*/false);
+    PicaTargets::DirectCopyMsaaShader msaaShader{};
+    bool useDirectMsaa =
+        Deko3d::ShouldUseDirectCopyMsaaDownsample(
+            sourceTarget->MsaaActive, sourceTarget->MsaaSamples, sourceTarget->MsaaColorDirty,
+            plan.HorizontalShift, plan.VerticalShift) &&
+        sourceTarget->MsaaMemory != nullptr &&
+        mScanoutVertex != nullptr && mScanoutDirectCopyMsaaFragment != nullptr;
+    if (useDirectMsaa) {
+        const uint32_t msaaSlot = mTargets.EnsureColorMsaaSampleSlot(*sourceTarget);
+        if (msaaSlot < PicaResources::kMaxImages) {
+            MarkDrawRun();
+            UnbindPicaGeometryShaderIfActive(mDevice.Cmd());
+            msaaShader.Vertex = mScanoutVertex;
+            msaaShader.Fragment = mScanoutDirectCopyMsaaFragment;
+            msaaShader.MsaaImageSlot = msaaSlot;
+            msaaShader.NearestSampler = mNearestClampSampler;
+            msaaShader.CodeWritten = mShaders.TakeCodeWritten();
+        } else {
+            useDirectMsaa = false;
+        }
+    }
+    if (!useDirectMsaa) {
+        // Resolve dirty hardware MSAA into 1x ColorView while keeping MsaaActive
+        // intact (zero MSAA exit/re-enter penalty for subsequent scene/bloom draws).
+        ResolvePicaTargetMsaaIfDirty(*sourceTarget, /*exitMsaa=*/false, /*fullExtent=*/false);
+    }
     bool targetRebound = false;
-    if (!mTargets.CaptureDirectTargetCopyDisplayTransfer(transfer, *sourceKey, *sourceTarget, plan, &targetRebound,
-                                                         &why)) {
+    if (!mTargets.CaptureDirectTargetCopyDisplayTransfer(
+            transfer, *sourceKey, *sourceTarget, plan, &targetRebound, &why,
+            useDirectMsaa ? &msaaShader : nullptr)) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("direct target copy failed: %s", why.c_str());
         }
@@ -4424,13 +4455,19 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDirectTargetCopyDisplayTransfer(
         return false;
     }
     if (targetRebound) {
+        const bool swizzleSet = mDrawState.ViewportSwizzleSet;
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
         mBoundTargetIsMsaa = false;
         mBoundDepthIsMsaa = false;
-        mDrawState.MultisampleValid = false;
-        mDrawState.ScissorValid = false;
-        mDrawState.TexturesValid = false;
+        if (useDirectMsaa) {
+            mDrawState.Reset();
+            mDrawState.ViewportSwizzleSet = swizzleSet;
+        } else {
+            mDrawState.MultisampleValid = false;
+            mDrawState.ScissorValid = false;
+            mDrawState.TexturesValid = false;
+        }
     }
     if (transfer.MaterializeGuest && mPhysicalMemoryComplete && !mPhysicalMemoryComplete(transfer.CompletionId)) {
         if (error != nullptr) {

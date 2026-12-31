@@ -2383,6 +2383,18 @@ int main() {
             }
             return inv;
         };
+        const auto midCameraView = [&](const Rows3& a, const Rows3& b, float midYawDeg) -> Rows3 {
+            const Rows3 invA = invertRigid(a);
+            const Rows3 invB = invertRigid(b);
+            const double cx = 0.5 * (double(invA[0][3]) + double(invB[0][3]));
+            const double cy = 0.5 * (double(invA[1][3]) + double(invB[1][3]));
+            const double cz = 0.5 * (double(invA[2][3]) + double(invB[2][3]));
+            Rows3 m = makeYawView(midYawDeg, 0.0F, 0.0F, 0.0F);
+            for (size_t r = 0; r < 3U; ++r) {
+                m[r][3] = static_cast<float>(-(double(m[r][0]) * cx + double(m[r][1]) * cy + double(m[r][2]) * cz));
+            }
+            return m;
+        };
         const Rows3 deltaForward = mulAffine(viewPrev, invertRigid(viewCur));
         const Rows3 deltaBackward = mulAffine(viewCur, invertRigid(viewPrev));
 
@@ -2541,9 +2553,9 @@ int main() {
                 Sm3dlPicaVisualFrameViewSample sample;
                 Check(tr.Sample(prev, cur, 0.5F, sample) && sample.Draws.size() == cur.Draws.size() + 1U,
                       "B48 carry_rows on: inserts previous-only c86-c92 draw");
-                // CarryVisualUniforms uses rigid SLERP for camera rotation (no chord shrinkage)
-                // and linear interpolation for translation: 0->12 deg yaw lands at exact 6 deg.
-                const Rows3 midView = makeYawView(6.0F, 2.0F, -2.0F, -4.5F);
+                // CarryVisualUniforms uses world-origin-invariant camera SLERP (Wave 56):
+                // 0->12 deg yaw lands at exact 6 deg with lerped world camera position C(0.5).
+                const Rows3 midView = midCameraView(viewPrev, viewCur, 6.0F);
                 bool sawCurrentCam = false;
                 bool sawInsertedPrev = false;
                 bool sawNonCamUntouched = false;
@@ -3100,9 +3112,8 @@ int main() {
                       "matched particle carry: sample succeeds");
 
                 // Matched world-space particle slots interpolate via V(alpha) * W(alpha)
-                // using rigid SLERP for camera yaw (0 -> 12 deg lands at exact 6 deg),
-                // matching the brazier/world scene camera without linear chord shrinkage.
-                const Rows3 midView = makeYawView(6.0F, 2.0F, -2.0F, -4.5F);
+                // using world-origin-invariant camera SLERP (Wave 56).
+                const Rows3 midView = midCameraView(viewPrev, viewCur, 6.0F);
                 const Rows3 expectMatchedCur = mulAffine(midView, worldP);
                 bool okMatchedFlame = false;
                 bool okMatchedHud = false;
@@ -7697,12 +7708,25 @@ int main() {
             Check(staticFlameSkipped, "Wave 23-1: stationary non-moving SPBD batch on stationary camera skips override");
         }
 
+        const auto midCameraView = [&](const Rows3& a, const Rows3& b, float midYawDeg) -> Rows3 {
+            const Rows3 invA = invertRigid(a);
+            const Rows3 invB = invertRigid(b);
+            const double cx = 0.5 * (double(invA[0][3]) + double(invB[0][3]));
+            const double cy = 0.5 * (double(invA[1][3]) + double(invB[1][3]));
+            const double cz = 0.5 * (double(invA[2][3]) + double(invB[2][3]));
+            Rows3 m = makeYawView(midYawDeg, 0.0F, 0.0F, 0.0F);
+            for (size_t r = 0; r < 3U; ++r) {
+                m[r][3] = static_cast<float>(-(double(m[r][0]) * cx + double(m[r][1]) * cy + double(m[r][2]) * cz));
+            }
+            return m;
+        };
+
         // Test 2: Moving camera + SPBD particle expiration/spawn (slot shift & VertexCount change)
         // + rank-2 flat billboard + negative-determinant safety fallback.
         {
             const Rows3 viewPrev = makeYawView(0.0F, 0.0F, -100.0F, -800.0F);
             const Rows3 viewCur = makeYawView(10.0F, 40.0F, -100.0F, -780.0F);
-            const Rows3 viewMid = makeYawView(5.0F, 20.0F, -100.0F, -790.0F);
+            const Rows3 viewMid = midCameraView(viewPrev, viewCur, 5.0F);
             const Rows3 deltaForward = mulAffine(viewPrev, invertRigid(viewCur));
 
             // Prev batch (3 particles = 18 verts):
@@ -7794,7 +7818,7 @@ int main() {
             const Rows3 v0 = makeYawView(0.0F, 0.0F, -100.0F, -800.0F);
             const Rows3 v1 = makeYawView(2.0F, 10.0F, -100.0F, -800.0F);
             const Rows3 v2 = makeYawView(4.0F, 20.0F, -100.0F, -800.0F);
-            const Rows3 vMid12 = makeYawView(3.0F, 15.0F, -100.0F, -800.0F);
+            const Rows3 vMid12 = midCameraView(v1, v2, 3.0F);
 
             const auto makeEmbers = [&](size_t count, float yOffset, const Rows3& viewRows) {
                 std::vector<Rows3> mats;
@@ -10692,6 +10716,180 @@ int main() {
                             const auto& midC30 = mid.Draws[0].VertexUniforms->Floats[30];
                             Check(std::fabs(midC30[0] - 0.5F) < 0.01F && std::fabs(midC30[1] - 0.5F) < 0.01F,
                                   "Wave 55 3C: active-MOVA rotating UV matrix stays linear (0.5, 0.5)");
+                        }
+                    }
+
+                    // Wave 56 Item 5: World-origin-invariant camera/view interpolation
+                    // eliminates +-3 px near-ground sag when orbiting at large world
+                    // coordinates (|camPos| = 5000), while preserving exact linear
+                    // translation for local spinning objects under !HasModel.
+                    {
+                        const auto encDp4 = [](uint32_t dst, uint32_t src1, uint32_t src2, uint32_t swz) -> uint32_t {
+                            return (0x02U << 26U) | (dst << 21U) | (src1 << 12U) | (src2 << 7U) | swz;
+                        };
+                        const auto encSwz = [](uint32_t mask) -> uint32_t {
+                            return (mask & 0xFU) | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+                        };
+                        auto camSwz = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                            encSwz(0xFU), encSwz(0x8U), encSwz(0x4U), encSwz(0x2U), encSwz(0x1U),
+                        });
+                        // Non-NW4C DP4 shader: View at c4..c6 -> r0, Proj at c0..c3 -> o0.
+                        auto camWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                            encDp4(16U, 32U + 4U, 0U, 1U),
+                            encDp4(16U, 32U + 5U, 0U, 2U),
+                            encDp4(16U, 32U + 6U, 0U, 3U),
+                            encDp4(0U, 32U + 0U, 16U, 1U),
+                            encDp4(0U, 32U + 1U, 16U, 2U),
+                            encDp4(0U, 32U + 2U, 16U, 3U),
+                            encDp4(0U, 32U + 3U, 16U, 4U),
+                            0x22U << 26U,
+                        });
+                        auto camOnlyProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                        camOnlyProg->ProgramWords = camWords;
+                        camOnlyProg->SwizzleWords = camSwz;
+                        camOnlyProg->OutputSemantics[0] = {0U, 0U};
+                        camOnlyProg->OutputSemantics[1] = {0U, 1U};
+                        camOnlyProg->OutputSemantics[2] = {0U, 2U};
+                        camOnlyProg->OutputSemantics[3] = {0U, 3U};
+                        camOnlyProg->UsesWorldProjectionRows = false;
+
+                        // Non-NW4C DP4 shader with separate Model (c8..c10), View (c4..c6), Proj (c0..c3).
+                        auto camModelWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                            encDp4(17U, 32U + 8U, 0U, 1U),
+                            encDp4(17U, 32U + 9U, 0U, 2U),
+                            encDp4(17U, 32U + 10U, 0U, 3U),
+                            encDp4(16U, 32U + 4U, 17U, 1U),
+                            encDp4(16U, 32U + 5U, 17U, 2U),
+                            encDp4(16U, 32U + 6U, 17U, 3U),
+                            encDp4(0U, 32U + 0U, 16U, 1U),
+                            encDp4(0U, 32U + 1U, 16U, 2U),
+                            encDp4(0U, 32U + 2U, 16U, 3U),
+                            encDp4(0U, 32U + 3U, 16U, 4U),
+                            0x22U << 26U,
+                        });
+                        auto camModelProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                        camModelProg->ProgramWords = camModelWords;
+                        camModelProg->SwizzleWords = camSwz;
+                        camModelProg->OutputSemantics[0] = {0U, 0U};
+                        camModelProg->OutputSemantics[1] = {0U, 1U};
+                        camModelProg->OutputSemantics[2] = {0U, 2U};
+                        camModelProg->OutputSemantics[3] = {0U, 3U};
+                        camModelProg->UsesWorldProjectionRows = false;
+
+                        auto makeOrbitView = [](float yawDeg, float cx, float cy, float cz) {
+                            const float r = yawDeg * 3.14159265358979323846F / 180.0F;
+                            const float c = std::cos(r);
+                            const float s = std::sin(r);
+                            // V = [R | -R*C]
+                            const float tx = -(c * cx - s * cz);
+                            const float ty = -cy;
+                            const float tz = -(s * cx + c * cz);
+                            return std::array<std::array<float, 4>, 3>{{
+                                {c, 0.0F, -s, tx},
+                                {0.0F, 1.0F, 0.0F, ty},
+                                {s, 0.0F, c, tz},
+                            }};
+                        };
+                        auto makeViewDraw = [&](uint64_t subId,
+                                                std::shared_ptr<const Sm3dlPicaTemporalVertexProgram> prog,
+                                                const std::array<std::array<float, 4>, 3>& viewRows,
+                                                bool withIdentityModel = false,
+                                                float extraShift = 0.0F) {
+                            Sm3dlPicaVulkanDrawPlan d;
+                            d.SubmissionId = subId;
+                            d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                            d.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                            d.Composition.TemporalIdentity = {7701U, 0x5605U, 0x100U, 1U, 1U};
+                            d.VertexShader.StateKey = withIdentityModel ? 0x56051011ULL : 0x56051001ULL;
+                            d.FragmentShader.StateKey = 0x56051002ULL;
+                            d.VertexShader.TemporalProgram = std::move(prog);
+                            d.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+                            d.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+                            d.State.Framebuffer.Width = 240U;
+                            d.State.Framebuffer.Height = 400U;
+                            d.State.Viewport.HalfWidth = 120.0F;
+                            d.State.Viewport.HalfHeight = 200.0F;
+                            d.State.Viewport.DepthRange = 1.0F;
+                            d.VertexCount = 24U;
+                            auto& f = d.VertexShader.Uniforms.Floats;
+                            f[0] = {0.0F, 2.4142136F, 0.0F, 0.0F};
+                            f[1] = {-1.4485281F, 0.0F, 0.0F, 0.0F};
+                            f[2] = {0.0F, 0.0F, -1.0F, -2.0F};
+                            f[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+                            f[4] = viewRows[0];
+                            f[5] = viewRows[1];
+                            f[6] = viewRows[2];
+                            if (withIdentityModel) {
+                                f[8] = {1.0F, 0.0F, 0.0F, extraShift};
+                                f[9] = {0.0F, 1.0F, 0.0F, 0.0F};
+                                f[10] = {0.0F, 0.0F, 1.0F, 0.0F};
+                            }
+                            return d;
+                        };
+
+                        // (a) Camera orbiting 3 deg in place at |camPos| = 5000 (both !HasModel and HasModel).
+                        const auto v0 = makeOrbitView(0.0F, 5000.0F, 100.0F, 0.0F);
+                        const auto v1 = makeOrbitView(3.0F, 5000.0F, 100.0F, 0.0F);
+                        const auto vExact = makeOrbitView(1.5F, 5000.0F, 100.0F, 0.0F);
+                        for (int mode = 0; mode < 2; ++mode) {
+                            const bool hasModel = (mode == 1);
+                            Sm3dlPicaVisualFrame f0, f1;
+                            f0.Sequence = static_cast<uint64_t>(990U + mode * 2);
+                            f1.Sequence = f0.Sequence + 1U;
+                            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f0.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f1.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f0.Draws.push_back(makeViewDraw(1U, hasModel ? camModelProg : camOnlyProg, v0, hasModel, 0.0F));
+                            f1.Draws.push_back(makeViewDraw(2U, hasModel ? camModelProg : camOnlyProg, v1, hasModel, hasModel ? 0.5F : 0.0F));
+                            Sm3dlPicaPreparedVisualTransition tr;
+                            Sm3dlPicaVisualFrameViewSample mid;
+                            Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                      mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                                  "Wave 56-5a: large-world orbiting camera view samples cleanly");
+                            const auto& mf = mid.Draws[0].VertexUniforms->Floats;
+                            // Evaluate ground point directly under camera (5000, 100, -50).
+                            const float px = 5000.0F, py = 100.0F, pz = -50.0F;
+                            const float vx = mf[4][0] * px + mf[4][1] * py + mf[4][2] * pz + mf[4][3];
+                            const float vz = mf[6][0] * px + mf[6][1] * py + mf[6][2] * pz + mf[6][3];
+                            const float ex = vExact[0][0] * px + vExact[0][1] * py + vExact[0][2] * pz + vExact[0][3];
+                            const float ez = vExact[2][0] * px + vExact[2][1] * py + vExact[2][2] * pz + vExact[2][3];
+                            Check(std::fabs(vx - ex) < 1e-2F && std::fabs(vz - ez) < 1e-2F,
+                                  "Wave 56-5a: near-ground point under orbiting camera has zero radial sag");
+                        }
+
+                        // (b) Negative test: local spinning object at fixed view-space
+                        //     translation (5000, 0, -20) under !HasModel must NOT orbit!
+                        {
+                            const float r1 = 3.0F * 3.14159265358979323846F / 180.0F;
+                            const std::array<std::array<float, 4>, 3> spin0{{
+                                {1.0F, 0.0F, 0.0F, 5000.0F},
+                                {0.0F, 1.0F, 0.0F, 0.0F},
+                                {0.0F, 0.0F, 1.0F, -20.0F},
+                            }};
+                            const std::array<std::array<float, 4>, 3> spin1{{
+                                {std::cos(r1), 0.0F, -std::sin(r1), 5000.0F},
+                                {0.0F, 1.0F, 0.0F, 0.0F},
+                                {std::sin(r1), 0.0F, std::cos(r1), -20.0F},
+                            }};
+                            Sm3dlPicaVisualFrame f0, f1;
+                            f0.Sequence = 994U;
+                            f1.Sequence = 995U;
+                            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f0.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+                            f1.TopTransfer.OutputPhysicalAddress = 0x1F000000U;
+                            f0.Draws.push_back(makeViewDraw(1U, camOnlyProg, spin0));
+                            f1.Draws.push_back(makeViewDraw(2U, camOnlyProg, spin1));
+                            Sm3dlPicaPreparedVisualTransition tr;
+                            Sm3dlPicaVisualFrameViewSample mid;
+                            Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                      mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                                  "Wave 56-5b: local spinning object under !HasModel samples cleanly");
+                            const auto& mf = mid.Draws[0].VertexUniforms->Floats;
+                            Check(std::fabs(mf[4][3] - 5000.0F) < 1e-3F &&
+                                      std::fabs(mf[6][3] - (-20.0F)) < 1e-3F,
+                                  "Wave 56-5b: local spinning object keeps exact fixed translation (zero orbit wobble)");
                         }
                     }
                 }

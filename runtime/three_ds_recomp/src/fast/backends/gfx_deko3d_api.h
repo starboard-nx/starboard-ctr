@@ -518,6 +518,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutXbrzFreescaleFragment = nullptr;
     const DkShader* mScanoutDepthResolveFragment = nullptr;
     const DkShader* mScanoutColorResolveFragment = nullptr;
+    const DkShader* mScanoutDirectCopyMsaaFragment = nullptr; // direct 2DMS sample-0 DirectTargetCopy downsample
     const DkShader* mScanoutAoMsaaFragment = nullptr;   // direct half-res MSAA depth AO
     const DkShader* mScanoutPostMsaaFragment = nullptr; // fused 2x MSAA resolve + post
     const DkShader* mScanoutPostMsaaLeanFragment = nullptr; // lean 24-GPR 2x MSAA Bloom+CAS+Grade post

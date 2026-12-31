@@ -3184,19 +3184,21 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
 }
 
 // Minimum shaded draws before Part 1 kickoff after a depth prepass has already
-// accumulated substantial GPU command-list work.
-constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 4U;
+// accumulated command-list work. Kept substantial (>= 24) because sliced
+// PositionOnly depth prepasses finish rapidly on GM20B, so a tiny Part 1 would
+// drain before Part 2 is recorded and starve the GPU.
+constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 24U;
 
 // Credits recorded depth-only prepass draws toward Part 1's wakeup threshold so
-// GM20B starts executing the prepass + leading shaded draws earlier instead of
-// sitting idle through both prepass AND a full 40 shaded draws. Unchanged when
-// prepassDrawsThisFrame == 0.
+// GM20B starts executing the prepass + leading shaded draws earlier while still
+// feeding enough shaded GPU work to cover Core 2 recording until Part 2 arrives.
+// Unchanged when prepassDrawsThisFrame == 0.
 [[nodiscard]] constexpr uint32_t AdjustEarlySubmitPart1ForPrepass(
     uint32_t perPart, uint32_t prepassDrawsThisFrame) noexcept {
     if (perPart == 0U || prepassDrawsThisFrame == 0U) {
         return perPart;
     }
-    const uint32_t credit = prepassDrawsThisFrame / 2U;
+    const uint32_t credit = prepassDrawsThisFrame / 4U;
     const uint32_t reduced = credit >= perPart ? 0U : (perPart - credit);
     const uint32_t floorDraws = std::min<uint32_t>(perPart, kEarlySubmitPrepassMinShadedDraws);
     return std::max<uint32_t>(floorDraws, reduced);
@@ -3654,6 +3656,10 @@ constexpr uint32_t kEarlySubmitAdaptiveHoldoffBaseFrames = 300U;
 constexpr uint32_t kEarlySubmitAdaptiveHoldoffMaxShift = 5U;
 constexpr uint32_t kEarlySubmitAdaptiveStableWindows = 8U;
 constexpr uint32_t kEarlySubmitAdaptiveLightResetFrames = 120U;
+// Require consecutive failing steady-state windows before rolling a confirmed
+// 2-part scene back to 1 part on idle drift alone (probing, barrier spikes, and
+// busy regressions still roll back immediately on a single window).
+constexpr uint8_t kEarlySubmitAdaptiveSteadyIdleMissLimit = 2U;
 
 enum class EarlySubmitAdaptiveEvent : uint8_t {
     None = 0,
@@ -3788,6 +3794,7 @@ class EarlySubmitAdaptiveController {
             mBaselineFromPartialSplit = false;
             mProbe = true;
             mPassedWindows = 0U;
+            mSteadyIdleMisses = 0U;
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             ++mRaises;
             return EarlySubmitAdaptiveEvent::Raised;
@@ -3874,6 +3881,7 @@ class EarlySubmitAdaptiveController {
             mProbe = true;
             mReReferenceNextWindow = false;
             mPassedWindows = 0U;
+            mSteadyIdleMisses = 0U;
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             return EarlySubmitAdaptiveEvent::FallbackUnaligned;
         }
@@ -3920,7 +3928,8 @@ class EarlySubmitAdaptiveController {
                means.IdleNs <= 400'000ULL ||
                netAnyTotalWin ||
                (!mProbe && means.IdleNs < mBaseline.IdleNs))));
-        const bool idleDroppedEnough = idleDroppedQuarter || netGpuTotalWin || partialSplitIdleOk;
+        const bool idleDroppedEnough =
+            idleDroppedQuarter || netGpuTotalWin || netSteadyTotalWin || partialSplitIdleOk;
         const uint64_t gain = idleDroppedEnough ? idleGain : 0U;
         uint64_t barrierSlack = kEarlySubmitAdaptiveBarrierSlackNs;
         if (mUnalignedFallback && idleDroppedEnough) {
@@ -3933,15 +3942,22 @@ class EarlySubmitAdaptiveController {
         if (means.BarrierNs > mReference.BarrierNs + barrierSlack && !netSteadyTotalWin) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBarrier);
         }
-        if (!idleDroppedEnough) {
-            return RollBack(EarlySubmitAdaptiveEvent::RollbackIdle);
-        }
         // Guard busy regression against max(mReference.BusyNs, mBaseline.BusyNs)
         // so transient light windows never ratchet the reference below the true
         // 1-part baseline and trigger false rollbacks while still faster than 1 part.
         // Never roll back a window (probe or steady) whose net total GPU time
         // (busy + idle) remains at least 0.25 ms faster than the 1-part baseline.
         const uint64_t busyRef = std::max(mReference.BusyNs, mBaseline.BusyNs);
+        if (!idleDroppedEnough) {
+            if (means.BusyNs > busyRef + kEarlySubmitAdaptiveBusySlackNs && !netAnyTotalWin) {
+                return RollBack(EarlySubmitAdaptiveEvent::RollbackBusy);
+            }
+            if (mProbe || ++mSteadyIdleMisses >= kEarlySubmitAdaptiveSteadyIdleMissLimit) {
+                return RollBack(EarlySubmitAdaptiveEvent::RollbackIdle);
+            }
+            return EarlySubmitAdaptiveEvent::Kept;
+        }
+        mSteadyIdleMisses = 0U;
         if (means.BusyNs > busyRef + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U) &&
             !netAnyTotalWin) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBusy);
@@ -3980,6 +3996,7 @@ class EarlySubmitAdaptiveController {
     constexpr void NoteRenderScaleChanged() noexcept {
         ClearWindow();
         mModeChangedSinceObserve = true;
+        mSteadyIdleMisses = 0U;
         if (mMaxParts >= 2U) {
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             if (!mProbe) {
@@ -3996,6 +4013,7 @@ class EarlySubmitAdaptiveController {
     constexpr void NotePipelineModeChanged() noexcept {
         ClearWindow();
         mModeChangedSinceObserve = true;
+        mSteadyIdleMisses = 0U;
         if (mMaxParts >= 2U) {
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             mReReferenceNextWindow = true;
@@ -4032,6 +4050,7 @@ class EarlySubmitAdaptiveController {
         mProbe = false;
         mReReferenceNextWindow = false;
         mPassedWindows = 0U;
+        mSteadyIdleMisses = 0U;
         mThirdPartPassedWindows = 0U;
         mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
     }
@@ -4050,6 +4069,7 @@ class EarlySubmitAdaptiveController {
         mBaselineFromPartialSplit = mTwoPartBaselineFromPartialSplit;
         mProbe = false;
         mReReferenceNextWindow = false;
+        mSteadyIdleMisses = 0U;
         mThirdPartPassedWindows = 0U;
         mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
         mThirdPartHoldoffFrames = kEarlySubmitAdaptiveHoldoffBaseFrames << mThirdPartHoldoffLevel;
@@ -4079,6 +4099,7 @@ class EarlySubmitAdaptiveController {
     uint32_t mHoldoffFrames = 0;
     uint32_t mHoldoffLevel = 0;
     uint32_t mPassedWindows = 0;
+    uint8_t mSteadyIdleMisses = 0;
     uint32_t mThirdPartHoldoffFrames = 0;
     uint32_t mThirdPartHoldoffLevel = 0;
     uint32_t mThirdPartPassedWindows = 0;

@@ -2921,7 +2921,8 @@ bool PicaTargets::CheckHandledDirectTargetCopy(const GfxNativePicaDisplayTransfe
 
 bool PicaTargets::CaptureDirectTargetCopyDisplayTransfer(
     const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey& sourceKey, PicaTarget& sourceTarget,
-    const PicaRawCopy::DirectTargetCopyDisplayTransferPlan& plan, bool* targetRebound, std::string* error) {
+    const PicaRawCopy::DirectTargetCopyDisplayTransferPlan& plan, bool* targetRebound, std::string* error,
+    const DirectCopyMsaaShader* msaaShader) {
     if (targetRebound != nullptr) {
         *targetRebound = false;
     }
@@ -3009,12 +3010,32 @@ bool PicaTargets::CaptureDirectTargetCopyDisplayTransfer(
     local.Meta.Spans.push_back(plan.OutputSpan);
     local.Meta.Unprocessed3d = sourceTarget.Saw3dDrawSinceClear && !sourceTarget.FxaaAppliedSinceClear;
     local.Meta.OutputLinear = false;
+    local.Meta.DirectTargetCopy = true;
 
     auto& stored = mCopySurfaces.emplace(identity, std::move(local)).first->second;
     dkImageViewDefaults(&stored.View, &stored.Image);
 
+    const bool useMsaaShader =
+        msaaShader != nullptr && msaaShader->Vertex != nullptr && msaaShader->Fragment != nullptr &&
+        msaaShader->MsaaImageSlot < PicaResources::kMaxImages && sourceTarget.MsaaMemory != nullptr &&
+        sourceTarget.MsaaSamples > 1U;
+    StreamSpan msaaUbo{};
+    if (useMsaaShader) {
+        msaaUbo = mDevice->Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
+        if (msaaUbo.Cpu == nullptr) {
+            if (error != nullptr) {
+                *error = "deko3d direct target copy msaa ubo stream";
+            }
+            return false;
+        }
+        const PicaDirectCopyMsaaParams msaaParams = BuildPicaDirectCopyMsaaParams(
+            srcX, srcY, srcW, srcH, contentW, contentH, plan.FlipVertically, plan.Linear, opaqueAlpha);
+        std::memcpy(msaaUbo.Cpu, &msaaParams, sizeof(msaaParams));
+    }
+
     DkCmdBuf cmd = mDevice->Cmd();
     uint32_t padBottom = 0U;
+    bool needClear = false;
     if (layout.Enabled) {
         constexpr uint32_t kPadNativeTexels = 8U;
         const uint32_t padTexelsY = std::max<uint32_t>(
@@ -3022,9 +3043,70 @@ bool PicaTargets::CaptureDirectTargetCopyDisplayTransfer(
             (kPadNativeTexels * allocImgH + layout.PaddedTextureHeight - 1U) / layout.PaddedTextureHeight);
         padBottom = allocImgH > contentH ? std::min<uint32_t>(padTexelsY, allocImgH - contentH) : 0U;
         const uint32_t writeMaxY = contentH + padBottom;
-        const bool canSkipClear = CanSkipPooledDerivedCopyClear(
+        needClear = !CanSkipPooledDerivedCopyClear(
             reusedMeta, opaqueAlpha, true, 0U, 0U, contentW, writeMaxY);
-        if (!canSkipClear) {
+        stored.CleanBackground = true;
+        stored.CleanBackgroundOpaqueAlpha = opaqueAlpha;
+        stored.WrittenMinX = 0U;
+        stored.WrittenMinY = 0U;
+        stored.WrittenMaxX = contentW;
+        stored.WrittenMaxY = writeMaxY;
+    }
+
+    if (useMsaaShader) {
+        if (targetRebound != nullptr) {
+            *targetRebound = true;
+        }
+        const PicaPostFxBarrierPlan prePass =
+            PlanPicaPostFxBarrier(mResources->TakeDescriptorWritten(), msaaShader->CodeWritten);
+        if (prePass.EmitPreWfi) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        }
+        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(prePass.Mode), prePass.Flags);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
+
+        BindTargetMsaaState(cmd, 1U);
+        const DkImageView* colors[] = {&stored.View};
+        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        if (needClear) {
+            const DkScissor clearScissor = {0U, 0U, allocImgW, allocImgH};
+            dkCmdBufSetScissors(cmd, 0, &clearScissor, 1);
+            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, carriesAlpha ? 0.0F : 1.0F);
+        }
+        const uint32_t drawH = contentH + padBottom;
+        const DkScissor drawScissor = {0U, 0U, contentW, drawH};
+        dkCmdBufSetScissors(cmd, 0, &drawScissor, 1);
+        const DkViewport drawViewport = {0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(drawH), 0.0F,
+                                         1.0F};
+        dkCmdBufSetViewports(cmd, 0, &drawViewport, 1);
+        DkRasterizerState rasterizer;
+        dkRasterizerStateDefaults(&rasterizer);
+        rasterizer.cullMode = DkFace_None;
+        dkCmdBufBindRasterizerState(cmd, &rasterizer);
+        DkDepthStencilState depthStencil;
+        dkDepthStencilStateDefaults(&depthStencil);
+        depthStencil.depthTestEnable = 0;
+        depthStencil.depthWriteEnable = 0;
+        depthStencil.stencilTestEnable = 0;
+        dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+        DkColorState colorState;
+        dkColorStateDefaults(&colorState);
+        dkCmdBufBindColorState(cmd, &colorState);
+        DkColorWriteState writeState;
+        dkColorWriteStateDefaults(&writeState);
+        dkCmdBufBindColorWriteState(cmd, &writeState);
+        dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+        dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+        const DkShader* shaders[] = {msaaShader->Vertex, msaaShader->Fragment};
+        dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, msaaUbo.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0,
+                            dkMakeTextureHandle(msaaShader->MsaaImageSlot, msaaShader->NearestSampler));
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+    } else {
+        if (needClear) {
             if (targetRebound != nullptr) {
                 *targetRebound = true;
             }
@@ -3043,29 +3125,19 @@ bool PicaTargets::CaptureDirectTargetCopyDisplayTransfer(
             mDevice->ClearRenderTargetDirty();
             mDevice->ClearCompressedTargetDirty();
         }
-        stored.CleanBackground = true;
-        stored.CleanBackgroundOpaqueAlpha = opaqueAlpha;
-        stored.WrittenMinX = 0U;
-        stored.WrittenMinY = 0U;
-        stored.WrittenMaxX = contentW;
-        stored.WrittenMaxY = writeMaxY;
-    } else if (ShouldEmit2dBlitPreBarrier(sourceTarget.HwCompressed, mBlitBarrier)) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-        mDevice->ClearRenderTargetDirty();
-        mDevice->ClearCompressedTargetDirty();
-    }
 
-    const uint32_t filterFlag = plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
-    const uint32_t flipFlag = plan.FlipVertically ? 0U : DkBlitFlag_FlipY;
-    const DkImageRect srcRect = {srcX, srcY, 0U, srcW, srcH, 1U};
-    const DkImageRect dstRect = {0U, 0U, 0U, contentW, contentH, 1U};
-    dkCmdBufBlitImage(cmd, &sourceTarget.ColorView, &srcRect, &stored.View, &dstRect,
-                      filterFlag | flipFlag, 0);
-    if (layout.Enabled && padBottom > 0U) {
-        const uint32_t edgeSrcY = plan.FlipVertically ? (srcY + srcH - 1U) : srcY;
-        const DkImageRect sB = {srcX, edgeSrcY, 0U, srcW, 1U, 1U};
-        const DkImageRect dB = {0U, contentH, 0U, contentW, padBottom, 1U};
-        dkCmdBufBlitImage(cmd, &sourceTarget.ColorView, &sB, &stored.View, &dB, filterFlag, 0);
+        const uint32_t filterFlag = plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
+        const uint32_t flipFlag = plan.FlipVertically ? 0U : DkBlitFlag_FlipY;
+        const DkImageRect srcRect = {srcX, srcY, 0U, srcW, srcH, 1U};
+        const DkImageRect dstRect = {0U, 0U, 0U, contentW, contentH, 1U};
+        dkCmdBufBlitImage(cmd, &sourceTarget.ColorView, &srcRect, &stored.View, &dstRect,
+                          filterFlag | flipFlag, 0);
+        if (layout.Enabled && padBottom > 0U) {
+            const uint32_t edgeSrcY = plan.FlipVertically ? (srcY + srcH - 1U) : srcY;
+            const DkImageRect sB = {srcX, edgeSrcY, 0U, srcW, 1U, 1U};
+            const DkImageRect dB = {0U, contentH, 0U, contentW, padBottom, 1U};
+            dkCmdBufBlitImage(cmd, &sourceTarget.ColorView, &sB, &stored.View, &dB, filterFlag, 0);
+        }
     }
 
     const PicaPostFxBarrierPlan postDirectCopy = PlanPicaPostFxBarrier(mResources->TakeDescriptorWritten(), false);
@@ -3075,7 +3147,7 @@ bool PicaTargets::CaptureDirectTargetCopyDisplayTransfer(
     dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postDirectCopy.Mode), postDirectCopy.Flags);
     mDevice->ClearRenderTargetDirty();
     mDevice->ClearCompressedTargetDirty();
-    mDevice->Checkpoint("directcopy", allocImgW, allocImgH);
+    mDevice->Checkpoint(useMsaaShader ? "directcopy.msaa" : "directcopy", allocImgW, allocImgH);
 
     RegisterCopyProducer({transfer.RenderTargetNamespace, transfer.CompletionId, transfer.AfterDrawSubmissionId},
                          identity);
@@ -3084,12 +3156,12 @@ bool PicaTargets::CaptureDirectTargetCopyDisplayTransfer(
     ++mStats.RawCopiesCaptured;
     static uint32_t directLogs = 0U;
     if (directLogs++ < 4U) {
-        Log("targets: direct target copy %llu (%08x %ux%u -> %08x %ux%u, img %ux%u -> %ux%u%s)",
+        Log("targets: direct target copy %llu (%08x %ux%u -> %08x %ux%u, img %ux%u -> %ux%u%s%s)",
             static_cast<unsigned long long>(transfer.CompletionId), transfer.InputPhysicalAddress,
             static_cast<unsigned>(plan.InputWidth), static_cast<unsigned>(plan.InputHeight),
             transfer.OutputPhysicalAddress, static_cast<unsigned>(plan.OutputWidth),
             static_cast<unsigned>(plan.OutputHeight), srcW, srcH, allocImgW, allocImgH,
-            layout.Enabled ? " pot" : "");
+            layout.Enabled ? " pot" : "", useMsaaShader ? " msaa2d" : "");
     }
     return true;
 }
@@ -3244,7 +3316,8 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
     if (resolution.DirectBind) {
         auto& surface = mCopySurfaces.at(resolution.DirectSurfaceIdentity);
         bool canDirectBind = true;
-        if (!resolution.CoversDeclaredLayout && !texture.NativeBytes.empty()) {
+        if (!resolution.CoversDeclaredLayout && !texture.NativeBytes.empty() &&
+            !PicaRawCopy::ShouldSkipCopyBaseNonZeroCheck(surface.Meta)) {
             if (!surface.BaseChecked) {
                 surface.BaseChecked = true;
                 surface.BaseHasNonZero = false;

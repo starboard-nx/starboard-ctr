@@ -561,14 +561,25 @@ class PicaTargets {
     // from an unchanged source target version.
     bool CheckHandledDirectTargetCopy(const GfxNativePicaDisplayTransferView& transfer,
                                       bool& needsGuestComplete);
+    struct DirectCopyMsaaShader {
+        const DkShader* Vertex = nullptr;
+        const DkShader* Fragment = nullptr;
+        uint32_t MsaaImageSlot = PicaResources::kMaxImages;
+        uint32_t NearestSampler = 0U;
+        bool CodeWritten = false;
+    };
+
     // A tiled -> tiled display transfer directly out of a live color render
     // target: blits/downsamples sourceTarget into a pooled CopySurface (with
     // optional vertical PoT padding for zero-copy DirectBind) and registers it
-    // under transfer.CompletionId.
+    // under transfer.CompletionId. When msaaShader is supplied, downsamples
+    // sample 0 directly from sourceTarget's 2DMS backing via a 3D shader draw
+    // without resolving ColorMsaa -> ColorView.
     bool CaptureDirectTargetCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer,
                                                 const PicaColorTargetKey& sourceKey, PicaTarget& sourceTarget,
                                                 const PicaRawCopy::DirectTargetCopyDisplayTransferPlan& plan,
-                                                bool* targetRebound, std::string* error);
+                                                bool* targetRebound, std::string* error,
+                                                const DirectCopyMsaaShader* msaaShader = nullptr);
     bool ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId, uint64_t afterDrawSubmissionId,
                           uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
     // unprocessed3d (optional): set to whether the copy holds a 3D scene the

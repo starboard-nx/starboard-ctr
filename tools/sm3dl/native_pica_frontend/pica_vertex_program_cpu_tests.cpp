@@ -4509,6 +4509,146 @@ void TestPhase54BUniformOnlyIfcFolding() {
     }
 }
 
+void TestWave56UniformOnlyMovaFolding() {
+    using namespace Sm3dlNativeGame;
+    // 1. Pure uniform-only MOVA: MOVA a0.x, c92.x; ADD o2, v1, c[10 + a0.x]; MOV o0, v0; END.
+    Shader s;
+    const uint32_t dAll = s.Desc("xyzw");
+    const uint32_t dX = s.Desc("x");
+    s.Code = {
+        F1(MOV, O(0), V(0), 0, dAll),
+        F1(MOVA, 0, C(92), 0, dX),
+        F1(ADD, O(2), C(10), V(1), dAll, 1), // addrReg = 1 -> a0.x
+        F2(END, 0, 0),
+    };
+    std::array<std::array<float, 4>, 96> fuA{};
+    fuA[92] = {2.0F, 0.0F, 0.0F, 0.0F};
+    fuA[10] = {1.0F, 2.0F, 3.0F, 4.0F};
+    fuA[12] = {10.0F, 20.0F, 30.0F, 40.0F};
+    fuA[15] = {50.0F, 60.0F, 70.0F, 80.0F};
+    std::array<std::array<float, 4>, 96> fuB = fuA;
+    fuB[92] = {5.0F, 0.0F, 0.0F, 0.0F};
+
+    std::array<std::array<uint8_t, 4>, 4> iu{};
+    std::array<bool, 16> bu{};
+    std::array<std::array<float, 4>, 16> inVert{};
+    inVert[0] = {1.0F, 2.0F, 3.0F, 1.0F};
+    inVert[1] = {0.25F, 0.5F, 0.0F, 0.0F};
+
+    PicaVertexProgramCpuInput inp{};
+    inp.Program = s.Code;
+    inp.Swizzles = s.Descriptors;
+    inp.EntryPoint = 0U;
+    inp.ProgramIdentity = 0x56A0001ULL;
+    inp.SwizzleIdentity = 0x56A0001ULL;
+    inp.FloatUniforms = &fuA;
+    inp.IntegerUniforms = &iu;
+    inp.BooleanUniforms = &bu;
+
+    // FlatVariant must fold MOVA completely when floatUniforms are supplied.
+    auto& prog = PicaVertexProgramCpuDetail::GetDecodedProgram(
+        s.Code, s.Descriptors, inp.ProgramIdentity, inp.SwizzleIdentity);
+    Require(prog.HasMova, "Wave 56: decoded program records HasMova");
+    auto& vNoFloats = PicaVertexProgramCpuDetail::GetFlatVariant(prog, 0U, 0U, &iu, nullptr);
+    Require(vNoFloats.StraightLine && vNoFloats.HasMova && !vNoFloats.UsesFoldedFloatConds,
+            "Wave 56: without floatUniforms, FlatVariant preserves dynamic MOVA");
+    auto& vFolded = PicaVertexProgramCpuDetail::GetFlatVariant(prog, 0U, 0U, &iu, &fuA);
+    Require(vFolded.StraightLine && !vFolded.HasMova && vFolded.UsesFoldedFloatConds &&
+                ((vFolded.CondUniformReads[1] >> (92U - 64U)) & 1ULL) != 0ULL,
+            "Wave 56: uniform-only MOVA folds cleanly in FlatVariant with c92 snapshot dep");
+
+    // TryGetStaticPicaFoldedTaint must succeed when c92 matches and reject on mismatch.
+    const auto foldedMatch = TryGetStaticPicaFoldedTaint(inp, &fuA);
+    Require(foldedMatch.Taint != nullptr && !foldedMatch.OtherUniformMismatch &&
+                ((foldedMatch.CondUniformReads[1] >> (92U - 64U)) & 1ULL) != 0ULL &&
+                ((foldedMatch.Taint->Outputs[2][0][0] >> 12U) & 1ULL) != 0ULL &&
+                ((foldedMatch.Taint->Outputs[2][0][0] >> 10U) & 1ULL) == 0ULL,
+            "Wave 56: folded static taint resolves exact c12 row and records c92 in CondUniformReads");
+    const auto foldedMismatch = TryGetStaticPicaFoldedTaint(inp, &fuB);
+    Require(foldedMismatch.Taint == nullptr && foldedMismatch.OtherUniformMismatch,
+            "Wave 56: folded static taint rejects when c92 differs between prev and cur");
+
+    // PicaVertexProgramOutputSession must rebind cleanly when SetFloatUniforms changes c92.
+    PicaVertexProgramOutputSession sess;
+    Require(sess.Init(inp, 2U) && sess.HasStraightLineSlice() &&
+                sess.Slice() != nullptr && !sess.Slice()->HasMova,
+            "Wave 56: output session gets straight-line MOVA-free slice for uniform-only MOVA");
+    std::array<float, 4> outA{}, outB{};
+    Require(sess.Eval(inVert, outA) && std::fabs(outA[0] - 10.25F) < 1e-5F &&
+                std::fabs(outA[1] - 20.5F) < 1e-5F,
+            "Wave 56: folded session evaluates c[10 + 2] + v1 bit-accurately");
+    sess.SetFloatUniforms(&fuB);
+    Require(sess.Eval(inVert, outB) && std::fabs(outB[0] - 50.25F) < 1e-5F &&
+                std::fabs(outB[1] - 60.5F) < 1e-5F,
+            "Wave 56: session rebinds cleanly when SetFloatUniforms changes c92 from 2 to 5");
+
+    // 2. Mixed skinned shader: Position uses vertex-attribute MOVA (v4.x),
+    //    TexCoord uses uniform-only MOVA (c92.x).
+    //    Full variant keeps HasMova=true, while TexCoord slice folds to HasMova=false!
+    Shader mixed;
+    const uint32_t dMAll = mixed.Desc("xyzw");
+    const uint32_t dMX = mixed.Desc("x");
+    mixed.Code = {
+        F1(MOVA, 0, V(4), 0, dMX),
+        F1(ADD, O(0), C(20), V(0), dMAll, 1), // position depends on vertex-MOVA
+        F1(MOVA, 0, C(92), 0, dMX),
+        F1(ADD, O(2), C(10), V(1), dMAll, 1), // texcoord depends only on uniform-MOVA
+        F2(END, 0, 0),
+    };
+    PicaVertexProgramCpuInput mixedInp = inp;
+    mixedInp.Program = mixed.Code;
+    mixedInp.Swizzles = mixed.Descriptors;
+    mixedInp.ProgramIdentity = 0x56A0002ULL;
+    mixedInp.SwizzleIdentity = 0x56A0002ULL;
+    auto& mixedProg = PicaVertexProgramCpuDetail::GetDecodedProgram(
+        mixed.Code, mixed.Descriptors, mixedInp.ProgramIdentity, mixedInp.SwizzleIdentity);
+    auto& mixedVar = PicaVertexProgramCpuDetail::GetFlatVariant(mixedProg, 0U, 0U, &iu, &fuA);
+    Require(mixedVar.StraightLine && mixedVar.HasMova && mixedVar.UsesFoldedFloatConds,
+            "Wave 56: mixed shader keeps HasMova=true for vertex-MOVA while folding uniform-MOVA");
+    PicaVertexProgramOutputSession mixedTexSess;
+    Require(mixedTexSess.Init(mixedInp, 2U) && mixedTexSess.HasStraightLineSlice() &&
+                mixedTexSess.Slice() != nullptr && !mixedTexSess.Slice()->HasMova,
+            "Wave 56: TexCoord slice of skinned shader is MOVA-free after uniform-MOVA folding");
+    std::array<float, 4> mixedOut{};
+    Require(mixedTexSess.Eval(inVert, mixedOut) && std::fabs(mixedOut[0] - 10.25F) < 1e-5F,
+            "Wave 56: skinned TexCoord slice evaluates exact folded uniform c12");
+
+    // 3. Pure vertex-attribute MOVA MUST NEVER fold.
+    Shader dyn;
+    const uint32_t dDAll = dyn.Desc("xyzw");
+    const uint32_t dDX = dyn.Desc("x");
+    dyn.Code = {
+        F1(MOVA, 0, V(0), 0, dDX),
+        F1(ADD, O(2), C(10), V(1), dDAll, 1),
+        F2(END, 0, 0),
+    };
+    PicaVertexProgramCpuInput dynInp = inp;
+    dynInp.Program = dyn.Code;
+    dynInp.Swizzles = dyn.Descriptors;
+    dynInp.ProgramIdentity = 0x56A0003ULL;
+    dynInp.SwizzleIdentity = 0x56A0003ULL;
+    const auto dynFolded = TryGetStaticPicaFoldedTaint(dynInp, &fuA);
+    Require(dynFolded.Taint == nullptr && !dynFolded.OtherUniformMismatch,
+            "Wave 56: vertex-dependent MOVA must never fold into static taint");
+
+    // 4. FlatCache holds >= 32 distinct folded uniform variants without eviction.
+    for (int k = 0; k < 32; ++k) {
+        std::array<std::array<float, 4>, 96> fk = fuA;
+        fk[92] = {static_cast<float>(k), 0.0F, 0.0F, 0.0F};
+        auto& vk = PicaVertexProgramCpuDetail::GetFlatVariant(prog, 0U, 0U, &iu, &fk);
+        Require(vk.StraightLine && !vk.HasMova, "Wave 56: variant k folds cleanly");
+    }
+    const auto* firstSlotPtr = &PicaVertexProgramCpuDetail::GetFlatVariant(prog, 0U, 0U, &iu, &fuA);
+    for (int k = 0; k < 32; ++k) {
+        std::array<std::array<float, 4>, 96> fk = fuA;
+        fk[92] = {static_cast<float>(k), 0.0F, 0.0F, 0.0F};
+        (void)PicaVertexProgramCpuDetail::GetFlatVariant(prog, 0U, 0U, &iu, &fk);
+    }
+    const auto* after32Ptr = &PicaVertexProgramCpuDetail::GetFlatVariant(prog, 0U, 0U, &iu, &fuA);
+    Require(after32Ptr == firstSlotPtr && prog.FlatCache.size() == 64U,
+            "Wave 56: 64-entry FlatCache retains >= 32 distinct folded variants with zero thrash");
+}
+
 int main() {
     TestEncoders();
     TestBinaryArithmetic();
@@ -4537,6 +4677,7 @@ int main() {
     TestWave37StaticCfgTaint();
     TestWave38UniformGuardedAlphaProvenance();
     TestPhase54BUniformOnlyIfcFolding();
+    TestWave56UniformOnlyMovaFolding();
     std::cout << "sm3dl_pica_vertex_program_cpu_tests: ok\n";
     return 0;
 }

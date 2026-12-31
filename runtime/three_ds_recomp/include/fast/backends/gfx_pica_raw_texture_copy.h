@@ -683,6 +683,10 @@ struct CopySurfaceMeta {
     // True when produced by a Block-to-Linear DisplayTransfer so lazy CPU
     // readback encodes linear row-major pixels instead of 8x8 Morton tiles.
     bool OutputLinear = false;
+    // True when produced by a full-target tiled-to-tiled DirectTargetCopy
+    // DisplayTransfer whose trailing PoT padding rows are unreachable screen
+    // padding already edge-clamped/cleared at capture time.
+    bool DirectTargetCopy = false;
     std::vector<Renderer3ds::PicaRawCopySpan> Spans;
 
     [[nodiscard]] constexpr uint32_t EffectiveContentImageWidth() const noexcept {
@@ -692,6 +696,14 @@ struct CopySurfaceMeta {
         return ContentImageHeight != 0U ? ContentImageHeight : ImageHeight;
     }
 };
+
+// Full-target DirectTargetCopy surfaces padded to a power-of-two height only
+// pad unreachable out-of-frame rows already edge-clamped and cleared on the GPU;
+// skipping the CPU NativeBytes non-zero check avoids per-frame derived-copy
+// CPU decodes when stale VRAM bytes live past the active framebuffer height.
+[[nodiscard]] constexpr bool ShouldSkipCopyBaseNonZeroCheck(const CopySurfaceMeta& meta) noexcept {
+    return meta.DirectTargetCopy && meta.PaddedTextureWidth != 0U && meta.PaddedTextureHeight != 0U;
+}
 
 // Prefers the producer captured in key.Namespace; falls back to a unique
 // capture of the same (CompletionId, AfterDrawSubmissionId) in another

@@ -1429,7 +1429,23 @@ void TestDirectTargetCopyDisplayTransferAndPoTDirectBind() {
     meta.ContentImageHeight = potDown.ContentImageHeight;
     meta.PaddedTextureWidth = potDown.PaddedTextureWidth;
     meta.PaddedTextureHeight = potDown.PaddedTextureHeight;
+    meta.DirectTargetCopy = true;
     meta.Spans.push_back(plan.OutputSpan);
+
+    // Wave 56: PoT-padded DirectTargetCopy skips the BaseHasNonZero CPU-decode
+    // fallback (off-screen padding rows are never sampled), while non-DirectTargetCopy
+    // TextureCopy surfaces and non-padded surfaces still honor BaseHasNonZero.
+    CopySurfaceMeta nonDirectMeta = meta;
+    nonDirectMeta.DirectTargetCopy = false;
+    CopySurfaceMeta unpaddedDirectMeta = meta;
+    unpaddedDirectMeta.ContentImageWidth = 0U;
+    unpaddedDirectMeta.ContentImageHeight = 0U;
+    unpaddedDirectMeta.PaddedTextureWidth = 0U;
+    unpaddedDirectMeta.PaddedTextureHeight = 0U;
+    Require(ShouldSkipCopyBaseNonZeroCheck(meta) &&
+                !ShouldSkipCopyBaseNonZeroCheck(nonDirectMeta) &&
+                !ShouldSkipCopyBaseNonZeroCheck(unpaddedDirectMeta),
+            "ShouldSkipCopyBaseNonZeroCheck must trigger only for PoT-padded DirectTargetCopy surfaces");
 
     const std::array<PicaTextureCopyReference, 1> refs{{{
         xfer.CompletionId,

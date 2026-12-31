@@ -1501,26 +1501,28 @@ void TestTransferAndScanout() {
     Require(std::fabs(rev - crease) < 1e-4F, "AO pair: reversed depth gives the same occlusion");
   }
   {
-    // PD80 bloom plan: docked 2x horizontal AA top target 2304x1920.
+    // PD80 bloom plan: capped at handheld-equivalent 96x160 so docked 4.5x
+    // keeps identical world-space blur footprint at 2.25x lower fill cost.
     const auto docked = Fast::Deko3d::PlanPicaBloom(2304U, 1920U);
-    Require(docked.Width == 288U && docked.Height == 240U && docked.SigmaU > 7.9F && docked.SigmaU <= 8.0F &&
-                docked.SigmaV > 3.9F && docked.SigmaV < 4.1F,
-            "bloom plan: docked 2304x1920 -> 288x240, sigma 8 x 4 texels (30 px of 1080p)");
+    Require(docked.Width == 96U && docked.Height == 160U && docked.AllocWidth == 96U &&
+                docked.AllocHeight == 160U && docked.SigmaU > 2.6F && docked.SigmaU < 2.75F &&
+                docked.SigmaV > 2.6F && docked.SigmaV < 2.75F,
+            "bloom plan: docked 2304x1920 caps at handheld-equivalent 96x160");
     const auto handheld = Fast::Deko3d::PlanPicaBloom(1536U, 1280U);
-    Require(handheld.Width == 192U && handheld.Height == 160U && handheld.SigmaU < 8.0F,
-            "bloom plan: handheld 1536x1280 -> 192x160");
+    Require(handheld.Width == 96U && handheld.Height == 160U && handheld.SigmaU < 8.0F,
+            "bloom plan: handheld 1536x1280 caps at 96x160");
     const auto huge = Fast::Deko3d::PlanPicaBloom(4608U, 3840U);
-    Require(huge.Width <= 288U && huge.Width >= 287U && huge.Height >= 479U && huge.Height <= 480U &&
+    Require(huge.Width == 96U && huge.Height == 160U &&
                 huge.SigmaU <= 8.001F && huge.SigmaV <= 8.001F,
-            "bloom plan: sigma capped at 8 texels (the 24-texel blur reach) on large targets");
+            "bloom plan: large targets stay capped at 96x160 with bounded sigma");
     Require(Fast::Deko3d::PlanPicaBloom(0U, 100U).Width == 0U && Fast::Deko3d::PlanPicaBloom(3U, 3U).Width == 1U,
             "bloom plan: empty content plans nothing, tiny content one texel");
     Require(docked.Threshold == 0.30F && docked.Threshold >= Fast::Deko3d::kPicaBloomLimit &&
                 std::fabs(docked.Gain - 0.333F / 0.30F / 0.70F) < 1e-5F,
             "bloom plan: PD80 BloomIn threshold max(scene luma, BloomLimit) and GreyValue exposure gain");
-    // 2304x1920 bloom images: 2 x 288x240 RGBA16F = 1.05 MiB (0.25% of the 2304x1920 RGBA8 target pair).
+    // Capped bloom images: 2 x 96x160 RGBA16F = 240 KiB.
     Require(2ULL * docked.Width * docked.Height * 8ULL < (5ULL << 20) / 4ULL,
-            "bloom plan: docked bloom images stay under 1.25 MiB");
+            "bloom plan: docked bloom images stay well under 1.25 MiB");
     Fast::Deko3d::PicaScanoutUvParams src{};
     src.ScaleU = 2304.0F / 2560.0F;
     src.ScaleV = 1.0F;
@@ -1534,9 +1536,9 @@ void TestTransferAndScanout() {
             "bloom pass 0: identity orientation over the source rect, graded like the post pass");
     const auto blurU = Fast::Deko3d::BuildPicaBloomPassParams(src, true, docked, 1);
     const auto blurV = Fast::Deko3d::BuildPicaBloomPassParams(src, true, docked, 2);
-    Require(blurU.Uv.ScaleU == 1.0F && blurU.Uv.RcpTexU == 1.0F / 288.0F && blurU.StepU == 1.0F / 288.0F &&
+    Require(blurU.Uv.ScaleU == 1.0F && blurU.Uv.RcpTexU == 1.0F / 96.0F && blurU.StepU == 1.0F / 96.0F &&
                 blurU.StepV == 0.0F && blurU.Sigma == docked.SigmaU && blurV.StepU == 0.0F &&
-                blurV.StepV == 1.0F / 240.0F && blurV.Sigma == docked.SigmaV && blurV.Uv.MaxV < 1.0F &&
+                blurV.StepV == 1.0F / 160.0F && blurV.Sigma == docked.SigmaV && blurV.Uv.MaxV < 1.0F &&
                 blurV.Uv.MinV > 0.0F,
             "bloom passes 1/2: separable U then V blur of the bloom image, clamped to texel centres");
     Require(sizeof(Fast::Deko3d::PicaBloomPassParams) == 208 &&
@@ -3312,8 +3314,9 @@ void TestEarlySubmitAlignedAndAdaptive() {
       Require(FeedAdaptive(spike, kWindow, 320U, 200U, busy, barrier + 300U) == Event::RollbackBarrier,
               "adaptive: a barrier spike between two windows rolls back");
       EarlySubmitAdaptiveController back = controller;
-      Require(FeedAdaptive(back, kWindow, 320U, 2900U, busy, barrier) == Event::RollbackIdle,
-              "adaptive: idle time that returns at 2 parts rolls back");
+      Require(FeedAdaptive(back, kWindow, 320U, 2900U, busy, barrier) == Event::Kept &&
+                  FeedAdaptive(back, kWindow, 320U, 2900U, busy, barrier) == Event::RollbackIdle,
+              "adaptive: idle time that persistently returns at 2 parts rolls back after 2 steady windows");
     }
 
     // Holdoff: after a rollback nothing is counted for 300 frames (the 4
@@ -3369,7 +3372,7 @@ void TestEarlySubmitAlignedAndAdaptive() {
       Require(controller.MaxParts() == 2U, "adaptive: raised again after the holdoff");
       EarlySubmitAdaptiveController brief = controller;
       Event last = Event::None;
-      for (uint32_t i = 0U; i < 3U * kWindow && !IsEarlySubmitAdaptiveRollback(last); ++i) {
+      for (uint32_t i = 0U; i < 4U * kWindow && !IsEarlySubmitAdaptiveRollback(last); ++i) {
         last = brief.Observe(AdaptiveSample(320U, i < 2U * kWindow ? 200U : 2900U, 13000U, 20U));
       }
       Require(last == Event::RollbackIdle && brief.HoldoffFrames() == 600U && brief.HoldoffLevel() == 2U,
@@ -3381,9 +3384,10 @@ void TestEarlySubmitAlignedAndAdaptive() {
       }
       Require(passed >= kEarlySubmitAdaptiveStableWindows && controller.HoldoffLevel() == 0U,
               "adaptive: 8 good windows in a row end the doubling");
-      Require(FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U) == Event::RollbackIdle &&
+      Require(FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U) == Event::Kept &&
+                  FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U) == Event::RollbackIdle &&
                   controller.HoldoffFrames() == kEarlySubmitAdaptiveHoldoffBaseFrames,
-              "adaptive: the next failure starts at 300 frames again");
+              "adaptive: the next persistent idle failure starts at 300 frames again");
     }
     // A light scene at cap 2: back to 1 after 120 light frames in a row,
     // without a holdoff; light frames between heavy ones do nothing.
@@ -7913,6 +7917,22 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
             "kScanoutPostMsaaFastNoGiVibFragmentDksh must stay <= 28 GPRs for 100% Maxwell SM occupancy");
   }
 #endif
+#if defined(SM3DL_HAS_DIRECT_COPY_MSAA)
+  auditDksh(kScanoutDirectCopyMsaaFragmentDksh, sizeof(kScanoutDirectCopyMsaaFragmentDksh), 1U,
+            "kScanoutDirectCopyMsaaFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  {
+    uint32_t dcCodeSz = 0U;
+    uint32_t dcProgOff = 0U;
+    uint32_t dcGprs = 0U;
+    std::memcpy(&dcCodeSz, kScanoutDirectCopyMsaaFragmentDksh + 12U, sizeof(dcCodeSz));
+    std::memcpy(&dcProgOff, kScanoutDirectCopyMsaaFragmentDksh + 16U, sizeof(dcProgOff));
+    std::memcpy(&dcGprs, kScanoutDirectCopyMsaaFragmentDksh + dcProgOff + 8U, sizeof(dcGprs));
+    Require(dcCodeSz <= 2048U,
+            "kScanoutDirectCopyMsaaFragmentDksh code section must stay <= 2 KB");
+    Require(dcGprs > 0U && dcGprs <= 16U,
+            "kScanoutDirectCopyMsaaFragmentDksh must stay <= 16 GPRs for 100% Maxwell SM occupancy");
+  }
+#endif
   auditDksh(kScanoutSmaaEdgeFragmentDksh, sizeof(kScanoutSmaaEdgeFragmentDksh), 1U,
             "kScanoutSmaaEdgeFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutSmaaWeightFragmentDksh, sizeof(kScanoutSmaaWeightFragmentDksh), 1U,
@@ -10233,6 +10253,11 @@ int main() {
                 8192U, 32U, "kScanoutBloomDownMsaaFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutColorResolveFragmentDksh, sizeof(Fast::Deko3d::kScanoutColorResolveFragmentDksh),
                 4096U, 32U, "kScanoutColorResolveFragmentDksh limits");
+#if defined(SM3DL_HAS_DIRECT_COPY_MSAA)
+      checkDksh(Fast::Deko3d::kScanoutDirectCopyMsaaFragmentDksh,
+                sizeof(Fast::Deko3d::kScanoutDirectCopyMsaaFragmentDksh),
+                2048U, 16U, "kScanoutDirectCopyMsaaFragmentDksh limits");
+#endif
       checkDksh(Fast::Deko3d::kScanoutSmaaEdgeFragmentDksh, sizeof(Fast::Deko3d::kScanoutSmaaEdgeFragmentDksh),
                 12288U, 48U, "kScanoutSmaaEdgeFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutSmaaWeightFragmentDksh, sizeof(Fast::Deko3d::kScanoutSmaaWeightFragmentDksh),
@@ -16407,8 +16432,8 @@ int main() {
     using Fast::Deko3d::kEarlySubmitPrepassMinShadedDraws;
     using Fast::Deko3d::ShouldSubmitEarlyScenePart;
 
-    Require(kEarlySubmitPrepassMinShadedDraws == 4U,
-            "Wave 32D/55: prepass Part-1 floor is 4 shaded draws");
+    Require(kEarlySubmitPrepassMinShadedDraws == 24U,
+            "Wave 56: prepass Part-1 floor is 24 shaded draws so 8-GPR PositionOnly prepass cannot starve GPU");
     // Depth-only draws NEVER count toward steady-state early submit and NEVER trigger a kick.
     Require(!EarlySubmitCountsDrawInSteadyState(/*depthOnly=*/true) &&
                 EarlySubmitCountsDrawInSteadyState(/*depthOnly=*/false),
@@ -16419,25 +16444,25 @@ int main() {
                 AdjustEarlySubmitPart1ForPrepass(0U, 50U) == 0U,
             "Wave 32D: zero prepass draws (or disabled perPart=0) keeps threshold unchanged");
 
-    // Positive prepass draws lower Part-1 shaded threshold to max(4, perPart - prepass/2).
-    Require(AdjustEarlySubmitPart1ForPrepass(40U, 20U) == 30U &&
-                AdjustEarlySubmitPart1ForPrepass(40U, 40U) == 20U &&
-                AdjustEarlySubmitPart1ForPrepass(40U, 72U) == 4U &&
-                AdjustEarlySubmitPart1ForPrepass(40U, 73U) == 4U &&
-                AdjustEarlySubmitPart1ForPrepass(40U, 200U) == 4U,
-            "Wave 32D/55: prepass draws lower Part-1 threshold cleanly and clamp at 4");
+    // Positive prepass draws lower Part-1 shaded threshold to max(24, perPart - prepass/4).
+    Require(AdjustEarlySubmitPart1ForPrepass(40U, 20U) == 35U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 40U) == 30U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 64U) == 24U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 112U) == 24U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 200U) == 24U,
+            "Wave 56: prepass draws credit at 1/4 shaded draw and clamp cleanly at 24");
 
-    // Explicit small perPart (< 4) is never inflated above perPart.
+    // Explicit small perPart (< 24) is never inflated above perPart.
     Require(AdjustEarlySubmitPart1ForPrepass(3U, 40U) == 3U &&
-                AdjustEarlySubmitPart1ForPrepass(4U, 40U) == 4U,
-            "Wave 32D/55: small explicit perPart (< 4) is preserved");
+                AdjustEarlySubmitPart1ForPrepass(24U, 40U) == 24U,
+            "Wave 56: small explicit perPart (< 24) is preserved");
 
-    // End-to-end check with ShouldSubmitEarlyScenePart after 40 prepass draws (40 -> 20 shaded draws).
+    // End-to-end check with ShouldSubmitEarlyScenePart after 40 prepass draws (40 -> 30 shaded draws).
     const uint32_t effPart1 = AdjustEarlySubmitPart1ForPrepass(40U, 40U);
-    Require(effPart1 == 20U &&
-                !ShouldSubmitEarlyScenePart(effPart1, 19U, 19U, 0U, 200U, false, 1U) &&
-                ShouldSubmitEarlyScenePart(effPart1, 20U, 20U, 0U, 200U, false, 1U),
-            "Wave 32D: Part 1 kicks on shaded draw 20 after 40 prepass draws");
+    Require(effPart1 == 30U &&
+                !ShouldSubmitEarlyScenePart(effPart1, 29U, 29U, 0U, 200U, false, 1U) &&
+                ShouldSubmitEarlyScenePart(effPart1, 30U, 30U, 0U, 200U, false, 1U),
+            "Wave 56: Part 1 kicks on shaded draw 30 after 40 prepass draws");
     std::puts("sm3dl_deko3d_backend_tests: Wave 32D prepass Part-1 kickoff: ok");
   }
   // Wave 33: Custom UI budgeted mip/strip upload planner + outdoor ZCULL barrier elimination.
@@ -18693,10 +18718,18 @@ int main() {
                   heavy.MaxParts() == 3U,
               "Wave 45B2 heavy: net total GPU win at 172 draws / 1.29 ms idle passes 2-part and raises to 3 parts");
 
-      // Negative 1: idle drop < 0.20 ms (1.53 -> 1.35 ms = 0.18 ms) rolls back even if busy dropped.
-      EarlySubmitAdaptiveController tinyIdle = c;
-      Require(feedN(tinyIdle, kW, 108U, 1350U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
-              "Wave 45B2 negative: idle drop below 0.20 ms floor still triggers RollbackIdle");
+      // Negative 1 (updated Wave 56): a confirmed 2-part scene with a large net
+      // total GPU win (-3.01 ms) stays Kept even when idle drop is 0.18 ms; when
+      // busy does NOT improve (total gain 0.18 ms < 0.25 ms), two consecutive
+      // steady-state failing windows roll back cleanly to 1 part.
+      EarlySubmitAdaptiveController tinyIdleWin = c;
+      Require(feedN(tinyIdleWin, kW, 108U, 1350U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                  tinyIdleWin.MaxParts() == 2U,
+              "Wave 56: confirmed 2-part with -3.01 ms net total GPU win stays Kept despite 0.18 ms idle drop");
+      EarlySubmitAdaptiveController tinyIdleFlat = c;
+      Require(feedN(tinyIdleFlat, kW, 108U, 1350U, 14190U, 10U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                  feedN(tinyIdleFlat, kW, 108U, 1350U, 14190U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
+              "Wave 45B2/56 negative: sub-0.20 ms idle drop without net total win triggers RollbackIdle after 2 steady windows");
 
       // Negative 2: idle drop < 25% with busy NOT improved rolls back cleanly.
       EarlySubmitAdaptiveController flatBusy;
@@ -19072,8 +19105,10 @@ int main() {
         Require(feedN(c, kW, 131U, 690U, 9650U, 10U, false) == EarlySubmitAdaptiveEvent::Kept &&
                     c.MaxParts() == 2U,
                 "Wave 53D Bug D: steady window staying below partial-split baseline stays Kept");
-        // Negative Bug D: climbing back up to >= 0.84 ms partial baseline MUST roll back.
-        Require(feedN(c, kW, 131U, 850U, 9650U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
+        // Negative Bug D: persistently climbing back up to >= 0.84 ms partial baseline MUST roll back
+        // after 2 consecutive failing steady-state windows.
+        Require(feedN(c, kW, 131U, 850U, 9650U, 10U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                    feedN(c, kW, 131U, 850U, 9650U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
                 "Wave 53D Bug D negative: idle climbing to/above partial-split baseline still rolls back");
       }
 
@@ -19771,6 +19806,133 @@ int main() {
                                            true, false, false, false, 2U, true, false, false, true, true),
             "fused 2x MSAA post must remain eligible after mid-frame non-exiting MSAA resolve");
     std::puts("sm3dl_deko3d_backend_tests: RGB8/RGB565 DestAlpha remap + MSAA live post: ok");
+  }
+  // Wave 56: EarlySubmit steady-state net-win + 2-window idle hysteresis,
+  // direct 2DMS sample-0 DirectTargetCopy downsample params, and docked 4.5x bloom cap.
+  {
+    using namespace Fast::Deko3d;
+    const uint32_t kW = kEarlySubmitAdaptiveWindowFrames;
+    const uint32_t kS = kEarlySubmitAdaptiveSettleFrames;
+    const auto feedSample = [&](EarlySubmitAdaptiveController& c, uint32_t n, uint32_t draws,
+                                uint64_t idleUs, uint64_t busyUs, uint64_t barrierUs) {
+      EarlySubmitAdaptiveEvent last = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < n; ++i) {
+        EarlySubmitGpuSample s{};
+        s.Draws = draws;
+        s.IdleNs = idleUs * 1000ULL;
+        s.BusyNs = busyUs * 1000ULL;
+        s.BarrierNs = barrierUs * 1000ULL;
+        const auto ev = c.Observe(s);
+        if (ev != EarlySubmitAdaptiveEvent::None) last = ev;
+      }
+      return last;
+    };
+
+    // 1. Confirmed 2-part with strong net GPU total win (-2.26 ms) must NOT
+    //    roll back on RollbackIdle even if idle barely changed (3.10 vs 3.17 ms).
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedSample(c, kW, 110U, 3170U, 12550U, 20U) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 56-1a: high-idle scene raises to 2 parts");
+      (void)feedSample(c, kS, 110U, 1400U, 11500U, 20U);
+      Require(feedSample(c, kW, 110U, 1400U, 11500U, 20U) == EarlySubmitAdaptiveEvent::Confirmed,
+              "Wave 56-1a: probe confirms 2 parts");
+      for (int w = 0; w < 3; ++w) {
+        const auto ev = feedSample(c, kW, 110U, 3100U, 10360U, 20U);
+        Require(ev == EarlySubmitAdaptiveEvent::Kept && c.MaxParts() == 2U,
+                "Wave 56-1a: -2.26 ms net total GPU win keeps 2-part active across windows");
+      }
+      // At >= 120 draws with sustained high idle + net total GPU win, Auto promotes 2 -> 3
+      // rather than rolling back to 1 part.
+      const auto ev3 = feedSample(c, kW, 130U, 3100U, 10360U, 20U);
+      Require(ev3 == EarlySubmitAdaptiveEvent::RaisedThirdPart && c.MaxParts() == 3U,
+              "Wave 56-1a: net total GPU win at 130 draws promotes 2 -> 3 instead of rolling back to 1");
+    }
+
+    // 2. Steady-state RollbackIdle hysteresis: 1 noisy window stays Kept;
+    //    interleaved healthy window resets streak; 2 consecutive misses roll back;
+    //    steady RollbackBusy/RollbackBarrier and probe RollbackIdle stay 1-window.
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedSample(c, kW, 110U, 1320U, 11200U, 20U) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 56-1b: raises to 2 parts");
+      (void)feedSample(c, kS, 110U, 650U, 11100U, 20U);
+      Require(feedSample(c, kW, 110U, 650U, 11100U, 20U) == EarlySubmitAdaptiveEvent::Confirmed,
+              "Wave 56-1b: confirms 2 parts");
+      // First noisy window (idle 1230 vs 1320 baseline, total worse than baseline - 0.25 ms): Kept!
+      Require(feedSample(c, kW, 110U, 1230U, 11200U, 20U) == EarlySubmitAdaptiveEvent::Kept &&
+                  c.MaxParts() == 2U,
+              "Wave 56-1b: single noisy steady-state idle window stays Kept");
+      // Healthy window resets the consecutive miss counter.
+      Require(feedSample(c, kW, 110U, 650U, 11100U, 20U) == EarlySubmitAdaptiveEvent::Kept &&
+                  c.MaxParts() == 2U,
+              "Wave 56-1b: healthy steady-state window resets idle miss streak");
+      // Branch copy to check immediate steady RollbackBusy / RollbackBarrier.
+      EarlySubmitAdaptiveController busyCopy = c;
+      EarlySubmitAdaptiveController barCopy = c;
+      Require(feedSample(busyCopy, kW, 110U, 650U, 12100U, 20U) == EarlySubmitAdaptiveEvent::RollbackBusy &&
+                  busyCopy.MaxParts() == 1U,
+              "Wave 56-1b: steady-state RollbackBusy still rolls back on first failing window");
+      Require(feedSample(barCopy, kW, 110U, 650U, 11680U, 600U) == EarlySubmitAdaptiveEvent::RollbackBarrier &&
+                  barCopy.MaxParts() == 1U,
+              "Wave 56-1b: steady-state RollbackBarrier still rolls back on first failing window");
+      // Two consecutive failing steady-state idle windows DO roll back cleanly.
+      Require(feedSample(c, kW, 110U, 1230U, 11200U, 20U) == EarlySubmitAdaptiveEvent::Kept &&
+                  c.MaxParts() == 2U,
+              "Wave 56-1b: first consecutive idle miss stays Kept");
+      Require(feedSample(c, kW, 110U, 1240U, 11200U, 20U) == EarlySubmitAdaptiveEvent::RollbackIdle &&
+                  c.MaxParts() == 1U,
+              "Wave 56-1b: second consecutive idle miss rolls back cleanly to 1 part");
+    }
+
+    // 3. Direct 2DMS sample-0 DirectTargetCopy downsample planner + UBO layout.
+    {
+      static_assert(sizeof(PicaDirectCopyMsaaParams) == 64U);
+      Require(ShouldUseDirectCopyMsaaDownsample(true, 2U, true, 1U, 1U) &&
+                  ShouldUseDirectCopyMsaaDownsample(true, 2U, true, 1U, 0U) &&
+                  !ShouldUseDirectCopyMsaaDownsample(true, 2U, true, 0U, 0U) &&
+                  !ShouldUseDirectCopyMsaaDownsample(true, 2U, false, 1U, 1U) &&
+                  !ShouldUseDirectCopyMsaaDownsample(false, 2U, true, 1U, 1U) &&
+                  !ShouldUseDirectCopyMsaaDownsample(true, 1U, true, 1U, 1U),
+              "Wave 56-3: ShouldUseDirectCopyMsaaDownsample gates dirty MSAA downscales strictly");
+      const auto p = BuildPicaDirectCopyMsaaParams(0U, 0U, 1536U, 1200U, 256U, 200U,
+                                                   /*flipVertically=*/false, /*linear=*/true, /*opaqueAlpha=*/false);
+      Require(std::fabs(p.SrcOriginX - 0.0F) < 1e-6F &&
+                  std::fabs(p.SrcScaleX - 6.0F) < 1e-4F &&
+                  std::fabs(p.SrcScaleY - 6.0F) < 1e-4F &&
+                  std::fabs(p.ClampMaxX - 1535.0F) < 1e-4F &&
+                  std::fabs(p.ClampMaxY - 1199.0F) < 1e-4F &&
+                  std::fabs(p.TapHalfX - 1.5F) < 1e-5F &&
+                  std::fabs(p.TapHalfY - 1.5F) < 1e-5F &&
+                  std::fabs(p.ContentH - 200.0F) < 1e-5F &&
+                  p.FlipY == 1.0F && p.OpaqueAlpha == 0.0F,
+              "Wave 56-3: linear 6x box downsample params compute exact 4-tap +/-1.5px footprint");
+      const auto pNearest = BuildPicaDirectCopyMsaaParams(10U, 20U, 768U, 600U, 256U, 200U,
+                                                          /*flipVertically=*/true, /*linear=*/false, /*opaqueAlpha=*/true);
+      Require(std::fabs(pNearest.SrcOriginX - 10.0F) < 1e-6F &&
+                  std::fabs(pNearest.SrcOriginY - 20.0F) < 1e-6F &&
+                  std::fabs(pNearest.SrcScaleX - 3.0F) < 1e-4F &&
+                  std::fabs(pNearest.ClampMinX - 10.0F) < 1e-6F &&
+                  std::fabs(pNearest.ClampMaxX - 777.0F) < 1e-4F &&
+                  pNearest.TapHalfX == 0.0F && pNearest.TapHalfY == 0.0F &&
+                  pNearest.FlipY == 0.0F && pNearest.OpaqueAlpha == 1.0F,
+              "Wave 56-3: nearest + opaqueAlpha DirectCopyMsaa params zero tap offsets and force alpha");
+    }
+
+    // 4. Docked 4.5x bloom pyramid cap: 1152x1920 matches handheld 768x1280 (96x160)
+    //    and preserves proportional DRS sub-rect scaling.
+    {
+      const auto hh = PlanPicaBloom(768U, 1280U, 768U, 1280U);
+      const auto dock = PlanPicaBloom(1152U, 1920U, 1152U, 1920U);
+      const auto dockDrs = PlanPicaBloom(768U, 1280U, 1152U, 1920U);
+      Require(hh.AllocWidth == 96U && hh.AllocHeight == 160U &&
+                  dock.AllocWidth == 96U && dock.AllocHeight == 160U &&
+                  dock.Width == 96U && dock.Height == 160U &&
+                  dockDrs.AllocWidth == 96U && dockDrs.AllocHeight == 160U &&
+                  dockDrs.Width == 64U && dockDrs.Height == 107U,
+              "Wave 56-4: docked 4.5x bloom caps at 96x160 with proportional DRS sub-rect scaling");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 56 EarlySubmit + DirectCopyMsaa + DockedBloomCap: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

@@ -502,7 +502,7 @@ struct FlatVariant {
     uint16_t TempZeroMask = 0;
     uint16_t OutputZeroMask = 0xFFFFU;
     std::vector<DecodedInst> Insts;
-    std::array<OutputSlice, 4> Slices{};
+    std::array<OutputSlice, 8> Slices{};
     uint8_t SliceMru = 0;
     uint8_t SliceNext = 0;
     Rows StaticReadMask{};
@@ -529,8 +529,10 @@ struct DecodedProgram {
     uint16_t UsedBoolMask = 0;
     bool HasBranches = false;
     bool HasDynamicBranches = false;
+    bool HasMova = false;
     bool CanEarlyExitOutput = false;
-    std::array<FlatVariant, 16> FlatCache{};
+    static constexpr size_t kFlatCacheSize = 64U;
+    std::vector<FlatVariant> FlatCache;
     uint8_t FlatMru = 0;
     uint8_t FlatNext = 0;
 };
@@ -575,6 +577,7 @@ inline void DecodeProgramInto(std::span<const uint32_t> code, std::span<const ui
     int maxTemp = -1;
     bool hasBranches = false;
     bool hasDynamicBranches = false;
+    bool hasMova = false;
     uint8_t usedLoopIntMask = 0U;
     uint16_t usedBoolMask = 0U;
 
@@ -764,7 +767,10 @@ inline void DecodeProgramInto(std::span<const uint32_t> code, std::span<const ui
                 inst.Op = DecodedOp::Rsq;
                 inst.UniformId = ScalarWriteLane(inst.WriteMask);
                 break;
-            case 0x12: inst.Op = DecodedOp::Mova; break;
+            case 0x12:
+                inst.Op = DecodedOp::Mova;
+                hasMova = true;
+                break;
             case 0x13:
                 inst.Op = (inst.WriteMask == 0xFU && inst.Src[0].IdentityPos != 0U) ? DecodedOp::MovFast
                                                                                     : DecodedOp::Mov;
@@ -790,6 +796,7 @@ inline void DecodeProgramInto(std::span<const uint32_t> code, std::span<const ui
     out.UsedBoolMask = usedBoolMask;
     out.HasBranches = hasBranches;
     out.HasDynamicBranches = hasDynamicBranches;
+    out.HasMova = hasMova;
     out.CanEarlyExitOutput = false;
     out.ReachableOutWrites.clear();
     out.MaxRemainingSteps.clear();
@@ -978,6 +985,9 @@ inline void DecodeProgramInto(std::span<const uint32_t> code, std::span<const ui
     }
     out.FlatMru = 0U;
     out.FlatNext = 0U;
+    if (out.FlatCache.size() != DecodedProgram::kFlatCacheSize) {
+        out.FlatCache.resize(DecodedProgram::kFlatCacheSize);
+    }
     for (auto& variant : out.FlatCache) {
         variant.Valid = false;
         variant.StraightLine = false;
@@ -1367,6 +1377,28 @@ struct UniformCondTracker {
         }
     }
 
+    void TryResolveUniformMovaOperands(DecodedInst& inst) noexcept {
+        if (Floats == nullptr || inst.Op == DecodedOp::Nop) return;
+        const unsigned srcCount = DataOpSourceCount(inst.Op);
+        for (unsigned s = 0U; s < srcCount; ++s) {
+            auto& src = inst.Src[s];
+            if (src.Reg < 0x20U || src.AddrReg == 0U || src.AddrReg > 2U) continue;
+            const unsigned addrIdx = static_cast<unsigned>(src.AddrReg - 1U);
+            if ((AddrKnown & (1U << addrIdx)) == 0U) continue;
+            int32_t offset = AddrVal[addrIdx];
+            if (offset < -128 || offset > 127) offset = 0;
+            const uint32_t idx =
+                static_cast<uint32_t>((static_cast<int32_t>(src.Reg - 0x20U) + offset) & 0x7F);
+            if (idx >= 96U) continue;
+            src.Reg = static_cast<uint8_t>(0x20U + idx);
+            src.AddrReg = 0U;
+            if ((AddrDeps[addrIdx][0] | AddrDeps[addrIdx][1]) != 0ULL) {
+                FoldedCondReads = Union(FoldedCondReads, AddrDeps[addrIdx]);
+                AnyFolded = true;
+            }
+        }
+    }
+
     [[nodiscard]] bool TryEvalUniformCondition(uint8_t condPacked, bool& resultOut) noexcept {
         if (Floats == nullptr) return false;
         const uint8_t op = condPacked & 3U;
@@ -1436,8 +1468,9 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
     const uint32_t codeSize = static_cast<uint32_t>(prog.Insts.size());
     if (entryPoint >= codeSize) return;
 
-    const bool trackUniformConds = (floatUniforms != nullptr && prog.HasDynamicBranches);
+    const bool trackUniformConds = (floatUniforms != nullptr && (prog.HasDynamicBranches || prog.HasMova));
     UniformCondTracker condTracker(trackUniformConds ? floatUniforms : nullptr);
+    bool anyUnresolvedMovaUse = false;
 
     RingStack<CallEntry, 4> calls;
     RingStack<IfEntry, 8> ifs;
@@ -1455,6 +1488,12 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
         const DecodedInst& inst = base[pc];
         const uint32_t next = pc + 1U;
         if (inst.Op == DecodedOp::End) {
+            if (!anyUnresolvedMovaUse) {
+                out.Insts.erase(
+                    std::remove_if(out.Insts.begin(), out.Insts.end(),
+                                   [](const DecodedInst& di) noexcept { return di.Op == DecodedOp::Mova; }),
+                    out.Insts.end());
+            }
             out.Insts.push_back(inst);
             out.StraightLine = true;
             if (condTracker.AnyFolded) {
@@ -1476,9 +1515,19 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
                     return;
                 }
                 if (trackUniformConds) {
+                    condTracker.TryResolveUniformMovaOperands(emitted);
                     condTracker.StepDataInst(emitted);
                 }
-                if (emitted.Op == DecodedOp::Mova) {
+                bool instUsesAddr = false;
+                const unsigned srcCount = DataOpSourceCount(emitted.Op);
+                for (unsigned s = 0U; s < srcCount; ++s) {
+                    if (emitted.Src[s].AddrReg != 0U) {
+                        instUsesAddr = true;
+                        break;
+                    }
+                }
+                if (instUsesAddr || (emitted.Op == DecodedOp::Mova && !trackUniformConds)) {
+                    anyUnresolvedMovaUse = true;
                     out.HasMova = true;
                 }
                 out.Insts.push_back(emitted);
@@ -1653,12 +1702,17 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
             return floatUniforms != nullptr &&
                    MatchesCondUniformSnapshot(entry.CondUniformSnapshot, *floatUniforms);
         }
-        if (!entry.StraightLine && entry.HitDynamicBranch &&
+        if (((!entry.StraightLine && entry.HitDynamicBranch) || entry.HasMova) &&
             !entry.BuiltWithFloatUniforms && floatUniforms != nullptr) {
             return false;
         }
         return true;
     };
+    if (prog.FlatCache.empty()) {
+        prog.FlatCache.resize(DecodedProgram::kFlatCacheSize);
+        prog.FlatMru = 0U;
+        prog.FlatNext = 0U;
+    }
     auto& mruEntry = prog.FlatCache[prog.FlatMru];
     if (matches(mruEntry)) [[likely]] {
         return mruEntry;
@@ -2385,7 +2439,7 @@ inline void BuildOutputFlatSlice(const DecodedProgram& prog, uint32_t entryPoint
     const uint32_t codeSize = static_cast<uint32_t>(prog.Insts.size());
     if (entryPoint >= codeSize) return;
 
-    const bool trackUniformConds = (floatUniforms != nullptr && prog.HasDynamicBranches);
+    const bool trackUniformConds = (floatUniforms != nullptr && (prog.HasDynamicBranches || prog.HasMova));
     UniformCondTracker condTracker(trackUniformConds ? floatUniforms : nullptr);
 
     std::vector<DecodedInst> emitted;
@@ -2477,6 +2531,7 @@ inline void BuildOutputFlatSlice(const DecodedProgram& prog, uint32_t entryPoint
                 DecodedInst resolved = inst;
                 if (!ResolveAlOperands(resolved, curAL)) return;
                 if (trackUniformConds) {
+                    condTracker.TryResolveUniformMovaOperands(resolved);
                     condTracker.StepDataInst(resolved);
                 }
                 emitted.push_back(resolved);
@@ -2721,7 +2776,7 @@ inline void BuildOutputSlice(const DecodedProgram& prog, const FlatVariant& vari
             return floatUniforms != nullptr &&
                    MatchesCondUniformSnapshot(s.CondUniformSnapshot, *floatUniforms);
         }
-        if (!s.HasStraightLine && !s.BuiltWithFloatUniforms && floatUniforms != nullptr) {
+        if ((!s.HasStraightLine || s.HasMova) && !s.BuiltWithFloatUniforms && floatUniforms != nullptr) {
             return false;
         }
         return true;

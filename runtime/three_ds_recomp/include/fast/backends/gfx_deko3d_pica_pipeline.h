@@ -2854,6 +2854,11 @@ inline constexpr float kPicaBloomSigmaScreen = 30.0F / 1080.0F; // of the screen
 // screen width, 400 / 240 of the height.
 inline constexpr float kPicaBloomScreenAspect = 240.0F / 400.0F;
 inline constexpr uint32_t kPicaBloomDownscale = 8U;
+// Cap the internal bloom pyramid to handheld-3x equivalent (96x160) so docked
+// 4.5x (1080p) and 2x-AA targets save 2.25x-4.5x bloom bandwidth and blur taps
+// while producing a visually identical soft wide halo.
+inline constexpr uint32_t kPicaBloomMaxWidth = 96U;
+inline constexpr uint32_t kPicaBloomMaxHeight = 160U;
 inline constexpr float kPicaBloomMaxSigmaTexels = 8.0F; // the blur shader reaches 24 texels = 3 sigma
 // Mid-tone lift with bloom on (1 = off). With the fake GI fill below, a 1.15
 // lift overshot target mid-tone brightness; tuning across dark interior
@@ -3266,16 +3271,23 @@ struct PicaBloomPlan {
     }
     const uint32_t effectiveAllocW = std::max(contentWidth, allocWidth);
     const uint32_t effectiveAllocH = std::max(contentHeight, allocHeight);
-    const auto axis = [](uint32_t size, float sigmaFrac) noexcept {
+    const auto axis = [](uint32_t size, float sigmaFrac, uint32_t maxExtent) noexcept {
         const uint32_t down = (size + kPicaBloomDownscale - 1U) / kPicaBloomDownscale;
-        const auto cap = static_cast<uint32_t>(kPicaBloomMaxSigmaTexels / sigmaFrac);
-        return std::max<uint32_t>(1U, std::min(down, cap));
+        const auto sigmaCap = static_cast<uint32_t>(kPicaBloomMaxSigmaTexels / sigmaFrac);
+        return std::max<uint32_t>(1U, std::min({down, sigmaCap, maxExtent}));
+    };
+    const auto scaledContent = [](uint32_t content, uint32_t alloc, uint32_t allocBloom) noexcept {
+        if (content >= alloc || alloc == 0U) {
+            return allocBloom;
+        }
+        const uint64_t scaled = (uint64_t{content} * allocBloom + alloc - 1U) / alloc;
+        return std::clamp<uint32_t>(static_cast<uint32_t>(scaled), 1U, allocBloom);
     };
     const float sigmaV = kPicaBloomSigmaScreen * kPicaBloomScreenAspect;
-    plan.AllocWidth = axis(effectiveAllocW, kPicaBloomSigmaScreen);
-    plan.AllocHeight = axis(effectiveAllocH, sigmaV);
-    plan.Width = std::min(axis(contentWidth, kPicaBloomSigmaScreen), plan.AllocWidth);
-    plan.Height = std::min(axis(contentHeight, sigmaV), plan.AllocHeight);
+    plan.AllocWidth = axis(effectiveAllocW, kPicaBloomSigmaScreen, kPicaBloomMaxWidth);
+    plan.AllocHeight = axis(effectiveAllocH, sigmaV, kPicaBloomMaxHeight);
+    plan.Width = scaledContent(contentWidth, effectiveAllocW, plan.AllocWidth);
+    plan.Height = scaledContent(contentHeight, effectiveAllocH, plan.AllocHeight);
     plan.SigmaU = kPicaBloomSigmaScreen * static_cast<float>(plan.Width);
     plan.SigmaV = sigmaV * static_cast<float>(plan.Height);
     plan.Threshold = std::max(kPicaBloomSceneLuma, kPicaBloomLimit);
@@ -3288,6 +3300,63 @@ struct PicaBloomPlan {
     plan.WideSigmaU = std::clamp(plan.SigmaU * 1.15F, 2.0F, kPicaBloomMaxSigmaTexels);
     plan.WideSigmaV = std::clamp(plan.SigmaV * 1.15F, 2.0F, kPicaBloomMaxSigmaTexels);
     return plan;
+}
+
+// Selects the direct 2DMS sample-0 box downsample shader for DirectTargetCopy
+// downscales out of a dirty live MSAA colour target, avoiding a full-resolution
+// MSAA resolve + 2D blit round-trip.
+[[nodiscard]] constexpr bool ShouldUseDirectCopyMsaaDownsample(
+    bool msaaActive, uint8_t msaaSamples, bool msaaColorDirty,
+    uint32_t horizontalShift, uint32_t verticalShift) noexcept {
+    return msaaActive && msaaSamples > 1U && msaaColorDirty &&
+           (horizontalShift != 0U || verticalShift != 0U);
+}
+
+// Uniform block matching tools/sm3dl/deko3d_scanout/scanout_direct_copy_msaa_fsh.glsl.
+struct PicaDirectCopyMsaaParams {
+    float SrcOriginX = 0.0F;
+    float SrcOriginY = 0.0F;
+    float SrcScaleX = 0.0F;
+    float SrcScaleY = 0.0F;
+    float ClampMinX = 0.0F;
+    float ClampMinY = 0.0F;
+    float ClampMaxX = 0.0F;
+    float ClampMaxY = 0.0F;
+    float TapHalfX = 0.0F;
+    float TapHalfY = 0.0F;
+    float ContentH = 0.0F;
+    float FlipY = 0.0F;
+    float OpaqueAlpha = 0.0F;
+    float Pad0 = 0.0F;
+    float Pad1 = 0.0F;
+    float Pad2 = 0.0F;
+};
+static_assert(sizeof(PicaDirectCopyMsaaParams) == 64U);
+
+[[nodiscard]] inline PicaDirectCopyMsaaParams BuildPicaDirectCopyMsaaParams(
+    uint32_t srcX, uint32_t srcY, uint32_t srcW, uint32_t srcH,
+    uint32_t contentW, uint32_t contentH,
+    bool flipVertically, bool linear, bool opaqueAlpha) noexcept {
+    PicaDirectCopyMsaaParams out{};
+    if (srcW == 0U || srcH == 0U || contentW == 0U || contentH == 0U) {
+        return out;
+    }
+    const float scaleX = static_cast<float>(srcW) / static_cast<float>(contentW);
+    const float scaleY = static_cast<float>(srcH) / static_cast<float>(contentH);
+    out.SrcOriginX = static_cast<float>(srcX);
+    out.SrcOriginY = static_cast<float>(srcY);
+    out.SrcScaleX = scaleX;
+    out.SrcScaleY = scaleY;
+    out.ClampMinX = static_cast<float>(srcX);
+    out.ClampMinY = static_cast<float>(srcY);
+    out.ClampMaxX = static_cast<float>(srcX + srcW - 1U);
+    out.ClampMaxY = static_cast<float>(srcY + srcH - 1U);
+    out.TapHalfX = linear ? (0.25F * scaleX) : 0.0F;
+    out.TapHalfY = linear ? (0.25F * scaleY) : 0.0F;
+    out.ContentH = static_cast<float>(contentH);
+    out.FlipY = flipVertically ? 0.0F : 1.0F;
+    out.OpaqueAlpha = opaqueAlpha ? 1.0F : 0.0F;
+    return out;
 }
 
 // Configures pica_post7 so scanout_post_fsh.glsl samples strictly inside the
