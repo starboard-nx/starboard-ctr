@@ -8,6 +8,7 @@
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/backends/pica_depth_probe.h"
 #include "fast/sm3dl/pica_etc1_transcode.h"
+#include "fast/sm3dl/pica_texture_predecode.h"
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "fast/sm3dl/scene_presentation_policy.h"
 #include "fast/backends/gfx_deko3d_programs.h"
@@ -20411,6 +20412,271 @@ int main() {
       ClearReplacementHashesGpuResident();
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 58A EpochPreUploadEviction + LiveTrickleGate + Wave 59A LongSessionVramHeadroom: ok");
+  }
+
+  // ---- Phase 3 Wave D: Async Spare Image Slab + Predecoded ETC2 Parity ----
+  {
+    using Fast::Deko3d::PicaBlockServiceQueue;
+    using Fast::Deko3d::PicaSpareImageSlabController;
+    using Fast::Deko3d::ShouldPreRequestSpareImageSlab;
+    using Fast::Deko3d::SlabPool;
+
+    // 6. Spare image slab pre-allocation sees 0 synchronous MakeBlock calls
+    //    across a multi-slab texture creation burst and tears down cleanly
+    //    with zero heap leaks under ASan.
+    {
+      constexpr uint32_t kSlabBytes = 16U << 20;
+      constexpr uint64_t kMib = 1ULL << 20;
+
+      // Low-water predicate: < 25% remaining OR < 8 MiB left.
+      Require(!ShouldPreRequestSpareImageSlab(0U, 0U),
+              "Wave D: empty pool (0 capacity) must not request spare");
+      Require(!ShouldPreRequestSpareImageSlab(16U * kMib, 4U * kMib),
+              "Wave D: 12 MiB free of 16 MiB (75% >= 25% and >= 8 MiB) must not trigger");
+      Require(ShouldPreRequestSpareImageSlab(16U * kMib, 9U * kMib),
+              "Wave D: 7 MiB free of 16 MiB (< 8 MiB) must trigger low-water spare");
+      Require(!ShouldPreRequestSpareImageSlab(64U * kMib, 48U * kMib),
+              "Wave D: 16 MiB free of 64 MiB (exact 25% and >= 8 MiB) stays above threshold");
+      Require(ShouldPreRequestSpareImageSlab(64U * kMib, 49U * kMib),
+              "Wave D: 15 MiB free of 64 MiB (< 25%) must trigger low-water spare");
+
+      // SlabPool TotalCapacityBytes / FreeBytes bookkeeping.
+      SlabPool capPool(kSlabBytes);
+      Require(capPool.TotalCapacityBytes() == 0U && capPool.FreeBytes() == 0U,
+              "Wave D: empty SlabPool reports 0 capacity and 0 free");
+      const uint32_t s0 = capPool.AddSlab(kSlabBytes);
+      Require(capPool.TotalCapacityBytes() == kSlabBytes && capPool.FreeBytes() == kSlabBytes,
+              "Wave D: single slab reports full capacity");
+      const auto a0 = capPool.TryAllocate(4U << 20, 256U);
+      Require(a0.Valid() && capPool.LiveBytes() == (4U << 20) &&
+                  capPool.FreeBytes() == (12U << 20),
+              "Wave D: SlabPool tracks FreeBytes accurately after allocation");
+      capPool.Free(a0);
+      Require(capPool.ReclaimEmptySlab(s0) && capPool.TotalCapacityBytes() == 0U &&
+                  capPool.FreeBytes() == 0U,
+              "Wave D: ReclaimEmptySlab decrements TotalCapacityBytes");
+
+      // Real heap-allocated mock slab blocks so ASan/LSan verifies 0 leaks on teardown!
+      struct MockGpuSlab {
+        uint64_t Id = 0U;
+        uint32_t Bytes = 0U;
+      };
+      std::atomic<uint64_t> nextBlockId{1U};
+      std::atomic<uint64_t> liveBlocks{0U};
+      auto allocMockBlock = [&](uint32_t bytes) -> MockGpuSlab* {
+        liveBlocks.fetch_add(1U, std::memory_order_relaxed);
+        return new MockGpuSlab{nextBlockId.fetch_add(1U, std::memory_order_relaxed), bytes};
+      };
+      auto destroyMockBlock = [&](MockGpuSlab* blk) noexcept {
+        if (blk != nullptr) {
+          liveBlocks.fetch_sub(1U, std::memory_order_relaxed);
+          delete blk;
+        }
+      };
+
+      PicaBlockServiceQueue<MockGpuSlab*> service;
+      std::thread worker([&]() {
+        typename PicaBlockServiceQueue<MockGpuSlab*>::WorkItem item{};
+        while (service.WaitForWork(item)) {
+          if (item.Action == PicaBlockServiceQueue<MockGpuSlab*>::WorkItem::Kind::Destroy) {
+            destroyMockBlock(item.BlockToDestroy);
+            service.NoteDestroyCompleted();
+          } else if (item.Action == PicaBlockServiceQueue<MockGpuSlab*>::WorkItem::Kind::Allocate) {
+            MockGpuSlab* blk = allocMockBlock(item.Alloc.Bytes);
+            if (!service.CompleteRequest(item.Alloc.Token, blk)) {
+              destroyMockBlock(blk);
+              service.NoteDestroyCompleted();
+            }
+          }
+        }
+      });
+
+      PicaSpareImageSlabController<MockGpuSlab*> controller(kSlabBytes);
+      controller.AddInitialSlab(allocMockBlock(kSlabBytes), kSlabBytes);
+
+      uint64_t syncMakeCalls = 0U;
+      auto syncMake = [&](uint32_t bytes) -> MockGpuSlab* {
+        ++syncMakeCalls;
+        return allocMockBlock(bytes);
+      };
+
+      // Burst of 24 x 1 MiB textures across 2 slabs: after 9 MiB allocated (< 8 MiB
+      // free), the low-water trigger kicks off 1 async spare slab on the worker.
+      // Give the worker a brief window before crossing the 16 MiB boundary, then
+      // allocate through 24 MiB and verify 0 synchronous MakeBlock calls!
+      for (uint32_t i = 0U; i < 24U; ++i) {
+        const auto res = controller.Allocate(1U << 20, 4096U, service, 0U, "test image slab", syncMake);
+        Require(res.Valid(), "Wave D: burst texture allocation must succeed");
+        if (i == 8U) {
+          // 9 MiB used -> 7 MiB free (< 8 MiB) -> async spare must have been requested!
+          Require(controller.LowWaterRequestCount() >= 1U &&
+                      (controller.HasInFlightSpare() || controller.HasReadySpare()),
+                  "Wave D: crossing low-water mark must pre-request 1 async spare slab");
+          // Wait until background worker completes the spare before slab 0 fills.
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+          while (!controller.HasReadySpare() && std::chrono::steady_clock::now() < deadline) {
+            controller.PollAndPreRequest(service, 0U, "test image slab");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          Require(controller.HasReadySpare(), "Wave D: async spare slab must become ready");
+        }
+      }
+      Require(syncMakeCalls == 0U && controller.SyncMakeBlockCount() == 0U &&
+                  controller.AsyncAdoptionCount() == 1U && controller.ActiveSlabCount() == 2U,
+              "Wave D: texture creation burst must adopt async spare with 0 sync MakeBlock calls");
+
+      // Clean shutdown while a second spare request may be in-flight or ready:
+      // every active slab, ready spare, and in-flight/abandoned block must be freed!
+      controller.Shutdown(service, destroyMockBlock);
+      service.RequestStop();
+      worker.join();
+      std::vector<MockGpuSlab*> remaining;
+      service.DrainRemainingForShutdown(remaining);
+      for (MockGpuSlab* blk : remaining) {
+        destroyMockBlock(blk);
+      }
+      Require(liveBlocks.load(std::memory_order_relaxed) == 0U,
+              "Wave D: clean shutdown must free every active, spare, and in-flight slab (0 leaks)");
+
+      // Synchronous fallback verification: if no worker is running (massive burst
+      // exhausts active + spare before async finishes), fallback still succeeds cleanly.
+      PicaBlockServiceQueue<MockGpuSlab*> pausedService;
+      PicaSpareImageSlabController<MockGpuSlab*> fallbackCtrl(kSlabBytes);
+      fallbackCtrl.AddInitialSlab(allocMockBlock(kSlabBytes), kSlabBytes);
+      uint64_t fallbackSyncCalls = 0U;
+      for (uint32_t i = 0U; i < 18U; ++i) {
+        const auto res = fallbackCtrl.Allocate(1U << 20, 4096U, pausedService, 0U, "fallback slab",
+                                               [&](uint32_t bytes) {
+                                                 ++fallbackSyncCalls;
+                                                 return allocMockBlock(bytes);
+                                               });
+        Require(res.Valid(), "Wave D: sync fallback must succeed when async slab is not ready");
+      }
+      Require(fallbackSyncCalls == 1U && fallbackCtrl.SyncMakeBlockCount() == 1U,
+              "Wave D: massive burst with pending async spare falls back cleanly to 1 MakeBlock");
+      fallbackCtrl.Shutdown(pausedService, destroyMockBlock);
+      pausedService.RequestStop();
+      remaining.clear();
+      pausedService.DrainRemainingForShutdown(remaining);
+      for (MockGpuSlab* blk : remaining) {
+        destroyMockBlock(blk);
+      }
+      Require(liveBlocks.load(std::memory_order_relaxed) == 0U,
+              "Wave D: fallback teardown must also leak 0 blocks");
+    }
+
+    // 7. Predecoded ETC2 blocks and opaque-alpha flag match TranscodePicaEtc1ToEtc2 +
+    //    ScanPicaEtc1A4Opacity bit-for-bit across all mip levels, including refused levels.
+    {
+      using Fast::Sm3dl::PicaPredecodeCache;
+      using Fast::Sm3dl::PicaPredecodeKey;
+      using Fast::Sm3dl::PicaTextureEncodedMipSize;
+      using Fast::Sm3dl::PicaTextureMipCount;
+      using Fast::Sm3dl::ScanPicaEtc1A4Opacity;
+      using Fast::Sm3dl::TranscodePicaEtc1ToEtc2;
+      using Fast::Sm3dl::TranscodePicaTextureMipsToEtc2;
+
+      const auto makeEtc1ValidBlocks = [](size_t blockCount, bool hasAlpha, bool allOpaque) {
+        const size_t blockBytes = hasAlpha ? 16U : 8U;
+        std::vector<uint8_t> out(blockCount * blockBytes, 0U);
+        for (size_t b = 0U; b < blockCount; ++b) {
+          uint8_t* ptr = out.data() + b * blockBytes;
+          if (hasAlpha) {
+            std::memset(ptr, 0xFFU, 8U);
+            ptr += 8U;
+          }
+          // Individual mode (bit 1 of byte 4 = 0) so differential never overflows,
+          // with distinct deterministic payload bytes per block.
+          ptr[0] = static_cast<uint8_t>((b * 13U + 1U) & 0xFFU);
+          ptr[1] = static_cast<uint8_t>((b * 29U + 3U) & 0xFFU);
+          ptr[2] = static_cast<uint8_t>((b * 43U + 5U) & 0xFFU);
+          ptr[3] = static_cast<uint8_t>((b * 61U + 7U) & 0xFFU);
+          ptr[4] = static_cast<uint8_t>(((b * 17U) & 0xFDU)); // bit 1 cleared -> individual
+          ptr[5] = static_cast<uint8_t>((b * 31U + 11U) & 0xFFU);
+          ptr[6] = static_cast<uint8_t>((b * 47U + 13U) & 0xFFU);
+          ptr[7] = static_cast<uint8_t>((b * 59U + 17U) & 0xFFU);
+        }
+        if (hasAlpha && !allOpaque && blockCount > 0U) {
+          out[(blockCount - 1U) * 16U + 3U] = 0xFEU; // single translucent texel
+        }
+        return out;
+      };
+
+      // 32x32 with 3 mips (32x32, 16x16, 8x8): test both ETC1 (fmt 12) and opaque ETC1A4 (fmt 13).
+      for (const uint8_t fmt : {uint8_t{12U}, uint8_t{13U}}) {
+        const bool hasAlpha = (fmt == 13U);
+        const uint32_t levels = PicaTextureMipCount(32U, 32U, 2U);
+        Require(levels == 3U, "Wave D: 32x32 maxMip=2 must produce 3 mips");
+        std::vector<uint8_t> rawChain;
+        std::array<std::vector<uint8_t>, 3> expectedMips;
+        for (uint32_t lv = 0U; lv < levels; ++lv) {
+          const uint32_t w = 32U >> lv;
+          const uint32_t h = 32U >> lv;
+          const size_t blocks = (w / 4U) * (h / 4U);
+          const auto mipRaw = makeEtc1ValidBlocks(blocks, hasAlpha, /*allOpaque=*/true);
+          Require(ScanPicaEtc1A4Opacity(mipRaw, w, h, hasAlpha),
+                  "Wave D: ScanPicaEtc1A4Opacity must report true for valid opaque mip");
+          Require(TranscodePicaEtc1ToEtc2(mipRaw, w, h, hasAlpha, expectedMips[lv]),
+                  "Wave D: direct TranscodePicaEtc1ToEtc2 must succeed");
+          rawChain.insert(rawChain.end(), mipRaw.begin(), mipRaw.end());
+        }
+        auto pre = TranscodePicaTextureMipsToEtc2(fmt, 32U, 32U, 2U, rawChain);
+        Require(pre != nullptr && pre->IsEtc2 && !pre->Etc2Refused &&
+                    pre->OpaqueAlphaKnown && pre->OpaqueAlpha &&
+                    pre->Mips.size() == levels,
+                "Wave D: TranscodePicaTextureMipsToEtc2 must populate ETC2 mips + opaque flag");
+        for (uint32_t lv = 0U; lv < levels; ++lv) {
+          Require(pre->Mips[lv] == expectedMips[lv],
+                  "Wave D: predecoded ETC2 blocks must match TranscodePicaEtc1ToEtc2 bit-for-bit");
+        }
+
+        // Round-trip through PicaPredecodeCache.
+        PicaPredecodeCache cache(1U << 20);
+        const PicaPredecodeKey k{0xD000ULL + fmt, 32U, 32U, fmt, static_cast<uint8_t>(levels)};
+        Require(cache.Claim(k), "Wave D: claim ETC2 predecode key");
+        cache.Put(k, pre);
+        auto taken = cache.Take(k);
+        Require(taken != nullptr && taken->IsEtc2 && taken->OpaqueAlpha &&
+                    taken->Mips == pre->Mips,
+                "Wave D: PicaPredecodeCache round-trip preserves ETC2 blocks and opacity");
+      }
+
+      // Refused mip 1 (translucent ETC1A4 only in mip 1, opaque in mip 0):
+      {
+        auto mip0 = makeEtc1ValidBlocks(16U, true, true);  // 16x16 opaque
+        auto mip1 = makeEtc1ValidBlocks(4U, true, false);  // 8x8 translucent
+        Require(ScanPicaEtc1A4Opacity(mip0, 16U, 16U, true) &&
+                    !ScanPicaEtc1A4Opacity(mip1, 8U, 8U, true),
+                "Wave D: ScanPicaEtc1A4Opacity must detect translucent block in mip 1");
+        std::vector<uint8_t> combined = mip0;
+        combined.insert(combined.end(), mip1.begin(), mip1.end());
+        Require(TranscodePicaTextureMipsToEtc2(13U, 16U, 16U, 1U, combined) == nullptr,
+                "Wave D: translucent mip 1 must refuse ETC2 transcode for entire texture");
+      }
+
+      // Refused mip 1 (differential overflow only in mip 1):
+      {
+        auto mip0 = makeEtc1ValidBlocks(16U, false, true); // 16x16 valid
+        auto mip1 = makeEtc1ValidBlocks(4U, false, true);  // 8x8 with diff overflow
+        mip1[4] = 0x02U; // differential mode
+        mip1[7] = 0x04U; // base=0, delta=-4 -> underflow
+        std::vector<uint8_t> combined = mip0;
+        combined.insert(combined.end(), mip1.begin(), mip1.end());
+        Require(TranscodePicaTextureMipsToEtc2(12U, 16U, 16U, 1U, combined) == nullptr,
+                "Wave D: differential overflow in mip 1 must refuse ETC2 transcode");
+      }
+
+      // Refused mip 1 (non-multiple-of-8 mip: 24x24 -> mip 0 is 24x24, mip 1 is 12x12):
+      {
+        const auto s0 = PicaTextureEncodedMipSize(12U, 24U, 24U);
+        const auto s1 = PicaTextureEncodedMipSize(12U, 12U, 12U);
+        Require(s0.has_value() && s1.has_value(), "Wave D: encoded mip sizes for 24x24");
+        std::vector<uint8_t> combined(*s0 + *s1, 0U);
+        Require(TranscodePicaTextureMipsToEtc2(12U, 24U, 24U, 1U, combined) == nullptr,
+                "Wave D: 12x12 mip 1 (non-multiple-of-8) must refuse ETC2 transcode");
+      }
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Phase 3 Wave D async spare slab + predecoded ETC2 parity: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

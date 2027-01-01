@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fast/sm3dl/pica_etc1_transcode.h"
 #include "sm3dl/renderer/pica_texture_decode.h"
 
 #include <algorithm>
@@ -78,13 +79,89 @@ struct PicaPredecodeKeyHash {
 };
 
 struct PicaPredecodedTexture {
-    std::vector<std::vector<uint8_t>> Mips; // RGBA8, level 0 first
+    // RGBA8 bytes when !IsEtc2, or standard big-endian RGB_ETC2 4x4 blocks when
+    // IsEtc2 is true; level 0 first.
+    std::vector<std::vector<uint8_t>> Mips;
     size_t Bytes = 0U;
+    bool IsEtc2 = false;
+    // Set when an ETC1/ETC1A4 texture was checked for hardware ETC2 upload and
+    // at least one mip level was refused (non-multiple-of-8 extent, differential
+    // overflow, or non-opaque ETC1A4 alpha), so Mips holds the RGBA8 fallback.
+    bool Etc2Refused = false;
+    bool OpaqueAlphaKnown = false;
+    bool OpaqueAlpha = false;
 };
 
-// Decodes every uploaded mip of one texture; nullptr when the bytes are
-// truncated or the format is not decodable (the render thread then reports
-// the error through its own decode).
+namespace detail {
+
+[[nodiscard]] inline bool PredecodeFormatCarriesAlpha(uint8_t format) noexcept {
+    switch (format) {
+        case 1U:
+        case 3U:
+        case 6U:
+        case 7U:
+        case 10U:
+        case 12U:
+            return false;
+        default:
+            return true;
+    }
+}
+
+[[nodiscard]] inline bool Rgba8MipAllOpaque(std::span<const uint8_t> rgba8) noexcept {
+    const size_t size = rgba8.size();
+    const uint8_t* ptr = rgba8.data();
+    for (size_t i = 3U; i < size; i += 4U) {
+        if (ptr[i] != 0xFFU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Transcodes every uploaded mip of a PICA ETC1 (format 12) or opaque ETC1A4
+// (format 13) texture into standard RGB_ETC2 blocks off the render thread,
+// matching UploadEtc2's mip loop and refusal rules bit-for-bit. Returns nullptr
+// if any mip level is refused or truncated.
+inline std::shared_ptr<PicaPredecodedTexture> TranscodePicaTextureMipsToEtc2(
+    uint8_t format, uint16_t width, uint16_t height, uint8_t maxMipLevel,
+    std::span<const uint8_t> nativeBytes) {
+    if (format != 12U && format != 13U) {
+        return nullptr;
+    }
+    const uint32_t levels = PicaTextureMipCount(width, height, maxMipLevel);
+    if (levels == 0U) {
+        return nullptr;
+    }
+    const bool hasAlpha = (format == 13U);
+    auto decoded = std::make_shared<PicaPredecodedTexture>();
+    decoded->Mips.resize(levels);
+    size_t offset = 0U;
+    for (uint32_t level = 0U; level < levels; ++level) {
+        const uint32_t mipWidth = std::max(1U, uint32_t{width} >> level);
+        const uint32_t mipHeight = std::max(1U, uint32_t{height} >> level);
+        const auto encoded = PicaTextureEncodedMipSize(format, mipWidth, mipHeight);
+        if (!encoded || offset + *encoded > nativeBytes.size() ||
+            !TranscodePicaEtc1ToEtc2(nativeBytes.subspan(offset, *encoded),
+                                     mipWidth, mipHeight, hasAlpha,
+                                     decoded->Mips[level])) {
+            return nullptr;
+        }
+        decoded->Bytes += decoded->Mips[level].size();
+        offset += *encoded;
+    }
+    decoded->IsEtc2 = true;
+    decoded->Etc2Refused = false;
+    decoded->OpaqueAlphaKnown = true;
+    decoded->OpaqueAlpha = true;
+    return decoded;
+}
+
+// Decodes every uploaded mip of one texture to RGBA8 and precomputes its
+// opaque-alpha flag; nullptr when the bytes are truncated or the format is not
+// decodable (the render thread then reports the error through its own decode).
 inline std::shared_ptr<PicaPredecodedTexture> DecodePicaTextureMips(
     uint8_t format, uint16_t width, uint16_t height, uint8_t maxMipLevel,
     std::span<const uint8_t> nativeBytes) {
@@ -94,6 +171,8 @@ inline std::shared_ptr<PicaPredecodedTexture> DecodePicaTextureMips(
     }
     auto decoded = std::make_shared<PicaPredecodedTexture>();
     decoded->Mips.resize(levels);
+    const bool checkAlpha = detail::PredecodeFormatCarriesAlpha(format);
+    bool allOpaque = true;
     size_t offset = 0U;
     for (uint32_t level = 0U; level < levels; ++level) {
         const uint32_t mipWidth = std::max(1U, uint32_t{width} >> level);
@@ -106,10 +185,42 @@ inline std::shared_ptr<PicaPredecodedTexture> DecodePicaTextureMips(
                 nativeBytes.subspan(offset, *encoded), decoded->Mips[level])) {
             return nullptr;
         }
+        if (checkAlpha && allOpaque &&
+            !detail::Rgba8MipAllOpaque(decoded->Mips[level])) {
+            allOpaque = false;
+        }
         decoded->Bytes += decoded->Mips[level].size();
         offset += *encoded;
     }
+    decoded->IsEtc2 = false;
+    decoded->Etc2Refused = false;
+    decoded->OpaqueAlphaKnown = true;
+    decoded->OpaqueAlpha = allOpaque;
     return decoded;
+}
+
+// Background worker entry point: when preferEtc2 is true and the texture is
+// ETC1/ETC1A4, pre-transcodes every mip to RGB_ETC2 blocks (with opaque alpha
+// verified across all levels). If any mip is refused by ETC2, falls back to
+// RGBA8 predecode off the render thread and marks Etc2Refused=true so the
+// render thread skips redundant inline ETC2 refusal checks.
+inline std::shared_ptr<PicaPredecodedTexture> PredecodePicaTextureMips(
+    uint8_t format, uint16_t width, uint16_t height, uint8_t maxMipLevel,
+    std::span<const uint8_t> nativeBytes, bool preferEtc2) {
+    if (preferEtc2 && (format == 12U || format == 13U)) {
+        if (auto etc2 = TranscodePicaTextureMipsToEtc2(
+                format, width, height, maxMipLevel, nativeBytes)) {
+            return etc2;
+        }
+        auto rgba = DecodePicaTextureMips(format, width, height, maxMipLevel,
+                                          nativeBytes);
+        if (rgba != nullptr) {
+            rgba->Etc2Refused = true;
+        }
+        return rgba;
+    }
+    return DecodePicaTextureMips(format, width, height, maxMipLevel,
+                                 nativeBytes);
 }
 
 // Textures decoded ahead of time by the PICA plan worker (core 1) so the

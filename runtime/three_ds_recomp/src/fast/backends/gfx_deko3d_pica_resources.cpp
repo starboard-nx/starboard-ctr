@@ -1399,7 +1399,9 @@ void PicaResources::StartSlabPrewarmer(bool fullRam) noexcept {
     mTargetReadySmallSlabs = fullRam ? 2U : 1U;
     mTargetReadyHugeSlabs = fullRam ? 1U : 0U;
     mTargetReadyGeomSlabs = fullRam ? 1U : 0U;
-    mSlabPrewarmFailed = false;
+    mSmallSlabPrewarmFailed = false;
+    mHugeSlabPrewarmFailed = false;
+    mGeomSlabPrewarmFailed = false;
     PollAsyncSlabPrewarms();
 }
 
@@ -1419,7 +1421,9 @@ void PicaResources::StopSlabPrewarmer() noexcept {
         }
     }
     for (DkMemBlock b : mReadySmallImageSlabs) {
-        Device::DestroyBlock(b);
+        if (b != nullptr) {
+            Device::DestroyBlock(b);
+        }
     }
     mReadySmallImageSlabs.clear();
     for (DkMemBlock b : mReadyHugeImageSlabs) {
@@ -1437,19 +1441,23 @@ void PicaResources::StopSlabPrewarmer() noexcept {
     mTargetReadySmallSlabs = 0U;
     mTargetReadyHugeSlabs = 0U;
     mTargetReadyGeomSlabs = 0U;
-    mSlabPrewarmFailed = false;
+    mSmallSlabPrewarmFailed = false;
+    mHugeSlabPrewarmFailed = false;
+    mGeomSlabPrewarmFailed = false;
 }
 
 void PicaResources::PollAsyncSlabPrewarms() noexcept {
     if (mDevice == nullptr || mShuttingDown) {
         return;
     }
+    const size_t targetSmallSlabs = EffectiveTargetReadySmallSlabs();
+    const size_t targetHugeSlabs = EffectiveTargetReadyHugeSlabs();
     if (mSmallSlabPrewarmToken != 0U) {
         const auto polled = mDevice->PollBlockAsync(mSmallSlabPrewarmToken);
         if (polled.State == PicaBlockRequestState::Ready) {
             mSmallSlabPrewarmToken = 0U;
             if (polled.Block != nullptr) {
-                if (mReadySmallImageSlabs.size() < mTargetReadySmallSlabs) {
+                if (mReadySmallImageSlabs.size() < targetSmallSlabs) {
                     mReadySmallImageSlabs.push_back(polled.Block);
                 } else {
                     ReleaseMemBlock(polled.Block);
@@ -1458,7 +1466,7 @@ void PicaResources::PollAsyncSlabPrewarms() noexcept {
         } else if (polled.State == PicaBlockRequestState::Failed ||
                    polled.State == PicaBlockRequestState::Invalid) {
             mSmallSlabPrewarmToken = 0U;
-            mSlabPrewarmFailed = true;
+            mSmallSlabPrewarmFailed = true;
         }
     }
     if (mHugeSlabPrewarmToken != 0U) {
@@ -1466,7 +1474,7 @@ void PicaResources::PollAsyncSlabPrewarms() noexcept {
         if (polled.State == PicaBlockRequestState::Ready) {
             mHugeSlabPrewarmToken = 0U;
             if (polled.Block != nullptr) {
-                if (mReadyHugeImageSlabs.size() < mTargetReadyHugeSlabs) {
+                if (mReadyHugeImageSlabs.size() < targetHugeSlabs) {
                     mReadyHugeImageSlabs.push_back(polled.Block);
                 } else {
                     ReleaseMemBlock(polled.Block);
@@ -1475,7 +1483,7 @@ void PicaResources::PollAsyncSlabPrewarms() noexcept {
         } else if (polled.State == PicaBlockRequestState::Failed ||
                    polled.State == PicaBlockRequestState::Invalid) {
             mHugeSlabPrewarmToken = 0U;
-            mSlabPrewarmFailed = true;
+            mHugeSlabPrewarmFailed = true;
         }
     }
     if (mGeomSlabPrewarmToken != 0U) {
@@ -1492,31 +1500,34 @@ void PicaResources::PollAsyncSlabPrewarms() noexcept {
         } else if (polled.State == PicaBlockRequestState::Failed ||
                    polled.State == PicaBlockRequestState::Invalid) {
             mGeomSlabPrewarmToken = 0U;
-            mSlabPrewarmFailed = true;
+            mGeomSlabPrewarmFailed = true;
         }
     }
-    if (!mSlabPrewarmFailed) {
-        if (mSmallSlabPrewarmToken == 0U && mReadySmallImageSlabs.size() < mTargetReadySmallSlabs) {
-            mSmallSlabPrewarmToken = mDevice->RequestBlockAsync(
-                kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
-                "bg prewarm image slab");
-        }
-        if (mHugeSlabPrewarmToken == 0U && mReadyHugeImageSlabs.size() < mTargetReadyHugeSlabs) {
-            mHugeSlabPrewarmToken = mDevice->RequestBlockAsync(
-                kHugeImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
-                "bg prewarm huge image slab");
-        }
-        if (mGeomSlabPrewarmToken == 0U && mReadyGeometrySlabs.size() < mTargetReadyGeomSlabs &&
-            mGeometrySlabs.size() >= mWarmGeometrySlabs) {
-            mGeomSlabPrewarmToken = mDevice->RequestBlockAsync(
-                kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
-                "bg prewarm geometry slab");
-        }
+    if (!mSmallSlabPrewarmFailed && mSmallSlabPrewarmToken == 0U &&
+        mReadySmallImageSlabs.size() < targetSmallSlabs) {
+        mSmallSlabPrewarmToken = mDevice->RequestBlockAsync(
+            kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+            "bg prewarm image slab");
+    }
+    if (!mHugeSlabPrewarmFailed && mHugeSlabPrewarmToken == 0U &&
+        mReadyHugeImageSlabs.size() < targetHugeSlabs) {
+        mHugeSlabPrewarmToken = mDevice->RequestBlockAsync(
+            kHugeImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+            "bg prewarm huge image slab");
+    }
+    if (!mGeomSlabPrewarmFailed && mGeomSlabPrewarmToken == 0U &&
+        mReadyGeometrySlabs.size() < mTargetReadyGeomSlabs &&
+        mGeometrySlabs.size() >= mWarmGeometrySlabs) {
+        mGeomSlabPrewarmToken = mDevice->RequestBlockAsync(
+            kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
+            "bg prewarm geometry slab");
     }
 }
 
 void PicaResources::NotifySlabPrewarmer() noexcept {
-    mSlabPrewarmFailed = false;
+    mSmallSlabPrewarmFailed = false;
+    mHugeSlabPrewarmFailed = false;
+    mGeomSlabPrewarmFailed = false;
     PollAsyncSlabPrewarms();
 }
 
@@ -1604,6 +1615,9 @@ PicaResources::ImageSlabBlock PicaResources::TryAllocateImageBlockNonBlocking(
         }
         if (slab == nullptr) {
             slab = TryTakePrewarmedImageSlab(tier);
+            if (slab != nullptr) {
+                ++mStats.ImageSlabsAdoptedAsync;
+            }
         }
         if (slab != nullptr) {
             const uint32_t slabIdx = pool.AddSlab(slabBytes);
@@ -1623,6 +1637,14 @@ PicaResources::ImageSlabBlock PicaResources::TryAllocateImageBlockNonBlocking(
     if (alloc.Valid()) {
         if (alloc.SlabIndex < emptySince.size()) {
             emptySince[alloc.SlabIndex] = ~0ULL;
+        }
+        // Proactive low-water spare slab check: as soon as remaining free space
+        // drops below 25% or 8 MiB, poll/request 1 async spare slab in the
+        // background so subsequent texture creates adopt it without MakeBlock.
+        const auto& readyPool = tier == 2U ? mReadyHugeImageSlabs : mReadySmallImageSlabs;
+        if (readyPool.empty() &&
+            ShouldPreRequestSpareImageSlab(pool.TotalCapacityBytes(), pool.LiveBytes())) {
+            PollAsyncSlabPrewarms();
         }
         return {slabs[alloc.SlabIndex], alloc, tier};
     }
@@ -1647,6 +1669,7 @@ PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, 
         const char* label = tier == 2U ? "huge image slab"
                                        : (tier == 1U ? "large image slab" : "image slab");
         DkMemBlock slab = mDevice->MakeBlock(slabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, label);
+        ++mStats.ImageSlabsSyncMakeBlock;
         NotifySlabPrewarmer();
         if (slab != nullptr) {
             const uint32_t slabIdx = pool.AddSlab(slabBytes);
@@ -1667,6 +1690,7 @@ PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, 
         }
     }
     DkMemBlock dedicated = mDevice->MakeBlock(bytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, what);
+    ++mStats.ImageSlabsSyncMakeBlock;
     return {dedicated, {}, 0U};
 }
 
@@ -2853,12 +2877,14 @@ void PicaResources::Evict() {
             }
         }
     };
+    const size_t targetSmallReady = EffectiveTargetReadySmallSlabs();
+    const size_t targetHugeReady = EffectiveTargetReadyHugeSlabs();
     reclaimTier(0U, mImageSlabs, mImageSlabEmptySince, mImageSlabPool, mWarmImageSlabs, kSlabReclaimIdleFrames,
-                mReadySmallImageSlabs, mTargetReadySmallSlabs, mSmallSlabPrewarmToken);
+                mReadySmallImageSlabs, targetSmallReady, mSmallSlabPrewarmToken);
     reclaimTier(1U, mLargeImageSlabs, mLargeImageSlabEmptySince, mLargeImageSlabPool, mWarmLargeImageSlabs,
-                kSlabReclaimIdleFrames, mReadySmallImageSlabs, mTargetReadySmallSlabs, mSmallSlabPrewarmToken);
+                kSlabReclaimIdleFrames, mReadySmallImageSlabs, targetSmallReady, mSmallSlabPrewarmToken);
     reclaimTier(2U, mHugeImageSlabs, mHugeImageSlabEmptySince, mHugeImageSlabPool, mWarmHugeImageSlabs,
-                kSlabReclaimIdleFrames, mReadyHugeImageSlabs, mTargetReadyHugeSlabs, mHugeSlabPrewarmToken);
+                kSlabReclaimIdleFrames, mReadyHugeImageSlabs, targetHugeReady, mHugeSlabPrewarmToken);
     for (uint32_t i = 0U; i < mGeometrySlabs.size(); ++i) {
         if (mGeometrySlabs[i].Block == nullptr) {
             continue;
@@ -6163,14 +6189,21 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     // Deko3D hardware RGB_ETC2 (on by default; config/deko3d_etc2=0 or
     // config/gl_etc2=0 disables) without a legacy-hash pack check pending:
-    // transcode directly to ETC2 before decoding RGBA8 on the CPU; refused
-    // textures fall through to RGBA8 below.
+    // consume predecoded ETC2 blocks from the background worker when ready
+    // (or transcode inline on miss); refused textures fall through to RGBA8
+    // below without losing any predecoded RGBA8 fallback from the worker.
+    const Sm3dl::PicaPredecodeKey predecodeKey{
+        contentHash, view.Width, view.Height, view.NativeFormat, static_cast<uint8_t>(levels)};
+    std::shared_ptr<Sm3dl::PicaPredecodedTexture> decoded;
+    bool predecodeTaken = false;
     if ((!packActive || packChecked) && !wantUiUpscale && !ctMatch.Matched && !ctNeedsPostDecodeMatch &&
         (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaDeko3dEtc2Enabled()) {
         Texture* stored = nullptr;
         PicaSamplerKey etc2SamplerKey = samplerKey;
         etc2SamplerKey.Aniso = effectiveAniso(/*opaqueAlpha=*/true);
-        if (const DkResHandle handle = UploadEtc2(view, imageKey, etc2SamplerKey, levels, &stored)) {
+        if (const DkResHandle handle =
+                UploadEtc2(view, imageKey, etc2SamplerKey, levels, &stored,
+                           &predecodeKey, &decoded, &predecodeTaken)) {
             if (preDecodePackPending) {
                 NotePackPendingThisFrame();
             }
@@ -6183,8 +6216,15 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             return handle;
         }
     }
-    auto decoded = Sm3dl::SharedPicaPredecodeCache().Take(
-        {contentHash, view.Width, view.Height, view.NativeFormat, static_cast<uint8_t>(levels)});
+    if (!predecodeTaken) {
+        decoded = Sm3dl::SharedPicaPredecodeCache().Take(predecodeKey);
+        predecodeTaken = true;
+    }
+    if (decoded != nullptr && decoded->IsEtc2) {
+        // Need RGBA8 pixels here (pack/color-transform/upscale or ETC2 stream
+        // fallback); do not feed compressed ETC2 blocks into the RGBA8 path.
+        decoded.reset();
+    }
     if (decoded != nullptr) {
         ++mStats.TexturesPredecoded;
     } else {
@@ -6356,7 +6396,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         Texture* stored = nullptr;
         PicaSamplerKey etc2SamplerKey = samplerKey;
         etc2SamplerKey.Aniso = effectiveAniso(/*opaqueAlpha=*/true);
-        if (const DkResHandle handle = UploadEtc2(view, imageKey, etc2SamplerKey, levels, &stored)) {
+        if (const DkResHandle handle =
+                UploadEtc2(view, imageKey, etc2SamplerKey, levels, &stored,
+                           &predecodeKey, &decoded, &predecodeTaken)) {
             if (stored != nullptr) {
                 return maybeScaleForceNative(*stored, handle);
             }
@@ -6404,14 +6446,18 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         !Renderer3ds::PicaTextureFormatCarriesAlpha(view.NativeFormat) &&
         !(ctMatch.Matched && ct.ShouldTransform());
     if (!nativeOpaqueAlpha) {
-        nativeOpaqueAlpha = true;
-        for (uint32_t level = 0U; level < levels; ++level) {
-            const auto& mip = mips[level];
-            const auto& bytes = decoded->Mips[level];
-            if (bytes.size() < mip.Bytes ||
-                ::Sm3dl::Renderer::Rgba8HasNonOpaqueAlpha(bytes.data(), mip.Width, mip.Height)) {
-                nativeOpaqueAlpha = false;
-                break;
+        if (decoded->OpaqueAlphaKnown && !(ctMatch.Matched && ct.ShouldTransform())) {
+            nativeOpaqueAlpha = decoded->OpaqueAlpha;
+        } else {
+            nativeOpaqueAlpha = true;
+            for (uint32_t level = 0U; level < levels; ++level) {
+                const auto& mip = mips[level];
+                const auto& bytes = decoded->Mips[level];
+                if (bytes.size() < mip.Bytes ||
+                    ::Sm3dl::Renderer::Rgba8HasNonOpaqueAlpha(bytes.data(), mip.Width, mip.Height)) {
+                    nativeOpaqueAlpha = false;
+                    break;
+                }
             }
         }
     }
@@ -6456,30 +6502,65 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
 }
 
 DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                                      const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut) {
+                                      const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut,
+                                      const Sm3dl::PicaPredecodeKey* predecodeKey,
+                                      std::shared_ptr<Sm3dl::PicaPredecodedTexture>* predecodedInOut,
+                                      bool* predecodeTakenInOut) {
     if (levels == 0U || levels > kMaxPicaMipLevels) {
         return 0U;
     }
+    // Check background predecode worker first (consuming its result once so
+    // any RGBA8 fallback stays available to TextureHandle if ETC2 is refused).
+    std::shared_ptr<Sm3dl::PicaPredecodedTexture> localPredecoded;
+    std::shared_ptr<Sm3dl::PicaPredecodedTexture>* predecodedPtr = predecodedInOut;
+    if (predecodeKey != nullptr) {
+        if (predecodedInOut != nullptr && predecodeTakenInOut != nullptr) {
+            if (!*predecodeTakenInOut) {
+                *predecodedInOut = Sm3dl::SharedPicaPredecodeCache().Take(*predecodeKey);
+                *predecodeTakenInOut = true;
+            }
+        } else {
+            localPredecoded = Sm3dl::SharedPicaPredecodeCache().Take(*predecodeKey);
+            predecodedPtr = &localPredecoded;
+        }
+    }
+    const Sm3dl::PicaPredecodedTexture* predecoded =
+        predecodedPtr != nullptr ? predecodedPtr->get() : nullptr;
+    if (predecoded != nullptr && !predecoded->IsEtc2 && predecoded->Etc2Refused) {
+        // Worker already proved at least one mip refuses ETC2 and decoded RGBA8.
+        return 0U;
+    }
+    const bool usePredecodedEtc2 =
+        predecoded != nullptr && predecoded->IsEtc2 && predecoded->Mips.size() == levels;
+
     // The PICA's ETC1 re-laid as standard blocks (pica_etc1_transcode.h); a
     // level it refuses (a side not a multiple of 8, an undefined differential
     // block, alpha in ETC1A4) leaves the texture to the RGBA8 path.
     auto& blocks = mEtc2Scratch;
     std::array<uint32_t, kMaxPicaMipLevels> offsets{};
-    size_t source = 0U;
     uint64_t total = 0U;
-    for (uint32_t level = 0U; level < levels; ++level) {
-        const uint32_t width = std::max(1U, static_cast<uint32_t>(view.Width) >> level);
-        const uint32_t height = std::max(1U, static_cast<uint32_t>(view.Height) >> level);
-        const auto encoded = Sm3dl::PicaTextureEncodedMipSize(view.NativeFormat, width, height);
-        if (!encoded.has_value() || source + *encoded > view.NativeBytes.size() ||
-            !Sm3dl::TranscodePicaEtc1ToEtc2(view.NativeBytes.subspan(source, *encoded), width, height,
-                                           view.NativeFormat == 13U, blocks[level])) {
-            return 0U;
+    if (usePredecodedEtc2) {
+        for (uint32_t level = 0U; level < levels; ++level) {
+            total = (total + kStagingAlignment - 1U) / kStagingAlignment * kStagingAlignment;
+            offsets[level] = static_cast<uint32_t>(total);
+            total += predecoded->Mips[level].size();
         }
-        source += *encoded;
-        total = (total + kStagingAlignment - 1U) / kStagingAlignment * kStagingAlignment;
-        offsets[level] = static_cast<uint32_t>(total);
-        total += blocks[level].size();
+    } else {
+        size_t source = 0U;
+        for (uint32_t level = 0U; level < levels; ++level) {
+            const uint32_t width = std::max(1U, static_cast<uint32_t>(view.Width) >> level);
+            const uint32_t height = std::max(1U, static_cast<uint32_t>(view.Height) >> level);
+            const auto encoded = Sm3dl::PicaTextureEncodedMipSize(view.NativeFormat, width, height);
+            if (!encoded.has_value() || source + *encoded > view.NativeBytes.size() ||
+                !Sm3dl::TranscodePicaEtc1ToEtc2(view.NativeBytes.subspan(source, *encoded), width, height,
+                                               view.NativeFormat == 13U, blocks[level])) {
+                return 0U;
+            }
+            source += *encoded;
+            total = (total + kStagingAlignment - 1U) / kStagingAlignment * kStagingAlignment;
+            offsets[level] = static_cast<uint32_t>(total);
+            total += blocks[level].size();
+        }
     }
     if (total == 0U || total > 0xFFFFFFFFULL) {
         return 0U;
@@ -6494,7 +6575,8 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
         return 0U;
     }
     for (uint32_t level = 0U; level < levels; ++level) {
-        std::memcpy(static_cast<uint8_t*>(staging.Cpu) + offsets[level], blocks[level].data(), blocks[level].size());
+        const auto& srcBlocks = usePredecodedEtc2 ? predecoded->Mips[level] : blocks[level];
+        std::memcpy(static_cast<uint8_t*>(staging.Cpu) + offsets[level], srcBlocks.data(), srcBlocks.size());
         UploadLevel(texture, level, std::max(1U, static_cast<uint32_t>(view.Width) >> level),
                     std::max(1U, static_cast<uint32_t>(view.Height) >> level), staging.Gpu + offsets[level]);
     }
@@ -6516,12 +6598,18 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
     mDescriptorWritten = true;
     texture.LastUsedFrame = mFrame;
     texture.LastPhysicalAddress = view.PhysicalAddress;
-    texture.OpaqueAlpha = true;
+    texture.OpaqueAlpha = usePredecodedEtc2 && predecoded->OpaqueAlphaKnown ? predecoded->OpaqueAlpha : true;
     mTextureBytes += texture.Bytes;
     mStats.TextureBytes = mTextureBytes;
     mStats.TextureUploadBytes += total;
     ++mStats.TexturesCreated;
     ++mStats.TexturesEtc2;
+    if (usePredecodedEtc2) {
+        ++mStats.TexturesEtc2Predecoded;
+        ++mStats.TexturesPredecoded;
+    } else {
+        ++mStats.TexturesEtc2Inline;
+    }
     const auto inserted = mTextures.emplace(key, texture).first;
     Texture* insertedTex = &inserted->second;
     TrackAndSupersedeDynamicAddress(
@@ -6767,8 +6855,7 @@ bool PicaResources::EnqueuePendingStripUpload(
         } else {
             const uint8_t tier =
                 entry.ImageBytes > kHugeImageThreshold ? 2U : (entry.ImageBytes >= kLargeImageThreshold ? 1U : 0U);
-            const bool canWaitOnSlab = !mSlabPrewarmFailed && (tier < 2U ? mTargetReadySmallSlabs > 0U
-                                                                         : mTargetReadyHugeSlabs > 0U);
+            const bool canWaitOnSlab = CanWaitOnImageSlabPrewarm(entry.ImageBytes);
             if (canWaitOnSlab) {
                 entry.DedicatedBlock = false;
                 entry.SlabTier = tier;
@@ -6894,7 +6981,8 @@ void PicaResources::AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLa
                 mTextureBytes += entry.Tex.Bytes;
                 mStats.TextureBytes = mTextureBytes;
                 entry.Phase = PicaStripUploadPhase::Uploading;
-            } else if (mSlabPrewarmFailed) {
+            } else if ((entry.SlabTier < 2U && mSmallSlabPrewarmFailed) ||
+                       (entry.SlabTier == 2U && mHugeSlabPrewarmFailed)) {
                 AbandonPendingStripUpload(entry, /*retireForGpu=*/false);
                 mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
                 continue;

@@ -209,6 +209,54 @@ inline uint64_t CombineSm3dlPicaSnapshot4KPages(
     return hash;
 }
 
+// Fast O(1) sampled 64-bit fingerprint used ONLY as a lookup key into bounded
+// relocation alias indices. Callers MUST verify every byte of any candidate
+// match with std::memcmp before reusing bytes, hashes, or content versions.
+[[nodiscard]] inline uint64_t ComputeSm3dlPicaContentFingerprint(
+    std::span<const uint8_t> bytes) noexcept {
+    const auto mix64 = [](uint64_t x) noexcept -> uint64_t {
+        x ^= x >> 33U;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33U;
+        x *= 0xc4ceb9fe1a85ec53ULL;
+        return x ^ (x >> 33U);
+    };
+    const size_t size = bytes.size();
+    uint64_t h = mix64(static_cast<uint64_t>(size) ^ 0x9E3779B97F4A7C15ULL);
+    if (size == 0U) {
+        return h;
+    }
+    const uint8_t* const data = bytes.data();
+    if (size <= 32U) {
+        size_t off = 0U;
+        while (off + 8U <= size) {
+            uint64_t w = 0U;
+            std::memcpy(&w, data + off, 8U);
+            h = mix64(h ^ w);
+            off += 8U;
+        }
+        if (off < size) {
+            uint64_t tail = 0U;
+            std::memcpy(&tail, data + off, size - off);
+            h = mix64(h ^ tail);
+        }
+        return h;
+    }
+    const size_t third = size / 3U;
+    const std::array<size_t, 4> offsets = {
+        0U,
+        third & ~size_t{7U},
+        (third * 2U) & ~size_t{7U},
+        size - 8U,
+    };
+    for (const size_t off : offsets) {
+        uint64_t w = 0U;
+        std::memcpy(&w, data + off, 8U);
+        h = mix64(h ^ w);
+    }
+    return h;
+}
+
 class NativeA32Memory;
 
 // FCRAM and the linear window it is seen through (Old 3DS, 128 MiB).
@@ -1033,6 +1081,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint64_t IndexRangeReuses = 0;
     };
     [[nodiscard]] CaptureCounters Counters() const noexcept;
+    [[nodiscard]] bool IsDynamicVertexBase(uint32_t baseAddress);
     [[nodiscard]] bool IsLockedByCurrentThread() const noexcept;
     void SetTexturePayloadTransform(TexturePayloadTransform transform);
     Sm3dlPicaSubmissionRuntimeProfile RuntimeProfile() const noexcept;
@@ -1227,12 +1276,83 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     struct VertexSpanEntry {
       uint32_t StartAddress = 0;
       uint32_t ByteSize = 0;
+      uint32_t BackingOffset = 0;
+      uint32_t BaseRelativeOffset = 0;
       std::shared_ptr<const std::vector<uint8_t>> Bytes;
       uint64_t ContentVersion = 0;
+      uint64_t SharedBackingVersion = 0;
       uint64_t SourceWriteGeneration = 0;
       uint64_t LastUsedSequence = 0;
       uint32_t CachedGuestAddress = 0;
       bool HasCachedGuestAddress = false;
+    };
+
+    struct GeometryContentIndexKey {
+      size_t ByteCount = 0U;
+      uint64_t Fingerprint = 0U;
+
+      [[nodiscard]] bool operator==(
+          const GeometryContentIndexKey& rhs) const noexcept = default;
+    };
+
+    struct GeometryContentIndexKeyHash {
+      size_t operator()(const GeometryContentIndexKey& key) const noexcept {
+        return static_cast<size_t>(MixSnapshotKey64(
+            key.Fingerprint ^
+            (static_cast<uint64_t>(key.ByteCount) * 0x9e3779b97f4a7c15ULL)));
+      }
+    };
+
+    struct GeometryContentAlias {
+      std::shared_ptr<const std::vector<uint8_t>> Bytes;
+      uint32_t SharedByteOffset = 0U;
+      uint32_t SharedByteSize = 0U;
+      uint64_t SharedBackingVersion = 0U;
+      uint64_t ContentVersion = 0U;
+      uint64_t ContentHash = 0U;
+      uint8_t IndexRangeKind = 0U;
+      uint32_t IndexMinimum = 0U;
+      uint32_t IndexMaximum = 0U;
+      bool ContentHashValid = false;
+      uint64_t LastUsedSequence = 0U;
+
+      [[nodiscard]] std::span<const uint8_t> ResolvedSpan() const noexcept {
+        if (Bytes == nullptr) return {};
+        if (SharedByteSize != 0U) {
+          return std::span<const uint8_t>(Bytes->data() + SharedByteOffset,
+                                          SharedByteSize);
+        }
+        return std::span<const uint8_t>(*Bytes);
+      }
+    };
+
+    struct TextureContentIndexKey {
+      size_t ByteCount = 0U;
+      size_t BaseLevelBytes = 0U;
+      uint64_t Fingerprint = 0U;
+      uint8_t Format = 0U;
+
+      [[nodiscard]] bool operator==(
+          const TextureContentIndexKey& rhs) const noexcept = default;
+    };
+
+    struct TextureContentIndexKeyHash {
+      size_t operator()(const TextureContentIndexKey& key) const noexcept {
+        return static_cast<size_t>(MixSnapshotKey64(
+            key.Fingerprint ^
+            (static_cast<uint64_t>(key.ByteCount) * 0x9e3779b97f4a7c15ULL) ^
+            (static_cast<uint64_t>(key.BaseLevelBytes) * 0xbf58476d1ce4e5b9ULL) ^
+            (static_cast<uint64_t>(key.Format) << 56U)));
+      }
+    };
+
+    struct TextureContentAlias {
+      std::shared_ptr<const std::vector<uint8_t>> Bytes;
+      std::shared_ptr<const std::vector<uint64_t>> PageHashes;
+      uint64_t SourceHash = 0U;
+      uint64_t ContentHash = 0U;
+      uint64_t BaseLevelContentHash = 0U;
+      uint64_t LastUsedSequence = 0U;
     };
 
     struct DeferredVertexCapture {
@@ -1449,9 +1569,33 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     void InsertGeometrySnapshotFromSpanLocked(
         uint8_t slot, uint32_t baseAddress, uint32_t physicalAddress,
         size_t byteCount, const VertexSpanEntry &span,
-        uint32_t sharedByteOffset, std::optional<uint64_t> sourceWriteGen,
-        size_t l1SetMask, bool hasCachedGuestAddr, uint32_t cachedGuestAddr,
+        uint32_t backingByteOffset, uint64_t sliceContentVersion,
+        std::optional<uint64_t> sourceWriteGen, size_t l1SetMask,
+        bool hasCachedGuestAddr, uint32_t cachedGuestAddr,
         bool registerCertPages);
+    GeometryContentAlias* FindGeometryContentAliasLocked(
+        std::span<const uint8_t> source) noexcept;
+    void RecordGeometryContentAliasLocked(const GeometryContentAlias& alias);
+    void UpdateGeometryContentAliasIndexRangeLocked(
+        std::span<const uint8_t> bytes, uint8_t rangeKind,
+        uint32_t minIdx, uint32_t maxIdx) noexcept;
+    void EvictGeometryContentIndexIfNeededLocked() noexcept;
+    void ClearGeometryContentIndexLocked() noexcept;
+    uint64_t ResolveSpanSliceContentVersionLocked(
+        const VertexSpanEntry& span, uint32_t sliceOffset, uint32_t byteSize);
+    bool FindVertexSpanRelocationLocked(uint32_t baseAddr, uint32_t spanStart,
+                                        std::span<const uint8_t> source,
+                                        VertexSpanEntry& outSpan);
+    TextureContentAlias* FindTextureContentAliasLocked(
+        uint8_t format, size_t baseLevelBytes,
+        std::span<const uint8_t> source) noexcept;
+    void RecordTextureContentAliasLocked(uint8_t format, size_t baseLevelBytes,
+                                         const TextureContentAlias& alias);
+    void EraseTextureContentAliasByBytesLocked(
+        uint8_t format, size_t baseLevelBytes,
+        const std::vector<uint8_t>& bytes) noexcept;
+    void EvictTextureContentIndexIfNeededLocked() noexcept;
+    void ClearTextureContentIndexLocked() noexcept;
     bool SubmitDrawLocked(
         Sm3dlPicaDrawSubmission& submission, bool statePredecoded,
         const std::array<uint32_t, 0x300>* rawRegisters, std::string* error);
@@ -1720,6 +1864,26 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     std::vector<uint64_t> mTexturePageWriteGenerations;
     size_t mVertexSpanCacheBytes = 0U;
     uint64_t mVertexSpanSequence = 0U;
+    static constexpr size_t kGeometryContentIndexMaxBucketEntries = 4U;
+    static constexpr size_t kGeometryContentIndexMaxEntries = 2048U;
+    static constexpr size_t kGeometryContentIndexMaxBytes = 24U << 20;
+    static constexpr size_t kTextureContentIndexMaxBucketEntries = 4U;
+    static constexpr size_t kTextureContentIndexMaxEntries = 1024U;
+    static constexpr size_t kTextureContentIndexMaxBytes = 24U << 20;
+    std::unordered_map<GeometryContentIndexKey,
+                       std::vector<GeometryContentAlias>,
+                       GeometryContentIndexKeyHash>
+        mGeometryContentIndex;
+    size_t mGeometryContentIndexEntries = 0U;
+    size_t mGeometryContentIndexBytes = 0U;
+    uint64_t mGeometryContentIndexSequence = 0U;
+    std::unordered_map<TextureContentIndexKey,
+                       std::vector<TextureContentAlias>,
+                       TextureContentIndexKeyHash>
+        mTextureContentIndex;
+    size_t mTextureContentIndexEntries = 0U;
+    size_t mTextureContentIndexBytes = 0U;
+    uint64_t mTextureContentIndexSequence = 0U;
     uint64_t mSubmitEpoch = 0U;
     GeometrySnapshotCacheMap::value_type* mGeometryLruHead = nullptr;
     GeometrySnapshotCacheMap::value_type* mGeometryLruTail = nullptr;

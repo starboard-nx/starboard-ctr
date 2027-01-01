@@ -3279,6 +3279,382 @@ int main() {
                 "DirectTargetCopy must stay disabled when SetGpuRawCopyDisplayTransfers(false)");
     }
 
+    // ---- Wave D: Capture Relocation Alias & False-Mutation Prevention ----
+    {
+        Sm3dlNativeGame::NativeA32Memory relMem;
+        // 4 MiB mapped region covering ping-pong stage slots and textures.
+        constexpr uint32_t kGuestBase = 0x14000000U;
+        constexpr uint32_t kPhysBase = 0x20000000U;
+        constexpr size_t kRegionSize = 0x00400000U;
+        Require(relMem.MapRegion({"fcram", kGuestBase, kRegionSize, true, false}, &error), error);
+        Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView relView(
+            relMem, {{kPhysBase, kGuestBase, kRegionSize}});
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue rq(relView, true);
+        rq.SetLeanCapture(true);
+        rq.SetRuntimeProfilingEnabled(true);
+
+        const auto makeIndexedDraw = [&](uint32_t idxOff, uint32_t vtxBaseOff,
+                                         uint32_t indexCount) {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket p;
+            p.Indexed = true;
+            p.Registers[0x11DU] = (kPhysBase + 0x3C0000U) >> 3U;
+            p.Registers[0x11CU] = (kPhysBase + 0x3E0000U) >> 3U;
+            p.Registers[0x11EU] = 16U | (15U << 12U);
+            p.Registers[0x200U] = kPhysBase >> 3U;
+            p.Registers[0x201U] = 0x00000003U; // attr 0 = float4 (16 B)
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = vtxBaseOff;
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            p.Registers[0x227U] = 0x80000000U | idxOff; // 16-bit indices
+            p.Registers[0x228U] = indexCount;
+            return p;
+        };
+
+        const auto makeNonIndexedDraw = [&](uint32_t vtxBaseOff, uint32_t firstV,
+                                            uint32_t countV) {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket p;
+            p.Indexed = false;
+            p.Registers[0x11DU] = (kPhysBase + 0x3C0000U) >> 3U;
+            p.Registers[0x11CU] = (kPhysBase + 0x3E0000U) >> 3U;
+            p.Registers[0x11EU] = 16U | (15U << 12U);
+            p.Registers[0x200U] = kPhysBase >> 3U;
+            p.Registers[0x201U] = 0x00000003U;
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = vtxBaseOff;
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            p.Registers[0x228U] = countV;
+            p.Registers[0x22AU] = firstV;
+            return p;
+        };
+
+        const auto makeTexDraw = [&](uint32_t texOff, uint16_t width,
+                                     uint16_t height, uint8_t fmt,
+                                     uint8_t maxMip = 0U) {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket p =
+                makeNonIndexedDraw(0x00001000U, 0U, 4U);
+            p.Registers[0x080U] = 0x00000001U; // enable tex0
+            p.Registers[0x082U] = (static_cast<uint32_t>(width) << 16U) | height;
+            p.Registers[0x083U] = 0U;
+            p.Registers[0x084U] = (static_cast<uint32_t>(maxMip) << 16U);
+            p.Registers[0x085U] = (kPhysBase + texOff) >> 3U;
+            p.Registers[0x08EU] = fmt;
+            return p;
+        };
+
+        // Prepare deterministic geometry payloads (4096 B vertex buffer, 512 B 16-bit index buffer).
+        std::vector<uint8_t> vtxA(4096U);
+        for (size_t i = 0U; i < vtxA.size(); ++i) {
+            vtxA[i] = static_cast<uint8_t>((i * 53U + 7U) & 0xFFU);
+        }
+        std::vector<uint8_t> idxA(512U);
+        for (uint16_t i = 0U; i < 256U; ++i) {
+            idxA[i * 2U] = static_cast<uint8_t>(i & 0xFFU);
+            idxA[i * 2U + 1U] = static_cast<uint8_t>((i >> 8U) & 0xFFU);
+        }
+
+        // Write identical payloads to stage slot 0 (0x010000 / 0x020000) and slot 1 (0x030000 / 0x040000).
+        constexpr uint32_t kIdx0 = 0x010000U;
+        constexpr uint32_t kVtx0 = 0x020000U;
+        constexpr uint32_t kIdx1 = 0x030000U;
+        constexpr uint32_t kVtx1 = 0x040000U;
+        Require(relMem.WriteBytes(kGuestBase + kIdx0, idxA), "write idx0");
+        Require(relMem.WriteBytes(kGuestBase + kVtx0, vtxA), "write vtx0");
+        Require(relMem.WriteBytes(kGuestBase + kIdx1, idxA), "write idx1");
+        Require(relMem.WriteBytes(kGuestBase + kVtx1, vtxA), "write vtx1");
+
+        // Test 1: Same geometry bytes at a second address -> 0 copied bytes,
+        // same ContentVersion, same shared Bytes pointer (both index + vertex!).
+        Require(rq.SubmitDrawPacket(makeIndexedDraw(kIdx0, kVtx0, 256U), &error), error);
+        const auto dOrig = rq.TakePendingDraws();
+        Require(dOrig.size() == 1U && dOrig[0].Resources.size() == 2U, "orig draw resources");
+        const auto origIdxPtr = dOrig[0].Resources[0].SharedBytes;
+        const uint64_t origIdxVer = dOrig[0].Resources[0].ContentVersion;
+        const auto origVtxPtr = dOrig[0].Resources[1].SharedBytes;
+        const uint64_t origVtxVer = dOrig[0].Resources[1].ContentVersion;
+        const uint64_t copiedAfterOrig = rq.Counters().CopiedBytes;
+        Require(copiedAfterOrig == idxA.size() + vtxA.size(), "initial geometry copy count");
+
+        Require(rq.SubmitDrawPacket(makeIndexedDraw(kIdx1, kVtx1, 256U), &error), error);
+        const auto dAlias = rq.TakePendingDraws();
+        Require(dAlias.size() == 1U && dAlias[0].Resources.size() == 2U, "alias draw resources");
+        Require(rq.Counters().CopiedBytes == copiedAfterOrig,
+                "relocated identical geometry must copy 0 bytes");
+        Require(dAlias[0].Resources[0].SharedBytes == origIdxPtr &&
+                    dAlias[0].Resources[0].ContentVersion == origIdxVer &&
+                    dAlias[0].Resources[0].PhysicalAddress == kPhysBase + kIdx1,
+                "relocated index buffer must share Bytes and ContentVersion");
+        Require(dAlias[0].Resources[1].SharedBytes == origVtxPtr &&
+                    dAlias[0].Resources[1].ContentVersion == origVtxVer &&
+                    dAlias[0].Resources[1].PhysicalAddress == kPhysBase + kVtx1,
+                "relocated vertex buffer must share Bytes and ContentVersion");
+
+        // Coalesced vertex span relocation (both exact span and sub-range with BackingOffset):
+        std::vector<uint8_t> bigSpan(32768U);
+        for (size_t i = 0U; i < bigSpan.size(); ++i) {
+            bigSpan[i] = static_cast<uint8_t>((i * 29U + (i >> 8U) * 17U + (i >> 12U) * 5U + 19U) & 0xFFU);
+        }
+        constexpr uint32_t kSpan0 = 0x060000U;
+        constexpr uint32_t kSpan1 = 0x080000U;
+        constexpr uint32_t kSpan2 = 0x0A0000U;
+        Require(relMem.WriteBytes(kGuestBase + kSpan0, bigSpan), "write span0");
+        Require(relMem.WriteBytes(kGuestBase + kSpan1, bigSpan), "write span1");
+        Require(relMem.WriteBytes(kGuestBase + kSpan2, bigSpan), "write span2");
+
+        rq.BeginCommandListBatch();
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kSpan0, 0U, 512U), &error), error);
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kSpan0, 512U, 512U), &error), error);
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kSpan0, 1024U, 1024U), &error), error);
+        rq.EndCommandListBatch();
+        const auto dSpan0 = rq.TakePendingDraws();
+        Require(dSpan0.size() == 3U && dSpan0[0].Resources[0].SharedBackingVersion != 0U &&
+                    dSpan0[0].Resources[0].SharedBytes == dSpan0[2].Resources[0].SharedBytes,
+                "initial coalesced span must share one backing");
+        const auto span0Ptr = dSpan0[0].Resources[0].SharedBytes;
+        const uint64_t span0BackingVer = dSpan0[0].Resources[0].SharedBackingVersion;
+        const uint64_t span0Slice1Ver = dSpan0[1].Resources[0].ContentVersion;
+        const uint64_t copiedAfterSpan0 = rq.Counters().CopiedBytes;
+
+        // Exact-size relocated coalesced span at kSpan1 -> 0 bytes copied, same backing + slice ContentVersion.
+        rq.BeginCommandListBatch();
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kSpan1, 0U, 512U), &error), error);
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kSpan1, 512U, 512U), &error), error);
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kSpan1, 1024U, 1024U), &error), error);
+        rq.EndCommandListBatch();
+        const auto dSpan1 = rq.TakePendingDraws();
+        Require(rq.Counters().CopiedBytes == copiedAfterSpan0,
+                "relocated coalesced span must copy 0 bytes");
+        Require(dSpan1[1].Resources[0].SharedBytes == span0Ptr &&
+                    dSpan1[1].Resources[0].SharedBackingVersion == span0BackingVer &&
+                    dSpan1[1].Resources[0].ContentVersion == span0Slice1Ver &&
+                    dSpan1[1].Resources[0].SharedByteOffset == 512U * 16U,
+                "relocated coalesced span must share Bytes, SharedBackingVersion, and slice ContentVersion");
+
+        // Partial sub-range relocated coalesced span at kSpan2 ([512..1536) inside [0..2048)) ->
+        // must match via BackingOffset = 512*16 with 0 bytes copied and same SharedBackingVersion!
+        rq.BeginCommandListBatch();
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kSpan2, 512U, 512U), &error), error);
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kSpan2, 1024U, 512U), &error), error);
+        rq.EndCommandListBatch();
+        const auto dSpan2 = rq.TakePendingDraws();
+        Require(rq.Counters().CopiedBytes == copiedAfterSpan0,
+                "sub-range relocated coalesced span must copy 0 bytes via BackingOffset");
+        Require(dSpan2[0].Resources[0].SharedBytes == span0Ptr &&
+                    dSpan2[0].Resources[0].SharedBackingVersion == span0BackingVer &&
+                    dSpan2[0].Resources[0].SharedByteOffset == 512U * 16U &&
+                    dSpan2[1].Resources[0].SharedByteOffset == 1024U * 16U &&
+                    dSpan2[0].Resources[0].ContentVersion == span0Slice1Ver,
+                "sub-range relocated span must reuse backing with exact BackingOffset");
+
+        // Test 2: One-byte difference INCLUDING forced fingerprint collision with
+        // differing interior byte -> fresh copy and fresh ContentVersion.
+        std::vector<uint8_t> vtxForcedCollision = vtxA;
+        // Byte 500 is strictly between sampled fingerprint words (0, ~1360, ~2728, 4088).
+        vtxForcedCollision[500U] ^= 0x01U;
+        Require(Sm3dlNativeGame::ComputeSm3dlPicaContentFingerprint(vtxA) ==
+                    Sm3dlNativeGame::ComputeSm3dlPicaContentFingerprint(vtxForcedCollision),
+                "test setup must produce an exact sampled fingerprint collision");
+        constexpr uint32_t kVtxCollide = 0x050000U;
+        Require(relMem.WriteBytes(kGuestBase + kVtxCollide, vtxForcedCollision), "write collision vtx");
+        const uint64_t copiedBeforeCollide = rq.Counters().CopiedBytes;
+        Require(rq.SubmitDrawPacket(makeIndexedDraw(kIdx1, kVtxCollide, 256U), &error), error);
+        const auto dCollide = rq.TakePendingDraws();
+        Require(rq.Counters().CopiedBytes == copiedBeforeCollide + vtxForcedCollision.size(),
+                "forced fingerprint collision with 1-byte interior diff must make a fresh copy");
+        Require(dCollide[0].Resources[1].ContentVersion != origVtxVer &&
+                    dCollide[0].Resources[1].ResolvedBytes()[500U] == vtxForcedCollision[500U],
+                "1-byte interior diff must get a fresh ContentVersion and exact bytes");
+        // Verify a 1-byte diff at byte 0 also gets a fresh copy and fresh ContentVersion.
+        std::vector<uint8_t> vtxHeadDiff = vtxA;
+        vtxHeadDiff[0U] ^= 0x80U;
+        constexpr uint32_t kVtxHeadDiff = 0x054000U;
+        Require(relMem.WriteBytes(kGuestBase + kVtxHeadDiff, vtxHeadDiff), "write head diff vtx");
+        const uint64_t copiedBeforeHeadDiff = rq.Counters().CopiedBytes;
+        Require(rq.SubmitDrawPacket(makeIndexedDraw(kIdx1, kVtxHeadDiff, 256U), &error), error);
+        const auto dHeadDiff = rq.TakePendingDraws();
+        Require(rq.Counters().CopiedBytes == copiedBeforeHeadDiff + vtxHeadDiff.size() &&
+                    dHeadDiff[0].Resources[1].ContentVersion != origVtxVer &&
+                    dHeadDiff[0].Resources[1].ContentVersion != dCollide[0].Resources[1].ContentVersion,
+                "1-byte head diff must get a fresh copy and fresh ContentVersion");
+
+        // Test 3: Mutating the alias address (kVtx1) invalidates ONLY the alias,
+        // leaving the original address entry (kVtx0) completely intact!
+        const std::array<uint8_t, 1> mutByte{static_cast<uint8_t>(vtxA[777U] ^ 0xFFU)};
+        Require(relMem.WriteBytes(kGuestBase + kVtx1 + 777U, mutByte), "mutate alias vtx1");
+        const uint64_t copiedBeforeMutAlias = rq.Counters().CopiedBytes;
+        Require(rq.SubmitDrawPacket(makeIndexedDraw(kIdx1, kVtx1, 256U), &error), error);
+        const auto dMutAlias = rq.TakePendingDraws();
+        Require(rq.Counters().CopiedBytes == copiedBeforeMutAlias + vtxA.size() &&
+                    dMutAlias[0].Resources[1].ContentVersion != origVtxVer &&
+                    dMutAlias[0].Resources[1].ResolvedBytes()[777U] == mutByte[0],
+                "mutating alias address must invalidate alias and copy updated bytes");
+        const uint64_t copiedBeforeCheckOrig = rq.Counters().CopiedBytes;
+        Require(rq.SubmitDrawPacket(makeIndexedDraw(kIdx0, kVtx0, 256U), &error), error);
+        const auto dOrigStillValid = rq.TakePendingDraws();
+        Require(rq.Counters().CopiedBytes == copiedBeforeCheckOrig &&
+                    dOrigStillValid[0].Resources[1].SharedBytes == origVtxPtr &&
+                    dOrigStillValid[0].Resources[1].ContentVersion == origVtxVer &&
+                    dOrigStillValid[0].Resources[1].ResolvedBytes()[777U] == vtxA[777U],
+                "mutating alias address must leave original address entry intact");
+
+        // Test 4: Three address swaps of known static content on the same vertex
+        // base leave IsDynamicVertexBase(base) == false!
+        std::vector<uint8_t> staticB(4096U);
+        for (size_t i = 0U; i < staticB.size(); ++i) {
+            staticB[i] = static_cast<uint8_t>((i * 71U + 3U) & 0xFFU);
+        }
+        constexpr uint32_t kPingBase = 0x0C0000U;
+        constexpr uint32_t kStaticBSeed = 0x0D0000U;
+        Require(relMem.WriteBytes(kGuestBase + kStaticBSeed, staticB), "seed staticB");
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kStaticBSeed, 0U, 256U), &error), error);
+        (void)rq.TakePendingDraws();
+        // Seed ping base with vtxA (already known static content).
+        Require(relMem.WriteBytes(kGuestBase + kPingBase, vtxA), "ping <- vtxA initial");
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kPingBase, 0U, 256U), &error), error);
+        (void)rq.TakePendingDraws();
+        // Perform 4 consecutive ping-pong swaps of known static content at kPingBase!
+        const uint64_t copiedBeforeSwaps = rq.Counters().CopiedBytes;
+        for (int swap = 0; swap < 4; ++swap) {
+            const auto& payload = (swap % 2 == 0) ? staticB : vtxA;
+            Require(relMem.WriteBytes(kGuestBase + kPingBase, payload), "swap known static content");
+            Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kPingBase, 0U, 256U), &error), error);
+            const auto dSwap = rq.TakePendingDraws();
+            Require(dSwap.size() == 1U &&
+                        dSwap[0].Resources[0].ResolvedBytes().size() == payload.size() &&
+                        std::memcmp(dSwap[0].Resources[0].ResolvedBytes().data(),
+                                    payload.data(), payload.size()) == 0,
+                    "swapped known static content must return exact bytes");
+        }
+        Require(rq.Counters().CopiedBytes == copiedBeforeSwaps,
+                "swapping known static content at ping-pong base must copy 0 bytes");
+        Require(!rq.IsDynamicVertexBase(kPhysBase + kPingBase),
+                "3+ address swaps of known static content must leave IsDynamicVertexBase false");
+
+        // Negative check for Test 4: 3 mutations with genuinely NEW unknown bytes
+        // MUST still mark the base as dynamic.
+        constexpr uint32_t kDynBase = 0x0E0000U;
+        std::vector<uint8_t> dynBuf(4096U, 0x11U);
+        Require(relMem.WriteBytes(kGuestBase + kDynBase, dynBuf), "seed dyn");
+        Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kDynBase, 0U, 256U), &error), error);
+        (void)rq.TakePendingDraws();
+        for (uint8_t step = 1U; step <= 3U; ++step) {
+            std::fill(dynBuf.begin(), dynBuf.end(), static_cast<uint8_t>(0x20U + step));
+            Require(relMem.WriteBytes(kGuestBase + kDynBase, dynBuf), "mutate dyn");
+            Require(rq.SubmitDrawPacket(makeNonIndexedDraw(kDynBase, 0U, 256U), &error), error);
+            (void)rq.TakePendingDraws();
+        }
+        Require(rq.IsDynamicVertexBase(kPhysBase + kDynBase),
+                "3 genuine unknown mutations must still trip IsDynamicVertexBase");
+
+        // Test 5: Texture capture relocation alias (both small multi-mip texture
+        // and >=128 KiB paged texture with SharedPageHashes) produces hashes
+        // bit-identical to fresh computation with 0 duplicate copy/hash, AND
+        // forced fingerprint collision + alias-only mutation behave soundly.
+        // 5a: Small 64x64 RGBA8 (16 KiB base + 4 KiB mip1 = 20 KiB).
+        std::vector<uint8_t> smallTex(64U * 64U * 4U + 32U * 32U * 4U);
+        for (size_t i = 0U; i < smallTex.size(); ++i) {
+            smallTex[i] = static_cast<uint8_t>((i * 41U + 13U) & 0xFFU);
+        }
+        constexpr uint32_t kTex0 = 0x100000U;
+        constexpr uint32_t kTex1 = 0x110000U;
+        constexpr uint32_t kTexCollide = 0x120000U;
+        Require(relMem.WriteBytes(kGuestBase + kTex0, smallTex), "write smallTex0");
+        Require(relMem.WriteBytes(kGuestBase + kTex1, smallTex), "write smallTex1");
+
+        Require(rq.SubmitDrawPacket(makeTexDraw(kTex0, 64U, 64U, 0U, 1U), &error), error);
+        const auto dTex0 = rq.TakePendingDraws();
+        const auto& t0 = dTex0[0].Resources.back();
+        const uint64_t expectedSmallBaseHash = Sm3dlNativeGame::HashSm3dlPicaSnapshot(
+            std::span<const uint8_t>(smallTex).first(64U * 64U * 4U));
+        const uint64_t expectedSmallFullHash =
+            Sm3dlNativeGame::HashSm3dlPicaSnapshot(smallTex);
+        Require(t0.ContentHash == expectedSmallFullHash &&
+                    t0.BaseLevelContentHash == expectedSmallBaseHash,
+                "initial small texture hashes must match reference");
+        const auto t0BytesPtr = t0.SharedBytes;
+        const uint64_t copiedBeforeTexAlias = rq.Counters().CopiedBytes;
+        const uint64_t hashedBeforeTexAlias = rq.Counters().HashedBytes;
+
+        Require(rq.SubmitDrawPacket(makeTexDraw(kTex1, 64U, 64U, 0U, 1U), &error), error);
+        const auto dTex1 = rq.TakePendingDraws();
+        const auto& t1 = dTex1[0].Resources.back();
+        Require(rq.Counters().CopiedBytes == copiedBeforeTexAlias &&
+                    rq.Counters().HashedBytes == hashedBeforeTexAlias,
+                "relocated small texture must incur 0 duplicate copied or hashed bytes");
+        Require(t1.SharedBytes == t0BytesPtr &&
+                    t1.ContentHash == expectedSmallFullHash &&
+                    t1.BaseLevelContentHash == expectedSmallBaseHash,
+                "relocated small texture must share bytes and produce bit-identical hashes");
+
+        // Forced fingerprint collision on texture with 1-byte interior diff:
+        std::vector<uint8_t> texCollision = smallTex;
+        texCollision[777U] ^= 0x04U;
+        Require(Sm3dlNativeGame::ComputeSm3dlPicaContentFingerprint(smallTex) ==
+                    Sm3dlNativeGame::ComputeSm3dlPicaContentFingerprint(texCollision),
+                "texture collision setup must match sampled fingerprint");
+        Require(relMem.WriteBytes(kGuestBase + kTexCollide, texCollision), "write texCollision");
+        const uint64_t copiedBeforeTexCol = rq.Counters().CopiedBytes;
+        const uint64_t hashedBeforeTexCol = rq.Counters().HashedBytes;
+        Require(rq.SubmitDrawPacket(makeTexDraw(kTexCollide, 64U, 64U, 0U, 1U), &error), error);
+        const auto dTexCol = rq.TakePendingDraws();
+        const auto& tCol = dTexCol[0].Resources.back();
+        Require(rq.Counters().CopiedBytes == copiedBeforeTexCol + texCollision.size() &&
+                    rq.Counters().HashedBytes == hashedBeforeTexCol + texCollision.size() &&
+                    tCol.SharedBytes != t0BytesPtr &&
+                    tCol.ContentHash == Sm3dlNativeGame::HashSm3dlPicaSnapshot(texCollision),
+                "texture forced fingerprint collision must copy & compute fresh hash");
+
+        // Mutating texture alias kTex1 invalidates ONLY kTex1, leaving kTex0 intact.
+        const std::array<uint8_t, 1> texMutByte{static_cast<uint8_t>(smallTex[42U] ^ 0xFFU)};
+        Require(relMem.WriteBytes(kGuestBase + kTex1 + 42U, texMutByte), "mutate tex1 alias");
+        Require(rq.SubmitDrawPacket(makeTexDraw(kTex1, 64U, 64U, 0U, 1U), &error), error);
+        const auto dTex1Mut = rq.TakePendingDraws();
+        Require(dTex1Mut[0].Resources.back().ContentHash != expectedSmallFullHash &&
+                    dTex1Mut[0].Resources.back().ResolvedBytes()[42U] == texMutByte[0],
+                "mutating texture alias must update alias hash and bytes");
+        const uint64_t copiedBeforeTex0Recheck = rq.Counters().CopiedBytes;
+        const uint64_t hashedBeforeTex0Recheck = rq.Counters().HashedBytes;
+        Require(rq.SubmitDrawPacket(makeTexDraw(kTex0, 64U, 64U, 0U, 1U), &error), error);
+        const auto dTex0Intact = rq.TakePendingDraws();
+        Require(rq.Counters().CopiedBytes == copiedBeforeTex0Recheck &&
+                    rq.Counters().HashedBytes == hashedBeforeTex0Recheck &&
+                    dTex0Intact[0].Resources.back().SharedBytes == t0BytesPtr &&
+                    dTex0Intact[0].Resources.back().ContentHash == expectedSmallFullHash,
+                "mutating texture alias must leave original texture address intact");
+
+        // 5b: Large >=128 KiB texture (256x256 RGBA8 = 256 KiB) with SharedPageHashes.
+        std::vector<uint8_t> largeTex(256U * 256U * 4U);
+        for (size_t i = 0U; i < largeTex.size(); ++i) {
+            largeTex[i] = static_cast<uint8_t>((i * 17U + 91U) & 0xFFU);
+        }
+        constexpr uint32_t kLargeTex0 = 0x180000U;
+        constexpr uint32_t kLargeTex1 = 0x200000U;
+        Require(relMem.WriteBytes(kGuestBase + kLargeTex0, largeTex), "write largeTex0");
+        Require(relMem.WriteBytes(kGuestBase + kLargeTex1, largeTex), "write largeTex1");
+        Require(rq.SubmitDrawPacket(makeTexDraw(kLargeTex0, 256U, 256U, 0U, 0U), &error), error);
+        const auto dLarge0 = rq.TakePendingDraws();
+        const auto& lt0 = dLarge0[0].Resources.back();
+        const uint64_t expectedLargeHash = Sm3dlNativeGame::HashSm3dlPicaSnapshot(largeTex);
+        Require(lt0.ContentHash == expectedLargeHash &&
+                    lt0.BaseLevelContentHash == expectedLargeHash &&
+                    lt0.SharedPageHashes != nullptr &&
+                    lt0.SharedPageHashes->size() == (largeTex.size() >> 12U),
+                "initial >=128 KiB texture must populate hashes and 4K SharedPageHashes");
+        const uint64_t copiedBeforeLargeAlias = rq.Counters().CopiedBytes;
+        const uint64_t hashedBeforeLargeAlias = rq.Counters().HashedBytes;
+        Require(rq.SubmitDrawPacket(makeTexDraw(kLargeTex1, 256U, 256U, 0U, 0U), &error), error);
+        const auto dLarge1 = rq.TakePendingDraws();
+        const auto& lt1 = dLarge1[0].Resources.back();
+        Require(rq.Counters().CopiedBytes == copiedBeforeLargeAlias &&
+                    rq.Counters().HashedBytes == hashedBeforeLargeAlias &&
+                    lt1.SharedBytes == lt0.SharedBytes &&
+                    lt1.SharedPageHashes == lt0.SharedPageHashes &&
+                    lt1.ContentHash == expectedLargeHash &&
+                    lt1.BaseLevelContentHash == expectedLargeHash,
+                "relocated >=128 KiB texture must share Bytes + SharedPageHashes with 0 copy/hash");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

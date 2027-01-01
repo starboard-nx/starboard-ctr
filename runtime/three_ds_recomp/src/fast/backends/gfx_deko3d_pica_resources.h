@@ -18,6 +18,7 @@
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/sm3dl/pica_geometry_registry.h"
+#include "fast/sm3dl/pica_texture_predecode.h"
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "gfx_deko3d_device.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
@@ -47,6 +48,10 @@ struct PicaResourceStats {
     uint64_t TextureUploadBytes = 0;
     uint64_t TexturesPredecoded = 0; // mips from the plan worker
     uint64_t TexturesEtc2 = 0;       // ETC1 uploaded as ETC2 (config/gl_etc2)
+    uint64_t TexturesEtc2Predecoded = 0; // ETC2 blocks consumed from predecode worker
+    uint64_t TexturesEtc2Inline = 0;     // ETC2 blocks transcoded inline on render thread
+    uint64_t ImageSlabsAdoptedAsync = 0; // spare image slabs adopted non-blocking via PollBlockAsync
+    uint64_t ImageSlabsSyncMakeBlock = 0; // fallback synchronous MakeBlock calls for image slabs
     uint64_t TextureFailures = 0;    // decode/allocation failures (fallback used)
     uint64_t ShadowFallbacks = 0;    // Shadow2D textures (not in the first version)
     uint64_t UnsupportedWraps = 0;   // clamp-to-border/asymmetric (clamp to edge used)
@@ -469,13 +474,16 @@ class PicaResources {
     ImageSlabBlock TryAllocateImageBlockNonBlocking(uint32_t bytes, uint32_t alignment) noexcept;
     void RequestSlabPrewarmIfNeeded() noexcept { NotifySlabPrewarmer(); }
     void PollSlabPrewarms() noexcept { PollAsyncSlabPrewarms(); }
-    [[nodiscard]] bool SlabPrewarmFailed() const noexcept { return mSlabPrewarmFailed; }
+    [[nodiscard]] bool SlabPrewarmFailed() const noexcept {
+        return mSmallSlabPrewarmFailed && mHugeSlabPrewarmFailed;
+    }
     [[nodiscard]] bool CanWaitOnImageSlabPrewarm(uint32_t bytes) const noexcept {
-        if (mSlabPrewarmFailed || bytes == 0U || bytes > kImageSlabMaxAlloc) {
+        if (bytes == 0U || bytes > kImageSlabMaxAlloc) {
             return false;
         }
         const uint8_t tier = bytes > kHugeImageThreshold ? 2U : (bytes >= kLargeImageThreshold ? 1U : 0U);
-        return tier < 2U ? (mTargetReadySmallSlabs > 0U) : (mTargetReadyHugeSlabs > 0U);
+        return tier < 2U ? (!mSmallSlabPrewarmFailed && EffectiveTargetReadySmallSlabs() > 0U)
+                         : (!mHugeSlabPrewarmFailed && EffectiveTargetReadyHugeSlabs() > 0U);
     }
     // Carves a 256-byte-aligned CPU-cached slice from the shared prewarmed
     // strip staging ring (2 MiB/slot) for the current frame. Returns false if
@@ -861,7 +869,10 @@ class PicaResources {
     // config/gl_etc2: ETC1 (and fully opaque ETC1A4) uploaded as ETC2 blocks,
     // every level or none (0: not taken, the RGBA8 path follows).
     DkResHandle UploadEtc2(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                           const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr);
+                           const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr,
+                           const Sm3dl::PicaPredecodeKey* predecodeKey = nullptr,
+                           std::shared_ptr<Sm3dl::PicaPredecodedTexture>* predecodedInOut = nullptr,
+                           bool* predecodeTakenInOut = nullptr);
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                   std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacement,
                                   bool is2dUi, bool alreadyTimed = false, bool upgradePending = false,
@@ -999,6 +1010,20 @@ class PicaResources {
     void StopSlabPrewarmer() noexcept;
     void NotifySlabPrewarmer() noexcept;
     void PollAsyncSlabPrewarms() noexcept;
+    [[nodiscard]] size_t EffectiveTargetReadySmallSlabs() const noexcept {
+        const bool smallLow = ShouldPreRequestSpareImageSlab(
+            mImageSlabPool.TotalCapacityBytes(), mImageSlabPool.LiveBytes());
+        const bool largeLow = ShouldPreRequestSpareImageSlab(
+            mLargeImageSlabPool.TotalCapacityBytes(), mLargeImageSlabPool.LiveBytes());
+        const size_t lowWaterNeed = (smallLow || largeLow) ? 1U : 0U;
+        return std::max<size_t>(mTargetReadySmallSlabs, lowWaterNeed);
+    }
+    [[nodiscard]] size_t EffectiveTargetReadyHugeSlabs() const noexcept {
+        const bool hugeLow = ShouldPreRequestSpareImageSlab(
+            mHugeImageSlabPool.TotalCapacityBytes(), mHugeImageSlabPool.LiveBytes());
+        const size_t lowWaterNeed = hugeLow ? 1U : 0U;
+        return std::max<size_t>(mTargetReadyHugeSlabs, lowWaterNeed);
+    }
     DkMemBlock TryTakePrewarmedImageSlab(uint8_t tier) noexcept;
     DkMemBlock TryTakePrewarmedGeometrySlab() noexcept;
     std::vector<DkMemBlock> mReadySmallImageSlabs;
@@ -1010,7 +1035,9 @@ class PicaResources {
     size_t mTargetReadySmallSlabs = 0U;
     size_t mTargetReadyHugeSlabs = 0U;
     size_t mTargetReadyGeomSlabs = 0U;
-    bool mSlabPrewarmFailed = false;
+    bool mSmallSlabPrewarmFailed = false;
+    bool mHugeSlabPrewarmFailed = false;
+    bool mGeomSlabPrewarmFailed = false;
     std::vector<PicaLargeStagingSlotMeta> mLargeStagingMetaScratch;
     std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;
     std::vector<uint8_t> mColorTransformScratchA;

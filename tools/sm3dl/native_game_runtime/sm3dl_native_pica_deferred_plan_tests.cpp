@@ -1561,7 +1561,7 @@ void TestPredecodeBurstAndIncrementalPromptness() {
 
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (cache.Snapshot().Entries < beforeEntries + 3U &&
+        while (cache.Snapshot().Entries < beforeEntries + 5U &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -1573,22 +1573,40 @@ void TestPredecodeBurstAndIncrementalPromptness() {
         const Fast::Sm3dl::PicaPredecodeKey kAlphaA4Key{kEtcHashBase + 2U, 16U, 16U, 13U, 1U};
         const Fast::Sm3dl::PicaPredecodeKey kDiffOverflowKey{kEtcHashBase + 3U, 16U, 16U, 12U, 1U};
         const Fast::Sm3dl::PicaPredecodeKey kRgbaKey{kEtcHashBase + 4U, 16U, 16U, 0U, 1U};
-        Require(cache.Take(kEtc1Key) == nullptr,
-                "valid ETC1 texture should be skipped when hardware ETC2 predecode bypass is active");
-        Require(cache.Take(kOpaqueA4Key) == nullptr,
-                "opaque ETC1A4 texture should be skipped when hardware ETC2 predecode bypass is active");
-        Require(cache.Take(kAlphaA4Key) != nullptr,
-                "translucent ETC1A4 texture must still be predecoded");
-        Require(cache.Take(kDiffOverflowKey) != nullptr,
-                "ETC1 texture with differential overflow block must still be predecoded");
-        Require(cache.Take(kRgbaKey) != nullptr,
-                "RGBA8 texture must still be predecoded");
+
+        std::vector<uint8_t> expectedEtc1Blocks;
+        std::vector<uint8_t> expectedOpaqueA4Blocks;
+        Require(Fast::Sm3dl::TranscodePicaEtc1ToEtc2(etc1Valid, 16U, 16U, false, expectedEtc1Blocks) &&
+                    Fast::Sm3dl::TranscodePicaEtc1ToEtc2(etc1a4Opaque, 16U, 16U, true, expectedOpaqueA4Blocks),
+                "reference ETC2 transcode must succeed");
+
+        const auto preEtc1 = cache.Take(kEtc1Key);
+        Require(preEtc1 != nullptr && preEtc1->IsEtc2 && !preEtc1->Etc2Refused &&
+                    preEtc1->OpaqueAlphaKnown && preEtc1->OpaqueAlpha &&
+                    preEtc1->Mips.size() == 1U && preEtc1->Mips[0] == expectedEtc1Blocks,
+                "valid ETC1 texture should be pre-transcoded to exact ETC2 blocks off render thread");
+        const auto preOpaqueA4 = cache.Take(kOpaqueA4Key);
+        Require(preOpaqueA4 != nullptr && preOpaqueA4->IsEtc2 && !preOpaqueA4->Etc2Refused &&
+                    preOpaqueA4->OpaqueAlphaKnown && preOpaqueA4->OpaqueAlpha &&
+                    preOpaqueA4->Mips.size() == 1U && preOpaqueA4->Mips[0] == expectedOpaqueA4Blocks,
+                "opaque ETC1A4 texture should be pre-transcoded to exact ETC2 blocks off render thread");
+        const auto preAlphaA4 = cache.Take(kAlphaA4Key);
+        Require(preAlphaA4 != nullptr && !preAlphaA4->IsEtc2 && preAlphaA4->Etc2Refused &&
+                    preAlphaA4->OpaqueAlphaKnown && !preAlphaA4->OpaqueAlpha,
+                "translucent ETC1A4 texture must fall back to RGBA8 predecode with Etc2Refused=true");
+        const auto preDiffOverflow = cache.Take(kDiffOverflowKey);
+        Require(preDiffOverflow != nullptr && !preDiffOverflow->IsEtc2 && preDiffOverflow->Etc2Refused &&
+                    preDiffOverflow->OpaqueAlphaKnown && preDiffOverflow->OpaqueAlpha,
+                "ETC1 texture with differential overflow must fall back to RGBA8 with Etc2Refused=true");
+        const auto preRgba = cache.Take(kRgbaKey);
+        Require(preRgba != nullptr && !preRgba->IsEtc2 && !preRgba->Etc2Refused,
+                "RGBA8 texture must still be predecoded as RGBA8");
     }
 
     // 7. L1 predecode-seen table invalidation: Forget() bumps SeenGeneration() so
     //    forgotten keys are re-predecoded on the same builder, and toggling
-    //    HardwareEtc2PredecodeBypassActive(true -> false) invalidates L1 bypass
-    //    entries so previously skipped ETC1 textures decode immediately.
+    //    HardwareEtc2PredecodeBypassActive(true -> false) switches newly claimed
+    //    ETC1 textures from ETC2 blocks to RGBA8 predecode.
     {
         const auto makeFmtSub = [](uint64_t id, uint64_t textureHash, uint8_t format,
                                    uint16_t width, uint16_t height, std::vector<uint8_t> raw) {
@@ -1621,8 +1639,8 @@ void TestPredecodeBurstAndIncrementalPromptness() {
         builder.SetPredecodeTextures(true);
         builder.Configure(true, true);
 
-        auto submitAndWait = [&](std::vector<Sm3dlPicaDrawSubmission> subs,
-                                 const Fast::Sm3dl::PicaPredecodeKey* waitKey) {
+        auto submitAndWaitCount = [&](std::vector<Sm3dlPicaDrawSubmission> subs,
+                                      size_t expectedNewEntries) {
             const size_t beforeEntries = cache.Snapshot().Entries;
             const size_t n = subs.size();
             auto batch = builder.BeginBatch(subs);
@@ -1634,24 +1652,23 @@ void TestPredecodeBurstAndIncrementalPromptness() {
             builder.Publish(std::move(batch));
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (cache.Snapshot().Entries < beforeEntries + 1U &&
+            while (cache.Snapshot().Entries < beforeEntries + expectedNewEntries &&
                    std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            return cache.Take(*waitKey) != nullptr;
         };
 
-        // Pass 1 (bypass ON): RGBA8 predecodes, ETC1 is bypassed and recorded in L1.
-        // Check Snapshot().Entries instead of Take(kL1Etc1Key) so we do not mark
-        // kL1Etc1Key as seen in SharedPicaPredecodeCache before Negative Test 2.
-        const size_t entriesBeforePass1 = cache.Snapshot().Entries;
+        // Pass 1 (hardware ETC2 mode ON): RGBA8 predecodes as RGBA8, ETC1 pre-transcodes as ETC2.
         std::vector<Sm3dlPicaDrawSubmission> subs1;
         subs1.push_back(makeFmtSub(6000U, kL1HashBase + 0U, 12U, 16U, 16U, etc1Valid));
         subs1.push_back(makeFmtSub(6001U, kL1HashBase + 1U, 0U, 16U, 16U, rgba8Raw));
-        Require(submitAndWait(std::move(subs1), &kL1RgbaKey),
+        submitAndWaitCount(std::move(subs1), 2U);
+        const auto pass1Rgba = cache.Take(kL1RgbaKey);
+        const auto pass1Etc1 = cache.Take(kL1Etc1Key);
+        Require(pass1Rgba != nullptr && !pass1Rgba->IsEtc2,
                 "L1 pass 1 should predecode RGBA8 texture");
-        Require(cache.Snapshot().Entries == entriesBeforePass1,
-                "L1 pass 1 should skip valid ETC1 while hardware ETC2 bypass is active");
+        Require(pass1Etc1 != nullptr && pass1Etc1->IsEtc2 && pass1Etc1->OpaqueAlpha,
+                "L1 pass 1 should pre-transcode valid ETC1 as ETC2 while hardware ETC2 mode is active");
 
         // Negative test 1: Forget() bumps SeenGeneration() and invalidates L1 so the
         // same builder re-predecodes kL1RgbaKey on the very next batch.
@@ -1661,16 +1678,20 @@ void TestPredecodeBurstAndIncrementalPromptness() {
                 "SharedPicaPredecodeCache::Forget must increment SeenGeneration");
         std::vector<Sm3dlPicaDrawSubmission> subs2;
         subs2.push_back(makeFmtSub(6002U, kL1HashBase + 1U, 0U, 16U, 16U, rgba8Raw));
-        Require(submitAndWait(std::move(subs2), &kL1RgbaKey),
+        submitAndWaitCount(std::move(subs2), 1U);
+        Require(cache.Take(kL1RgbaKey) != nullptr,
                 "Forgotten RGBA8 key must invalidate L1 seen table and re-predecode");
 
-        // Negative test 2: disabling hardware ETC2 bypass invalidates L1 epoch so the
-        // previously bypassed ETC1 key predecodes on the same builder.
+        // Negative test 2: disabling hardware ETC2 mode + forgetting ETC1 key invalidates
+        // L1 epoch so the ETC1 texture now predecodes as RGBA8 instead of ETC2.
         Fast::Deko3d::SetHardwareEtc2PredecodeBypassActive(false);
+        cache.Forget(kL1Etc1Key);
         std::vector<Sm3dlPicaDrawSubmission> subs3;
         subs3.push_back(makeFmtSub(6003U, kL1HashBase + 0U, 12U, 16U, 16U, etc1Valid));
-        Require(submitAndWait(std::move(subs3), &kL1Etc1Key),
-                "disabling hardware ETC2 bypass must invalidate L1 and predecode ETC1 texture");
+        submitAndWaitCount(std::move(subs3), 1U);
+        const auto pass3Etc1 = cache.Take(kL1Etc1Key);
+        Require(pass3Etc1 != nullptr && !pass3Etc1->IsEtc2,
+                "disabling hardware ETC2 mode must predecode ETC1 texture as RGBA8");
 
         builder.StopWorker();
     }

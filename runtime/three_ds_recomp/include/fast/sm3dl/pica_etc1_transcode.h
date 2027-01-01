@@ -54,10 +54,10 @@ inline bool TranscodePicaEtc1ToEtc2(std::span<const uint8_t> bytes,
                 (tile * 4U + (bx % 2U) + 2U * (by % 2U)) * blockBytes;
             const uint8_t* block = bytes.data() + source;
             if (hasAlpha) {
-                for (size_t index = 0U; index < 8U; ++index) {
-                    if (block[index] != 0xFFU) {
-                        return false;
-                    }
+                uint64_t alphaWord = 0U;
+                std::memcpy(&alphaWord, block, sizeof(alphaWord));
+                if (alphaWord != ~uint64_t{0U}) {
+                    return false;
                 }
                 block += 8U;
             }
@@ -78,6 +78,36 @@ inline bool TranscodePicaEtc1ToEtc2(std::span<const uint8_t> bytes,
             for (size_t index = 0U; index < 8U; ++index) {
                 destination[index] = block[7U - index];
             }
+        }
+    }
+    return true;
+}
+
+// Scans one mip level of PICA ETC1 (hasAlpha=false) or ETC1A4 (hasAlpha=true)
+// blocks to determine whether every texel has full alpha (0xF). Returns true
+// for ETC1, and for ETC1A4 iff dimensions are multiples of 8, byte count covers
+// all 4x4 blocks, and every 64-bit alpha word equals ~0ULL.
+[[nodiscard]] inline bool ScanPicaEtc1A4Opacity(std::span<const uint8_t> bytes,
+                                                uint32_t width, uint32_t height,
+                                                bool hasAlpha) noexcept {
+    if (!hasAlpha) {
+        return true;
+    }
+    if (width == 0U || height == 0U || (width % 8U) != 0U ||
+        (height % 8U) != 0U) {
+        return false;
+    }
+    const size_t blockCount =
+        (static_cast<size_t>(width) / 4U) * (static_cast<size_t>(height) / 4U);
+    if (bytes.size() < blockCount * 16U) {
+        return false;
+    }
+    const uint8_t* ptr = bytes.data();
+    for (size_t b = 0U; b < blockCount; ++b) {
+        uint64_t alphaWord = 0U;
+        std::memcpy(&alphaWord, ptr + b * 16U, sizeof(alphaWord));
+        if (alphaWord != ~uint64_t{0U}) {
+            return false;
         }
     }
     return true;

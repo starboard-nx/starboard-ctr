@@ -569,6 +569,7 @@ void Sm3dlNativePicaSubmissionQueue::SetTexturePayloadTransform(
     mTextureSnapshotCache.clear();
     mTextureSnapshotCacheBytes = 0U;
     mTextureSnapshotL1.clear();
+    ClearTextureContentIndexLocked();
 }
 
 void Sm3dlNativePicaSubmissionQueue::PublishCountersLocked() noexcept {
@@ -602,6 +603,11 @@ Sm3dlNativePicaSubmissionQueue::Counters() const noexcept {
     counters.HashedBytes = mAtomicCounters.HashedBytes.load(std::memory_order_relaxed);
     counters.IndexRangeReuses = mAtomicCounters.IndexRangeReuses.load(std::memory_order_relaxed);
     return counters;
+}
+
+bool Sm3dlNativePicaSubmissionQueue::IsDynamicVertexBase(uint32_t baseAddress) {
+    BatchAwareQueueLock guard(this, mQueueMutex);
+    return IsDynamicVertexBaseLocked(baseAddress);
 }
 
 Sm3dlPicaSubmissionRuntimeProfile
@@ -762,6 +768,452 @@ void Sm3dlNativePicaSubmissionQueue::EvictTextureSnapshotCacheIfNeeded() {
       mTextureSnapshotCacheBytes = 0U;
     }
     mTextureSnapshotCache.erase(candidate.Iterator);
+  }
+}
+
+void Sm3dlNativePicaSubmissionQueue::ClearGeometryContentIndexLocked() noexcept {
+  mGeometryContentIndex.clear();
+  mGeometryContentIndexEntries = 0U;
+  mGeometryContentIndexBytes = 0U;
+}
+
+void Sm3dlNativePicaSubmissionQueue::ClearTextureContentIndexLocked() noexcept {
+  mTextureContentIndex.clear();
+  mTextureContentIndexEntries = 0U;
+  mTextureContentIndexBytes = 0U;
+}
+
+void Sm3dlNativePicaSubmissionQueue::EvictGeometryContentIndexIfNeededLocked() noexcept {
+  if ((mGeometryContentIndexEntries <= kGeometryContentIndexMaxEntries &&
+       mGeometryContentIndexBytes <= kGeometryContentIndexMaxBytes) ||
+      mGeometryContentIndex.empty()) {
+    return;
+  }
+  const size_t targetEntries = (kGeometryContentIndexMaxEntries * 3U) / 4U;
+  const size_t targetBytes = (kGeometryContentIndexMaxBytes * 3U) / 4U;
+  struct EvictRef {
+    uint64_t LastUsedSequence = 0U;
+    GeometryContentIndexKey Key{};
+    const uint8_t* DataPtr = nullptr;
+    size_t Size = 0U;
+  };
+  std::vector<EvictRef> refs;
+  refs.reserve(mGeometryContentIndexEntries);
+  for (const auto& [k, vec] : mGeometryContentIndex) {
+    for (const auto& entry : vec) {
+      const auto span = entry.ResolvedSpan();
+      refs.push_back({entry.LastUsedSequence, k, span.data(), span.size()});
+    }
+  }
+  std::sort(refs.begin(), refs.end(),
+            [](const EvictRef& a, const EvictRef& b) {
+              return a.LastUsedSequence < b.LastUsedSequence;
+            });
+  for (const auto& ref : refs) {
+    if (mGeometryContentIndexEntries <= targetEntries &&
+        mGeometryContentIndexBytes <= targetBytes) {
+      break;
+    }
+    auto it = mGeometryContentIndex.find(ref.Key);
+    if (it == mGeometryContentIndex.end()) {
+      continue;
+    }
+    auto& vec = it->second;
+    for (size_t i = 0U; i < vec.size(); ++i) {
+      const auto span = vec[i].ResolvedSpan();
+      if (span.data() == ref.DataPtr && span.size() == ref.Size) {
+        if (mGeometryContentIndexEntries > 0U) --mGeometryContentIndexEntries;
+        mGeometryContentIndexBytes =
+            mGeometryContentIndexBytes >= span.size()
+                ? (mGeometryContentIndexBytes - span.size())
+                : 0U;
+        vec[i] = std::move(vec.back());
+        vec.pop_back();
+        break;
+      }
+    }
+    if (vec.empty()) {
+      mGeometryContentIndex.erase(it);
+    }
+  }
+}
+
+Sm3dlNativePicaSubmissionQueue::GeometryContentAlias*
+Sm3dlNativePicaSubmissionQueue::FindGeometryContentAliasLocked(
+    std::span<const uint8_t> source) noexcept {
+  if (source.empty() || mGeometryContentIndex.empty()) {
+    return nullptr;
+  }
+  const GeometryContentIndexKey key{
+      source.size(), ComputeSm3dlPicaContentFingerprint(source)};
+  const auto it = mGeometryContentIndex.find(key);
+  if (it == mGeometryContentIndex.end()) {
+    return nullptr;
+  }
+  for (auto& candidate : it->second) {
+    const auto candSpan = candidate.ResolvedSpan();
+    if (candSpan.size() == source.size() &&
+        std::memcmp(candSpan.data(), source.data(), source.size()) == 0) {
+      candidate.LastUsedSequence = ++mGeometryContentIndexSequence;
+      return &candidate;
+    }
+  }
+  return nullptr;
+}
+
+void Sm3dlNativePicaSubmissionQueue::RecordGeometryContentAliasLocked(
+    const GeometryContentAlias& alias) {
+  const auto span = alias.ResolvedSpan();
+  if (span.empty() || span.size() > kGeometryContentIndexMaxBytes / 2U) {
+    return;
+  }
+  const GeometryContentIndexKey key{
+      span.size(), ComputeSm3dlPicaContentFingerprint(span)};
+  auto& vec = mGeometryContentIndex[key];
+  for (auto& existing : vec) {
+    const auto exSpan = existing.ResolvedSpan();
+    if (exSpan.size() == span.size() &&
+        std::memcmp(exSpan.data(), span.data(), span.size()) == 0) {
+      existing.LastUsedSequence = ++mGeometryContentIndexSequence;
+      if (alias.ContentHashValid && !existing.ContentHashValid) {
+        existing.ContentHash = alias.ContentHash;
+        existing.ContentHashValid = true;
+      }
+      if (alias.IndexRangeKind != 0U && existing.IndexRangeKind == 0U) {
+        existing.IndexRangeKind = alias.IndexRangeKind;
+        existing.IndexMinimum = alias.IndexMinimum;
+        existing.IndexMaximum = alias.IndexMaximum;
+      }
+      if (alias.SharedBackingVersion != 0U &&
+          existing.SharedBackingVersion == 0U &&
+          alias.ContentVersion == existing.ContentVersion) {
+        existing.Bytes = alias.Bytes;
+        existing.SharedByteOffset = alias.SharedByteOffset;
+        existing.SharedByteSize = alias.SharedByteSize;
+        existing.SharedBackingVersion = alias.SharedBackingVersion;
+      }
+      return;
+    }
+  }
+  GeometryContentAlias stored = alias;
+  stored.LastUsedSequence = ++mGeometryContentIndexSequence;
+  if (vec.size() >= kGeometryContentIndexMaxBucketEntries) {
+    size_t oldestIdx = 0U;
+    for (size_t i = 1U; i < vec.size(); ++i) {
+      if (vec[i].LastUsedSequence < vec[oldestIdx].LastUsedSequence) {
+        oldestIdx = i;
+      }
+    }
+    const size_t oldSize = vec[oldestIdx].ResolvedSpan().size();
+    mGeometryContentIndexBytes =
+        mGeometryContentIndexBytes >= oldSize
+            ? (mGeometryContentIndexBytes - oldSize)
+            : 0U;
+    mGeometryContentIndexBytes += span.size();
+    vec[oldestIdx] = std::move(stored);
+  } else {
+    vec.push_back(std::move(stored));
+    ++mGeometryContentIndexEntries;
+    mGeometryContentIndexBytes += span.size();
+  }
+  EvictGeometryContentIndexIfNeededLocked();
+}
+
+void Sm3dlNativePicaSubmissionQueue::UpdateGeometryContentAliasIndexRangeLocked(
+    std::span<const uint8_t> bytes, uint8_t rangeKind, uint32_t minIdx,
+    uint32_t maxIdx) noexcept {
+  if (bytes.empty() || rangeKind == 0U || mGeometryContentIndex.empty()) {
+    return;
+  }
+  const GeometryContentIndexKey key{
+      bytes.size(), ComputeSm3dlPicaContentFingerprint(bytes)};
+  const auto it = mGeometryContentIndex.find(key);
+  if (it == mGeometryContentIndex.end()) {
+    return;
+  }
+  for (auto& candidate : it->second) {
+    const auto candSpan = candidate.ResolvedSpan();
+    if (candSpan.size() == bytes.size() &&
+        (candSpan.data() == bytes.data() ||
+         std::memcmp(candSpan.data(), bytes.data(), bytes.size()) == 0)) {
+      candidate.IndexRangeKind = rangeKind;
+      candidate.IndexMinimum = minIdx;
+      candidate.IndexMaximum = maxIdx;
+      return;
+    }
+  }
+}
+
+uint64_t Sm3dlNativePicaSubmissionQueue::ResolveSpanSliceContentVersionLocked(
+    const VertexSpanEntry& span, uint32_t sliceOffset, uint32_t byteSize) {
+  if (sliceOffset == 0U && byteSize == span.ByteSize) {
+    return span.ContentVersion;
+  }
+  const uint32_t backingOffset = span.BackingOffset + sliceOffset;
+  if (span.Bytes == nullptr || byteSize == 0U ||
+      uint64_t{backingOffset} + byteSize > span.Bytes->size()) {
+    return span.ContentVersion;
+  }
+  const std::span<const uint8_t> sliceSpan(span.Bytes->data() + backingOffset,
+                                           byteSize);
+  if (GeometryContentAlias* alias = FindGeometryContentAliasLocked(sliceSpan)) {
+    return alias->ContentVersion;
+  }
+  uint64_t sliceVersion = mNextGeometryContentVersion++;
+  if (mNextGeometryContentVersion == 0U) {
+    mNextGeometryContentVersion = 1U;
+  }
+  GeometryContentAlias sliceAlias;
+  sliceAlias.Bytes = span.Bytes;
+  sliceAlias.SharedByteOffset = backingOffset;
+  sliceAlias.SharedByteSize = byteSize;
+  sliceAlias.SharedBackingVersion = span.SharedBackingVersion;
+  sliceAlias.ContentVersion = sliceVersion;
+  RecordGeometryContentAliasLocked(sliceAlias);
+  return sliceVersion;
+}
+
+bool Sm3dlNativePicaSubmissionQueue::FindVertexSpanRelocationLocked(
+    uint32_t baseAddr, uint32_t spanStart, std::span<const uint8_t> source,
+    VertexSpanEntry& outSpan) {
+  if (source.empty()) {
+    return false;
+  }
+  if (GeometryContentAlias* alias = FindGeometryContentAliasLocked(source)) {
+    outSpan.Bytes = alias->Bytes;
+    outSpan.BackingOffset = alias->SharedByteOffset;
+    outSpan.ByteSize = static_cast<uint32_t>(source.size());
+    outSpan.ContentVersion = alias->ContentVersion;
+    outSpan.SharedBackingVersion = alias->SharedBackingVersion;
+    return true;
+  }
+  if (mVertexSpanCache.empty() || spanStart < baseAddr) {
+    return false;
+  }
+  const uint32_t relOffset = spanStart - baseAddr;
+  size_t scanned = 0U;
+  constexpr size_t kMaxSpansToScan = 64U;
+  for (const auto& [otherBase, spans] : mVertexSpanCache) {
+    (void)otherBase;
+    for (const auto& other : spans) {
+      if (++scanned > kMaxSpansToScan) {
+        return false;
+      }
+      if (other.Bytes == nullptr || other.ByteSize < source.size() ||
+          relOffset < other.BaseRelativeOffset) {
+        continue;
+      }
+      const uint64_t delta = relOffset - other.BaseRelativeOffset;
+      if (delta + source.size() > other.ByteSize) {
+        continue;
+      }
+      const uint32_t subOffset =
+          other.BackingOffset + static_cast<uint32_t>(delta);
+      if (uint64_t{subOffset} + source.size() > other.Bytes->size()) {
+        continue;
+      }
+      const uint8_t* const candPtr = other.Bytes->data() + subOffset;
+      if (source.size() >= 8U) {
+        uint64_t wCand = 0U;
+        uint64_t wSrc = 0U;
+        std::memcpy(&wCand, candPtr, 8U);
+        std::memcpy(&wSrc, source.data(), 8U);
+        if (wCand != wSrc) {
+          continue;
+        }
+      }
+      if (std::memcmp(candPtr, source.data(), source.size()) != 0) {
+        continue;
+      }
+      outSpan.Bytes = other.Bytes;
+      outSpan.BackingOffset = subOffset;
+      outSpan.ByteSize = static_cast<uint32_t>(source.size());
+      outSpan.SharedBackingVersion = other.SharedBackingVersion;
+      if (subOffset == other.BackingOffset &&
+          source.size() == other.ByteSize) {
+        outSpan.ContentVersion = other.ContentVersion;
+      } else {
+        outSpan.ContentVersion = mNextGeometryContentVersion++;
+        if (mNextGeometryContentVersion == 0U) {
+          mNextGeometryContentVersion = 1U;
+        }
+      }
+      GeometryContentAlias subAlias;
+      subAlias.Bytes = outSpan.Bytes;
+      subAlias.SharedByteOffset = outSpan.BackingOffset;
+      subAlias.SharedByteSize = outSpan.ByteSize;
+      subAlias.SharedBackingVersion = outSpan.SharedBackingVersion;
+      subAlias.ContentVersion = outSpan.ContentVersion;
+      RecordGeometryContentAliasLocked(subAlias);
+      return true;
+    }
+  }
+  return false;
+}
+
+void Sm3dlNativePicaSubmissionQueue::EvictTextureContentIndexIfNeededLocked() noexcept {
+  if ((mTextureContentIndexEntries <= kTextureContentIndexMaxEntries &&
+       mTextureContentIndexBytes <= kTextureContentIndexMaxBytes) ||
+      mTextureContentIndex.empty()) {
+    return;
+  }
+  const size_t targetEntries = (kTextureContentIndexMaxEntries * 3U) / 4U;
+  const size_t targetBytes = (kTextureContentIndexMaxBytes * 3U) / 4U;
+  struct EvictRef {
+    uint64_t LastUsedSequence = 0U;
+    TextureContentIndexKey Key{};
+    const uint8_t* DataPtr = nullptr;
+    size_t Size = 0U;
+  };
+  std::vector<EvictRef> refs;
+  refs.reserve(mTextureContentIndexEntries);
+  for (const auto& [k, vec] : mTextureContentIndex) {
+    for (const auto& entry : vec) {
+      if (entry.Bytes != nullptr) {
+        refs.push_back({entry.LastUsedSequence, k, entry.Bytes->data(),
+                        entry.Bytes->size()});
+      }
+    }
+  }
+  std::sort(refs.begin(), refs.end(),
+            [](const EvictRef& a, const EvictRef& b) {
+              return a.LastUsedSequence < b.LastUsedSequence;
+            });
+  for (const auto& ref : refs) {
+    if (mTextureContentIndexEntries <= targetEntries &&
+        mTextureContentIndexBytes <= targetBytes) {
+      break;
+    }
+    auto it = mTextureContentIndex.find(ref.Key);
+    if (it == mTextureContentIndex.end()) {
+      continue;
+    }
+    auto& vec = it->second;
+    for (size_t i = 0U; i < vec.size(); ++i) {
+      if (vec[i].Bytes != nullptr &&
+          vec[i].Bytes->data() == ref.DataPtr &&
+          vec[i].Bytes->size() == ref.Size) {
+        if (mTextureContentIndexEntries > 0U) --mTextureContentIndexEntries;
+        mTextureContentIndexBytes =
+            mTextureContentIndexBytes >= ref.Size
+                ? (mTextureContentIndexBytes - ref.Size)
+                : 0U;
+        vec[i] = std::move(vec.back());
+        vec.pop_back();
+        break;
+      }
+    }
+    if (vec.empty()) {
+      mTextureContentIndex.erase(it);
+    }
+  }
+}
+
+Sm3dlNativePicaSubmissionQueue::TextureContentAlias*
+Sm3dlNativePicaSubmissionQueue::FindTextureContentAliasLocked(
+    uint8_t format, size_t baseLevelBytes,
+    std::span<const uint8_t> source) noexcept {
+  if (source.empty() || mTextureContentIndex.empty()) {
+    return nullptr;
+  }
+  const TextureContentIndexKey key{
+      source.size(), baseLevelBytes,
+      ComputeSm3dlPicaContentFingerprint(source), format};
+  const auto it = mTextureContentIndex.find(key);
+  if (it == mTextureContentIndex.end()) {
+    return nullptr;
+  }
+  for (auto& candidate : it->second) {
+    if (candidate.Bytes != nullptr &&
+        candidate.Bytes->size() == source.size() &&
+        std::memcmp(candidate.Bytes->data(), source.data(),
+                    source.size()) == 0) {
+      candidate.LastUsedSequence = ++mTextureContentIndexSequence;
+      return &candidate;
+    }
+  }
+  return nullptr;
+}
+
+void Sm3dlNativePicaSubmissionQueue::RecordTextureContentAliasLocked(
+    uint8_t format, size_t baseLevelBytes, const TextureContentAlias& alias) {
+  if (alias.Bytes == nullptr || alias.Bytes->empty() ||
+      alias.Bytes->size() > kTextureContentIndexMaxBytes / 2U) {
+    return;
+  }
+  const std::span<const uint8_t> span(*alias.Bytes);
+  const TextureContentIndexKey key{
+      span.size(), baseLevelBytes,
+      ComputeSm3dlPicaContentFingerprint(span), format};
+  auto& vec = mTextureContentIndex[key];
+  for (auto& existing : vec) {
+    if (existing.Bytes != nullptr &&
+        existing.Bytes->size() == span.size() &&
+        std::memcmp(existing.Bytes->data(), span.data(), span.size()) == 0) {
+      existing.LastUsedSequence = ++mTextureContentIndexSequence;
+      if (existing.PageHashes == nullptr && alias.PageHashes != nullptr) {
+        existing.PageHashes = alias.PageHashes;
+      }
+      return;
+    }
+  }
+  TextureContentAlias stored = alias;
+  stored.LastUsedSequence = ++mTextureContentIndexSequence;
+  if (vec.size() >= kTextureContentIndexMaxBucketEntries) {
+    size_t oldestIdx = 0U;
+    for (size_t i = 1U; i < vec.size(); ++i) {
+      if (vec[i].LastUsedSequence < vec[oldestIdx].LastUsedSequence) {
+        oldestIdx = i;
+      }
+    }
+    const size_t oldSize =
+        vec[oldestIdx].Bytes != nullptr ? vec[oldestIdx].Bytes->size() : 0U;
+    mTextureContentIndexBytes =
+        mTextureContentIndexBytes >= oldSize
+            ? (mTextureContentIndexBytes - oldSize)
+            : 0U;
+    mTextureContentIndexBytes += span.size();
+    vec[oldestIdx] = std::move(stored);
+  } else {
+    vec.push_back(std::move(stored));
+    ++mTextureContentIndexEntries;
+    mTextureContentIndexBytes += span.size();
+  }
+  EvictTextureContentIndexIfNeededLocked();
+}
+
+void Sm3dlNativePicaSubmissionQueue::EraseTextureContentAliasByBytesLocked(
+    uint8_t format, size_t baseLevelBytes,
+    const std::vector<uint8_t>& bytes) noexcept {
+  if (bytes.empty() || mTextureContentIndex.empty()) {
+    return;
+  }
+  const std::span<const uint8_t> span(bytes);
+  const TextureContentIndexKey key{
+      span.size(), baseLevelBytes,
+      ComputeSm3dlPicaContentFingerprint(span), format};
+  auto it = mTextureContentIndex.find(key);
+  if (it == mTextureContentIndex.end()) {
+    return;
+  }
+  auto& vec = it->second;
+  for (size_t i = 0U; i < vec.size(); ++i) {
+    if (vec[i].Bytes != nullptr &&
+        vec[i].Bytes->data() == bytes.data()) {
+      if (mTextureContentIndexEntries > 0U) {
+        --mTextureContentIndexEntries;
+      }
+      mTextureContentIndexBytes =
+          mTextureContentIndexBytes >= bytes.size()
+              ? (mTextureContentIndexBytes - bytes.size())
+              : 0U;
+      vec[i] = std::move(vec.back());
+      vec.pop_back();
+      break;
+    }
+  }
+  if (vec.empty()) {
+    mTextureContentIndex.erase(it);
   }
 }
 
@@ -961,18 +1413,26 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
     }
   }
   if (!cacheHit) {
+    GeometryContentAlias* relocationAlias =
+        !source->empty() ? FindGeometryContentAliasLocked(*source) : nullptr;
     // A previously cached VertexLoader whose bytes actually mutated indicates
     // either an occasional area-swap heap reuse (re-coalesce cleanly) or a
     // per-frame streaming vertex buffer (demote while mutating frequently).
+    // When the bytes resolve cleanly via a memcmp-verified relocation alias of
+    // known static content, skip RecordVertexBaseMutationLocked so ping-pong
+    // stage heaps never trip dynamic demotion.
     if (cacheEntryAvailable && kind == Sm3dlPicaResourceKind::VertexLoader) {
       const uint32_t dynBase = vertexBaseAddress != 0U
                                    ? vertexBaseAddress
                                    : cachedNode->second.VertexBaseAddress;
       if (dynBase != 0U) {
-        RecordVertexBaseMutationLocked(dynBase);
+        if (relocationAlias == nullptr) {
+          RecordVertexBaseMutationLocked(dynBase);
+        }
         InvalidateVertexSpanForRangeLocked(dynBase, physicalAddress, byteCount);
-        if (allowDefer && entryOut == nullptr && vertexBaseAddress != 0U &&
-            byteCount > 0U && byteCount <= kMaxVertexSpanBytes &&
+        if (relocationAlias == nullptr && allowDefer && entryOut == nullptr &&
+            vertexBaseAddress != 0U && byteCount > 0U &&
+            byteCount <= kMaxVertexSpanBytes &&
             !IsDynamicVertexBaseLocked(dynBase)) {
           const size_t resourceIndex = resources.size();
           auto &placeholder = resources.emplace_back();
@@ -994,8 +1454,13 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       }
     }
     if (mRuntimeProfilingEnabled) {
-      ++mRuntimeProfile.GeometrySnapshotCacheMisses;
-      mRuntimeProfile.GeometrySnapshotCopiedBytes += source->size();
+      if (relocationAlias != nullptr) {
+        ++mRuntimeProfile.GeometrySnapshotCacheHits;
+        mRuntimeProfile.GeometrySnapshotComparedBytes += source->size();
+      } else {
+        ++mRuntimeProfile.GeometrySnapshotCacheMisses;
+        mRuntimeProfile.GeometrySnapshotCopiedBytes += source->size();
+      }
     }
     if (cachedNode == nullptr &&
         mGeometrySnapshotCache.size() >= kGeometrySnapshotCacheLimit) {
@@ -1011,30 +1476,68 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
         mGeometrySnapshotCache.erase(evictedKey);
       }
     }
+    const bool isDynamicBase =
+        kind == Sm3dlPicaResourceKind::VertexLoader &&
+        vertexBaseAddress != 0U &&
+        IsDynamicVertexBaseLocked(vertexBaseAddress);
     const bool isDynamicMiss =
-        cacheEntryAvailable ||
-        (kind == Sm3dlPicaResourceKind::VertexLoader &&
-         vertexBaseAddress != 0U &&
-         IsDynamicVertexBaseLocked(vertexBaseAddress));
+        relocationAlias == nullptr && (cacheEntryAvailable || isDynamicBase);
     GeometrySnapshotCacheEntry entry;
-    {
-      auto alloc = (isDynamicMiss ? mDynamicGeometryArena : mStaticGeometryArena)
-                       .Allocate(*source);
-      entry.Bytes = std::move(alloc.Bytes);
-      entry.SharedByteOffset = alloc.Offset;
-      entry.SharedByteSize = alloc.Size;
-      entry.SharedBackingVersion = 0U;
+    if (relocationAlias != nullptr) {
+      entry.Bytes = relocationAlias->Bytes;
+      entry.SharedByteOffset = relocationAlias->SharedByteOffset;
+      entry.SharedByteSize = relocationAlias->SharedByteSize;
+      entry.SharedBackingVersion = relocationAlias->SharedBackingVersion;
+      entry.ContentVersion = relocationAlias->ContentVersion;
+      entry.IndexRangeKind = relocationAlias->IndexRangeKind;
+      entry.IndexMinimum = relocationAlias->IndexMinimum;
+      entry.IndexMaximum = relocationAlias->IndexMaximum;
+      if (relocationAlias->ContentHashValid) {
+        entry.ContentHash = relocationAlias->ContentHash;
+        entry.ContentHashValid = true;
+      } else if (mLeanCapture) {
+        entry.ContentHashValid = false;
+      } else {
+        entry.ContentHash = HashSnapshotBytes(*source);
+        entry.ContentHashValid = true;
+        mCounters.HashedBytes += source->size();
+        relocationAlias->ContentHash = entry.ContentHash;
+        relocationAlias->ContentHashValid = true;
+      }
+    } else {
+      {
+        auto alloc = (isDynamicMiss ? mDynamicGeometryArena : mStaticGeometryArena)
+                         .Allocate(*source);
+        entry.Bytes = std::move(alloc.Bytes);
+        entry.SharedByteOffset = alloc.Offset;
+        entry.SharedByteSize = alloc.Size;
+        entry.SharedBackingVersion = 0U;
+      }
+      mCounters.CopiedBytes += source->size();
+      if (mLeanCapture) {
+        // Only a savestate reads it (CaptureState hashes the bytes then).
+        entry.ContentHashValid = false;
+      } else {
+        entry.ContentHash = HashSnapshotBytes(*source);
+        mCounters.HashedBytes += source->size();
+      }
+      entry.ContentVersion = mNextGeometryContentVersion++;
+      if (mNextGeometryContentVersion == 0U) {
+        mNextGeometryContentVersion = 1U;
+      }
+      if (!isDynamicBase && !source->empty()) {
+        GeometryContentAlias freshAlias;
+        freshAlias.Bytes = entry.Bytes;
+        freshAlias.SharedByteOffset = entry.SharedByteOffset;
+        freshAlias.SharedByteSize = entry.SharedByteSize;
+        freshAlias.SharedBackingVersion = entry.SharedBackingVersion;
+        freshAlias.ContentVersion = entry.ContentVersion;
+        freshAlias.ContentHash = entry.ContentHash;
+        freshAlias.ContentHashValid = entry.ContentHashValid;
+        RecordGeometryContentAliasLocked(freshAlias);
+      }
     }
     entry.VertexBaseAddress = vertexBaseAddress;
-    mCounters.CopiedBytes += source->size();
-    if (mLeanCapture) {
-      // Only a savestate reads it (CaptureState hashes the bytes then).
-      entry.ContentHashValid = false;
-    } else {
-      entry.ContentHash = HashSnapshotBytes(*source);
-      mCounters.HashedBytes += source->size();
-    }
-    entry.ContentVersion = mNextGeometryContentVersion++;
     entry.SourceWriteGeneration = sourceWriteGeneration.value_or(0U);
     entry.LastVerifiedGlobalCert = 0U;
     if (hasResolvedGuestAddr) {
@@ -1048,9 +1551,6 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
         resolvedGuestAddr = guestAddr;
         hasResolvedGuestAddr = true;
       }
-    }
-    if (mNextGeometryContentVersion == 0U) {
-      mNextGeometryContentVersion = 1U;
     }
     if (cachedNode != nullptr) {
       if (!mGeometryLruDirty) {
@@ -1256,16 +1756,17 @@ void Sm3dlNativePicaSubmissionQueue::EvictVertexSpanCacheIfNeededLocked() noexce
 
 void Sm3dlNativePicaSubmissionQueue::InsertGeometrySnapshotFromSpanLocked(
     uint8_t slot, uint32_t baseAddress, uint32_t physicalAddress,
-    size_t byteCount, const VertexSpanEntry &span, uint32_t sharedByteOffset,
-    std::optional<uint64_t> sourceWriteGen, size_t l1SetMask,
-    bool hasCachedGuestAddr, uint32_t cachedGuestAddr, bool registerCertPages) {
+    size_t byteCount, const VertexSpanEntry &span, uint32_t backingByteOffset,
+    uint64_t sliceContentVersion, std::optional<uint64_t> sourceWriteGen,
+    size_t l1SetMask, bool hasCachedGuestAddr, uint32_t cachedGuestAddr,
+    bool registerCertPages) {
   const GeometrySnapshotKey key{Sm3dlPicaResourceKind::VertexLoader, slot,
                                 physicalAddress, byteCount};
   const size_t l1Set = GeometrySnapshotKeyHash{}(key) & l1SetMask;
   GeometrySnapshotCacheEntry entry;
   entry.Bytes = span.Bytes;
-  entry.SharedBackingVersion = span.ContentVersion;
-  entry.SharedByteOffset = sharedByteOffset;
+  entry.SharedBackingVersion = span.SharedBackingVersion;
+  entry.SharedByteOffset = backingByteOffset;
   entry.SharedByteSize = static_cast<uint32_t>(byteCount);
   entry.VertexBaseAddress = baseAddress;
   if (mLeanCapture) {
@@ -1274,7 +1775,7 @@ void Sm3dlNativePicaSubmissionQueue::InsertGeometrySnapshotFromSpanLocked(
     entry.ContentHash = HashSnapshotBytes(entry.ResolvedSpan());
     mCounters.HashedBytes += byteCount;
   }
-  entry.ContentVersion = span.ContentVersion;
+  entry.ContentVersion = sliceContentVersion;
   entry.SourceWriteGeneration = sourceWriteGen.value_or(0U);
   entry.LastVerifiedGlobalCert = 0U;
   if (hasCachedGuestAddr) {
@@ -1357,22 +1858,31 @@ bool Sm3dlNativePicaSubmissionQueue::TryHitVertexSpanCacheLocked(
         mMemory.HasNativeMemory() && spanGen.has_value() &&
         span.SourceWriteGeneration == *spanGen;
     const uint32_t offset = static_cast<uint32_t>(reqStart - spanStart);
+    const uint32_t backingOffset = span.BackingOffset + offset;
     bool bytesFresh = genMatches;
+    std::optional<std::span<const uint8_t>> viewedSource;
     if (!bytesFresh) {
-      const auto source = mMemory.View(physicalAddress, byteCount);
-      if (source.has_value() &&
-          std::memcmp(span.Bytes->data() + offset, source->data(),
+      viewedSource = mMemory.View(physicalAddress, byteCount);
+      if (viewedSource.has_value() &&
+          std::memcmp(span.Bytes->data() + backingOffset, viewedSource->data(),
                       byteCount) == 0) {
         bytesFresh = true;
       }
     }
     if (!bytesFresh) {
-      RecordVertexBaseMutationLocked(baseAddress);
+      const bool knownRelocation =
+          viewedSource.has_value() && !viewedSource->empty() &&
+          FindGeometryContentAliasLocked(*viewedSource) != nullptr;
+      if (!knownRelocation) {
+        RecordVertexBaseMutationLocked(baseAddress);
+      }
       InvalidateVertexSpanForRangeLocked(baseAddress, physicalAddress,
                                          byteCount);
       return false;
     }
     span.LastUsedSequence = ++mVertexSpanSequence;
+    const uint64_t sliceContentVersion = ResolveSpanSliceContentVersionLocked(
+        span, offset, static_cast<uint32_t>(byteCount));
     const auto sliceGen =
         !mMemory.HasPhysicalAliases()
             ? mMemory.RangeWriteGeneration(physicalAddress, byteCount)
@@ -1381,11 +1891,10 @@ bool Sm3dlNativePicaSubmissionQueue::TryHitVertexSpanCacheLocked(
         !mMemory.HasPhysicalAliases() && span.HasCachedGuestAddress;
     const uint32_t sliceGuestAddr =
         hasSliceGuestAddr ? (span.CachedGuestAddress + offset) : 0U;
-    InsertGeometrySnapshotFromSpanLocked(slot, baseAddress, physicalAddress,
-                                         byteCount, span, offset, sliceGen,
-                                         l1SetMask, hasSliceGuestAddr,
-                                         sliceGuestAddr,
-                                         /*registerCertPages=*/true);
+    InsertGeometrySnapshotFromSpanLocked(
+        slot, baseAddress, physicalAddress, byteCount, span, backingOffset,
+        sliceContentVersion, sliceGen, l1SetMask, hasSliceGuestAddr,
+        sliceGuestAddr, /*registerCertPages=*/true);
     if (mRuntimeProfilingEnabled) {
       ++mRuntimeProfile.GeometrySnapshotCacheHits;
       if (genMatches) {
@@ -1394,9 +1903,9 @@ bool Sm3dlNativePicaSubmissionQueue::TryHitVertexSpanCacheLocked(
     }
     resources.emplace_back(Sm3dlPicaResourceKind::VertexLoader, slot,
                            physicalAddress, firstElement, span.Bytes,
-                           span.ContentVersion, offset,
+                           sliceContentVersion, backingOffset,
                            static_cast<uint32_t>(byteCount),
-                           span.ContentVersion);
+                           span.SharedBackingVersion);
     return true;
   }
   return false;
@@ -1604,32 +2113,69 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
             }
           }
           GeometrySnapshotCacheEntry entry;
-          {
-            auto alloc = (existing != mGeometrySnapshotCache.end()
-                              ? mDynamicGeometryArena
-                              : mStaticGeometryArena)
-                             .Allocate(*source);
-            entry.Bytes = std::move(alloc.Bytes);
-            entry.SharedByteOffset = alloc.Offset;
-            entry.SharedByteSize = alloc.Size;
-            entry.SharedBackingVersion = 0U;
+          GeometryContentAlias* deferredAlias =
+              !source->empty() ? FindGeometryContentAliasLocked(*source) : nullptr;
+          if (deferredAlias != nullptr) {
+            entry.Bytes = deferredAlias->Bytes;
+            entry.SharedByteOffset = deferredAlias->SharedByteOffset;
+            entry.SharedByteSize = deferredAlias->SharedByteSize;
+            entry.SharedBackingVersion = deferredAlias->SharedBackingVersion;
+            entry.ContentVersion = deferredAlias->ContentVersion;
+            if (deferredAlias->ContentHashValid) {
+              entry.ContentHash = deferredAlias->ContentHash;
+              entry.ContentHashValid = true;
+            } else if (mLeanCapture) {
+              entry.ContentHashValid = false;
+            } else {
+              entry.ContentHash = HashSnapshotBytes(*source);
+              entry.ContentHashValid = true;
+              mCounters.HashedBytes += source->size();
+              deferredAlias->ContentHash = entry.ContentHash;
+              deferredAlias->ContentHashValid = true;
+            }
+            if (mRuntimeProfilingEnabled) {
+              ++mRuntimeProfile.GeometrySnapshotCacheHits;
+              mRuntimeProfile.GeometrySnapshotComparedBytes += source->size();
+            }
+          } else {
+            {
+              auto alloc = (existing != mGeometrySnapshotCache.end()
+                                ? mDynamicGeometryArena
+                                : mStaticGeometryArena)
+                               .Allocate(*source);
+              entry.Bytes = std::move(alloc.Bytes);
+              entry.SharedByteOffset = alloc.Offset;
+              entry.SharedByteSize = alloc.Size;
+              entry.SharedBackingVersion = 0U;
+            }
+            mCounters.CopiedBytes += source->size();
+            if (mRuntimeProfilingEnabled) {
+              ++mRuntimeProfile.GeometrySnapshotCacheMisses;
+              mRuntimeProfile.GeometrySnapshotCopiedBytes += source->size();
+            }
+            if (mLeanCapture) {
+              entry.ContentHashValid = false;
+            } else {
+              entry.ContentHash = HashSnapshotBytes(*source);
+              mCounters.HashedBytes += source->size();
+            }
+            entry.ContentVersion = mNextGeometryContentVersion++;
+            if (mNextGeometryContentVersion == 0U) {
+              mNextGeometryContentVersion = 1U;
+            }
+            if (!isDynamicBase && !source->empty()) {
+              GeometryContentAlias freshAlias;
+              freshAlias.Bytes = entry.Bytes;
+              freshAlias.SharedByteOffset = entry.SharedByteOffset;
+              freshAlias.SharedByteSize = entry.SharedByteSize;
+              freshAlias.SharedBackingVersion = entry.SharedBackingVersion;
+              freshAlias.ContentVersion = entry.ContentVersion;
+              freshAlias.ContentHash = entry.ContentHash;
+              freshAlias.ContentHashValid = entry.ContentHashValid;
+              RecordGeometryContentAliasLocked(freshAlias);
+            }
           }
           entry.VertexBaseAddress = baseAddr;
-          mCounters.CopiedBytes += source->size();
-          if (mRuntimeProfilingEnabled) {
-            ++mRuntimeProfile.GeometrySnapshotCacheMisses;
-            mRuntimeProfile.GeometrySnapshotCopiedBytes += source->size();
-          }
-          if (mLeanCapture) {
-            entry.ContentHashValid = false;
-          } else {
-            entry.ContentHash = HashSnapshotBytes(*source);
-            mCounters.HashedBytes += source->size();
-          }
-          entry.ContentVersion = mNextGeometryContentVersion++;
-          if (mNextGeometryContentVersion == 0U) {
-            mNextGeometryContentVersion = 1U;
-          }
           entry.SourceWriteGeneration =
               writeGenOf(item.PhysicalAddress, item.ByteSize).value_or(0U);
           uint32_t guestAddr = 0U;
@@ -1681,11 +2227,26 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
         VertexSpanEntry newSpan;
         newSpan.StartAddress = spanStart;
         newSpan.ByteSize = static_cast<uint32_t>(spanSize);
-        newSpan.Bytes = std::make_shared<const std::vector<uint8_t>>(
-            source->begin(), source->end());
-        newSpan.ContentVersion = mNextGeometryContentVersion++;
-        if (mNextGeometryContentVersion == 0U) {
-          mNextGeometryContentVersion = 1U;
+        newSpan.BaseRelativeOffset =
+            spanStart >= baseAddr ? (spanStart - baseAddr) : 0U;
+        const bool spanAliased = FindVertexSpanRelocationLocked(
+            baseAddr, spanStart, *source, newSpan);
+        if (!spanAliased) {
+          newSpan.BackingOffset = 0U;
+          newSpan.Bytes = std::make_shared<const std::vector<uint8_t>>(
+              source->begin(), source->end());
+          newSpan.ContentVersion = mNextGeometryContentVersion++;
+          if (mNextGeometryContentVersion == 0U) {
+            mNextGeometryContentVersion = 1U;
+          }
+          newSpan.SharedBackingVersion = newSpan.ContentVersion;
+          GeometryContentAlias spanAlias;
+          spanAlias.Bytes = newSpan.Bytes;
+          spanAlias.SharedByteOffset = 0U;
+          spanAlias.SharedByteSize = static_cast<uint32_t>(spanSize);
+          spanAlias.SharedBackingVersion = newSpan.SharedBackingVersion;
+          spanAlias.ContentVersion = newSpan.ContentVersion;
+          RecordGeometryContentAliasLocked(spanAlias);
         }
         uint32_t spanGuestAddr = 0U;
         const bool hasSpanGuestAddr =
@@ -1710,34 +2271,47 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
         }
         (void)RegisterGpuCertPagesLocked(spanStart, spanSize, hasSpanGuestAddr,
                                          spanGuestAddr);
-        mCounters.CopiedBytes += spanSize;
-        if (mRuntimeProfilingEnabled) {
-          mRuntimeProfile.GeometrySnapshotCacheMisses += clusterCount;
-          mRuntimeProfile.GeometrySnapshotCopiedBytes += spanSize;
+        if (!spanAliased) {
+          mCounters.CopiedBytes += spanSize;
+          if (mRuntimeProfilingEnabled) {
+            mRuntimeProfile.GeometrySnapshotCacheMisses += clusterCount;
+            mRuntimeProfile.GeometrySnapshotCopiedBytes += spanSize;
+          }
+        } else if (mRuntimeProfilingEnabled) {
+          mRuntimeProfile.GeometrySnapshotCacheHits += clusterCount;
+          mRuntimeProfile.GeometrySnapshotComparedBytes += spanSize;
         }
         auto &baseSpans = mVertexSpanCache[baseAddr];
         baseSpans.push_back(std::move(newSpan));
         const VertexSpanEntry &storedSpan = baseSpans.back();
         mVertexSpanCacheBytes += spanSize;
 
+        uint64_t prevSliceVersion = 0U;
         for (size_t idx = clusterBegin; idx < clusterEndIdx; ++idx) {
           const auto &item = mDeferredVertexCaptures[idx];
           const uint32_t offset = item.PhysicalAddress - storedSpan.StartAddress;
-          auto &dst =
-              mStagedDraws[item.StagedDrawIndex].Resources[item.ResourceIndex];
-          dst.SharedBytes = storedSpan.Bytes;
-          dst.SharedBackingVersion = storedSpan.ContentVersion;
-          dst.SharedByteOffset = offset;
-          dst.SharedByteSize = item.ByteSize;
-          dst.ContentVersion = storedSpan.ContentVersion;
-          dst.ContentVersionAvailable = true;
-
+          const uint32_t backingOffset = storedSpan.BackingOffset + offset;
           const bool sameAsPrev =
               idx > clusterBegin &&
               mDeferredVertexCaptures[idx - 1U].PhysicalAddress ==
                   item.PhysicalAddress &&
               mDeferredVertexCaptures[idx - 1U].ByteSize == item.ByteSize &&
               mDeferredVertexCaptures[idx - 1U].Slot == item.Slot;
+          const uint64_t sliceContentVersion =
+              sameAsPrev
+                  ? prevSliceVersion
+                  : ResolveSpanSliceContentVersionLocked(storedSpan, offset,
+                                                         item.ByteSize);
+          prevSliceVersion = sliceContentVersion;
+          auto &dst =
+              mStagedDraws[item.StagedDrawIndex].Resources[item.ResourceIndex];
+          dst.SharedBytes = storedSpan.Bytes;
+          dst.SharedBackingVersion = storedSpan.SharedBackingVersion;
+          dst.SharedByteOffset = backingOffset;
+          dst.SharedByteSize = item.ByteSize;
+          dst.ContentVersion = sliceContentVersion;
+          dst.ContentVersionAvailable = true;
+
           if (!sameAsPrev) {
             std::optional<uint64_t> sliceGen;
             if (haveSpanPageGens) {
@@ -1770,7 +2344,8 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
             }
             InsertGeometrySnapshotFromSpanLocked(
                 item.Slot, baseAddr, item.PhysicalAddress, item.ByteSize,
-                storedSpan, offset, sliceGen, l1SetMask, hasSpanGuestAddr,
+                storedSpan, backingOffset, sliceContentVersion, sliceGen,
+                l1SetMask, hasSpanGuestAddr,
                 hasSpanGuestAddr ? (spanGuestAddr + offset) : 0U,
                 /*registerCertPages=*/false);
           }
@@ -1856,6 +2431,8 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureIndexAndVertexResources(
         indexEntry->IndexRangeKind = rangeKind;
         indexEntry->IndexMinimum = minimumIndex;
         indexEntry->IndexMaximum = maximumIndex;
+        UpdateGeometryContentAliasIndexRangeLocked(indexBytes, rangeKind,
+                                                   minimumIndex, maximumIndex);
       }
     }
   } else {
@@ -2063,6 +2640,8 @@ void Sm3dlNativePicaSubmissionQueue::ResetSnapshotObservation() {
     }
     mVertexSpanCache.clear();
     mVertexSpanCacheBytes = 0U;
+    ClearGeometryContentIndexLocked();
+    ClearTextureContentIndexLocked();
     mDynamicVertexBases.clear();
     mSeenStaticVertexBounds.clear();
     mCopyBaseCache.clear();
@@ -3064,269 +3643,34 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                 (cachedNode->second.SourceBytes == nullptr &&
                  cachedNode->second.SourceHash == HashSnapshotBytes(*source));
         }
-        if (mRuntimeProfilingEnabled) {
-            if (compared) mRuntimeProfile.TextureSnapshotComparedBytes += comparedBytesCount;
-            if (cacheHit) {
-                ++mRuntimeProfile.TextureSnapshotCacheHits;
-            } else {
-                ++mRuntimeProfile.TextureSnapshotCacheMisses;
-            }
-        }
+        bool textureRelocationAlias = false;
         if (!cacheHit || cachedNode->second.ResolvedBytes == nullptr) {
             const auto baseLevelBytes = Sm3dlPicaTextureMipLevelByteSize(texture, 0U);
             if (!baseLevelBytes.has_value() || *baseLevelBytes > source->size()) {
                 SetError(error, "PICA texture base mip is invalid");
                 return false;
             }
-            if (canUsePageDiff) {
-                auto& existing = cachedNode->second;
-                const size_t oldBytes = textureEntryBytes(existing);
-                const uint32_t firstGuestPage = resolvedGuestAddr >> 12U;
-                size_t chosenSlot = existing.RecycledPool.size();
-                for (size_t s = 0U; s < existing.RecycledPool.size(); ++s) {
-                    auto& candidate = existing.RecycledPool[s];
-                    if (candidate.Bytes != nullptr &&
-                        candidate.Bytes->size() == source->size() &&
-                        candidate.Bytes.use_count() == 1L) {
-                        std::atomic_thread_fence(std::memory_order_acquire);
-                        chosenSlot = s;
-                        break;
-                    }
-                }
-                std::shared_ptr<std::vector<uint8_t>> targetBytes;
-                size_t copiedBytesCount = 0U;
-                if (chosenSlot < existing.RecycledPool.size()) {
-                    auto& slot = existing.RecycledPool[chosenSlot];
-                    targetBytes = slot.Bytes;
-                    if (slot.PageGens.size() != mTexturePageWriteGenerations.size()) {
-                        std::memcpy(targetBytes->data(), source->data(), source->size());
-                        copiedBytesCount = source->size();
-                        slot.PageGens = mTexturePageWriteGenerations;
-                    } else {
-                        for (size_t gp = 0U; gp < mTexturePageWriteGenerations.size(); ++gp) {
-                            if (slot.PageGens[gp] == mTexturePageWriteGenerations[gp]) {
-                                continue;
-                            }
-                            const uint64_t pageGuestStart =
-                                static_cast<uint64_t>(firstGuestPage + gp) << 12U;
-                            const size_t byteStart =
-                                pageGuestStart > resolvedGuestAddr
-                                    ? static_cast<size_t>(pageGuestStart - resolvedGuestAddr)
-                                    : 0U;
-                            const size_t byteEnd = std::min<size_t>(
-                                source->size(),
-                                static_cast<size_t>((pageGuestStart + 4096ULL) - resolvedGuestAddr));
-                            const size_t len = byteEnd - byteStart;
-                            std::memcpy(targetBytes->data() + byteStart,
-                                        source->data() + byteStart, len);
-                            copiedBytesCount += len;
-                            slot.PageGens[gp] = mTexturePageWriteGenerations[gp];
-                        }
-                    }
-                } else {
-                    targetBytes = std::make_shared<std::vector<uint8_t>>(
-                        source->begin(), source->end());
-                    copiedBytesCount = source->size();
-                    if (existing.RecycledPool.size() < kLargeDynamicTexturePoolMaxSlots) {
-                        existing.RecycledPool.push_back(
-                            {targetBytes, mTexturePageWriteGenerations});
-                    }
-                }
-                auto nextPageHashes =
-                    std::make_shared<std::vector<uint64_t>>(*existing.PageHashes);
-                const size_t totalFullPages = nextPageHashes->size();
-                size_t hashedBytesCount = 0U;
-                size_t lastRehashedChunk = totalFullPages;
-                const std::span<const uint8_t> targetSpan(*targetBytes);
-                for (size_t gp = 0U; gp < mTexturePageWriteGenerations.size(); ++gp) {
-                    if (mTexturePageWriteGenerations[gp] == existing.PageGens[gp]) {
-                        continue;
-                    }
-                    const uint64_t pageGuestStart =
-                        static_cast<uint64_t>(firstGuestPage + gp) << 12U;
-                    const size_t byteStart =
-                        pageGuestStart > resolvedGuestAddr
-                            ? static_cast<size_t>(pageGuestStart - resolvedGuestAddr)
-                            : 0U;
-                    const size_t byteEnd = std::min<size_t>(
-                        source->size(),
-                        static_cast<size_t>((pageGuestStart + 4096ULL) - resolvedGuestAddr));
-                    const size_t chunkBegin = byteStart >> 12U;
-                    const size_t chunkEnd =
-                        std::min<size_t>(totalFullPages, ((byteEnd - 1U) >> 12U) + 1U);
-                    for (size_t chunk = chunkBegin; chunk < chunkEnd; ++chunk) {
-                        if (chunk == lastRehashedChunk) {
-                            continue;
-                        }
-                        (*nextPageHashes)[chunk] = HashSm3dlPicaSnapshotZeroSeed(
-                            targetSpan.subspan(chunk << 12U, kSm3dlPicaSnapshotHashPageBytes));
-                        hashedBytesCount += kSm3dlPicaSnapshotHashPageBytes;
-                        lastRehashedChunk = chunk;
-                    }
-                }
-                const size_t baseFullPages = (*baseLevelBytes) >> 12U;
-                const size_t baseTailLen = (*baseLevelBytes) & 0xFFFU;
-                const uint64_t baseHash = CombineSm3dlPicaSnapshot4KPages(
-                    std::span<const uint64_t>(nextPageHashes->data(), baseFullPages),
-                    baseTailLen != 0U
-                        ? targetSpan.subspan(baseFullPages << 12U, baseTailLen)
-                        : std::span<const uint8_t>{});
-                hashedBytesCount += baseTailLen;
-                uint64_t fullHash = baseHash;
-                if (*baseLevelBytes != targetSpan.size()) {
-                    const size_t totalTailLen = targetSpan.size() & 0xFFFU;
-                    if (baseTailLen == 0U) {
-                        for (size_t p = baseFullPages; p < totalFullPages; ++p) {
-                            fullHash = CombineSm3dlPicaSnapshot4KPageHash(
-                                fullHash, (*nextPageHashes)[p]);
-                        }
-                        if (totalTailLen != 0U) {
-                            fullHash = ContinueSnapshotHash(
-                                fullHash,
-                                targetSpan.subspan(totalFullPages << 12U, totalTailLen));
-                            hashedBytesCount += totalTailLen;
-                        }
-                    } else {
-                        fullHash = CombineSm3dlPicaSnapshot4KPages(
-                            std::span<const uint64_t>(*nextPageHashes),
-                            totalTailLen != 0U
-                                ? targetSpan.subspan(totalFullPages << 12U, totalTailLen)
-                                : std::span<const uint8_t>{});
-                        hashedBytesCount += totalTailLen;
-                    }
-                }
-                mCounters.CopiedBytes += copiedBytesCount;
-                mCounters.HashedBytes += hashedBytesCount;
+            TextureContentAlias* texAlias =
+                (!mTexturePayloadTransform && !source->empty())
+                    ? FindTextureContentAliasLocked(texture.Format, *baseLevelBytes, *source)
+                    : nullptr;
+            if (texAlias != nullptr) {
+                textureRelocationAlias = true;
                 if (mRuntimeProfilingEnabled) {
-                    mRuntimeProfile.TextureSnapshotCopiedBytes += copiedBytesCount;
+                    if (compared) mRuntimeProfile.TextureSnapshotComparedBytes += comparedBytesCount;
+                    mRuntimeProfile.TextureSnapshotComparedBytes += source->size();
+                    ++mRuntimeProfile.TextureSnapshotCacheHits;
                 }
-                existing.SourceBytes = targetBytes;
-                existing.ResolvedBytes = targetBytes;
-                existing.PageGens = mTexturePageWriteGenerations;
-                existing.PageHashes = std::move(nextPageHashes);
-                existing.BaseLevelContentHash = baseHash;
-                existing.ContentHash = fullHash;
-                existing.SourceHash = fullHash;
-                existing.LastUsedSequence = ++mTextureSnapshotSequence;
-                const size_t newBytes = textureEntryBytes(existing);
-                if (mTextureSnapshotCacheBytes >= oldBytes) {
-                    mTextureSnapshotCacheBytes -= oldBytes;
-                } else {
-                    mTextureSnapshotCacheBytes = 0U;
-                }
-                mTextureSnapshotCacheBytes += newBytes;
-            } else {
-                if (mRuntimeProfilingEnabled) {
-                    mRuntimeProfile.TextureSnapshotCopiedBytes += source->size();
-                }
-                const uint8_t* const srcData = source->data();
-                const size_t totalSize = source->size();
-                auto sourceBytes = std::make_shared<std::vector<uint8_t>>();
-                sourceBytes->reserve(totalSize);
                 TextureSnapshotCacheEntry entry;
-                if (havePageGens && !mTexturePayloadTransform) {
-                    // Single-pass 4 KiB copy + per-page hash while each page is hot in L1.
-                    const size_t totalFullPages = totalSize >> 12U;
-                    auto pageHashes =
-                        std::make_shared<std::vector<uint64_t>>(totalFullPages);
-                    for (size_t p = 0U; p < totalFullPages; ++p) {
-                        const uint8_t* const chunkSrc = srcData + (p << 12U);
-                        const size_t dstOff = sourceBytes->size();
-                        sourceBytes->insert(sourceBytes->end(), chunkSrc,
-                                            chunkSrc + kSm3dlPicaSnapshotHashPageBytes);
-                        (*pageHashes)[p] = HashSm3dlPicaSnapshotZeroSeed(
-                            std::span<const uint8_t>(sourceBytes->data() + dstOff,
-                                                     kSm3dlPicaSnapshotHashPageBytes));
-                    }
-                    const size_t totalTailLen = totalSize & 0xFFFU;
-                    if (totalTailLen != 0U) {
-                        const uint8_t* const tailSrc = srcData + (totalFullPages << 12U);
-                        sourceBytes->insert(sourceBytes->end(), tailSrc,
-                                            tailSrc + totalTailLen);
-                    }
-                    entry.SourceBytes = sourceBytes;
-                    entry.ResolvedBytes = sourceBytes;
-                    mCounters.CopiedBytes += totalSize;
-                    const std::span<const uint8_t> resolved(*entry.ResolvedBytes);
-                    const size_t baseFullPages = (*baseLevelBytes) >> 12U;
-                    const size_t baseTailLen = (*baseLevelBytes) & 0xFFFU;
-                    entry.BaseLevelContentHash = CombineSm3dlPicaSnapshot4KPages(
-                        std::span<const uint64_t>(pageHashes->data(), baseFullPages),
-                        baseTailLen != 0U
-                            ? resolved.subspan(baseFullPages << 12U, baseTailLen)
-                            : std::span<const uint8_t>{});
-                    if (*baseLevelBytes == resolved.size()) {
-                        entry.ContentHash = entry.BaseLevelContentHash;
-                    } else if (baseTailLen == 0U) {
-                        uint64_t h = entry.BaseLevelContentHash;
-                        for (size_t p = baseFullPages; p < totalFullPages; ++p) {
-                            h = CombineSm3dlPicaSnapshot4KPageHash(h, (*pageHashes)[p]);
-                        }
-                        if (totalTailLen != 0U) {
-                            h = ContinueSnapshotHash(
-                                h, resolved.subspan(totalFullPages << 12U, totalTailLen));
-                        }
-                        entry.ContentHash = h;
-                    } else {
-                        entry.ContentHash = CombineSm3dlPicaSnapshot4KPages(
-                            std::span<const uint64_t>(*pageHashes),
-                            totalTailLen != 0U
-                                ? resolved.subspan(totalFullPages << 12U, totalTailLen)
-                                : std::span<const uint8_t>{});
-                    }
-                    entry.SourceHash = entry.ContentHash;
-                    mCounters.HashedBytes += totalSize;
+                entry.SourceBytes = texAlias->Bytes;
+                entry.ResolvedBytes = texAlias->Bytes;
+                entry.SourceHash = texAlias->SourceHash;
+                entry.ContentHash = texAlias->ContentHash;
+                entry.BaseLevelContentHash = texAlias->BaseLevelContentHash;
+                if (havePageGens && texAlias->PageHashes != nullptr &&
+                    texAlias->PageHashes->size() == (source->size() >> 12U)) {
+                    entry.PageHashes = texAlias->PageHashes;
                     entry.PageGens = mTexturePageWriteGenerations;
-                    entry.PageHashes = std::move(pageHashes);
-                    entry.RecycledPool.push_back({std::move(sourceBytes), entry.PageGens});
-                } else {
-                    auto copyAndHashIn4KChunks = [&](const uint8_t* ptr, size_t count,
-                                                     uint64_t& runningHash) {
-                        size_t offset = 0U;
-                        while (offset < count) {
-                            const size_t chunk = std::min<size_t>(
-                                kSm3dlPicaSnapshotHashPageBytes, count - offset);
-                            const size_t dstOff = sourceBytes->size();
-                            sourceBytes->insert(sourceBytes->end(), ptr + offset,
-                                                ptr + offset + chunk);
-                            runningHash = ContinueSnapshotHash(
-                                runningHash,
-                                std::span<const uint8_t>(sourceBytes->data() + dstOff,
-                                                         chunk));
-                            offset += chunk;
-                        }
-                    };
-                    // Single-pass 4 KiB copy + incremental CRC32/CRC32C hash.
-                    uint64_t runningHash = kSm3dlPicaSnapshotHashSeed;
-                    copyAndHashIn4KChunks(srcData, *baseLevelBytes, runningHash);
-                    const uint64_t sourceBaseHash = runningHash;
-                    copyAndHashIn4KChunks(srcData + *baseLevelBytes,
-                                          totalSize - *baseLevelBytes, runningHash);
-                    const uint64_t sourceFullHash = runningHash;
-                    mCounters.CopiedBytes += totalSize;
-                    entry.SourceBytes = sourceBytes;
-                    entry.SourceHash = sourceFullHash;
-                    if (mTexturePayloadTransform) {
-                        auto transformedBytes =
-                            std::make_shared<std::vector<uint8_t>>(*sourceBytes);
-                        mTexturePayloadTransform(
-                            texture,
-                            std::span<uint8_t>(*transformedBytes)
-                                .first(*baseLevelBytes));
-                        entry.ResolvedBytes = std::move(transformedBytes);
-                        const std::span<const uint8_t> resolved(*entry.ResolvedBytes);
-                        entry.BaseLevelContentHash =
-                            HashSnapshotBytes(resolved.first(*baseLevelBytes));
-                        entry.ContentHash = ContinueSnapshotHash(
-                            entry.BaseLevelContentHash,
-                            resolved.subspan(*baseLevelBytes));
-                        mCounters.HashedBytes += totalSize + resolved.size();
-                    } else {
-                        entry.ResolvedBytes = std::move(sourceBytes);
-                        entry.BaseLevelContentHash = sourceBaseHash;
-                        entry.ContentHash = sourceFullHash;
-                        mCounters.HashedBytes += totalSize;
-                    }
                 }
                 entry.LastUsedSequence = ++mTextureSnapshotSequence;
                 const size_t newBytes = textureEntryBytes(entry);
@@ -3346,8 +3690,312 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                     cachedNode = &*inserted;
                     mTextureSnapshotL1.Insert(l1Set, cachedNode);
                 }
+            } else {
+                if (mRuntimeProfilingEnabled) {
+                    if (compared) mRuntimeProfile.TextureSnapshotComparedBytes += comparedBytesCount;
+                    if (cacheHit) {
+                        ++mRuntimeProfile.TextureSnapshotCacheHits;
+                    } else {
+                        ++mRuntimeProfile.TextureSnapshotCacheMisses;
+                    }
+                }
+                if (canUsePageDiff) {
+                    auto& existing = cachedNode->second;
+                    // Release this dynamic atlas's pooled buffers from the static
+                    // content alias index so RecycledPool can reclaim use_count()==1
+                    // slots without allocating a fresh full-atlas buffer.
+                    for (const auto& candidate : existing.RecycledPool) {
+                        if (candidate.Bytes != nullptr &&
+                            candidate.Bytes.get() != existing.SourceBytes.get() &&
+                            candidate.Bytes.use_count() == 2L) {
+                            EraseTextureContentAliasByBytesLocked(
+                                texture.Format, *baseLevelBytes, *candidate.Bytes);
+                        }
+                    }
+                    const size_t oldBytes = textureEntryBytes(existing);
+                    const uint32_t firstGuestPage = resolvedGuestAddr >> 12U;
+                    size_t chosenSlot = existing.RecycledPool.size();
+                    for (size_t s = 0U; s < existing.RecycledPool.size(); ++s) {
+                        auto& candidate = existing.RecycledPool[s];
+                        if (candidate.Bytes != nullptr &&
+                            candidate.Bytes->size() == source->size() &&
+                            candidate.Bytes.use_count() == 1L) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            chosenSlot = s;
+                            break;
+                        }
+                    }
+                    std::shared_ptr<std::vector<uint8_t>> targetBytes;
+                    size_t copiedBytesCount = 0U;
+                    if (chosenSlot < existing.RecycledPool.size()) {
+                        auto& slot = existing.RecycledPool[chosenSlot];
+                        targetBytes = slot.Bytes;
+                        if (slot.PageGens.size() != mTexturePageWriteGenerations.size()) {
+                            std::memcpy(targetBytes->data(), source->data(), source->size());
+                            copiedBytesCount = source->size();
+                            slot.PageGens = mTexturePageWriteGenerations;
+                        } else {
+                            for (size_t gp = 0U; gp < mTexturePageWriteGenerations.size(); ++gp) {
+                                if (slot.PageGens[gp] == mTexturePageWriteGenerations[gp]) {
+                                    continue;
+                                }
+                                const uint64_t pageGuestStart =
+                                    static_cast<uint64_t>(firstGuestPage + gp) << 12U;
+                                const size_t byteStart =
+                                    pageGuestStart > resolvedGuestAddr
+                                        ? static_cast<size_t>(pageGuestStart - resolvedGuestAddr)
+                                        : 0U;
+                                const size_t byteEnd = std::min<size_t>(
+                                    source->size(),
+                                    static_cast<size_t>((pageGuestStart + 4096ULL) - resolvedGuestAddr));
+                                const size_t len = byteEnd - byteStart;
+                                std::memcpy(targetBytes->data() + byteStart,
+                                            source->data() + byteStart, len);
+                                copiedBytesCount += len;
+                                slot.PageGens[gp] = mTexturePageWriteGenerations[gp];
+                            }
+                        }
+                    } else {
+                        targetBytes = std::make_shared<std::vector<uint8_t>>(
+                            source->begin(), source->end());
+                        copiedBytesCount = source->size();
+                        if (existing.RecycledPool.size() < kLargeDynamicTexturePoolMaxSlots) {
+                            existing.RecycledPool.push_back(
+                                {targetBytes, mTexturePageWriteGenerations});
+                        }
+                    }
+                    auto nextPageHashes =
+                        std::make_shared<std::vector<uint64_t>>(*existing.PageHashes);
+                    const size_t totalFullPages = nextPageHashes->size();
+                    size_t hashedBytesCount = 0U;
+                    size_t lastRehashedChunk = totalFullPages;
+                    const std::span<const uint8_t> targetSpan(*targetBytes);
+                    for (size_t gp = 0U; gp < mTexturePageWriteGenerations.size(); ++gp) {
+                        if (mTexturePageWriteGenerations[gp] == existing.PageGens[gp]) {
+                            continue;
+                        }
+                        const uint64_t pageGuestStart =
+                            static_cast<uint64_t>(firstGuestPage + gp) << 12U;
+                        const size_t byteStart =
+                            pageGuestStart > resolvedGuestAddr
+                                ? static_cast<size_t>(pageGuestStart - resolvedGuestAddr)
+                                : 0U;
+                        const size_t byteEnd = std::min<size_t>(
+                            source->size(),
+                            static_cast<size_t>((pageGuestStart + 4096ULL) - resolvedGuestAddr));
+                        const size_t chunkBegin = byteStart >> 12U;
+                        const size_t chunkEnd =
+                            std::min<size_t>(totalFullPages, ((byteEnd - 1U) >> 12U) + 1U);
+                        for (size_t chunk = chunkBegin; chunk < chunkEnd; ++chunk) {
+                            if (chunk == lastRehashedChunk) {
+                                continue;
+                            }
+                            (*nextPageHashes)[chunk] = HashSm3dlPicaSnapshotZeroSeed(
+                                targetSpan.subspan(chunk << 12U, kSm3dlPicaSnapshotHashPageBytes));
+                            hashedBytesCount += kSm3dlPicaSnapshotHashPageBytes;
+                            lastRehashedChunk = chunk;
+                        }
+                    }
+                    const size_t baseFullPages = (*baseLevelBytes) >> 12U;
+                    const size_t baseTailLen = (*baseLevelBytes) & 0xFFFU;
+                    const uint64_t baseHash = CombineSm3dlPicaSnapshot4KPages(
+                        std::span<const uint64_t>(nextPageHashes->data(), baseFullPages),
+                        baseTailLen != 0U
+                            ? targetSpan.subspan(baseFullPages << 12U, baseTailLen)
+                            : std::span<const uint8_t>{});
+                    hashedBytesCount += baseTailLen;
+                    uint64_t fullHash = baseHash;
+                    if (*baseLevelBytes != targetSpan.size()) {
+                        const size_t totalTailLen = targetSpan.size() & 0xFFFU;
+                        if (baseTailLen == 0U) {
+                            for (size_t p = baseFullPages; p < totalFullPages; ++p) {
+                                fullHash = CombineSm3dlPicaSnapshot4KPageHash(
+                                    fullHash, (*nextPageHashes)[p]);
+                            }
+                            if (totalTailLen != 0U) {
+                                fullHash = ContinueSnapshotHash(
+                                    fullHash,
+                                    targetSpan.subspan(totalFullPages << 12U, totalTailLen));
+                                hashedBytesCount += totalTailLen;
+                            }
+                        } else {
+                            fullHash = CombineSm3dlPicaSnapshot4KPages(
+                                std::span<const uint64_t>(*nextPageHashes),
+                                totalTailLen != 0U
+                                    ? targetSpan.subspan(totalFullPages << 12U, totalTailLen)
+                                    : std::span<const uint8_t>{});
+                            hashedBytesCount += totalTailLen;
+                        }
+                    }
+                    mCounters.CopiedBytes += copiedBytesCount;
+                    mCounters.HashedBytes += hashedBytesCount;
+                    if (mRuntimeProfilingEnabled) {
+                        mRuntimeProfile.TextureSnapshotCopiedBytes += copiedBytesCount;
+                    }
+                    existing.SourceBytes = targetBytes;
+                    existing.ResolvedBytes = targetBytes;
+                    existing.PageGens = mTexturePageWriteGenerations;
+                    existing.PageHashes = std::move(nextPageHashes);
+                    existing.BaseLevelContentHash = baseHash;
+                    existing.ContentHash = fullHash;
+                    existing.SourceHash = fullHash;
+                    existing.LastUsedSequence = ++mTextureSnapshotSequence;
+                    const size_t newBytes = textureEntryBytes(existing);
+                    if (mTextureSnapshotCacheBytes >= oldBytes) {
+                        mTextureSnapshotCacheBytes -= oldBytes;
+                    } else {
+                        mTextureSnapshotCacheBytes = 0U;
+                    }
+                    mTextureSnapshotCacheBytes += newBytes;
+                } else {
+                    if (mRuntimeProfilingEnabled) {
+                        mRuntimeProfile.TextureSnapshotCopiedBytes += source->size();
+                    }
+                    const uint8_t* const srcData = source->data();
+                    const size_t totalSize = source->size();
+                    auto sourceBytes = std::make_shared<std::vector<uint8_t>>();
+                    sourceBytes->reserve(totalSize);
+                    TextureSnapshotCacheEntry entry;
+                    if (havePageGens && !mTexturePayloadTransform) {
+                        // Single-pass 4 KiB copy + per-page hash while each page is hot in L1.
+                        const size_t totalFullPages = totalSize >> 12U;
+                        auto pageHashes =
+                            std::make_shared<std::vector<uint64_t>>(totalFullPages);
+                        for (size_t p = 0U; p < totalFullPages; ++p) {
+                            const uint8_t* const chunkSrc = srcData + (p << 12U);
+                            const size_t dstOff = sourceBytes->size();
+                            sourceBytes->insert(sourceBytes->end(), chunkSrc,
+                                                chunkSrc + kSm3dlPicaSnapshotHashPageBytes);
+                            (*pageHashes)[p] = HashSm3dlPicaSnapshotZeroSeed(
+                                std::span<const uint8_t>(sourceBytes->data() + dstOff,
+                                                         kSm3dlPicaSnapshotHashPageBytes));
+                        }
+                        const size_t totalTailLen = totalSize & 0xFFFU;
+                        if (totalTailLen != 0U) {
+                            const uint8_t* const tailSrc = srcData + (totalFullPages << 12U);
+                            sourceBytes->insert(sourceBytes->end(), tailSrc,
+                                                tailSrc + totalTailLen);
+                        }
+                        entry.SourceBytes = sourceBytes;
+                        entry.ResolvedBytes = sourceBytes;
+                        mCounters.CopiedBytes += totalSize;
+                        const std::span<const uint8_t> resolved(*entry.ResolvedBytes);
+                        const size_t baseFullPages = (*baseLevelBytes) >> 12U;
+                        const size_t baseTailLen = (*baseLevelBytes) & 0xFFFU;
+                        entry.BaseLevelContentHash = CombineSm3dlPicaSnapshot4KPages(
+                            std::span<const uint64_t>(pageHashes->data(), baseFullPages),
+                            baseTailLen != 0U
+                                ? resolved.subspan(baseFullPages << 12U, baseTailLen)
+                                : std::span<const uint8_t>{});
+                        if (*baseLevelBytes == resolved.size()) {
+                            entry.ContentHash = entry.BaseLevelContentHash;
+                        } else if (baseTailLen == 0U) {
+                            uint64_t h = entry.BaseLevelContentHash;
+                            for (size_t p = baseFullPages; p < totalFullPages; ++p) {
+                                h = CombineSm3dlPicaSnapshot4KPageHash(h, (*pageHashes)[p]);
+                            }
+                            if (totalTailLen != 0U) {
+                                h = ContinueSnapshotHash(
+                                    h, resolved.subspan(totalFullPages << 12U, totalTailLen));
+                            }
+                            entry.ContentHash = h;
+                        } else {
+                            entry.ContentHash = CombineSm3dlPicaSnapshot4KPages(
+                                std::span<const uint64_t>(*pageHashes),
+                                totalTailLen != 0U
+                                    ? resolved.subspan(totalFullPages << 12U, totalTailLen)
+                                    : std::span<const uint8_t>{});
+                        }
+                        entry.SourceHash = entry.ContentHash;
+                        mCounters.HashedBytes += totalSize;
+                        entry.PageGens = mTexturePageWriteGenerations;
+                        entry.PageHashes = std::move(pageHashes);
+                        entry.RecycledPool.push_back({std::move(sourceBytes), entry.PageGens});
+                    } else {
+                        auto copyAndHashIn4KChunks = [&](const uint8_t* ptr, size_t count,
+                                                         uint64_t& runningHash) {
+                            size_t offset = 0U;
+                            while (offset < count) {
+                                const size_t chunk = std::min<size_t>(
+                                    kSm3dlPicaSnapshotHashPageBytes, count - offset);
+                                const size_t dstOff = sourceBytes->size();
+                                sourceBytes->insert(sourceBytes->end(), ptr + offset,
+                                                    ptr + offset + chunk);
+                                runningHash = ContinueSnapshotHash(
+                                    runningHash,
+                                    std::span<const uint8_t>(sourceBytes->data() + dstOff,
+                                                             chunk));
+                                offset += chunk;
+                            }
+                        };
+                        // Single-pass 4 KiB copy + incremental CRC32/CRC32C hash.
+                        uint64_t runningHash = kSm3dlPicaSnapshotHashSeed;
+                        copyAndHashIn4KChunks(srcData, *baseLevelBytes, runningHash);
+                        const uint64_t sourceBaseHash = runningHash;
+                        copyAndHashIn4KChunks(srcData + *baseLevelBytes,
+                                              totalSize - *baseLevelBytes, runningHash);
+                        const uint64_t sourceFullHash = runningHash;
+                        mCounters.CopiedBytes += totalSize;
+                        entry.SourceBytes = sourceBytes;
+                        entry.SourceHash = sourceFullHash;
+                        if (mTexturePayloadTransform) {
+                            auto transformedBytes =
+                                std::make_shared<std::vector<uint8_t>>(*sourceBytes);
+                            mTexturePayloadTransform(
+                                texture,
+                                std::span<uint8_t>(*transformedBytes)
+                                    .first(*baseLevelBytes));
+                            entry.ResolvedBytes = std::move(transformedBytes);
+                            const std::span<const uint8_t> resolved(*entry.ResolvedBytes);
+                            entry.BaseLevelContentHash =
+                                HashSnapshotBytes(resolved.first(*baseLevelBytes));
+                            entry.ContentHash = ContinueSnapshotHash(
+                                entry.BaseLevelContentHash,
+                                resolved.subspan(*baseLevelBytes));
+                            mCounters.HashedBytes += totalSize + resolved.size();
+                        } else {
+                            entry.ResolvedBytes = std::move(sourceBytes);
+                            entry.BaseLevelContentHash = sourceBaseHash;
+                            entry.ContentHash = sourceFullHash;
+                            mCounters.HashedBytes += totalSize;
+                        }
+                    }
+                    if (!mTexturePayloadTransform && entry.SourceBytes != nullptr &&
+                        !entry.SourceBytes->empty()) {
+                        TextureContentAlias freshTexAlias;
+                        freshTexAlias.Bytes = entry.SourceBytes;
+                        freshTexAlias.PageHashes = entry.PageHashes;
+                        freshTexAlias.SourceHash = entry.SourceHash;
+                        freshTexAlias.ContentHash = entry.ContentHash;
+                        freshTexAlias.BaseLevelContentHash = entry.BaseLevelContentHash;
+                        RecordTextureContentAliasLocked(texture.Format, *baseLevelBytes,
+                                                        freshTexAlias);
+                    }
+                    entry.LastUsedSequence = ++mTextureSnapshotSequence;
+                    const size_t newBytes = textureEntryBytes(entry);
+                    if (cachedNode != nullptr) {
+                        const size_t oldBytes = textureEntryBytes(cachedNode->second);
+                        if (mTextureSnapshotCacheBytes >= oldBytes) {
+                            mTextureSnapshotCacheBytes -= oldBytes;
+                        } else {
+                            mTextureSnapshotCacheBytes = 0U;
+                        }
+                        mTextureSnapshotCacheBytes += newBytes;
+                        cachedNode->second = std::move(entry);
+                    } else {
+                        mTextureSnapshotCacheBytes += newBytes;
+                        auto [inserted, _] =
+                            mTextureSnapshotCache.emplace(key, std::move(entry));
+                        cachedNode = &*inserted;
+                        mTextureSnapshotL1.Insert(l1Set, cachedNode);
+                    }
+                }
             }
         } else if (cachedNode != nullptr) {
+            if (mRuntimeProfilingEnabled) {
+                if (compared) mRuntimeProfile.TextureSnapshotComparedBytes += comparedBytesCount;
+                ++mRuntimeProfile.TextureSnapshotCacheHits;
+            }
             cachedNode->second.LastUsedSequence = ++mTextureSnapshotSequence;
             if (compared && cacheHit) {
                 RecordCertFalseShareLocked(cachedNode->second.LastFalseShareEpoch,
@@ -3371,7 +4019,8 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                 }
             }
         }
-        const bool textureMutated = cacheMetadataAvailable && !cacheHit;
+        const bool textureMutated =
+            cacheMetadataAvailable && !cacheHit && !textureRelocationAlias;
         const bool textureFalseSharing = IsCertFalseSharingLocked(
             cachedNode->second.LastFalseShareEpoch,
             cachedNode->second.RecentFalseShares);

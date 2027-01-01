@@ -1684,7 +1684,8 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
     }
     const auto& resources = mResources.Stats();
     Deko3d::Log("resources (%s): draws prepared=%llu rejected=%llu; textures created=%llu evicted=%llu "
-                "live=%llu MiB predecoded=%llu etc2=%llu replacements=%llu (%llu MiB) failures=%llu shadow_fallbacks=%llu "
+                "live=%llu MiB predecoded=%llu etc2=%llu (tex_etc2_predecoded=%llu tex_etc2_inline=%llu) "
+                "slabs_async=%llu slabs_sync=%llu replacements=%llu (%llu MiB) failures=%llu shadow_fallbacks=%llu "
                 "unsupported_wraps=%llu luts=%llu samplers=%llu; streamed vertex=%llu index=%llu uniform=%llu KiB, "
                 "uniform reuses=%llu, stream failures=%llu",
                 when, static_cast<unsigned long long>(mCounters.PicaDrawsPrepared),
@@ -1694,6 +1695,10 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(resources.TextureBytes >> 20),
                 static_cast<unsigned long long>(resources.TexturesPredecoded),
                 static_cast<unsigned long long>(resources.TexturesEtc2),
+                static_cast<unsigned long long>(resources.TexturesEtc2Predecoded),
+                static_cast<unsigned long long>(resources.TexturesEtc2Inline),
+                static_cast<unsigned long long>(resources.ImageSlabsAdoptedAsync),
+                static_cast<unsigned long long>(resources.ImageSlabsSyncMakeBlock),
                 static_cast<unsigned long long>(resources.TextureReplacements),
                 static_cast<unsigned long long>(resources.TextureReplacementBytes >> 20),
                 static_cast<unsigned long long>(resources.TextureFailures),

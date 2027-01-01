@@ -1386,6 +1386,10 @@ class SlabPool {
     [[nodiscard]] size_t SlabCount() const noexcept { return mSlabs.size(); }
     [[nodiscard]] size_t ActiveSlabCount() const noexcept { return mActiveSlabs; }
     [[nodiscard]] uint64_t LiveBytes() const noexcept { return mLiveBytes; }
+    [[nodiscard]] uint64_t TotalCapacityBytes() const noexcept { return mTotalCapacityBytes; }
+    [[nodiscard]] uint64_t FreeBytes() const noexcept {
+        return mTotalCapacityBytes > mLiveBytes ? (mTotalCapacityBytes - mLiveBytes) : 0U;
+    }
 
     [[nodiscard]] bool IsSlabActive(uint32_t slabIndex) const noexcept {
         return slabIndex < mSlabs.size() && mSlabs[slabIndex].Active;
@@ -1405,6 +1409,7 @@ class SlabPool {
             return false;
         }
         Slab& slab = mSlabs[slabIndex];
+        mTotalCapacityBytes -= std::min<uint64_t>(mTotalCapacityBytes, slab.Capacity);
         slab.Active = false;
         slab.Capacity = 0U;
         slab.Free.clear();
@@ -1424,6 +1429,7 @@ class SlabPool {
                 slab.Free.clear();
                 slab.Free.push_back({0U, capacity});
                 ++mActiveSlabs;
+                mTotalCapacityBytes += capacity;
                 return slabIndex;
             }
         }
@@ -1433,6 +1439,7 @@ class SlabPool {
         slab.Free.push_back({0U, capacity});
         mSlabs.push_back(std::move(slab));
         ++mActiveSlabs;
+        mTotalCapacityBytes += capacity;
         return static_cast<uint32_t>(mSlabs.size() - 1U);
     }
 
@@ -1504,6 +1511,7 @@ class SlabPool {
         mSlabs.clear();
         mActiveSlabs = 0U;
         mLiveBytes = 0U;
+        mTotalCapacityBytes = 0U;
     }
 
   private:
@@ -1516,6 +1524,7 @@ class SlabPool {
     std::vector<Slab> mSlabs;
     size_t mActiveSlabs = 0U;
     uint64_t mLiveBytes = 0U;
+    uint64_t mTotalCapacityBytes = 0U;
 };
 
 // Coalesces per-mesh CPU cache flushes within a CpuCached geometry slab into
@@ -10788,5 +10797,188 @@ enum class PicaIdleSlabReclaimAction : uint8_t {
     }
     return PicaIdleSlabReclaimAction::DeferDestroy;
 }
+
+// Low-water mark for proactive background spare image slab allocation:
+// pre-request 1 spare slab whenever remaining free space across active slabs
+// drops below 25% of total active capacity or below 8 MiB.
+inline constexpr uint64_t kPicaSpareImageSlabLowWaterBytes = 8ULL << 20;
+inline constexpr uint32_t kPicaSpareImageSlabLowWaterDivisor = 4U;
+
+[[nodiscard]] constexpr bool ShouldPreRequestSpareImageSlab(
+    uint64_t activeCapacityBytes, uint64_t activeLiveBytes,
+    uint64_t minFreeBytes = kPicaSpareImageSlabLowWaterBytes) noexcept {
+    if (activeCapacityBytes == 0U) {
+        return false;
+    }
+    const uint64_t freeBytes =
+        activeCapacityBytes > activeLiveBytes ? (activeCapacityBytes - activeLiveBytes) : 0U;
+    return freeBytes < minFreeBytes ||
+           (freeBytes * kPicaSpareImageSlabLowWaterDivisor) < activeCapacityBytes;
+}
+
+// Pure host-testable controller coordinating an active SlabPool with 1
+// background-allocated spare slab via PicaBlockServiceQueue::PollBlock so live
+// texture bursts adopt the spare non-blocking without stalling in MakeBlock.
+template <typename BlockHandle>
+class PicaSpareImageSlabController {
+  public:
+    struct AllocationResult {
+        BlockHandle Memory{};
+        SlabAllocation Slab{};
+        bool AdoptedAsyncSpare = false;
+        bool UsedSyncFallback = false;
+
+        [[nodiscard]] bool Valid() const noexcept { return Memory != BlockHandle{} && Slab.Valid(); }
+    };
+
+    explicit PicaSpareImageSlabController(
+        uint32_t slabBytes = 16U << 20,
+        uint64_t lowWaterMinFreeBytes = kPicaSpareImageSlabLowWaterBytes) noexcept
+        : mPool(slabBytes), mLowWaterMinFreeBytes(lowWaterMinFreeBytes) {}
+
+    void AddInitialSlab(BlockHandle block, uint32_t slabBytes = 0U) {
+        if (block == BlockHandle{}) {
+            return;
+        }
+        const uint32_t effectiveBytes = slabBytes != 0U ? slabBytes : mPool.DefaultSlabBytes();
+        const uint32_t idx = mPool.AddSlab(effectiveBytes);
+        if (idx < mSlabs.size()) {
+            mSlabs[idx] = block;
+        } else {
+            mSlabs.push_back(block);
+        }
+    }
+
+    void PollAndPreRequest(PicaBlockServiceQueue<BlockHandle>& service, uint32_t flags,
+                           const char* label, bool forceRequest = false) {
+        if (mSpareToken != 0U) {
+            const auto polled = service.PollBlock(mSpareToken);
+            if (polled.State == PicaBlockRequestState::Ready) {
+                mSpareToken = 0U;
+                if (polled.Block != BlockHandle{}) {
+                    if (mReadySpare == BlockHandle{}) {
+                        mReadySpare = polled.Block;
+                    } else {
+                        service.DeferDestroy(polled.Block);
+                    }
+                }
+            } else if (polled.State == PicaBlockRequestState::Failed ||
+                       polled.State == PicaBlockRequestState::Invalid) {
+                mSpareToken = 0U;
+                mSpareFailed = true;
+            }
+        }
+        const bool needSpare =
+            forceRequest ||
+            ShouldPreRequestSpareImageSlab(mPool.TotalCapacityBytes(), mPool.LiveBytes(),
+                                           mLowWaterMinFreeBytes);
+        if (!mSpareFailed && mSpareToken == 0U && mReadySpare == BlockHandle{} && needSpare) {
+            mSpareToken = service.RequestBlock(mPool.DefaultSlabBytes(), flags, label);
+            if (mSpareToken != 0U) {
+                ++mLowWaterRequests;
+            }
+        }
+    }
+
+    template <typename SyncMakeFn>
+    AllocationResult Allocate(uint32_t bytes, uint32_t alignment,
+                              PicaBlockServiceQueue<BlockHandle>& service, uint32_t flags,
+                              const char* label, SyncMakeFn&& makeSyncBlock) {
+        if (bytes == 0U || bytes > mPool.DefaultSlabBytes()) {
+            return {};
+        }
+        alignment = std::max<uint32_t>(alignment, 256U);
+        SlabAllocation alloc = mPool.TryAllocate(bytes, alignment);
+        if (alloc.Valid()) {
+            PollAndPreRequest(service, flags, label, /*forceRequest=*/false);
+            return {mSlabs[alloc.SlabIndex], alloc, /*AdoptedAsyncSpare=*/false,
+                    /*UsedSyncFallback=*/false};
+        }
+        // Active slabs full: poll any in-flight spare non-blocking and adopt it.
+        PollAndPreRequest(service, flags, label, /*forceRequest=*/true);
+        if (mReadySpare != BlockHandle{}) {
+            const BlockHandle adopted = mReadySpare;
+            mReadySpare = BlockHandle{};
+            const uint32_t idx = mPool.AddSlab(mPool.DefaultSlabBytes());
+            if (idx < mSlabs.size()) {
+                mSlabs[idx] = adopted;
+            } else {
+                mSlabs.push_back(adopted);
+            }
+            ++mAsyncAdoptions;
+            alloc = mPool.TryAllocate(bytes, alignment);
+            mSpareFailed = false;
+            PollAndPreRequest(service, flags, label, /*forceRequest=*/false);
+            if (alloc.Valid()) {
+                return {mSlabs[alloc.SlabIndex], alloc, /*AdoptedAsyncSpare=*/true,
+                        /*UsedSyncFallback=*/false};
+            }
+        }
+        // Fallback: massive burst exhausted active + spare before async finished.
+        BlockHandle syncSlab = makeSyncBlock(mPool.DefaultSlabBytes());
+        ++mSyncMakeBlocks;
+        mSpareFailed = false;
+        PollAndPreRequest(service, flags, label, /*forceRequest=*/false);
+        if (syncSlab == BlockHandle{}) {
+            return {};
+        }
+        const uint32_t idx = mPool.AddSlab(mPool.DefaultSlabBytes());
+        if (idx < mSlabs.size()) {
+            mSlabs[idx] = syncSlab;
+        } else {
+            mSlabs.push_back(syncSlab);
+        }
+        alloc = mPool.TryAllocate(bytes, alignment);
+        if (!alloc.Valid()) {
+            return {};
+        }
+        return {mSlabs[alloc.SlabIndex], alloc, /*AdoptedAsyncSpare=*/false,
+                /*UsedSyncFallback=*/true};
+    }
+
+    void Free(SlabAllocation alloc) { mPool.Free(alloc); }
+
+    template <typename DestroyFn>
+    void Shutdown(PicaBlockServiceQueue<BlockHandle>& service, DestroyFn&& destroyBlock) {
+        if (mSpareToken != 0U) {
+            service.AbandonBlock(mSpareToken);
+            mSpareToken = 0U;
+        }
+        if (mReadySpare != BlockHandle{}) {
+            destroyBlock(mReadySpare);
+            mReadySpare = BlockHandle{};
+        }
+        for (BlockHandle& b : mSlabs) {
+            if (b != BlockHandle{}) {
+                destroyBlock(b);
+                b = BlockHandle{};
+            }
+        }
+        mSlabs.clear();
+        mPool.Clear();
+        mSpareFailed = false;
+    }
+
+    [[nodiscard]] size_t ActiveSlabCount() const noexcept { return mPool.ActiveSlabCount(); }
+    [[nodiscard]] uint64_t TotalCapacityBytes() const noexcept { return mPool.TotalCapacityBytes(); }
+    [[nodiscard]] uint64_t LiveBytes() const noexcept { return mPool.LiveBytes(); }
+    [[nodiscard]] uint64_t FreeBytes() const noexcept { return mPool.FreeBytes(); }
+    [[nodiscard]] bool HasReadySpare() const noexcept { return mReadySpare != BlockHandle{}; }
+    [[nodiscard]] bool HasInFlightSpare() const noexcept { return mSpareToken != 0U; }
+    [[nodiscard]] uint64_t AsyncAdoptionCount() const noexcept { return mAsyncAdoptions; }
+    [[nodiscard]] uint64_t SyncMakeBlockCount() const noexcept { return mSyncMakeBlocks; }
+    [[nodiscard]] uint64_t LowWaterRequestCount() const noexcept { return mLowWaterRequests; }
+
+  private:
+    SlabPool mPool;
+    uint64_t mLowWaterMinFreeBytes = kPicaSpareImageSlabLowWaterBytes;
+    std::vector<BlockHandle> mSlabs;
+    BlockHandle mReadySpare{};
+    uint64_t mSpareToken = 0U;
+    bool mSpareFailed = false;
+    uint64_t mAsyncAdoptions = 0U;
+    uint64_t mSyncMakeBlocks = 0U;
+    uint64_t mLowWaterRequests = 0U;
+};
 
 } // namespace Fast::Deko3d

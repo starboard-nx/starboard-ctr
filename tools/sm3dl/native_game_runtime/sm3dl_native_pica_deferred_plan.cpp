@@ -52,6 +52,7 @@ inline uint64_t NanosecondsSince(PlanClockStamp start) noexcept {
 struct Sm3dlPicaDeferredPlanBuilder::PredecodeJob {
     ::Fast::Sm3dl::PicaPredecodeKey Key;
     uint8_t MaxMipLevel = 0U;
+    bool PreferEtc2 = false;
     std::shared_ptr<const std::vector<uint8_t>> Bytes;
 };
 
@@ -112,17 +113,6 @@ void Sm3dlPicaDeferredPlanBuilder::CollectPredecodeJobsLocked(
             l1Slot.MipLevels = key.MipLevels;
             l1Slot.Epoch = mPredecodeSeenEpoch;
         };
-        // When hardware RGB_ETC2 upload handles ETC1 / opaque ETC1A4 directly
-        // without a legacy texture-pack or color-transform RGBA8 decode, skip
-        // CPU predecoding those textures so PredecodeRunner focuses 100% on
-        // textures that actually need CPU RGBA8 decoding.
-        if (hwEtc2Bypass &&
-            ::Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(
-                texture.State.Format, texture.State.Width,
-                texture.State.Height, levels, *texture.SharedNativeBytes)) {
-            markHandled();
-            continue;
-        }
         // When Deko3D's incremental dirty-tile dynamic atlas path is active,
         // skip full-atlas CPU predecoding on >512 single-level atlases so
         // animated tile ticks do not burn background CPU decoding 1M+ pixels.
@@ -132,8 +122,14 @@ void Sm3dlPicaDeferredPlanBuilder::CollectPredecodeJobsLocked(
             markHandled();
             continue;
         }
+        // When hardware RGB_ETC2 upload is active, enqueue ETC1/ETC1A4 for
+        // off-render-thread ETC2 block transcoding + opacity verification
+        // (falling back to RGBA8 off-thread if any mip level is refused).
+        const bool preferEtc2 =
+            hwEtc2Bypass &&
+            (texture.State.Format == 12U || texture.State.Format == 13U);
         if (cache.Claim(key)) {
-            jobs.push_back({key, texture.State.MaxMipLevel,
+            jobs.push_back({key, texture.State.MaxMipLevel, preferEtc2,
                             texture.SharedNativeBytes});
         }
         markHandled();
@@ -146,9 +142,9 @@ void Sm3dlPicaDeferredPlanBuilder::RunPredecodeJob(
     if (!cache.IsClaimedPending(job.Key)) {
         return;
     }
-    cache.Put(job.Key, ::Fast::Sm3dl::DecodePicaTextureMips(
+    cache.Put(job.Key, ::Fast::Sm3dl::PredecodePicaTextureMips(
                            job.Key.Format, job.Key.Width, job.Key.Height,
-                           job.MaxMipLevel, *job.Bytes));
+                           job.MaxMipLevel, *job.Bytes, job.PreferEtc2));
 }
 
 namespace {

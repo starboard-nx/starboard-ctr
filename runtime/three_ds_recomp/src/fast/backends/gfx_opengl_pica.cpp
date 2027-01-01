@@ -3338,43 +3338,65 @@ PicaGlTexture& GetPicaGlTexture(
             const auto predecoded = Sm3dl::SharedPicaPredecodeCache().Take(
                 {contentHash, texture.Width, texture.Height,
                  texture.NativeFormat, static_cast<uint8_t>(mipLevels)});
+            const bool predecodedEtc2 =
+                predecoded != nullptr && predecoded->IsEtc2 &&
+                predecoded->Mips.size() == mipLevels;
+            const bool predecodedRgba8 =
+                predecoded != nullptr && !predecoded->IsEtc2 &&
+                predecoded->Mips.size() == mipLevels;
             // ETC1 straight to the GPU (pica_etc1_transcode.h): every level
             // or none, so a refused level falls back to RGBA8 below.
             bool compressed = false;
             if ((texture.NativeFormat == 12U || texture.NativeFormat == 13U) &&
                 Sm3dl::PicaEtc2UploadEnabled()) {
-                std::vector<std::vector<uint8_t>> blocks(mipLevels);
-                size_t offset = 0U;
-                compressed = true;
-                for (uint32_t level = 0U; level < mipLevels && compressed;
-                     ++level) {
-                    const uint32_t width = std::max(
-                        1U, static_cast<uint32_t>(texture.Width) >> level);
-                    const uint32_t height = std::max(
-                        1U, static_cast<uint32_t>(texture.Height) >> level);
-                    const auto encoded = PicaEncodedMipSize(
-                        texture.NativeFormat, width, height);
-                    compressed =
-                        encoded.has_value() &&
-                        offset + *encoded <= texture.NativeBytes.size() &&
-                        Sm3dl::TranscodePicaEtc1ToEtc2(
-                            texture.NativeBytes.subspan(offset, *encoded),
-                            width, height, texture.NativeFormat == 13U,
-                            blocks[level]);
-                    offset += encoded.value_or(0U);
-                }
-                for (uint32_t level = 0U; level < mipLevels && compressed;
-                     ++level) {
-                    glCompressedTexImage2D(
-                        GL_TEXTURE_2D, static_cast<GLint>(level),
-                        kGlCompressedRgb8Etc2,
-                        static_cast<GLsizei>(std::max(
-                            1U, static_cast<uint32_t>(texture.Width) >> level)),
-                        static_cast<GLsizei>(std::max(
-                            1U, static_cast<uint32_t>(texture.Height) >> level)),
-                        0, static_cast<GLsizei>(blocks[level].size()),
-                        blocks[level].data());
-                    result.Bytes += blocks[level].size();
+                if (predecodedEtc2) {
+                    compressed = true;
+                    for (uint32_t level = 0U; level < mipLevels; ++level) {
+                        glCompressedTexImage2D(
+                            GL_TEXTURE_2D, static_cast<GLint>(level),
+                            kGlCompressedRgb8Etc2,
+                            static_cast<GLsizei>(std::max(
+                                1U, static_cast<uint32_t>(texture.Width) >> level)),
+                            static_cast<GLsizei>(std::max(
+                                1U, static_cast<uint32_t>(texture.Height) >> level)),
+                            0, static_cast<GLsizei>(predecoded->Mips[level].size()),
+                            predecoded->Mips[level].data());
+                        result.Bytes += predecoded->Mips[level].size();
+                    }
+                } else if (!(predecodedRgba8 && predecoded->Etc2Refused)) {
+                    std::vector<std::vector<uint8_t>> blocks(mipLevels);
+                    size_t offset = 0U;
+                    compressed = true;
+                    for (uint32_t level = 0U; level < mipLevels && compressed;
+                         ++level) {
+                        const uint32_t width = std::max(
+                            1U, static_cast<uint32_t>(texture.Width) >> level);
+                        const uint32_t height = std::max(
+                            1U, static_cast<uint32_t>(texture.Height) >> level);
+                        const auto encoded = PicaEncodedMipSize(
+                            texture.NativeFormat, width, height);
+                        compressed =
+                            encoded.has_value() &&
+                            offset + *encoded <= texture.NativeBytes.size() &&
+                            Sm3dl::TranscodePicaEtc1ToEtc2(
+                                texture.NativeBytes.subspan(offset, *encoded),
+                                width, height, texture.NativeFormat == 13U,
+                                blocks[level]);
+                        offset += encoded.value_or(0U);
+                    }
+                    for (uint32_t level = 0U; level < mipLevels && compressed;
+                         ++level) {
+                        glCompressedTexImage2D(
+                            GL_TEXTURE_2D, static_cast<GLint>(level),
+                            kGlCompressedRgb8Etc2,
+                            static_cast<GLsizei>(std::max(
+                                1U, static_cast<uint32_t>(texture.Width) >> level)),
+                            static_cast<GLsizei>(std::max(
+                                1U, static_cast<uint32_t>(texture.Height) >> level)),
+                            0, static_cast<GLsizei>(blocks[level].size()),
+                            blocks[level].data());
+                        result.Bytes += blocks[level].size();
+                    }
                 }
             }
             size_t nativeOffset = 0U;
@@ -3390,7 +3412,7 @@ PicaGlTexture& GetPicaGlTexture(
                     nativeOffset + *encoded > texture.NativeBytes.size()) {
                     throw std::runtime_error("PICA texture mip chain is truncated");
                 }
-                if (predecoded != nullptr) {
+                if (predecodedRgba8) {
                     glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(level),
                                  GL_RGBA8, static_cast<GLsizei>(width),
                                  static_cast<GLsizei>(height), 0, GL_RGBA,
