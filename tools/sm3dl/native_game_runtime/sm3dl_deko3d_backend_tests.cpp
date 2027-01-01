@@ -293,6 +293,35 @@ void TestCompiledCacheStamp() {
               !fs::exists(dir / "3333333333333333.dksh"),
           "valid DKSH kept while corrupt and excess-scratch DKSH pruned");
 
+  // Single-line sibling precompile-fast.stamp (`recipe=13 uam=<id> fast=1 ...`)
+  // must also adopt valid compiled stages when compiled/ stamps are missing,
+  // while refusing prefix-only uam= mismatches.
+  fs::remove(dir / kCompiledCacheStampName);
+  fs::remove(dir / kCompiledCacheVisibleStampName);
+  {
+    std::ofstream sibling(root / "precompile-fast.stamp", std::ios::binary | std::ios::trunc);
+    sibling << "recipe=13 uam=aaaaaaaaaaaaaaaa fast=1 romfs=300 code=100 extra=0123456789abcdef\n";
+  }
+  reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
+  Require(!reset.Changed && reset.Adopted && reset.Reason == CompiledCacheResetReason::AdoptedFromSiblingStamp &&
+              reset.Removed == 0U && fs::exists(dir / "2222222222222222.dksh"),
+          "single-line sibling precompile stamp adopts valid compiled stages");
+  fs::remove(dir / kCompiledCacheStampName);
+  fs::remove(dir / kCompiledCacheVisibleStampName);
+  {
+    std::ofstream sibling(root / "precompile-fast.stamp", std::ios::binary | std::ios::trunc);
+    sibling << "recipe=13 uam=aaaaaaaaaaaaaaaa9 fast=1 romfs=300 code=100\n";
+  }
+  reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
+  Require(reset.Changed && !reset.Adopted && reset.Reason == CompiledCacheResetReason::MissingStamp &&
+              !fs::exists(dir / "2222222222222222.dksh"),
+          "single-line sibling stamp must require exact uam= token match");
+  {
+    const auto validBlob = makeValidDksh(0U);
+    std::ofstream good(dir / "2222222222222222.dksh", std::ios::binary | std::ios::trunc);
+    good.write(reinterpret_cast<const char *>(validBlob.data()), static_cast<std::streamsize>(validBlob.size()));
+  }
+
   // Genuine compiler change still wipes all stages and updates both stamps.
   reset = ResetCompiledCacheForCompiler(dir, "bbbbbbbbbbbbbbbb");
   Require(reset.Changed && !reset.Adopted && reset.Removed == 1U &&

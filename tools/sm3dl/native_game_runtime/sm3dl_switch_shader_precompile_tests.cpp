@@ -2484,12 +2484,66 @@ void RunSyntheticTests() {
                 "Wave 30B: non-zero extra fingerprint must append extra=<hex> and vary with content");
         Require(Sm3dlNativeGame::ShaderPrecompileStampMatchesCompiler(stampA, "abc123", true),
                 "Wave 30B: stamps with extra= must still match compiler for incremental pack reuse");
+        // Normal boot (requireExactExtraStates=false, default): legacy stamps without
+        // extra=, differing extra= fingerprints, and absent extra_fragment_states.txt
+        // must all stay compatible across recipes 2..13 so updates never force a
+        // blocking shader rebuild.
         Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
-                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, fpB) &&
-                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, 0ULL) &&
-                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseStamp, "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, fpB) &&
+                    Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, 0ULL) &&
+                    Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseStamp, "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
                     Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseStamp, "abc123", true, 300U, 100U, 2U, 13U, 0ULL),
-                "Wave 30B: ShaderPrecompileStampIsCompatible must enforce matching extra fingerprint");
+                "Wave H1: normal boot compatibility must ignore optional extra= suffix differences");
+        for (uint32_t r = 2U; r <= 13U; ++r) {
+            const std::string legacyR =
+                Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, r, 0ULL);
+            const std::string extraR =
+                Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, r, fpA);
+            Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(legacyR, "abc123", true, 300U, 100U, 2U, 13U, fpB) &&
+                        Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(extraR, "abc123", true, 300U, 100U, 2U, 13U, fpB),
+                    "Wave H1: recipes 2..13 must stay compatible regardless of extra= state");
+        }
+        const std::string stampR1 =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 1U, fpA);
+        const std::string stampR14 =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 14U, fpA);
+        Require(!Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampR1, "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampR14, "abc123", true, 300U, 100U, 2U, 13U, fpA),
+                "Wave H1: out-of-range recipes (<2 or >13) must remain incompatible");
+
+        // Strict offline mode (requireExactExtraStates=true) still enforces exact extra=.
+        Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, fpA, true) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, fpB, true) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, 0ULL, true) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseStamp, "abc123", true, 300U, 100U, 2U, 13U, fpA, true) &&
+                    Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseStamp, "abc123", true, 300U, 100U, 2U, 13U, 0ULL, true),
+                "Wave H1: requireExactExtraStates=true must enforce exact extra fingerprint match");
+
+        // Explicit user-triggered Rebuild Shader Cache (forceFastV8Upgrade=true)
+        // must still reject pre-latest recipes while accepting latest recipe.
+        const uint32_t forcedMin = Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(
+            2U, /*fastMath=*/true, /*forceFastV8Upgrade=*/true);
+        const std::string stampR12 =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 12U, fpA);
+        Require(forcedMin == Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampR12, "abc123", true, 300U, 100U, forcedMin, 13U, fpA) &&
+                    Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, forcedMin, 13U, fpA),
+                "Wave H1: forceFastV8Upgrade=true must still require latest recipe");
+
+        // Mismatched core fields or malformed/garbage trailing suffixes must always be rejected.
+        const std::string baseNoNl = baseStamp.substr(0U, baseStamp.size() - 1U);
+        Require(!Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "other9", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", false, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 301U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 101U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseNoNl + " extra=0123456789abcdef garbage\n", "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseNoNl + " extra=0123456789abcde\n", "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseNoNl + " extra=0123456789abcdef0\n", "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseNoNl + " extra=0123456789abcdeg\n", "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseNoNl + " extra=0123456789abcdef", "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseNoNl + " other=0123456789abcdef\n", "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseNoNl + " trailing\n", "abc123", true, 300U, 100U, 2U, 13U, fpA),
+                "Wave H1: mismatched uam/fast/romfs/code or malformed/garbage extra= suffix must be rejected");
 
         // Code-patch shader precompile stamp invariance: ResolveShaderPrecompileCodeBinPath
         // always resolves vanilla baseGameDir/code.bin even when manifestDir is patches/code_patch.

@@ -8034,3 +8034,343 @@ TEST_F(Sm3dlAzaharTexturePackTest, ExtraLoadDirectoriesDiscoverCodePatchCompanio
         EXPECT_EQ(packs[0].DisplayName, "HD HUD");
     }
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, DeferredNativeAlphaRgbRepairPreservesActiveColorTransform) {
+    using namespace Sm3dl::Renderer;
+
+    static uint64_t gRev = 1U;
+    static uint64_t gTargetHashA = 0U;
+    static uint64_t gTargetHashB = 0U;
+    struct RestoreGuard {
+        ~RestoreGuard() { SetTextureColorTransformHooks({}); }
+    } restore;
+
+    // Build two distinct 16x16 PICA RGBA8 (format 0) native material-mask
+    // textures (Morton-tiled 8x8 blocks stored as ABGR little-endian):
+    //   y in [0, 4)  : A=0,   RGB=(40, 180, 40) visible green under A=0
+    //   y in [4, 14) : A=40,  RGB=(40, 180, 40) continuous material-mask alpha
+    //   y in [14, 16): A=255, RGB=(40, 180, 40) opaque highlight band
+    auto makePicaRgba8Material = [](uint8_t greenChannel) {
+        std::vector<uint8_t> bytes(16U * 16U * 4U, 0U);
+        const auto mortonOffset = [](uint32_t x, uint32_t y) -> size_t {
+            const uint32_t tx = x >> 3U;
+            const uint32_t ty = y >> 3U;
+            const uint32_t lx = x & 7U;
+            const uint32_t ly = y & 7U;
+            const uint32_t morton =
+                ((lx & 1U) << 0U) | ((ly & 1U) << 1U) |
+                ((lx & 2U) << 1U) | ((ly & 2U) << 2U) |
+                ((lx & 4U) << 2U) | ((ly & 4U) << 3U);
+            return (static_cast<size_t>(ty * 2U + tx) * 64U + morton) * 4U;
+        };
+        for (uint32_t y = 0U; y < 16U; ++y) {
+            const uint8_t a = (y < 4U) ? 0U : ((y < 14U) ? 40U : 255U);
+            for (uint32_t x = 0U; x < 16U; ++x) {
+                const size_t off = mortonOffset(x, y);
+                // PICA RGBA8 stores bytes in memory as [A, B, G, R].
+                bytes[off + 0U] = a;
+                bytes[off + 1U] = 40U;
+                bytes[off + 2U] = greenChannel;
+                bytes[off + 3U] = 40U;
+            }
+        }
+        return bytes;
+    };
+
+    const std::vector<uint8_t> nativeA = makePicaRgba8Material(180U);
+    const std::vector<uint8_t> nativeB = makePicaRgba8Material(184U);
+    const uint64_t hashA = AzaharCityHash64(nativeA);
+    const uint64_t hashB = AzaharCityHash64(nativeB);
+    gTargetHashA = hashA;
+    gTargetHashB = hashB;
+
+    // 64x64 HD PNG with premul-wiped A=0 black pixels + mid-alpha green cloth +
+    // opaque highlight green pixels.
+    constexpr uint32_t kDim = 64U;
+    std::vector<uint8_t> hdGreen(static_cast<size_t>(kDim) * kDim * 4U, 0U);
+    for (uint32_t y = 0U; y < kDim; ++y) {
+        for (uint32_t x = 0U; x < kDim; ++x) {
+            uint8_t* p = hdGreen.data() + (static_cast<size_t>(y) * kDim + x) * 4U;
+            if (y < 16U) {
+                p[0] = 0U; p[1] = 0U; p[2] = 0U; p[3] = 0U; // wiped A=0 black
+            } else if (y < 56U) {
+                p[0] = 40U; p[1] = 180U; p[2] = 40U; p[3] = 40U; // mid-alpha cloth
+            } else {
+                p[0] = 40U; p[1] = 180U; p[2] = 40U; p[3] = 255U; // opaque highlight
+            }
+        }
+    }
+
+    const auto packDir = Root / "ct_deferred_repair_pack";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json",
+                  R"({"name":"CtRepairPack","options":{"use_new_hash":true,"flip_png_files":true}})");
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashA, 0U, 0U), kDim, kDim, hdGreen);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashB, 0U, 0U), kDim, kDim, hdGreen);
+
+    const auto manifestPath = Root / "ct_deferred_repair_prewarm.txt";
+    {
+        std::ofstream mf(manifestPath);
+        mf << "v1\n"
+           << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << hashA << " 1 16 16 0 0\n"
+           << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << hashB << " 1 16 16 0 0\n";
+    }
+
+    // Color transform shifts green cloth (G > R+40 && G > B+40) to vivid blue (rev=3)
+    // or vivid red (rev=4), leaving rev=1 untransformed (default preset).
+    gRev = 3U;
+    SetTextureColorTransformHooks({
+        .Revision = []() noexcept -> uint64_t { return gRev; },
+        .MatchesTexture = [](uint64_t newHash, uint64_t) noexcept -> bool {
+            return newHash == gTargetHashA || newHash == gTargetHashB;
+        },
+        .TransformRgba8 = [](uint64_t, uint64_t, uint32_t w, uint32_t h, uint8_t* rgba) noexcept {
+            if (gRev == 1U) {
+                return;
+            }
+            for (size_t i = 0U; i < static_cast<size_t>(w) * h * 4U; i += 4U) {
+                if (rgba[i + 1U] > rgba[i + 0U] + 40U && rgba[i + 1U] > rgba[i + 2U] + 40U) {
+                    if (gRev == 3U) {
+                        rgba[i + 0U] = 40U;
+                        rgba[i + 1U] = 90U;
+                        rgba[i + 2U] = 230U;
+                    } else {
+                        rgba[i + 0U] = 225U;
+                        rgba[i + 1U] = 45U;
+                        rgba[i + 2U] = 45U;
+                    }
+                }
+            }
+        },
+        .HasActiveTransform = []() noexcept -> bool { return true; },
+        .NeedsLegacyHash = false,
+    });
+
+    AzaharTexturePackRuntime rt;
+    rt.SetProactivePrewarmBudgetBytesForTest(0U);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+        .PrewarmCachePath = manifestPath,
+    });
+    rt.WaitForPendingLoads();
+
+    // (a) Boot-prewarmed at rev=3 (no NativeBytes): flagged PendingNativeAlphaRgbRepair
+    //     and already color-transformed. Live bind supplies untransformed green NativeBytes;
+    //     deferred repair must re-decode cleanly BEFORE recoloring so repaired A=0 pixels AND
+    //     mid-alpha (A=40) cloth pixels BOTH stay vivid blue instead of reverting to green.
+    const auto preA = rt.PollQueued(hashA);
+    ASSERT_EQ(preA.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(preA.Replacement, nullptr);
+    EXPECT_TRUE(preA.Replacement->PendingNativeAlphaRgbRepair);
+    EXPECT_TRUE(preA.Replacement->ColorTransformApplied);
+    EXPECT_EQ(preA.Replacement->ColorTransformRevision, 3U);
+    const uint64_t preSourceIdA = preA.Replacement->SourceId;
+
+    const auto firstLiveA = rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeA, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(firstLiveA.State, AzaharTextureResolveState::Ready);
+    rt.WaitForPendingLoads();
+
+    const auto afterA = rt.PollQueued(hashA);
+    ASSERT_EQ(afterA.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(afterA.Replacement, nullptr);
+    EXPECT_FALSE(afterA.Replacement->PendingNativeAlphaRgbRepair);
+    EXPECT_TRUE(afterA.Replacement->ColorTransformApplied);
+    EXPECT_EQ(afterA.Replacement->ColorTransformRevision, 3U);
+    EXPECT_NE(afterA.Replacement->SourceId, preSourceIdA);
+    ASSERT_NE(afterA.Replacement->Rgba8, nullptr);
+    const auto pxA = [&](uint32_t x, uint32_t y) {
+        return afterA.Replacement->Rgba8->data() + (static_cast<size_t>(y) * kDim + x) * 4U;
+    };
+    // A=0 wiped region: repaired from native green, then recolored to vivid blue!
+    EXPECT_EQ(pxA(16U, 8U)[0], 40U);
+    EXPECT_EQ(pxA(16U, 8U)[1], 90U);
+    EXPECT_EQ(pxA(16U, 8U)[2], 230U);
+    EXPECT_EQ(pxA(16U, 8U)[3], 0U);
+    // Mid-alpha (A=40) cloth region: stays vivid blue (never reverted to green!).
+    EXPECT_EQ(pxA(16U, 32U)[0], 40U);
+    EXPECT_EQ(pxA(16U, 32U)[1], 90U);
+    EXPECT_EQ(pxA(16U, 32U)[2], 230U);
+    EXPECT_EQ(pxA(16U, 32U)[3], 40U);
+    // Opaque highlight region: stays vivid blue!
+    EXPECT_EQ(pxA(16U, 60U)[0], 40U);
+    EXPECT_EQ(pxA(16U, 60U)[1], 90U);
+    EXPECT_EQ(pxA(16U, 60U)[2], 230U);
+    EXPECT_EQ(pxA(16U, 60U)[3], 255U);
+
+    // (b) Stale boot-prewarmed entry (rev changed 3 -> 4 before first live draw):
+    //     ResolveOrQueue must invalidate and queue a clean full decode with NativeBytes
+    //     rather than queueing a stale DeferredPatchBase job, yielding repaired red at rev=4.
+    gRev = 4U;
+    const auto liveB = rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeB, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    EXPECT_EQ(liveB.State, AzaharTextureResolveState::Pending);
+    rt.WaitForPendingLoads();
+
+    const auto afterB = rt.PollQueued(hashB);
+    ASSERT_EQ(afterB.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(afterB.Replacement, nullptr);
+    EXPECT_FALSE(afterB.Replacement->PendingNativeAlphaRgbRepair);
+    EXPECT_TRUE(afterB.Replacement->ColorTransformApplied);
+    EXPECT_EQ(afterB.Replacement->ColorTransformRevision, 4U);
+    ASSERT_NE(afterB.Replacement->Rgba8, nullptr);
+    const auto pxB = [&](uint32_t x, uint32_t y) {
+        return afterB.Replacement->Rgba8->data() + (static_cast<size_t>(y) * kDim + x) * 4U;
+    };
+    EXPECT_EQ(pxB(16U, 8U)[0], 225U);
+    EXPECT_EQ(pxB(16U, 8U)[1], 45U);
+    EXPECT_EQ(pxB(16U, 8U)[2], 45U);
+    EXPECT_EQ(pxB(16U, 32U)[0], 225U);
+    EXPECT_EQ(pxB(16U, 32U)[1], 45U);
+    EXPECT_EQ(pxB(16U, 32U)[2], 45U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, InactiveToActiveColorTransformInvalidatesUntransformedAndSbtCachedReplacements) {
+    using namespace Sm3dl::Renderer;
+
+    static bool gTransformActive = false;
+    static uint64_t gRev = 1U;
+    static uint64_t gTargetHash = 0U;
+    struct RestoreGuard {
+        ~RestoreGuard() { SetTextureColorTransformHooks({}); }
+    } restore;
+
+    const auto packDir = Root / "ct_toggle_sbt_pack";
+    const auto cacheDir = Root / "ct_toggle_sbt_cache";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json",
+                  R"({"name":"CtTogglePack","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const std::vector<uint8_t> nativeBytes(16U * 16U * 4U, 0x5CU);
+    const uint64_t hash = AzaharCityHash64(nativeBytes);
+    gTargetHash = hash;
+
+    constexpr uint32_t kDim = 256U;
+    std::vector<uint8_t> srcRgba(static_cast<size_t>(kDim) * kDim * 4U, 0U);
+    for (size_t i = 0U; i < srcRgba.size(); i += 4U) {
+        srcRgba[i + 0U] = 30U;
+        srcRgba[i + 1U] = 170U;
+        srcRgba[i + 2U] = 50U;
+        srcRgba[i + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hash, 0U, 0U), kDim, kDim, srcRgba);
+
+    const auto manifestPath = Root / "ct_toggle_prewarm.txt";
+    {
+        std::ofstream mf(manifestPath);
+        mf << "v1\n"
+           << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << hash << " 1 16 16 0 0\n";
+    }
+
+    gTransformActive = false;
+    gRev = 1U;
+    SetTextureColorTransformHooks({
+        .Revision = []() noexcept -> uint64_t { return gRev; },
+        .MatchesTexture = [](uint64_t newHash, uint64_t) noexcept -> bool { return newHash == gTargetHash; },
+        .TransformRgba8 = [](uint64_t, uint64_t, uint32_t w, uint32_t h, uint8_t* rgba) noexcept {
+            for (size_t i = 0U; i < static_cast<size_t>(w) * h * 4U; i += 4U) {
+                rgba[i + 0U] = 40U;
+                rgba[i + 1U] = 80U;
+                rgba[i + 2U] = 240U;
+            }
+        },
+        .HasActiveTransform = []() noexcept -> bool { return gTransformActive; },
+        .NeedsLegacyHash = false,
+    });
+
+    // Pass 1: boot with HasActiveTransform()==false so texture decodes untransformed and populates .sbt.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = manifestPath,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+        rt.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 1U);
+    }
+
+    // Pass 2: boot again with HasActiveTransform()==false (loads untransformed BCn from .sbt),
+    // then flip HasActiveTransform() to true live and verify full cache/prewarm invalidation
+    // and clean off-thread RGBA8 re-decode with TransformRgba8 applied.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = manifestPath,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto initial = rt.PollQueued(hash);
+        ASSERT_EQ(initial.State, AzaharTextureResolveState::Ready);
+        ASSERT_NE(initial.Replacement, nullptr);
+        EXPECT_FALSE(initial.Replacement->ColorTransformApplied);
+        EXPECT_TRUE(initial.Replacement->IsBlockCompressed());
+
+        // Enable color transform: untransformed/.sbt entry must immediately be reported stale!
+        gTransformActive = true;
+        gRev = 2U;
+        EXPECT_EQ(rt.PollQueued(hash).State, AzaharTextureResolveState::Missing);
+        {
+            std::vector<std::shared_ptr<const AzaharTextureReplacement>> preupload;
+            rt.CollectReadyBootPrewarmReplacements(rt.PackGeneration(), preupload, 16U);
+            EXPECT_TRUE(preupload.empty());
+            rt.CollectReadyPrewarmReplacements(rt.PackGeneration(), preupload, 16U);
+            EXPECT_TRUE(preupload.empty());
+        }
+
+        const AzaharTextureRequest req{
+            .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+            .NativeBytes = nativeBytes, .UiTexture = false, .SyncWaitMs = 0U,
+        };
+        const auto queued = rt.ResolveOrQueue(req);
+        EXPECT_EQ(queued.State, AzaharTextureResolveState::Pending);
+        rt.WaitForPendingLoads();
+
+        const auto recolored = rt.PollQueued(hash);
+        ASSERT_EQ(recolored.State, AzaharTextureResolveState::Ready);
+        ASSERT_NE(recolored.Replacement, nullptr);
+        EXPECT_TRUE(recolored.Replacement->ColorTransformApplied);
+        EXPECT_EQ(recolored.Replacement->ColorTransformRevision, 2U);
+        EXPECT_EQ(recolored.Replacement->Format, AzaharTexturePixelFormat::Rgba8);
+        ASSERT_NE(recolored.Replacement->Rgba8, nullptr);
+        EXPECT_EQ((*recolored.Replacement->Rgba8)[0], 40U);
+        EXPECT_EQ((*recolored.Replacement->Rgba8)[1], 80U);
+        EXPECT_EQ((*recolored.Replacement->Rgba8)[2], 240U);
+
+        // Disable color transform again: transformed entry must be invalidated and reloaded untransformed.
+        gTransformActive = false;
+        gRev = 3U;
+        EXPECT_EQ(rt.PollQueued(hash).State, AzaharTextureResolveState::Missing);
+        EXPECT_EQ(rt.ResolveOrQueue(req).State, AzaharTextureResolveState::Pending);
+        rt.WaitForPendingLoads();
+        const auto restored = rt.PollQueued(hash);
+        ASSERT_EQ(restored.State, AzaharTextureResolveState::Ready);
+        ASSERT_NE(restored.Replacement, nullptr);
+        EXPECT_FALSE(restored.Replacement->ColorTransformApplied);
+    }
+}

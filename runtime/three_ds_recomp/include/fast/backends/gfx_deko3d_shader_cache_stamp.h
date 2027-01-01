@@ -104,9 +104,9 @@ inline void WriteCompilerStamps(const std::filesystem::path& dir, std::string_vi
 }
 
 // Checks sibling shadercache/precompile-{fast,exact}.stamp for a matching
-// `uam=<identity>` line. This rescues valid compiled/*.dksh caches when a
-// user or FTP client copies compiled/*.dksh without the hidden `.compiler`
-// dotfile.
+// `uam=<identity>` token (either single-line or multi-line stamp format).
+// This rescues valid compiled/*.dksh caches when a user or FTP client copies
+// compiled/*.dksh without the hidden `.compiler` dotfile.
 [[nodiscard]] inline bool SiblingPrecompileStampMatchesCompiler(const std::filesystem::path& compiledDir,
                                                                 std::string_view identity) {
     const std::filesystem::path parent = compiledDir.parent_path();
@@ -120,9 +120,21 @@ inline void WriteCompilerStamps(const std::filesystem::path& dir, std::string_vi
         }
         std::string line;
         while (std::getline(in, line)) {
-            const std::string_view trimmed = TrimStampAsciiWhitespace(line);
-            if (trimmed.size() > 4U && trimmed.substr(0U, 4U) == "uam=" && trimmed.substr(4U) == identity) {
-                return true;
+            std::string_view rest = TrimStampAsciiWhitespace(line);
+            while (!rest.empty()) {
+                const size_t sep = rest.find_first_of(" \t");
+                const std::string_view token =
+                    sep == std::string_view::npos ? rest : rest.substr(0U, sep);
+                if (token.size() > 4U && token.substr(0U, 4U) == "uam=" && token.substr(4U) == identity) {
+                    return true;
+                }
+                if (sep == std::string_view::npos) {
+                    break;
+                }
+                rest.remove_prefix(sep + 1U);
+                while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+                    rest.remove_prefix(1U);
+                }
             }
         }
     }

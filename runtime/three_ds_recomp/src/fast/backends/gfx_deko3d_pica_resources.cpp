@@ -5780,6 +5780,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && polled.Replacement != nullptr) {
             if (alreadyHasReplacement &&
                 (polled.Replacement->PendingAlphaGlyphPatch ||
+                 polled.Replacement->PendingNativeAlphaRgbRepair ||
                  (polled.UpgradePending && polled.Replacement->SourceId == entry.PackSourceId))) {
                 return replacementEntryHandle(entry);
             }
@@ -7586,7 +7587,8 @@ DkResHandle PicaResources::UploadReplacement(
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
     const bool curtainHdDrain = !livePreviewBoosted && CurtainHdDrainActive() && opaqueBlackout;
-    if (curtainHdDrain && (replacementPtr->PendingAlphaGlyphPatch || upgradePending)) {
+    if (curtainHdDrain &&
+        (replacementPtr->PendingAlphaGlyphPatch || replacementPtr->PendingNativeAlphaRgbRepair || upgradePending)) {
         const uint32_t waitMs = EffectiveCurtainHdSyncWaitMs(
             true, CurtainHdDrainRemainingUs(), opaqueBlackout, mSyncPackWaitUsedNsThisFrame);
         if (waitMs != 0U) {
@@ -7763,7 +7765,8 @@ DkResHandle PicaResources::UploadReplacement(
             texture.LastSamplerValid = true;
             texture.LastUsedFrame = mFrame;
             const uint64_t retiredHash = replacement.NativeHash;
-            const bool keepPending = replacement.PendingAlphaGlyphPatch || upgradePending;
+            const bool keepPending =
+                replacement.PendingAlphaGlyphPatch || replacement.PendingNativeAlphaRgbRepair || upgradePending;
             texture.PackHash = retiredHash;
             MarkReplacementGpuResident(texture);
             texture.PackNeedsResolve = false;
@@ -8032,7 +8035,8 @@ DkResHandle PicaResources::UploadReplacement(
     mStats.TextureReplacementBytes += stagingBytes;
     ++mStats.TextureReplacements;
     const uint64_t retiredHash = replacement.NativeHash;
-    const bool pendingAlphaPatch = replacement.PendingAlphaGlyphPatch;
+    const bool pendingAlphaPatch =
+        replacement.PendingAlphaGlyphPatch || replacement.PendingNativeAlphaRgbRepair;
     const bool keepPending = pendingAlphaPatch || upgradePending;
     texture.PackHash = retiredHash;
     MarkReplacementGpuResident(texture);

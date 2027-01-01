@@ -3561,7 +3561,12 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
                 }
             }
         } else {
-            pendingNativeAlphaRgbRepair = true;
+            const uint64_t approxNativeBytes =
+                static_cast<uint64_t>(nativeWidth) * static_cast<uint64_t>(nativeHeight) *
+                (nativeFormat == 0U ? 4ULL : (nativeFormat == 13U ? 1ULL : 2ULL));
+            if (nativeWidth == 0U || nativeHeight == 0U || approxNativeBytes <= (2ULL << 20U)) {
+                pendingNativeAlphaRgbRepair = true;
+            }
         }
     }
 
@@ -5553,6 +5558,7 @@ class AzaharTexturePackRuntime::Impl {
             const auto& repl = *it->second;
             if (repl.SourceId == 0U || repl.Generation != expectedGeneration ||
                 repl.PendingAlphaGlyphPatch || repl.PendingNativeAlphaRgbRepair ||
+                IsReplacementColorTransformStale(repl) ||
                 repl.BasePixelSpan().empty()) {
                 return;
             }
@@ -5598,6 +5604,7 @@ class AzaharTexturePackRuntime::Impl {
             const auto& repl = *ptr;
             if (repl.SourceId == 0U || repl.Generation != expectedGeneration ||
                 repl.PendingAlphaGlyphPatch || repl.PendingNativeAlphaRgbRepair ||
+                IsReplacementColorTransformStale(repl) ||
                 repl.BasePixelSpan().empty()) {
                 return;
             }
@@ -5846,6 +5853,7 @@ class AzaharTexturePackRuntime::Impl {
                     cached->second->SourcePath == chosenTexture.Path &&
                     (!request.UiTexture || cached->second->UiTexture) &&
                     !cached->second->PendingAlphaGlyphPatch &&
+                    !cached->second->PendingNativeAlphaRgbRepair &&
                     !IsReplacementColorTransformStale(*cached->second) &&
                     cached->second->Rgba8 != nullptr &&
                     cached->second->Rgba8->size() >=
@@ -6332,6 +6340,8 @@ class AzaharTexturePackRuntime::Impl {
         }
         if (const auto readyIt = mReplacementCache.find(lookupHash);
             readyIt != mReplacementCache.end() && readyIt->second != nullptr &&
+            !cachedStale && !mPendingLoadGenerations.contains(lookupHash) &&
+            !IsReplacementColorTransformStale(*readyIt->second) &&
             request.MipLevel == 0U && !request.NativeBytes.empty() &&
             request.NativeBytes.size() <= (2U << 20U) &&
             !mPendingAlphaPatchHashes.contains(lookupHash)) {
@@ -7210,10 +7220,15 @@ class AzaharTexturePackRuntime::Impl {
     }
 
     static bool IsReplacementColorTransformStale(const AzaharTextureReplacement& replacement) noexcept {
-        if (!replacement.ColorTransformApplied) {
-            return false;
-        }
         const auto& ct = GetTextureColorTransformHooks();
+        if (!replacement.ColorTransformApplied) {
+            if (!ct.ShouldTransform() || (ct.NeedsLegacyHash && replacement.UseNewHash)) {
+                return false;
+            }
+            const uint64_t candNative = replacement.UseNewHash ? replacement.NativeHash : 0U;
+            const uint64_t candLegacy = replacement.UseNewHash ? 0U : replacement.NativeHash;
+            return ct.MatchesTexture(candNative, candLegacy);
+        }
         return !ct.ShouldTransform() || ct.Revision() != replacement.ColorTransformRevision;
     }
 
@@ -7635,7 +7650,32 @@ class AzaharTexturePackRuntime::Impl {
             const bool enforceSwitchLimits = mEnforceSwitchLimits.load(std::memory_order_acquire);
             const TexCacheDecodeOptions texCacheOpts = CaptureTexCacheDecodeOptions(job.AllowTexCache);
             try {
-                if (job.DeferredNativeAlphaRgbRepair) {
+                // Never run native-pixel repair or alpha-atlas glyph patching on
+                // top of an already color-transformed (or stale) replacement:
+                // comparing transformed pixels against untransformed native
+                // bytes misclassifies recolored pixels as premultiplied-alpha
+                // corruption and reverts them. Re-decode cleanly from disk so
+                // native repair/patching always runs before color transforms.
+                const bool needCleanRedecode =
+                    job.DeferredPatchBase->ColorTransformApplied ||
+                    IsReplacementColorTransformStale(*job.DeferredPatchBase);
+                if (needCleanRedecode) {
+                    const uint64_t patchSalt =
+                        job.DeferredNativeAlphaRgbRepair ? 0x517CC1B727220A95ULL : 0x9E3779B97F4A7C15ULL;
+                    uint64_t patchedSourceId = job.SourceId ^ patchSalt;
+                    if (patchedSourceId == 0U || patchedSourceId == job.DeferredPatchBase->SourceId) {
+                        patchedSourceId ^= 0xBF58476D1CE4E5B9ULL;
+                        if (patchedSourceId == 0U) {
+                            patchedSourceId = 1U;
+                        }
+                    }
+                    bool texCacheHit = false;
+                    patched = DecodeReplacement(
+                        job.Texture, job.Hash, job.Generation, job.GenerateMipmaps, job.DownscaleShift,
+                        job.NativeWidth, job.NativeHeight, job.CompactFormats, patchedSourceId,
+                        job.NativeFormat, job.NativeBytes, job.UiTexture, job.MaxWorldDimension,
+                        enforceSwitchLimits, &texCacheOpts, &texCacheHit, &encodeJob);
+                } else if (job.DeferredNativeAlphaRgbRepair) {
                     patched = ApplyDeferredNativeAlphaRgbRepair(
                         *job.DeferredPatchBase, job.Texture, job.NativeFormat, job.NativeWidth, job.NativeHeight,
                         job.NativeBytes, job.DownscaleShift, job.MaxWorldDimension, enforceSwitchLimits,
@@ -7655,7 +7695,8 @@ class AzaharTexturePackRuntime::Impl {
             }
             std::scoped_lock lock(mMutex);
             mPendingAlphaPatchHashes.erase(job.Hash);
-            if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures && patched != nullptr) {
+            if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures && patched != nullptr &&
+                !mPendingLoadGenerations.contains(job.Hash) && !IsReplacementColorTransformStale(*patched)) {
                 ReleaseOverlayResidentAccountingLocked(job.Hash);
                 mReplacementCache.insert_or_assign(job.Hash, std::move(patched));
                 SyncLoadedTexturesLocked();

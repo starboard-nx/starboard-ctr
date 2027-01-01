@@ -4241,7 +4241,8 @@ bool ShaderPrecompileStampIsCompatible(std::string_view stamp,
                                        uint64_t codeSize,
                                        uint32_t minCompatibleRecipeVersion,
                                        uint32_t currentRecipeVersion,
-                                       uint64_t extraStatesFingerprint) {
+                                       uint64_t extraStatesFingerprint,
+                                       bool requireExactExtraStates) {
     uint32_t existingVersion = 0U;
     if (!ParseShaderPrecompileStampRecipeVersion(stamp, existingVersion)) {
         return false;
@@ -4253,8 +4254,37 @@ bool ShaderPrecompileStampIsCompatible(std::string_view stamp,
     if (existingVersion < effectiveMin || existingVersion > currentRecipeVersion) {
         return false;
     }
-    return stamp == BuildShaderPrecompileStamp(
-                        uamIdentity, fastMath, romfsSize, codeSize, existingVersion, extraStatesFingerprint);
+    if (requireExactExtraStates) {
+        return stamp == BuildShaderPrecompileStamp(
+                            uamIdentity, fastMath, romfsSize, codeSize, existingVersion, extraStatesFingerprint);
+    }
+    const std::string baseStamp =
+        BuildShaderPrecompileStamp(uamIdentity, fastMath, romfsSize, codeSize, existingVersion, 0ULL);
+    if (stamp == baseStamp) {
+        return true;
+    }
+    if (baseStamp.empty() || baseStamp.back() != '\n') {
+        return false;
+    }
+    const std::string_view basePrefix(baseStamp.data(), baseStamp.size() - 1U);
+    constexpr std::string_view kExtraPrefix = " extra=";
+    constexpr size_t kExtraHexDigits = 16U;
+    if (stamp.size() != basePrefix.size() + kExtraPrefix.size() + kExtraHexDigits + 1U ||
+        stamp.back() != '\n' ||
+        stamp.substr(0U, basePrefix.size()) != basePrefix ||
+        stamp.substr(basePrefix.size(), kExtraPrefix.size()) != kExtraPrefix) {
+        return false;
+    }
+    const std::string_view hexPart =
+        stamp.substr(basePrefix.size() + kExtraPrefix.size(), kExtraHexDigits);
+    for (const char ch : hexPart) {
+        const bool isHex =
+            (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+        if (!isHex) {
+            return false;
+        }
+    }
+    return true;
 }
 
 double EstimatePrecompileRemainingSeconds(size_t doneVert,
@@ -4738,7 +4768,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     if (hasValidExistingPack && !existingStamp.empty()) {
         if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
                                               minCompatibleRecipe, kSwitchShaderPrecompileRecipeVersion,
-                                              extraStatesFingerprint)) {
+                                              extraStatesFingerprint, /*requireExactExtraStates=*/false)) {
             const auto [useV8, useV9, useV10, useV11] = applyExistingPackDialect();
             SetActiveShaderPackRecipeVersion(existingStampRecipe);
             // Clean any leftover boot partial logs only when actually present
@@ -4749,6 +4779,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             if (existingStampRecipe >= kSwitchShaderPrecompileRecipeVersion) {
                 if (sawV8BgPart) std::filesystem::remove(v8BgPartPath, rmEc);
                 if (sawV8BgStamp) std::filesystem::remove(v8BgStampPath, rmEc);
+                if (v8Override == FastMathV8Override::ForceV8) {
+                    std::filesystem::remove(switchRootDir / "config" / "shader_fast_v8", rmEc);
+                    InvalidateSwitchBootConfigDirIndex();
+                }
             } else if (ShouldStartBackgroundV8Upgrade(
                            true, true, bgUpgradeOptIn, fastMath,
                            hasValidExistingPack, existingStampRecipe, v8Override)) {
@@ -5315,6 +5349,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     if (targetRecipe >= kSwitchShaderPrecompileRecipeVersion) {
         std::filesystem::remove(v8BgPartPath, rmEc);
         std::filesystem::remove(v8BgStampPath, rmEc);
+        if (v8Override == FastMathV8Override::ForceV8) {
+            std::filesystem::remove(switchRootDir / "config" / "shader_fast_v8", rmEc);
+            InvalidateSwitchBootConfigDirIndex();
+        }
     }
 
     const double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - totalStart).count();

@@ -414,10 +414,13 @@ void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileSha
                                                         bool fastMath);
 
 // Returns true when an existing stamp matches the compiler, fast-math mode,
-// game dump sizes, and optional extra_fragment_states fingerprint with a recipe
-// version in [minCompatibleRecipeVersion, currentRecipeVersion] so OTA updates
-// can skip re-scanning RomFS entirely. Passing 0 for minCompatibleRecipeVersion
-// requires an exact match.
+// and game dump sizes with a recipe version in
+// [minCompatibleRecipeVersion, currentRecipeVersion] so OTA updates can skip
+// re-scanning RomFS entirely. Passing 0 for minCompatibleRecipeVersion
+// requires an exact recipe match. By default (requireExactExtraStates=false),
+// an optional well-formed ` extra=<16hex>` suffix is ignored so legacy stamps
+// and extra_fragment_states.txt updates never force a blocking boot rebuild;
+// offline/strict callers may pass requireExactExtraStates=true.
 [[nodiscard]] bool ShaderPrecompileStampIsCompatible(
     std::string_view stamp,
     std::string_view uamIdentity,
@@ -426,7 +429,8 @@ void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileSha
     uint64_t codeSize,
     uint32_t minCompatibleRecipeVersion,
     uint32_t currentRecipeVersion = kSwitchShaderPrecompileRecipeVersion,
-    uint64_t extraStatesFingerprint = 0U);
+    uint64_t extraStatesFingerprint = 0U,
+    bool requireExactExtraStates = false);
 
 // Number of concurrent UAM compiler worker threads spawned on Switch during
 // boot precompile across all 3 application cores (Cores 0, 1, 2).
