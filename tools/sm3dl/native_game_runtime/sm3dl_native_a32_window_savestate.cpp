@@ -1503,6 +1503,24 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     autoSaveThumbReady = false;
     preMat.Reset();
     autoSavestateScheduler.NoteStarted();
+    {
+      // Telemetry of this capture (the render thread logs it as a marker).
+      const auto metrics = Sm3dlNativeGame::GetAutoSavestateMetrics();
+      const double captureNs = metrics.LastCaptureSeconds * 1.0e9;
+      autoSaveLastCaptureNs.store(
+          captureNs > 0.0 && captureNs < 1.0e12
+              ? static_cast<uint64_t>(captureNs)
+              : uint64_t{0U},
+          std::memory_order_relaxed);
+      autoSaveLastDirtyBytes.store(metrics.LastCaptureIncremental
+                                       ? metrics.LastDirtyBytesCopied
+                                       : metrics.LastPayloadBytes,
+                                   std::memory_order_relaxed);
+      autoSaveLastPresyncSkippedPages.store(metrics.LastPresyncSkippedPages,
+                                            std::memory_order_relaxed);
+      autoSaveLastIncremental.store(metrics.LastCaptureIncremental,
+                                    std::memory_order_relaxed);
+    }
     autoSaveCaptureGeneration.fetch_add(1U, std::memory_order_release);
     break;
   case Sm3dlNativeGame::AutoSavestateStatus::SkippedBusy:

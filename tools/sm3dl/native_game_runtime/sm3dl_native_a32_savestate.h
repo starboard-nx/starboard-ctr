@@ -368,6 +368,16 @@ struct AutoSavestateMetrics {
     uint64_t ShadowFullFallbackCaptures = 0U;
     uint64_t LastDirtyPagesCopied = 0U;
     uint64_t LastDirtyBytesCopied = 0U;
+    // Budgeted pre-sync (TickAutoSavestateShadowMirror): bytes copied in all
+    // slices, in the last slice and in the largest slice so far.
+    uint64_t ShadowPreSyncBytesCopied = 0U;
+    uint64_t LastPreSyncSliceBytes = 0U;
+    uint64_t MaxPreSyncSliceBytes = 0U;
+    // Final capture: pages dirty since the mirror's base generation that the
+    // pre-sync had already copied (per-page synced generation), so skipped.
+    uint64_t LastPresyncSkippedPages = 0U;
+    // The last capture used the shadow mirror (false: full fallback copy).
+    bool LastCaptureIncremental = false;
     bool LastCaptureUsedParallelPool = false;
     bool LastSuccess = true;
     std::string LastError;

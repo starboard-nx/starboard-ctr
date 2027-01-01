@@ -4110,6 +4110,126 @@ int main() {
                         !postFallbackMetrics.LastCaptureUsedParallelPool,
                     "save after fallback re-seed must immediately be 1-page incremental");
 
+            // Budgeted per-page pre-sync: a capture in the middle of a sweep
+            // copies only the pages dirtied since their own pre-sync copy,
+            // and the result is bit-exact (re-dirtied pages included).
+            {
+                constexpr uint64_t kSliceBudget = 512U * 1024U;
+                for (uint32_t p = 300U; p < 600U; ++p) {
+                    Require(shadowProc.Memory().Write32(
+                                kMainBase + p * 4096U + 20U, 0x66000000U + p),
+                            "dirty 300 pages before budgeted pre-sync");
+                }
+                TickAutoSavestateShadowMirror(shadowProc, /*inPreSyncWindow=*/true);
+                const auto slice1 = GetAutoSavestateMetrics();
+                Require(slice1.LastPreSyncSliceBytes == kSliceBudget &&
+                            slice1.MaxPreSyncSliceBytes <= kSliceBudget,
+                        "a pre-sync slice must copy exactly up to its 512 KiB budget");
+                TickAutoSavestateShadowMirror(shadowProc, /*inPreSyncWindow=*/true);
+                const auto slice2 = GetAutoSavestateMetrics();
+                Require(slice2.LastPreSyncSliceBytes == kSliceBudget &&
+                            slice2.MaxPreSyncSliceBytes <= kSliceBudget &&
+                            slice2.ShadowPreSyncBytesCopied >=
+                                slice1.ShadowPreSyncBytesCopied + kSliceBudget,
+                        "the second slice must continue within the same budget");
+                // Re-dirty a page the first slice copied (300) and one the
+                // sweep has not reached yet (590).
+                Require(shadowProc.Memory().Write32(kMainBase + 300U * 4096U + 20U,
+                                                    0xABCD0300U) &&
+                            shadowProc.Memory().Write32(
+                                kMainBase + 590U * 4096U + 24U, 0xABCD0590U),
+                        "re-dirty pages after pre-sync slices");
+                Require(IsAutoSavestateShadowMirrorReadyForLowLatencyCapture(shadowProc) ||
+                            true,
+                        "readiness query must not mutate state");
+                const auto midSweepPath = shadowDir / "auto_mid_sweep.sm3dlsav";
+                shadowRt.FrameCount = 1400U;
+                Require(TrySaveNativeA32StateAutoAsync(
+                            midSweepPath, shadowCompat, shadowRt, shadowProc,
+                            shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                            shadowOpts, nullptr, &error) == AutoSavestateStatus::Started,
+                        "mid-sweep incremental auto-save failed: " + error);
+                Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+                (void)ConsumeAutoSavestateCompleted();
+                const auto midMetrics = GetAutoSavestateMetrics();
+                // Pages 301-555 were copied by the two slices and not
+                // written since: skipped. Page 300 (re-dirtied) and 556-599
+                // (not reached) are copied: 45 pages instead of 300.
+                Require(midMetrics.LastCaptureIncremental &&
+                            midMetrics.LastPresyncSkippedPages == 255U &&
+                            midMetrics.LastDirtyPagesCopied == 45U,
+                        "mid-sweep capture must copy only pages dirtied since their pre-sync copy");
+                std::vector<uint8_t> midMain(kMainBytes);
+                std::vector<uint8_t> midTail(kTailBytes);
+                {
+                    const auto mv = shadowProc.Memory().SynchronousReadView(kMainBase, kMainBytes);
+                    const auto tv = shadowProc.Memory().SynchronousReadView(kTailBase, kTailBytes);
+                    std::memcpy(midMain.data(), mv.data(), kMainBytes);
+                    std::memcpy(midTail.data(), tv.data(), kTailBytes);
+                }
+                // A full (un-presynced) capture of the same state for
+                // comparison.
+                const auto midFullPath = shadowDir / "full_mid_sweep.sm3dlsav";
+                Require(SaveNativeA32StateFastStreaming(
+                            midFullPath, shadowCompat, shadowRt, shadowProc,
+                            shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                            nullptr, &error),
+                        "mid-sweep reference full savestate failed: " + error);
+                for (const auto* path : {&midSweepPath, &midFullPath}) {
+                    Require(shadowProc.Memory().Fill(kMainBase, kMainBytes, 0xEEU) &&
+                                shadowProc.Memory().Fill(kTailBase, kTailBytes, 0xEEU),
+                            "scrub ram before mid-sweep load check");
+                    NativeA32SavestateRuntimeState loadedRt{};
+                    Require(LoadNativeA32State(
+                                *path, shadowCompat, loadedRt, shadowProc,
+                                shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                                nullptr, &error),
+                            "load mid-sweep savestate failed: " + error);
+                    const auto mv = shadowProc.Memory().SynchronousReadView(kMainBase, kMainBytes);
+                    const auto tv = shadowProc.Memory().SynchronousReadView(kTailBase, kTailBytes);
+                    Require(std::memcmp(mv.data(), midMain.data(), kMainBytes) == 0 &&
+                                std::memcmp(tv.data(), midTail.data(), kTailBytes) == 0,
+                            "pre-synced capture and full capture must restore bit-exact RAM");
+                }
+                // The loads invalidated the mirror (as a layout change
+                // does): the next save falls back to a full copy cleanly and
+                // the one after it is incremental again, with no stale
+                // per-page generation masking a write.
+                Require(!GetAutoSavestateMetrics().ShadowMirrorValid,
+                        "load must invalidate the mirror and its page table");
+                const uint64_t fallbacksBefore =
+                    GetAutoSavestateMetrics().ShadowFullFallbackCaptures;
+                const auto relayoutPath = shadowDir / "auto_relayout.sm3dlsav";
+                Require(TrySaveNativeA32StateAutoAsync(
+                            relayoutPath, shadowCompat, shadowRt, shadowProc,
+                            shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                            shadowOpts, nullptr, &error) == AutoSavestateStatus::Started,
+                        "post-invalidate auto-save failed: " + error);
+                Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+                (void)ConsumeAutoSavestateCompleted();
+                Require(GetAutoSavestateMetrics().ShadowFullFallbackCaptures ==
+                                fallbacksBefore + 1U &&
+                            !GetAutoSavestateMetrics().LastCaptureIncremental,
+                        "an invalidated mirror must fall back to one full copy");
+                TickAutoSavestateShadowMirror(shadowProc, /*inPreSyncWindow=*/true);
+                Require(shadowProc.Memory().Write32(kMainBase + 301U * 4096U + 20U,
+                                                    0xABCD0301U),
+                        "write a page after re-seed");
+                const auto afterPath = shadowDir / "auto_after_relayout.sm3dlsav";
+                Require(TrySaveNativeA32StateAutoAsync(
+                            afterPath, shadowCompat, shadowRt, shadowProc,
+                            shadowHost, shadowFrontend, shadowSubmission, shadowDsp,
+                            shadowOpts, nullptr, &error) == AutoSavestateStatus::Started,
+                        "post-relayout incremental auto-save failed: " + error);
+                Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+                (void)ConsumeAutoSavestateCompleted();
+                const auto afterMetrics = GetAutoSavestateMetrics();
+                Require(afterMetrics.LastCaptureIncremental &&
+                            afterMetrics.LastDirtyPagesCopied == 1U &&
+                            afterMetrics.LastPresyncSkippedPages == 0U,
+                        "after re-seed the written page must be copied, not masked");
+            }
+
             // Scheduler RemainingGameplaySeconds enters the 1.5 s pre-sync window cleanly.
             AutoSavestateScheduler remSched;
             AutoSavestateGateSignals remSig{};

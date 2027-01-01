@@ -267,6 +267,79 @@ struct DynamicResolutionPairingTracker {
 }
 
 // Applies the backend- and pacing-specific dynamic resolution tuning profile.
+// Pair-budget pressure (console flight logs, 2026-12-31): on heavy stages
+// the step frame's GPU time was about 12.0 ms, under every solo GPU
+// threshold of the controller, while the serial chain of one step (game
+// thread 16.4 + render thread 5.8 + GPU 12.0 = 34.2 ms) overran the 33.3 ms
+// pair: 229 missed refreshes and 78 two-frame (50 ms) cascades with the
+// scale held at its maximum through 65 hitches in a row. When the pair is
+// late for kDrsPairPressureMinLatePairs step results in a row AND the GPU is
+// a real part of it (step GPU >= kDrsPairPressureMinStepGpuMs, so fewer
+// pixels do buy back time), the controller is shown the chain's overrun
+// instead of the GPU pair alone. Capped at kDrsPairPressureCapFraction of
+// the budget minus HiddenGpuMs (the controller adds it back): one level at
+// a time, never the two-level severe drop. On-time pairs are untouched.
+inline constexpr double kDrsPairPressureMinStepGpuMs = 9.5;
+inline constexpr uint32_t kDrsPairPressureMinLatePairs = 2U;
+inline constexpr double kDrsPairPressureCapFraction = 1.04;
+
+// Finite and >= 0 by the exponent bits (the Switch build folds isfinite).
+[[nodiscard]] inline bool DrsPressureValueUsable(double value) noexcept {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &value, sizeof bits);
+  return ((bits >> 52) & 0x7FFU) != 0x7FFU && value >= 0.0;
+}
+
+// pairGpuMs: what ObservePair would be given (the paired GPU cost).
+// stepGpuMs: the step frame's GPU time. gameMs / renderMs: the game thread's
+// and the render thread's busy time of that step. budgetMs: the pair budget.
+// consecutiveLatePairs: step results in a row whose tail missed the swap
+// (this one included; 0 when this one was on time).
+[[nodiscard]] inline double EffectiveDrsPressureMsForPair(
+    double pairGpuMs, double stepGpuMs, double gameMs, double renderMs,
+    double budgetMs, uint32_t consecutiveLatePairs,
+    double hiddenGpuMs = 0.0) noexcept {
+  if (consecutiveLatePairs < kDrsPairPressureMinLatePairs)
+    return pairGpuMs;
+  if (!DrsPressureValueUsable(pairGpuMs) || !DrsPressureValueUsable(stepGpuMs) ||
+      !DrsPressureValueUsable(gameMs) || !DrsPressureValueUsable(renderMs) ||
+      !DrsPressureValueUsable(budgetMs) || !(budgetMs > 0.0))
+    return pairGpuMs;
+  if (stepGpuMs < kDrsPairPressureMinStepGpuMs)
+    return pairGpuMs;
+  const double chainMs = gameMs + renderMs + stepGpuMs;
+  if (!(chainMs > budgetMs))
+    return pairGpuMs;
+  const double hidden =
+      DrsPressureValueUsable(hiddenGpuMs) ? hiddenGpuMs : 0.0;
+  const double capMs = kDrsPairPressureCapFraction * budgetMs - hidden;
+  return std::max(pairGpuMs, std::min(chainMs, capMs));
+}
+
+// Keeps the late streak between step results (render thread).
+struct DrsPairPressureTracker {
+  uint32_t LateStreak = 0U;
+  uint64_t Applied = 0U;
+  void Reset() noexcept { LateStreak = 0U; }
+  [[nodiscard]] double Observe(double pairGpuMs, double stepGpuMs,
+                               double gameMs, double renderMs,
+                               double budgetMs, bool lateNow,
+                               double hiddenGpuMs = 0.0) noexcept {
+    if (lateNow) {
+      if (LateStreak < 0xFFFFFFFFU)
+        ++LateStreak;
+    } else {
+      LateStreak = 0U;
+    }
+    const double pressure = EffectiveDrsPressureMsForPair(
+        pairGpuMs, stepGpuMs, gameMs, renderMs, budgetMs, LateStreak,
+        hiddenGpuMs);
+    if (pressure != pairGpuMs)
+      ++Applied;
+    return pressure;
+  }
+};
+
 // Leaves DynamicResolutionConfig's default struct fields untouched so legacy
 // callers and GL unit tests retain their exact defaults.
 inline void ApplyDynamicResolutionBackendProfile(

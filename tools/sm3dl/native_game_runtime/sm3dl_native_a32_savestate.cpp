@@ -366,6 +366,10 @@ constexpr size_t kParallelCopyPoolMinimumBytes = size_t{2U} << 20U;
 constexpr size_t kShadowSeedPagesPerFrame = 64U;
 constexpr size_t kShadowSeedPreSyncPagesPerFrame = 128U;
 constexpr size_t kShadowPreSyncDirtyPagesPerFrame = 128U;
+// Byte budget of one pre-sync slice (the 128 pages above): about 0.25 to
+// 0.4 ms of copying on the console's cores.
+constexpr size_t kShadowPreSyncDirtyBytesPerFrame =
+    kShadowPreSyncDirtyPagesPerFrame * 4096U;
 
 inline void PaceAutoSaveBackgroundChunk(
     bool enabled, const std::atomic<bool>* suppressed) noexcept {
@@ -790,6 +794,60 @@ struct AutoSavestateShadowMirror {
     // Reusable scratch for dirty page collection during final capture (0 steady-state allocs).
     std::vector<std::pair<size_t, size_t>> DirtyPageScratch;
 
+    // Per region, per 4 KiB state page: the page's write generation read
+    // BEFORE its last copy into the mirror (0: not copied since BaseGen).
+    // A page is in the mirror as of max(BaseGen, PageSyncedGen) and needs a
+    // copy only when its generation is above that. Reading the generation
+    // before the copy keeps this exact when the page is written during or
+    // after the copy: its generation then rises above the recorded one.
+    // Cleared with the mirror: a new memory object restarts generations.
+    std::vector<std::vector<uint64_t>> PageSyncedGen;
+
+    [[nodiscard]] uint64_t SyncedGenOf(size_t region, size_t page) const noexcept {
+        if (region >= PageSyncedGen.size() || page >= PageSyncedGen[region].size()) {
+            return 0U;
+        }
+        return PageSyncedGen[region][page];
+    }
+    void NoteSynced(size_t region, size_t page, uint64_t genBefore) noexcept {
+        if (region < PageSyncedGen.size() && page < PageSyncedGen[region].size()) {
+            PageSyncedGen[region][page] = genBefore;
+        }
+    }
+    // Sizes the per-page table to Layout (zeros). False on allocation failure.
+    bool ResetPageSync() noexcept {
+        try {
+            PageSyncedGen.resize(Layout.size());
+            for (size_t i = 0U; i < Layout.size(); ++i) {
+                const auto& key = Layout[i];
+                const size_t pages =
+                    (key.Omitted || key.Size == 0U)
+                        ? size_t{0U}
+                        : ((key.Size - 1U) / 4096U) + 1U;
+                PageSyncedGen[i].assign(pages, 0U);
+            }
+            return true;
+        } catch (...) {
+            PageSyncedGen.clear();
+            return false;
+        }
+    }
+    [[nodiscard]] bool PageSyncMatchesLayout() const noexcept {
+        if (PageSyncedGen.size() != Layout.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < Layout.size(); ++i) {
+            const auto& key = Layout[i];
+            const size_t pages = (key.Omitted || key.Size == 0U)
+                                     ? size_t{0U}
+                                     : ((key.Size - 1U) / 4096U) + 1U;
+            if (PageSyncedGen[i].size() != pages) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void Invalidate() noexcept {
         BoundMemory = nullptr;
         Layout.clear();
@@ -806,8 +864,12 @@ struct AutoSavestateShadowMirror {
         SweepRegionIdx = 0U;
         SweepPageIdx = 0U;
         PreSyncReady = false;
+        PageSyncedGen.clear();
     }
 };
+
+static_assert(kStateV4PageSize == 4096U,
+              "AutoSavestateShadowMirror page tables assume 4 KiB state pages");
 
 struct WarmImmutableCodeSpan {
     uint32_t BaseAddress = 0U;
@@ -4008,6 +4070,8 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
         bool usedIncrementalShadow = false;
         uint64_t dirtyPagesCopied = 0U;
         uint64_t dirtyBytesCopied = 0U;
+        // Pages dirty since BaseGen that a pre-sync slice already copied.
+        uint64_t presyncedPagesSkipped = 0U;
 
         const auto& memory = process.Memory();
         std::vector<AutoSavestateShadowMirror::RegionKey> currentLayout;
@@ -4181,8 +4245,16 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
                         static_cast<size_t>(key.BaseAddress) >>
                         kGuestPageShift;
                     for (size_t p = 0U; p < pageCount; ++p) {
-                        if (memory.GuestPageWriteGeneration(baseGuestPage + p) >
-                            baseGen) {
+                        const uint64_t pageGen =
+                            memory.GuestPageWriteGeneration(baseGuestPage + p);
+                        if (pageGen <= baseGen) {
+                            continue;
+                        }
+                        if (pageGen <= mgr.ShadowMirror.SyncedGenOf(regionIdx, p)) {
+                            ++presyncedPagesSkipped;
+                            continue;
+                        }
+                        {
                             const size_t pageStart = p * kStateV4PageSize;
                             const size_t pageLen = std::min<size_t>(
                                 kStateV4PageSize, key.Size - pageStart);
@@ -4200,7 +4272,10 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
                         const uint64_t pageGen = QueryV4PageWriteGen(
                             memory, key.BaseAddress, pageStart, pageLen,
                             unusedDeferred, unusedMinGen);
-                        if (pageGen > baseGen) {
+                        if (pageGen > baseGen &&
+                            pageGen <= mgr.ShadowMirror.SyncedGenOf(regionIdx, p)) {
+                            ++presyncedPagesSkipped;
+                        } else if (pageGen > baseGen) {
                             dirtyPages.emplace_back(regionIdx, p);
                             dirtyBytesCopied += pageLen;
                         }
@@ -4392,6 +4467,8 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
             mgr.Metrics.LastDirtyPagesCopied = dirtyPagesCopied;
             mgr.Metrics.LastDirtyBytesCopied = dirtyBytesCopied;
             mgr.Metrics.LastCaptureUsedParallelPool = usedParallelPool;
+            mgr.Metrics.LastPresyncSkippedPages = presyncedPagesSkipped;
+            mgr.Metrics.LastCaptureIncremental = usedIncrementalShadow;
         }
         {
             std::scoped_lock lock(mgr.JobMutex);
@@ -4737,6 +4814,10 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
                 mgr.ShadowMirror.SeedRegionIdx = 0U;
                 mgr.ShadowMirror.SeedPageIdx = 0U;
                 mgr.ShadowMirror.SweepActive = false;
+                if (!mgr.ShadowMirror.ResetPageSync()) {
+                    mgr.ShadowMirror.Invalidate();
+                    return;
+                }
             }
 
             const size_t pageBudget = inPreSyncWindow
@@ -4765,9 +4846,10 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
                         std::min<size_t>(kStateV4PageSize, key.Size - pageStart);
                     bool anyDeferred = false;
                     uint64_t minDeferredGen = 0U;
-                    (void)QueryV4PageWriteGen(memory, key.BaseAddress,
-                                              pageStart, pageLen, anyDeferred,
-                                              minDeferredGen);
+                    // Read before the copy (see PageSyncedGen).
+                    const uint64_t genBefore = QueryV4PageWriteGen(
+                        memory, key.BaseAddress, pageStart, pageLen,
+                        anyDeferred, minDeferredGen);
                     if (anyDeferred) {
                         if (minDeferredGen == 0U) {
                             mgr.ShadowMirror.Invalidate();
@@ -4778,6 +4860,7 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
                     } else {
                         StreamCopyPageNonTemporal(dstBase + pageStart,
                                                   srcBase + pageStart, pageLen);
+                        mgr.ShadowMirror.NoteSynced(rIdx, p, genBefore);
                         ++pagesCopied;
                     }
                     ++mgr.ShadowMirror.SeedPageIdx;
@@ -4817,6 +4900,13 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
             mgr.Metrics.ShadowMirrorValid = false;
             return;
         }
+        if (!mgr.ShadowMirror.PageSyncMatchesLayout() &&
+            !mgr.ShadowMirror.ResetPageSync()) {
+            mgr.ShadowMirror.Invalidate();
+            std::scoped_lock metricsLock(mgr.MetricsMutex);
+            mgr.Metrics.ShadowMirrorValid = false;
+            return;
+        }
         if (!inPreSyncWindow) {
             mgr.ShadowMirror.SweepActive = false;
             return;
@@ -4826,7 +4916,10 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
                 mgr.ShadowMirror.PreSyncReady = true;
                 return;
             }
-            mgr.ShadowMirror.PreSyncReady = false;
+            // A new sweep keeps PreSyncReady: with per-page synced
+            // generations a capture in the middle of a sweep copies only the
+            // pages written since their own last copy, so a completed sweep
+            // stays good until the next capture.
             mgr.ShadowMirror.SweepActive = true;
             mgr.ShadowMirror.SweepStartGen = cert;
             mgr.ShadowMirror.SweepSafeGen = cert;
@@ -4837,8 +4930,13 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
         const uint64_t baseGen = mgr.ShadowMirror.BaseGen;
         const bool hasDeferred = memory.HasDeferredWrites();
         size_t dirtyCopied = 0U;
+        size_t dirtyBytes = 0U;
+        // Strict byte budget: a page is copied only if it still fits.
+        const auto budgetLeft = [&]() noexcept {
+            return dirtyBytes + kStateV4PageSize <= kShadowPreSyncDirtyBytesPerFrame;
+        };
         while (mgr.ShadowMirror.SweepRegionIdx < mgr.ShadowMirror.Layout.size() &&
-               dirtyCopied < kShadowPreSyncDirtyPagesPerFrame) {
+               budgetLeft()) {
             const size_t rIdx = mgr.ShadowMirror.SweepRegionIdx;
             const auto& key = mgr.ShadowMirror.Layout[rIdx];
             if (key.Omitted || key.Size == 0U) {
@@ -4855,18 +4953,23 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
             const size_t baseGuestPage =
                 static_cast<size_t>(key.BaseAddress) >>
                 kGuestPageShift;
-            while (mgr.ShadowMirror.SweepPageIdx < pageCount &&
-                   dirtyCopied < kShadowPreSyncDirtyPagesPerFrame) {
+            while (mgr.ShadowMirror.SweepPageIdx < pageCount && budgetLeft()) {
                 const size_t p = mgr.ShadowMirror.SweepPageIdx;
                 const size_t pageStart = p * kStateV4PageSize;
                 const size_t pageLen =
                     std::min<size_t>(kStateV4PageSize, key.Size - pageStart);
+                const uint64_t inMirrorGen =
+                    std::max(baseGen, mgr.ShadowMirror.SyncedGenOf(rIdx, p));
                 if (aligned && !hasDeferred) {
-                    if (memory.GuestPageWriteGeneration(baseGuestPage + p) >
-                        baseGen) {
+                    // Read before the copy (see PageSyncedGen).
+                    const uint64_t genBefore =
+                        memory.GuestPageWriteGeneration(baseGuestPage + p);
+                    if (genBefore > inMirrorGen) {
                         StreamCopyPageNonTemporal(dstBase + pageStart,
                                                   srcBase + pageStart, pageLen);
+                        mgr.ShadowMirror.NoteSynced(rIdx, p, genBefore);
                         ++dirtyCopied;
+                        dirtyBytes += pageLen;
                     }
                 } else {
                     bool anyDeferred = false;
@@ -4883,10 +4986,12 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
                         }
                         mgr.ShadowMirror.SweepSafeGen = std::min(
                             mgr.ShadowMirror.SweepSafeGen, minDeferredGen - 1U);
-                    } else if (pageGen > baseGen) {
+                    } else if (pageGen > inMirrorGen) {
                         StreamCopyPageNonTemporal(dstBase + pageStart,
                                                   srcBase + pageStart, pageLen);
+                        mgr.ShadowMirror.NoteSynced(rIdx, p, pageGen);
                         ++dirtyCopied;
+                        dirtyBytes += pageLen;
                     }
                 }
                 ++mgr.ShadowMirror.SweepPageIdx;
@@ -4912,6 +5017,10 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
             std::scoped_lock metricsLock(mgr.MetricsMutex);
             ++mgr.Metrics.ShadowPreSyncSlices;
             mgr.Metrics.ShadowPreSyncPagesCopied += dirtyCopied;
+            mgr.Metrics.ShadowPreSyncBytesCopied += dirtyBytes;
+            mgr.Metrics.LastPreSyncSliceBytes = dirtyBytes;
+            mgr.Metrics.MaxPreSyncSliceBytes =
+                std::max<uint64_t>(mgr.Metrics.MaxPreSyncSliceBytes, dirtyBytes);
             mgr.Metrics.ShadowMirrorValid = mgr.ShadowMirror.Valid;
         }
     } catch (...) {
@@ -4937,8 +5046,10 @@ bool IsAutoSavestateShadowMirrorReadyForLowLatencyCapture(
     if (cert == 0U) {
         return true; // Write tracking inactive: do not defer indefinitely.
     }
+    // A sweep in progress does not make the mirror unready once one has
+    // completed since the last capture (per-page synced generations).
     return mgr.ShadowMirror.Valid && !mgr.ShadowMirror.Seeding &&
-           !mgr.ShadowMirror.SweepActive && mgr.ShadowMirror.PreSyncReady &&
+           mgr.ShadowMirror.PreSyncReady &&
            mgr.ShadowMirror.BoundMemory == &memory &&
            cert >= mgr.ShadowMirror.BaseGen;
 }

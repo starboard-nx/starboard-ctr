@@ -374,10 +374,11 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
   // config/fps60_mode: at the locked 30 every in-between frame is
   // dropped (the step image again); otherwise the per-frame
   // governor (which drops single frames only in legacy).
-  auto level =
-      cadenceGovernor.DropsInBetween()
-          ? Sm3dlNativeGame::InterpolatedSampleLevel::Dropped
-          : interpolationPacing.Decide();
+  // The level was decided once for the pair by its step frame
+  // (InterpolationPacingGovernor::DecidePair), so the step picture and this
+  // one agree; a frame without a step decision decides for itself.
+  auto level = interpolationPacing.DecideInBetween(
+      cadenceGovernor.DropsInBetween());
   if (!transitionAvailable) {
     level = Sm3dlNativeGame::InterpolatedSampleLevel::Dropped;
   }
@@ -1002,10 +1003,18 @@ void NativeA32WindowSession::PresentVisualFrame(
         } renderCost{renderFrameCpuMs, lastStepPrePrepareWaitMs};
         GpuFrameTimer().BeginFrame();
         EnsureInterpolationPacing();
+        // A new step decides its pair's in-between level now, once: the
+        // step picture (half-way sample or direct frame) and the in-between
+        // picture that follows then always agree.
+        if (completedFrame != nullptr && visualInterpolationEnabled) {
+          (void)interpolationPacing.DecidePair(
+              cadenceGovernor.DropsInBetween());
+        }
         const bool dropInBetweenThisStep =
             visualInterpolationEnabled &&
             Sm3dlNativeGame::ShouldBypassInterpolationStepPrepare(
-                cadenceGovernor.DropsInBetween(),
+                cadenceGovernor.DropsInBetween() &&
+                    !interpolationPacing.PairDecision().has_value(),
                 interpolationPacing.NextInBetweenWillDrop());
         if (completedFrame != nullptr && visualInterpolationEnabled) {
           interpolationBypassForPrePrepare.store(dropInBetweenThisStep,

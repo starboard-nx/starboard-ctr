@@ -890,7 +890,221 @@ void TestNextInBetweenWillDropMatchesDecide() {
   CHECK(recoveredCleanly);
 }
 
+// Half-lead picture model of one pair: the step frame shows the half-way
+// sample n-0.5 when it prepared the transition, or the direct frame n when
+// it bypassed (predicted drop); the in-between frame shows n, or repeats
+// the step picture when it is dropped. Returns the largest forward move
+// between consecutive pictures (in steps) and counts disagreements.
+struct PairTrace {
+  double LastPicture = -1.0;
+  double LargestMove = 0.0;
+  int Disagreements = 0;
+  int DropPairs = 0;
+  bool Backwards = false;
+  void Add(double picture) {
+    if (LastPicture >= 0.0) {
+      const double move = picture - LastPicture;
+      LargestMove = std::max(LargestMove, move);
+      if (move < -1.0e-9)
+        Backwards = true;
+    }
+    LastPicture = picture;
+  }
+  void Pair(int step, bool stepPredictedDrop, InterpolatedSampleLevel actual) {
+    const double stepPicture = stepPredictedDrop ? step : step - 0.5;
+    Add(stepPicture);
+    const bool dropped = actual == InterpolatedSampleLevel::Dropped;
+    Add(dropped ? stepPicture : static_cast<double>(step));
+    if (stepPredictedDrop != dropped)
+      ++Disagreements;
+    if (dropped)
+      ++DropPairs;
+  }
+};
+
+// Light, then heavy over several probe intervals, then light again.
+double LoadProfileStepMs(int pair) {
+  if (pair < 20)
+    return 10.0;
+  if (pair < 260)
+    return 22.0;
+  return 10.0;
+}
+
+void TestOldFlowJumpsOnTheThirdOverBudgetStep() {
+  // The former flow (prediction on the step frame, Decide() on the
+  // in-between frame) disagrees on the DropAfter-th over-budget pair: the
+  // step drew n-0.5, the in-between repeated it, the next step drew n+1:
+  // a move of 1.5 steps. This pins the fault the pair decision removes.
+  auto gov = Make();
+  PairTrace trace;
+  for (int pair = 0; pair < 300; ++pair) {
+    const double stepMs = LoadProfileStepMs(pair);
+    gov.ObserveStep(stepMs);
+    const bool predicted = gov.NextInBetweenWillDrop();
+    const auto actual = gov.Decide();
+    trace.Pair(pair, predicted, actual);
+    gov.ObserveInterpolated(actual, Costs(actual, stepMs, 0.7 * stepMs));
+  }
+  CHECK(trace.Disagreements >= 1);
+  CHECK(trace.LargestMove >= 1.5 - 1.0e-9);
+}
+
+void TestPairDecisionAgreesOnEveryPair() {
+  auto gov = Make();
+  PairTrace trace;
+  int stepPrediction = 0;
+  for (int pair = 0; pair < 300; ++pair) {
+    const double stepMs = LoadProfileStepMs(pair);
+    gov.ObserveStep(stepMs);
+    // Step frame: decide the pair once, then ask as the present path does.
+    const auto decided = gov.DecidePair(false);
+    const bool predicted = gov.NextInBetweenWillDrop();
+    CHECK(predicted == (decided == InterpolatedSampleLevel::Dropped));
+    // Asking again (the render lambda of a non-step frame) changes nothing.
+    CHECK(gov.NextInBetweenWillDrop() == predicted);
+    // In-between frame: takes the stored decision.
+    const auto actual = gov.DecideInBetween(false);
+    CHECK(actual == decided);
+    CHECK(!gov.PairDecision().has_value());
+    if (predicted)
+      ++stepPrediction;
+    trace.Pair(pair, predicted, actual);
+    gov.ObserveInterpolated(actual, Costs(actual, stepMs, 0.7 * stepMs));
+  }
+  CHECK(trace.Disagreements == 0);
+  CHECK(!trace.Backwards);
+  // Never more than one step between pictures: no 0.5, 0, 1.5 jump.
+  CHECK(trace.LargestMove <= 1.0 + 1.0e-9);
+  // The run really dropped, probed (ProbeInterval 60 over 240 heavy
+  // pairs) and came back.
+  CHECK(trace.DropPairs >= 150);
+  CHECK(gov.Stats().Probes >= 3U);
+  CHECK(gov.Level() == InterpolatedSampleLevel::Full);
+  CHECK(stepPrediction == trace.DropPairs);
+  CHECK(gov.Stats().PairDecisions == 300U);
+  CHECK(gov.Stats().PairDecisionsConsumed == 300U);
+  CHECK(gov.Stats().UnpairedDecisions == 0U);
+}
+
+void TestPairDecisionAgreesAroundTheFirstDropAndEachProbe() {
+  // The exact pairs named by the console video: the third over-budget
+  // step, and the pair of every probe and the one after it.
+  auto gov = Make();
+  for (int i = 0; i < 10; ++i) {
+    gov.ObserveStep(10.0);
+    const auto level = gov.DecidePair(false);
+    CHECK(gov.DecideInBetween(false) == level);
+    gov.ObserveInterpolated(level, 10.0);
+  }
+  int overBudget = 0;
+  int firstDropAt = -1;
+  uint64_t probesSeen = 0U;
+  int probePairsChecked = 0;
+  for (int pair = 0; pair < 200; ++pair) {
+    gov.ObserveStep(22.0);
+    // Over budget on the governor's own terms (the averages rise over a
+    // few steps): the DropAfter-th such pair is the first drop.
+    if (gov.StepCostMs() + gov.Estimate(InterpolatedSampleLevel::Full) >
+        kPair)
+      ++overBudget;
+    const uint64_t probesBefore = gov.Stats().Probes;
+    const auto decided = gov.DecidePair(false);
+    const bool stepDrop = gov.NextInBetweenWillDrop();
+    const auto actual = gov.DecideInBetween(false);
+    CHECK(stepDrop == (actual == InterpolatedSampleLevel::Dropped));
+    if (firstDropAt < 0 && actual == InterpolatedSampleLevel::Dropped) {
+      firstDropAt = overBudget;
+      // The step frame of this very pair already knew (it bypassed its
+      // half-way sample).
+      CHECK(stepDrop);
+    }
+    if (gov.Stats().Probes != probesBefore) {
+      ++probesSeen;
+      // A probe pair draws its in-between: the step prepared for it.
+      CHECK(!stepDrop && decided != InterpolatedSampleLevel::Dropped);
+      ++probePairsChecked;
+    }
+    gov.ObserveInterpolated(actual, Costs(actual, 22.0, 15.0));
+  }
+  CHECK(firstDropAt == 3);
+  CHECK(probesSeen >= 2U);
+  CHECK(probePairsChecked >= 2);
+}
+
+void TestPairDecisionFallbacks() {
+  // The cadence governor's locked 30: the pair is dropped without a
+  // Decide() (no level change, no over-budget count), and the in-between
+  // frame keeps it even if the cadence state changed meanwhile.
+  {
+    auto gov = Make();
+    gov.ObserveStep(22.0);
+    const auto changesBefore = gov.Stats().LevelChanges;
+    CHECK(gov.DecidePair(true) == InterpolatedSampleLevel::Dropped);
+    CHECK(gov.NextInBetweenWillDrop());
+    CHECK(gov.DecideInBetween(false) == InterpolatedSampleLevel::Dropped);
+    CHECK(gov.Stats().LevelChanges == changesBefore);
+    CHECK(gov.Level() == InterpolatedSampleLevel::Full);
+  }
+  // A prepared pair stays drawn at its in-between even when the cadence
+  // governor starts dropping between the two frames.
+  {
+    auto gov = Make();
+    gov.ObserveStep(10.0);
+    CHECK(gov.DecidePair(false) == InterpolatedSampleLevel::Full);
+    CHECK(!gov.NextInBetweenWillDrop());
+    CHECK(gov.DecideInBetween(true) == InterpolatedSampleLevel::Full);
+  }
+  // No step decision (a cut, a reset, an unpaired path): the in-between
+  // frame decides for itself, exactly as Decide() would.
+  {
+    auto a = Make();
+    auto b = Make();
+    for (int i = 0; i < 12; ++i) {
+      a.ObserveStep(22.0);
+      b.ObserveStep(22.0);
+      const auto fallback = a.DecideInBetween(false);
+      const auto direct = b.Decide();
+      CHECK(fallback == direct);
+      a.ObserveInterpolated(fallback, Costs(fallback, 22.0, 15.0));
+      b.ObserveInterpolated(direct, Costs(direct, 22.0, 15.0));
+    }
+    CHECK(a.Stats().UnpairedDecisions == 12U);
+    CHECK(a.Level() == b.Level());
+    CHECK(a.DecideInBetween(true) == InterpolatedSampleLevel::Dropped);
+  }
+  // A step whose in-between never came is superseded by the next step.
+  {
+    auto gov = Make();
+    gov.ObserveStep(10.0);
+    (void)gov.DecidePair(false);
+    (void)gov.DecidePair(false);
+    CHECK(gov.Stats().PairDecisionsSuperseded == 1U);
+    CHECK(gov.PairDecision().has_value());
+    (void)gov.DecideInBetween(false);
+    CHECK(!gov.PairDecision().has_value());
+  }
+  // Configure() and ClearPairDecision() forget a pending decision.
+  {
+    auto gov = Make();
+    gov.ObserveStep(10.0);
+    (void)gov.DecidePair(true);
+    CHECK(gov.NextInBetweenWillDrop());
+    gov.ClearPairDecision();
+    CHECK(!gov.PairDecision().has_value());
+    CHECK(!gov.NextInBetweenWillDrop());
+    (void)gov.DecidePair(true);
+    InterpolationPacingConfig config;
+    gov.Configure(config, kPair, 2.0F, false);
+    CHECK(!gov.PairDecision().has_value());
+  }
+}
+
 int main() {
+  TestOldFlowJumpsOnTheThirdOverBudgetStep();
+  TestPairDecisionAgreesOnEveryPair();
+  TestPairDecisionAgreesAroundTheFirstDropAndEachProbe();
+  TestPairDecisionFallbacks();
   TestNextInBetweenWillDropMatchesDecide();
   TestGpuVariantTuner();
   TestMarginDropsPairsNearTheBudget();

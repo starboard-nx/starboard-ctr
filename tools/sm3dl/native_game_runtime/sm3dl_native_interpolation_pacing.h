@@ -198,6 +198,14 @@ struct InterpolationPacingStats {
   uint64_t DroppedFrames = 0;
   uint64_t Probes = 0;
   uint64_t LevelChanges = 0;
+  // Pair decisions (DecidePair): made on a step frame, consumed by the
+  // in-between frame of the same pair (DecideInBetween).
+  uint64_t PairDecisions = 0;
+  uint64_t PairDecisionsConsumed = 0;
+  // A step whose in-between frame never came (the next step arrived first).
+  uint64_t PairDecisionsSuperseded = 0;
+  // In-between frames that found no step decision (cuts, unpaired paths).
+  uint64_t UnpairedDecisions = 0;
 };
 
 class InterpolationPacingGovernor {
@@ -228,6 +236,7 @@ public:
     mProbing.reset();
     mBelowPreferred = 0U;
     mOverBudget = 0U;
+    mPairDecision.reset();
     mLevel = PreferredLevel();
   }
 
@@ -317,6 +326,49 @@ public:
     return Commit(chosen, false);
   }
 
+  // One decision per pair (console video 2026-12-31, 60 fps with half
+  // lead). The step frame used to ask NextInBetweenWillDrop(), which is
+  // false while the current level is not already Dropped, and the
+  // in-between frame called Decide() afterwards. On the DropAfter-th
+  // over-budget decision Decide() switched to Dropped AFTER the step frame
+  // had drawn its half-way sample, so the pair showed n+0.5 twice and the
+  // next step jumped to n+2 (0.5, 0, 1.5 of a step): a visible stutter at
+  // the first drop and after every probe. Now the step frame decides the
+  // pair's in-between level once (DecidePair, the same Decide() as
+  // before, moved one frame earlier), NextInBetweenWillDrop() reports
+  // exactly that decision, and the in-between frame takes it
+  // (DecideInBetween) instead of deciding again.
+  //
+  // externalDrop: the in-between frame is dropped for another reason (the
+  // cadence governor's locked 30); Decide() is not called then, as before.
+  InterpolatedSampleLevel DecidePair(bool externalDrop = false) noexcept {
+    if (mPairDecision.has_value())
+      ++mStats.PairDecisionsSuperseded;
+    const InterpolatedSampleLevel level =
+        externalDrop ? InterpolatedSampleLevel::Dropped : Decide();
+    mPairDecision = level;
+    ++mStats.PairDecisions;
+    return level;
+  }
+  // The in-between frame's level: the pair's decision when its step frame
+  // made one (consumed here), otherwise a decision of its own (a frame
+  // without a step decision: after a cut, a reset, or an unpaired path).
+  InterpolatedSampleLevel DecideInBetween(bool externalDrop = false) noexcept {
+    if (mPairDecision.has_value()) {
+      const InterpolatedSampleLevel level = *mPairDecision;
+      mPairDecision.reset();
+      ++mStats.PairDecisionsConsumed;
+      return level;
+    }
+    ++mStats.UnpairedDecisions;
+    return externalDrop ? InterpolatedSampleLevel::Dropped : Decide();
+  }
+  [[nodiscard]] std::optional<InterpolatedSampleLevel>
+  PairDecision() const noexcept {
+    return mPairDecision;
+  }
+  void ClearPairDecision() noexcept { mPairDecision.reset(); }
+
   // config/fps60_mode (sm3dl_native_cadence_governor.h): with "adaptive" the
   // cadence governor drops in-between frames as a whole (a locked 30) and
   // this governor only chooses full or reduced; "strict60" never drops.
@@ -400,7 +452,10 @@ public:
   // the in-between frame (level == Dropped without recovering or probing).
   // Used on step frames to skip Prepare()/Sample() and async StepPrePrepare
   // when no in-between sample will be rendered.
+  // With a pair decision pending (DecidePair) it is exactly that decision.
   [[nodiscard]] bool NextInBetweenWillDrop() const noexcept {
+    if (mPairDecision.has_value())
+      return *mPairDecision == InterpolatedSampleLevel::Dropped;
     if (mLevel != InterpolatedSampleLevel::Dropped ||
         !mConfig.KeepGameSpeed || !mDropAllowed || mStepCostMs <= 0.0) {
       return false;
@@ -475,6 +530,7 @@ private:
   uint32_t mProbeAge = 0U;
   uint32_t mBelowPreferred = 0U;
   uint32_t mOverBudget = 0U;
+  std::optional<InterpolatedSampleLevel> mPairDecision;
   InterpolationPacingStats mStats{};
 };
 

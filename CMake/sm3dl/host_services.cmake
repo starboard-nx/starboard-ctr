@@ -515,8 +515,12 @@ target_link_libraries(sm3dl_native_a32_savestate PUBLIC
 target_link_libraries(sm3dl_native_a32_savestate PRIVATE sm3dl_zstd)
 sm3dl_target_defaults(sm3dl_native_a32_savestate FOLDER Tools)
 
+# sm3dl_native_pica_gx_worker.cpp: the GSP service object of
+# sm3dl_native_a32_ctr_host needs NativePicaGxWorker's type info under
+# -fsanitize=vptr (as in sm3dl_native_a32_ctr_host_tests).
 add_executable(sm3dl_native_a32_savestate_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_savestate_tests.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_pica_gx_worker.cpp
     runtime/three_ds_recomp/src/ship/config/ConfigPersistence.cpp
 )
 target_include_directories(sm3dl_native_a32_savestate_tests PRIVATE

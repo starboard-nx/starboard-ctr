@@ -154,6 +154,7 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
   interpolationPacingVisualInterpolation = visualInterpolationEnabled;
   drsPrepassExemptTracker.Reset();
   drsPairingTracker.Reset();
+  drsPairPressure.Reset();
   const auto &options = interpolationPacingOptions;
   const float baseScale =
       api.PicaNamespaceResolutionScale(kVisualInterpolationRenderTargetNamespace);
@@ -394,6 +395,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   if (autoSaveGenNow != lastAutoSaveCaptureGeneration) {
     lastAutoSaveCaptureGeneration = autoSaveGenNow;
     autoSaveDrsGraceFrames = 4U;
+    autoSaveMarkerPending = true;
   }
   const bool autoSaveDrsGrace = autoSaveDrsGraceFrames > 0U;
   if (autoSaveDrsGraceFrames > 0U) {
@@ -650,8 +652,23 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
 #else
       const bool freezeDrsDown = false;
 #endif
+      // Late pairs whose whole chain (game + render + GPU) overran the pair
+      // budget while the GPU is a real part of it: the controller sees the
+      // overrun, not the GPU pair alone (sm3dl_native_dynamic_resolution.h).
+      double pressurePairMs = pairMs;
+      if (useSingleFrameBudget) {
+        drsPairPressure.Reset();
+      } else {
+        const double renderMs = result.CpuMilliseconds > 0.0
+                                    ? result.CpuMilliseconds
+                                    : drsRenderBusyAverageMs;
+        pressurePairMs = drsPairPressure.Observe(
+            pairMs, result.Milliseconds, hitchGameBusyMs, renderMs,
+            effectiveDrsBudgetMs, tailLate || rawTailMissedSwap,
+            dynamicResolution.Config().HiddenGpuMs);
+      }
       (void)dynamicResolution.ObservePair(
-          pairMs,
+          pressurePairMs,
           shedding &&
               pairMs + dynamicResolution.Config().HiddenGpuMs >= busyPairMs,
           tailLate, false, freezeDrsDown, rawTailMissedSwap);
@@ -808,6 +825,24 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind, double pac
             currentStageView.empty() ? "none" : lastObservedStageName.c_str()));
       }
     }
+  }
+  if (hitchWriter.has_value() && autoSaveMarkerPending) {
+    autoSaveMarkerPending = false;
+    char autoSaveDetail[160];
+    std::snprintf(
+        autoSaveDetail, sizeof(autoSaveDetail),
+        "autosave_capture_ms=%.2f,dirty_kb=%llu,presynced_pages=%llu,"
+        "incremental=%d",
+        static_cast<double>(
+            autoSaveLastCaptureNs.load(std::memory_order_relaxed)) /
+            1.0e6,
+        static_cast<unsigned long long>(
+            autoSaveLastDirtyBytes.load(std::memory_order_relaxed) / 1024U),
+        static_cast<unsigned long long>(
+            autoSaveLastPresyncSkippedPages.load(std::memory_order_relaxed)),
+        autoSaveLastIncremental.load(std::memory_order_relaxed) ? 1 : 0);
+    (void)hitchWriter->Push(Sm3dlNativeGame::FormatHitchMarker(
+        hitchPresents, now, "autosave", autoSaveDetail));
   }
   if (hitchWriter.has_value()) {
     static thread_local std::string lastObservedModeMarker;

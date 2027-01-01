@@ -5,6 +5,7 @@
 #include "sm3dl_native_gpu_variant_tuner.h"
 #include "fast/backends/gl_pica_dynamic_scale.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -1848,7 +1849,167 @@ void TestUnpairedNative60HzBudgetSwitching() {
   }
 }
 
+// Console flight logs (2026-12-31): heavy stages with a 12.0 ms step GPU
+// time (under the solo thresholds) but a 34.2 ms chain per step.
+constexpr double kFlightStepGpuMs = 12.0;
+constexpr double kFlightGameMs = 16.4;
+constexpr double kFlightRenderMs = 5.8;
+
+void TestPairPressureHelperMatchesTheFlightLogs() {
+  using Sm3dlNativeGame::EffectiveDrsPressureMsForPair;
+  const double pair = 2.0 * kFlightStepGpuMs;
+  const double cap = Sm3dlNativeGame::kDrsPairPressureCapFraction * kPair - 0.5;
+  // Two late pairs in a row, GPU significant, chain over budget: the
+  // controller sees the overrun (capped below the severe fraction).
+  const double pressure = EffectiveDrsPressureMsForPair(
+      pair, kFlightStepGpuMs, kFlightGameMs, kFlightRenderMs, kPair, 2U, 0.5);
+  CHECK(pressure > pair);
+  CHECK(Near(pressure, std::min(kFlightStepGpuMs + kFlightGameMs +
+                                    kFlightRenderMs,
+                                cap)));
+  CHECK(pressure + 0.5 < 1.05 * kPair);
+  // One late pair only: untouched.
+  CHECK(EffectiveDrsPressureMsForPair(pair, kFlightStepGpuMs, kFlightGameMs,
+                                      kFlightRenderMs, kPair, 1U, 0.5) == pair);
+  // On time: untouched.
+  CHECK(EffectiveDrsPressureMsForPair(pair, kFlightStepGpuMs, kFlightGameMs,
+                                      kFlightRenderMs, kPair, 0U, 0.5) == pair);
+  // GPU too small a part (fewer pixels would buy nothing back): untouched.
+  CHECK(EffectiveDrsPressureMsForPair(18.0, 9.0, 20.0, 6.0, kPair, 5U, 0.5) ==
+        18.0);
+  // Late but the chain fits (the lateness is not this pair's cost).
+  CHECK(EffectiveDrsPressureMsForPair(pair, kFlightStepGpuMs, 12.0, 5.0, kPair,
+                                      5U, 0.5) == pair);
+  // A pair already above the chain keeps its own value.
+  CHECK(EffectiveDrsPressureMsForPair(40.0, 20.0, 10.0, 5.0, kPair, 5U, 0.5) ==
+        40.0);
+  // Invalid inputs: untouched.
+  CHECK(EffectiveDrsPressureMsForPair(pair, kFlightStepGpuMs, std::nan(""),
+                                      kFlightRenderMs, kPair, 5U, 0.5) == pair);
+  CHECK(EffectiveDrsPressureMsForPair(pair, kFlightStepGpuMs, kFlightGameMs,
+                                      -1.0, kPair, 5U, 0.5) == pair);
+  CHECK(EffectiveDrsPressureMsForPair(pair, kFlightStepGpuMs, kFlightGameMs,
+                                      kFlightRenderMs, 0.0, 5U, 0.5) == pair);
+  CHECK(EffectiveDrsPressureMsForPair(pair, kFlightStepGpuMs, kFlightGameMs,
+                                      kFlightRenderMs, kPair, 5U,
+                                      std::nan("")) > pair);
+  // Even an extreme chain (a game-thread hitch) stays at the cap.
+  CHECK(Near(EffectiveDrsPressureMsForPair(pair, kFlightStepGpuMs, 80.0,
+                                           kFlightRenderMs, kPair, 5U, 0.5),
+             cap));
+}
+
+void TestPairPressureTrackerStreak() {
+  Sm3dlNativeGame::DrsPairPressureTracker tracker;
+  const double pair = 2.0 * kFlightStepGpuMs;
+  CHECK(tracker.Observe(pair, kFlightStepGpuMs, kFlightGameMs, kFlightRenderMs,
+                        kPair, true) == pair);
+  CHECK(tracker.Observe(pair, kFlightStepGpuMs, kFlightGameMs, kFlightRenderMs,
+                        kPair, true) > pair);
+  CHECK(tracker.Applied == 1U);
+  // One on-time pair ends the streak.
+  CHECK(tracker.Observe(pair, kFlightStepGpuMs, kFlightGameMs, kFlightRenderMs,
+                        kPair, false) == pair);
+  CHECK(tracker.LateStreak == 0U);
+  CHECK(tracker.Observe(pair, kFlightStepGpuMs, kFlightGameMs, kFlightRenderMs,
+                        kPair, true) == pair);
+  tracker.Reset();
+  CHECK(tracker.LateStreak == 0U);
+}
+
+DynamicResolutionController MakeDeko3dInterpolated() {
+  DynamicResolutionConfig config;
+  config.MaxScale = 3.0F;
+  config.MinScale = 2.0F;
+  Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile(config, true, true);
+  DynamicResolutionController controller;
+  controller.Configure(config, kPair);
+  return controller;
+}
+
+void TestPairPressureLeavesThePinnedMaximum() {
+  const double pair = 2.0 * kFlightStepGpuMs;
+  // Before: the GPU pair alone, late on every step, holds 3.00 through 65
+  // hitches (the console's behaviour).
+  {
+    auto drs = MakeDeko3dInterpolated();
+    for (int i = 0; i < 65; ++i)
+      (void)drs.ObservePair(pair, false, true, false, false, true);
+    CHECK(drs.Level() == 0U);
+    CHECK(Near(drs.Scale(), 3.0F));
+  }
+  // With the pair pressure: one level down within a few hitches, one level
+  // per change, and the next level (2.75: chain 33.2 ms) is not pushed
+  // further once the pairs are on time.
+  {
+    auto drs = MakeDeko3dInterpolated();
+    Sm3dlNativeGame::DrsPairPressureTracker tracker;
+    int firstDownAt = -1;
+    uint32_t lastLevel = 0U;
+    bool oneLevelAtATime = true;
+    for (int i = 0; i < 65 && drs.Level() == 0U; ++i) {
+      const double pressure =
+          tracker.Observe(pair, kFlightStepGpuMs, kFlightGameMs,
+                          kFlightRenderMs, kPair, true,
+                          drs.Config().HiddenGpuMs);
+      (void)drs.ObservePair(pressure, false, true, false, false, true);
+      if (drs.Level() != lastLevel) {
+        oneLevelAtATime = oneLevelAtATime && drs.Level() == lastLevel + 1U;
+        lastLevel = drs.Level();
+        if (firstDownAt < 0)
+          firstDownAt = i;
+      }
+    }
+    CHECK(firstDownAt >= 1 && firstDownAt <= 8);
+    CHECK(oneLevelAtATime);
+    CHECK(drs.Level() == 1U);
+    CHECK(Near(drs.Scale(), 2.75F));
+    // At 2.75 the pairs are on time again: no further pressure and no
+    // further drop (the controller's own up rule and bounce backoff decide
+    // when 3.00 is tried again).
+    const double stepAt275 = kFlightStepGpuMs * drs.CostRatio(3.0F, 2.75F);
+    const uint64_t downsBefore = drs.Stats().Downs;
+    for (int i = 0; i < 40; ++i) {
+      const double pressure =
+          tracker.Observe(2.0 * stepAt275, stepAt275, kFlightGameMs,
+                          kFlightRenderMs, kPair, false,
+                          drs.Config().HiddenGpuMs);
+      CHECK(pressure == 2.0 * stepAt275);
+      (void)drs.ObservePair(pressure, false, false, false, false, false);
+      CHECK(drs.Level() <= 1U);
+    }
+    CHECK(drs.Stats().Downs == downsBefore);
+  }
+}
+
+void TestPairPressureLeavesOnTimePairsUntouched() {
+  // Steady on-time pairs: the controller behaves exactly as without the
+  // tracker (same level, average and counters on every step).
+  auto plain = MakeDeko3dInterpolated();
+  auto tracked = MakeDeko3dInterpolated();
+  Sm3dlNativeGame::DrsPairPressureTracker tracker;
+  for (int i = 0; i < 400; ++i) {
+    const double step = 11.0 + 1.5 * std::sin(0.1 * i);
+    const double pair = 2.0 * step;
+    const double pressure =
+        tracker.Observe(pair, step, 17.0, 6.0, kPair, false,
+                        tracked.Config().HiddenGpuMs);
+    CHECK(pressure == pair);
+    (void)plain.ObservePair(pair);
+    (void)tracked.ObservePair(pressure);
+    CHECK(plain.Level() == tracked.Level());
+    CHECK(Near(plain.AveragePairMs(), tracked.AveragePairMs()));
+  }
+  CHECK(tracker.Applied == 0U);
+  CHECK(tracked.Stats().Downs == plain.Stats().Downs);
+  CHECK(tracked.Level() == 0U);
+}
+
 int main() {
+  TestPairPressureHelperMatchesTheFlightLogs();
+  TestPairPressureTrackerStreak();
+  TestPairPressureLeavesThePinnedMaximum();
+  TestPairPressureLeavesOnTimePairsUntouched();
   TestTour19WaterTempleHiddenGpu();
   TestTour19FittingAreasStay();
   TestGovernorSheddingGoesDown();

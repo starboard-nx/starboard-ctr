@@ -809,6 +809,14 @@ private:
   uint64_t lastFastLoadReleaseCount = 0U;
   uint32_t fastLoadDrsGraceFrames = 0U;
   std::atomic<uint64_t> autoSaveCaptureGeneration{0U};
+  // The last auto-savestate capture's cost on the game thread, stored before
+  // autoSaveCaptureGeneration is bumped; the render thread writes it to
+  // logs/hitches.txt as an "autosave" marker (autosave_capture_ms, dirty_kb).
+  std::atomic<uint64_t> autoSaveLastCaptureNs{0U};
+  std::atomic<uint64_t> autoSaveLastDirtyBytes{0U};
+  std::atomic<uint64_t> autoSaveLastPresyncSkippedPages{0U};
+  std::atomic<bool> autoSaveLastIncremental{false};
+  bool autoSaveMarkerPending = false;
   uint64_t lastAutoSaveCaptureGeneration = 0U;
   uint32_t autoSaveDrsGraceFrames = 0U;
   bool lastDrsPausedState = false;
@@ -832,6 +840,7 @@ private:
   std::string lastDrsNonEmptyStageName;
   Sm3dlNativeGame::DynamicResolutionPrepassExemptTracker drsPrepassExemptTracker;
   Sm3dlNativeGame::DynamicResolutionPairingTracker drsPairingTracker;
+  Sm3dlNativeGame::DrsPairPressureTracker drsPairPressure;
   // Presentation cadence (render thread): counters and the locked 30.
   Sm3dlNativeGame::NativeCadenceGovernor cadenceGovernor;
   bool cadenceGovernorConfigured = false;
