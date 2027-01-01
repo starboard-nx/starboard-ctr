@@ -12,6 +12,7 @@
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "sm3dl_native_controller_tap_latch.h"
 #include "sm3dl_native_hid_edge_capture.h"
+#include "starboard_button_mapping.h"
 #include "starboard_coop_input.h"
 #include "starboard_title_identity.h"
 #include <SDL2/SDL.h>
@@ -958,39 +959,15 @@ int ObserveControllerTapEvent(void *, SDL_Event *event) {
 // Maps a GamepadButton bitmask (bits 0..16, matching ControllerTapLatch and
 // MapSwitchNpadButtonsToGamepadMask) through config.Bindings into 3DS HID
 // button bits (excluding Start by default, since P1 uses StartButtonLatch).
+// The table itself lives in starboard_button_mapping.h, so a title that reads
+// another player's controller directly gets exactly this mapping.
+static_assert(StarboardCtr::kButtonMappingGamepadBits ==
+              static_cast<unsigned>(Sm3dlNativeGame::ControllerTapLatch::kRightTrigger) + 1U);
 [[nodiscard]] uint32_t MapGamepadMaskToCtrHidButtons(
     uint32_t gamepadMask,
     const Sm3dlNativeGame::NativeControlConfig &config,
     bool includeStart = false) noexcept {
-  if (!config.ControllerEnabled || gamepadMask == 0U) {
-    return 0U;
-  }
-  uint32_t hidMask = 0U;
-  for (size_t idx = 0U; idx < Sm3dlNativeGame::kNativeControlActionCount; ++idx) {
-    const auto action = static_cast<Sm3dlNativeGame::NativeControlAction>(idx);
-    if (!includeStart && action == Sm3dlNativeGame::NativeControlAction::Start) {
-      continue;
-    }
-    const auto padBtn = config.Bindings[idx].Gamepad;
-    if (padBtn == Sm3dlNativeGame::NativeGamepadButton::None) {
-      continue;
-    }
-    const int bit = static_cast<int>(padBtn);
-    if (bit < 0 || bit > Sm3dlNativeGame::ControllerTapLatch::kRightTrigger ||
-        (gamepadMask & (uint32_t{1U} << static_cast<unsigned>(bit))) == 0U) {
-      continue;
-    }
-    ThreeDsRecomp::Input::DigitalControl control{};
-    if (!Sm3dlNativeGame::MapNativeControlActionToThreeDsControl(action, &control)) {
-      continue;
-    }
-    const auto route = ThreeDsRecomp::Input::NativeRouteFor(control);
-    if (route.Channel == ThreeDsRecomp::Input::NativeChannelKind::StandardHidButton ||
-        route.Channel == ThreeDsRecomp::Input::NativeChannelKind::ExtraHidButton) {
-      hidMask |= ThreeDsRecomp::Input::ButtonMask(route.ButtonValue);
-    }
-  }
-  return hidMask;
+  return StarboardCtr::MapGamepadMaskThroughBindings(gamepadMask, config, includeStart);
 }
 
 [[nodiscard]] uint32_t RawSdlButtonsToGamepadMask(uint32_t rawPadButtons) noexcept {
@@ -2100,6 +2077,12 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     const auto snapshot = controls.Snapshot();
     pollingState.CachedBaseConfig = snapshot.Config;
     pollingState.CachedConfigRevision = snapshot.Revision;
+  }
+  if (configChanged || !StarboardCtr::ActiveButtonMappingPublished()) {
+    // Players a title reads itself (starboard_button_mapping.h) follow the
+    // same Button Mapping as Player 1.
+    StarboardCtr::PublishActiveButtonMapping(pollingState.CachedBaseConfig,
+                                             pollingState.CachedConfigRevision);
   }
   NativeControlHostInputState host;
   if (hostGuiVisible) pollingState.PendingInputSeconds = 0.0;

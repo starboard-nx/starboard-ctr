@@ -4,6 +4,7 @@
 #include "sm3dl_native_a32_input.h"
 #include "sm3dl_native_input_frame_delay.h"
 #include "sm3dl_native_input_latency.h"
+#include "starboard_button_mapping.h"
 #include "starboard_title_hooks.h"
 
 #include <algorithm>
@@ -254,6 +255,124 @@ void TestSingleJoyConStickAndRemap() {
     Require(p1Frame(npad(4U), SwitchNpadStyleKind::FullKey) == hidX &&
                 p2Frame(npad(4U), SwitchNpadStyleKind::Handheld) == hidX,
             "upright L3 bound to an action must still reach gameplay");
+}
+
+// starboard_button_mapping.h: a title that reads another player's controller
+// itself (a co-op Player 2 on its own Npad slot, sideways or upright) gets the
+// SAME Button Mapping as Player 1, Start included, and can tell whether a
+// button was rebound off its own 3DS button.
+void TestActiveButtonMappingForEveryPlayer() {
+    using GB = NativeGamepadButton;
+    const auto gbit = [](GB b) noexcept { return uint32_t{1U} << static_cast<unsigned>(b); };
+    const auto npad = [](unsigned bit) noexcept { return uint64_t{1U} << bit; };
+    const uint32_t hidA = NativeA32HidButtonMask(NativeA32HidButton::A);
+    const uint32_t hidB = NativeA32HidButtonMask(NativeA32HidButton::B);
+    const uint32_t hidX = NativeA32HidButtonMask(NativeA32HidButton::X);
+    const uint32_t hidY = NativeA32HidButtonMask(NativeA32HidButton::Y);
+    const uint32_t hidStart = NativeA32HidButtonMask(NativeA32HidButton::Start);
+
+    // 1. Canonical table: each button on its own 3DS button; nothing rebound.
+    StarboardCtr::ResetActiveButtonMapping();
+    Require(!StarboardCtr::ActiveButtonMappingPublished(), "reset must clear the published flag");
+    const auto canonical = StarboardCtr::CanonicalButtonMappingTable();
+    for (unsigned bit = 0U; bit < StarboardCtr::kButtonMappingGamepadBits; ++bit) {
+        Require(!canonical.IsRebound(bit), "canonical table must not count any button as rebound");
+    }
+    Require(StarboardCtr::MapActiveGamepadMaskToCtrHidButtons(gbit(GB::X) | gbit(GB::Start)) ==
+                (hidX | hidStart),
+            "before the first publish the canonical table must be active");
+
+    // 2. The default controller preset: the table equals Player 1's path for
+    //    every single button and for every pair (file-local
+    //    MapGamepadMaskToCtrHidButtons delegates to MapGamepadMaskThroughBindings).
+    const auto preset = NativeControlPreset(NativeControlProfile::Controller);
+    const auto presetTable = StarboardCtr::BuildButtonMappingTable(preset, true);
+    const auto presetNoStart = StarboardCtr::BuildButtonMappingTable(preset, false);
+    for (unsigned a = 0U; a < StarboardCtr::kButtonMappingGamepadBits; ++a) {
+        for (unsigned b = a; b < StarboardCtr::kButtonMappingGamepadBits; ++b) {
+            const uint32_t mask = (uint32_t{1U} << a) | (uint32_t{1U} << b);
+            Require(presetTable.Map(mask) ==
+                        StarboardCtr::MapGamepadMaskThroughBindings(mask, preset, true),
+                    "table must equal the bindings mapping (Start included)");
+            Require(presetNoStart.Map(mask) ==
+                        StarboardCtr::MapGamepadMaskThroughBindings(mask, preset, false),
+                    "table must equal the bindings mapping (Start left out)");
+        }
+    }
+    Require(presetTable.Map(gbit(GB::Start)) == hidStart && presetNoStart.Map(gbit(GB::Start)) == 0U,
+            "includeStart must decide whether Start reaches the table");
+    Require(!presetTable.IsRebound(static_cast<unsigned>(GB::A)) &&
+                !presetTable.IsRebound(static_cast<unsigned>(GB::X)),
+            "the controller preset must keep A and X on their own buttons");
+    auto disabled = preset;
+    disabled.ControllerEnabled = false;
+    Require(StarboardCtr::MapGamepadMaskThroughBindings(gbit(GB::A), disabled, true) == 0U &&
+                StarboardCtr::BuildButtonMappingTable(disabled).Map(gbit(GB::A)) == hidA,
+            "Player 1's path honours ControllerEnabled; the table (other players) does not");
+
+    // 3. Custom mapping: 3DS A <- X, 3DS X <- A, 3DS B <- Y, 3DS Y unbound
+    //    (so the physical B presses nothing and counts as rebound too).
+    auto custom = preset;
+    custom.Profile = NativeControlProfile::Custom;
+    custom.Bindings[static_cast<size_t>(NativeControlAction::A)].Gamepad = GB::X;
+    custom.Bindings[static_cast<size_t>(NativeControlAction::X)].Gamepad = GB::A;
+    custom.Bindings[static_cast<size_t>(NativeControlAction::B)].Gamepad = GB::Y;
+    custom.Bindings[static_cast<size_t>(NativeControlAction::Y)].Gamepad = GB::None;
+    StarboardCtr::PublishActiveButtonMapping(custom, 7U);
+    uint64_t revision = 0U;
+    Require(StarboardCtr::ActiveButtonMappingPublished(&revision) && revision == 7U,
+            "publish must record the configuration revision");
+    Require(StarboardCtr::IsActiveGamepadButtonRebound(static_cast<unsigned>(GB::A)) &&
+                StarboardCtr::IsActiveGamepadButtonRebound(static_cast<unsigned>(GB::X)) &&
+                StarboardCtr::IsActiveGamepadButtonRebound(static_cast<unsigned>(GB::Y)) &&
+                StarboardCtr::IsActiveGamepadButtonRebound(static_cast<unsigned>(GB::B)) &&
+                !StarboardCtr::IsActiveGamepadButtonRebound(static_cast<unsigned>(GB::Start)) &&
+                !StarboardCtr::IsActiveGamepadButtonRebound(static_cast<unsigned>(GB::DpadUp)),
+            "rebound detection must follow the published mapping");
+
+    // 4. Player 2 on a single sideways Joy-Con (rotated) and upright: the same
+    //    physical buttons press the same 3DS buttons as Player 1's path.
+    struct Pad { SwitchNpadStyleKind Style; uint64_t A, B, X, Y, Plus; };
+    const std::array<Pad, 4> pads{{
+        {SwitchNpadStyleKind::JoyLeft, npad(15U), npad(12U), npad(14U), npad(13U), npad(11U)},
+        {SwitchNpadStyleKind::JoyRight, npad(2U), npad(0U), npad(3U), npad(1U), npad(10U)},
+        {SwitchNpadStyleKind::FullKey, npad(0U), npad(1U), npad(2U), npad(3U), npad(10U)},
+        {SwitchNpadStyleKind::JoyDual, npad(0U), npad(1U), npad(2U), npad(3U), npad(10U)},
+    }};
+    for (const auto& pad : pads) {
+        const auto p2 = [&](uint64_t buttons) {
+            const uint32_t gb = StripSingleJoyConSettingsStick(
+                MapSwitchNpadStyleButtonsToGamepadMask(buttons, pad.Style, false), pad.Style);
+            return StarboardCtr::MapActiveGamepadMaskToCtrHidButtons(gb);
+        };
+        const auto p1 = [&](uint64_t buttons) {
+            const uint32_t gb = StripSingleJoyConSettingsStick(
+                MapSwitchNpadStyleButtonsToGamepadMask(buttons, pad.Style, false), pad.Style);
+            return StarboardCtr::MapGamepadMaskThroughBindings(gb, custom, true);
+        };
+        for (const uint64_t buttons : {pad.A, pad.B, pad.X, pad.Y, pad.Plus, pad.A | pad.X,
+                                       pad.B | pad.Y | pad.Plus}) {
+            Require(p2(buttons) == p1(buttons), "P2 must press exactly what P1 presses");
+        }
+        Require(p2(pad.X) == hidA && p2(pad.A) == hidX && p2(pad.Y) == hidB && p2(pad.B) == 0U,
+                "P2 custom mapping must apply to rotated and upright buttons");
+        Require(p2(pad.Plus) == hidStart, "P2 keeps Start (Plus) through the mapping");
+        const auto own = [&](uint64_t buttons) {
+            return StarboardCtr::ActiveButtonMapping().OwnSlotHid(StripSingleJoyConSettingsStick(
+                MapSwitchNpadStyleButtonsToGamepadMask(buttons, pad.Style, false), pad.Style));
+        };
+        Require(own(pad.X) == 0U && own(pad.A) == 0U,
+                "rebound X / A must never count as held on their own slot");
+        Require(own(pad.Plus) == hidStart, "an unchanged button is held on its own slot");
+        Require((hidY & p2(pad.Y)) == 0U, "unbound 3DS Y must not be pressed by Y");
+    }
+
+    // 5. Back to the preset: X / A held on their own slots again.
+    StarboardCtr::PublishActiveButtonMapping(preset, 8U);
+    Require(StarboardCtr::ActiveButtonMapping().OwnSlotHid(gbit(GB::X) | gbit(GB::A)) ==
+                (hidX | hidA),
+            "the preset must give X and A back their own slots");
+    StarboardCtr::ResetActiveButtonMapping();
 }
 
 void EmitMouseAimTimeline(const std::filesystem::path& path, std::string_view axis) {
@@ -1829,6 +1948,7 @@ int main(int argc, char** argv) {
     Require(argc == 1, "usage: [--emit-mouse-aim FILE pitch|yaw]");
     TestShoulderMappings();
     TestSingleJoyConStickAndRemap();
+    TestActiveButtonMappingForEveryPlayer();
     TestMapWorldShortcut();
     const auto mousePreset = NativeControlPreset(NativeControlProfile::KeyboardMouse);
     const auto controllerPreset = NativeControlPreset(NativeControlProfile::Controller);
