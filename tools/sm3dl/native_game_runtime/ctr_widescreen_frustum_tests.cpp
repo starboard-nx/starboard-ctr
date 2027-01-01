@@ -2291,9 +2291,6 @@ int main() {
         gate.NotifyCourseEntry();
         run(48U, 280U);
         Require(!gate.Enabled(), "heavy opening vista stays lean past the course-entry hold");
-        Require(CtrShadowMarginGate::kHeavyVistaFarFactorCap >= 3.0F &&
-                    CtrShadowMarginGate::kHeavyVistaFarFactorCap < 6.5F,
-                "heavy vista far-clip cap stays well above stock 3DS while below 6.5x");
 
         // (a) Course-entry intro guard: 11s (660 refreshes) of dark fade / title card / flyover
         // at 45 draws/refresh (< 60) must NOT burn NotifyCourseEntry()'s hold before gameplay frame 1!
@@ -2363,63 +2360,63 @@ int main() {
                     maxConsecutiveDisabled >= CtrShadowMarginGate::kMaxDisableHoldRefreshes,
                 "flapping vista (104 off <-> 250 on) latches after one 8-refresh probe and never flaps");
 
-        // Wave 22-GlassLightTree Fix 2: HeavyVistaFarCapped() stays false on
+        // Wave 22-GlassLightTree Fix 2: HeavyVistaConfirmed() stays false on
         // light course entries (< 110 draws/refresh) and normal gameplay, turns
         // true only on observed heavy draw pressure (> 220 while enabled, or
         // >= 110 on a heavy opening vista), and clears when returning to light play.
         gate.Reset();
         total = 0U;
-        Require(!gate.HeavyVistaFarCapped(), "HeavyVistaFarCapped starts false after Reset");
+        Require(!gate.HeavyVistaConfirmed(), "HeavyVistaConfirmed starts false after Reset");
         gate.Observe(total);
         // Light & medium normal play (120 and 180 draws/refresh while enabled) never caps far-clip.
         run(120U, 120U);
-        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "HeavyVistaFarCapped stays false during 120 draws/refresh normal play");
+        Require(gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "HeavyVistaConfirmed stays false during 120 draws/refresh normal play");
         run(120U, 180U);
-        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "HeavyVistaFarCapped stays false during 180 draws/refresh medium play");
+        Require(gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "HeavyVistaConfirmed stays false during 180 draws/refresh medium play");
         // Light course entry (< 110 draws/refresh, e.g. Night Forest at 90 draws/refresh):
-        // low-draw intro + opening hold + re-enable never engage HeavyVistaFarCapped().
+        // low-draw intro + opening hold + re-enable never engage HeavyVistaConfirmed().
         gate.NotifyCourseEntry();
-        Require(!gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "NotifyCourseEntry resets HeavyVistaFarCapped to false");
+        Require(!gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "NotifyCourseEntry resets HeavyVistaConfirmed to false");
         run(120U, 45U);
-        Require(!gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "low-draw intro (<60) keeps HeavyVistaFarCapped false");
+        Require(!gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "low-draw intro (<60) keeps HeavyVistaConfirmed false");
         run(16U, 90U);
-        Require(!gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "light course entry (<110) keeps HeavyVistaFarCapped false throughout opening hold");
+        Require(!gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "light course entry (<110) keeps HeavyVistaConfirmed false throughout opening hold");
         run(16U, 90U);
-        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "light course entry smoothly enables shadow margin with HeavyVistaFarCapped still false");
+        Require(gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "light course entry smoothly enables shadow margin with HeavyVistaConfirmed still false");
 
         // Heavy opening vista (>= 110 draws/refresh on entry, e.g. 128 draws/refresh):
         // caps on the first 8-refresh gameplay window and clears when returning to light play.
         gate.NotifyCourseEntry();
-        Require(!gate.HeavyVistaFarCapped(), "HeavyVistaFarCapped starts false on new course entry");
+        Require(!gate.HeavyVistaConfirmed(), "HeavyVistaConfirmed starts false on new course entry");
         run(8U, 128U);
-        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
-                "heavy opening vista (>=110 draws/refresh) sets HeavyVistaFarCapped on first 8-refresh window");
+        Require(!gate.Enabled() && gate.HeavyVistaConfirmed(),
+                "heavy opening vista (>=110 draws/refresh) sets HeavyVistaConfirmed on first 8-refresh window");
         run(40U, 128U);
-        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
+        Require(!gate.Enabled() && gate.HeavyVistaConfirmed(),
                 "heavy opening vista stays far-capped while >=110 draws/refresh");
         run(16U, 90U);
-        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "returning to light play (<110) clears HeavyVistaFarCapped when shadow margin re-enables");
+        Require(gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "returning to light play (<110) clears HeavyVistaConfirmed when shadow margin re-enables");
 
         // Mid-course transition after stable light play into a heavy vista
-        // (> 220 draws/refresh while enabled) sets HeavyVistaFarCapped, and
+        // (> 220 draws/refresh while enabled) sets HeavyVistaConfirmed, and
         // returning to light play (< 110) clears it once the 60-refresh hold ends.
         run(180U, 90U);
         run(16U, 280U);
-        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
-                "mid-course >220 draws/refresh vista engages HeavyVistaFarCapped");
+        Require(!gate.Enabled() && gate.HeavyVistaConfirmed(),
+                "mid-course >220 draws/refresh vista engages HeavyVistaConfirmed");
         run(64U, 200U);
-        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
-                "HeavyVistaFarCapped remains true while hold/load keeps shadow margin off");
+        Require(!gate.Enabled() && gate.HeavyVistaConfirmed(),
+                "HeavyVistaConfirmed remains true while hold/load keeps shadow margin off");
         run(16U, 90U);
-        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "HeavyVistaFarCapped clears once light play re-enables shadow margin");
+        Require(gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "HeavyVistaConfirmed clears once light play re-enables shadow margin");
 
         // Borderline flapping vista (100 off <-> 240 on) stays far-capped while latched at ~75,
         // and clears when walking into a <75 light room.
@@ -2431,13 +2428,68 @@ int main() {
             total += gate.Enabled() ? 240U : 100U;
             gate.Observe(total);
         }
-        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
-                "latched 100<->240 vista stays HeavyVistaFarCapped even at 100 draws/refresh");
+        Require(!gate.Enabled() && gate.HeavyVistaConfirmed(),
+                "latched 100<->240 vista stays HeavyVistaConfirmed even at 100 draws/refresh");
         run(200U, 65U);
-        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
-                "walking from latched vista to <75 light room clears HeavyVistaFarCapped");
+        Require(gate.Enabled() && !gate.HeavyVistaConfirmed(),
+                "walking from latched vista to <75 light room clears HeavyVistaConfirmed");
         gate.Reset();
-        Require(!gate.HeavyVistaFarCapped(), "Reset clears HeavyVistaFarCapped");
+        Require(!gate.HeavyVistaConfirmed(), "Reset clears HeavyVistaConfirmed");
+
+        // The course far-clip never depends on the shadow margin gate: a normal
+        // open course (110-160 draws/refresh, which confirms a heavy vista after
+        // course entry) and a heavy scene (> 220 draws/refresh, which drops the
+        // margin) both keep the full 6.5x far-clip at Normal zoom.
+        using Sm3dlNativeGame::CtrCourseFarFactor;
+        const auto approx = [](float a, float b) { return std::fabs(a - b) < 1.0e-4F; };
+        Require(approx(Sm3dlNativeGame::kCourseFarFactor, 6.5F) && approx(Sm3dlNativeGame::kMaxFarFactor, 8.5F),
+                "course far-clip constants are 6.5x (13000 units) and 8.5x (17000 units)");
+        gate.Reset();
+        total = 0U;
+        run(16U, 90U);
+        gate.NotifyCourseEntry();
+        bool sawMarginOff = false;
+        bool sawHeavyVista = false;
+        bool farAlwaysFull = true;
+        for (uint32_t r = 0U; r < 240U; ++r) {
+            run(1U, 130U);
+            sawMarginOff = sawMarginOff || !gate.Enabled();
+            sawHeavyVista = sawHeavyVista || gate.HeavyVistaConfirmed();
+            farAlwaysFull = farAlwaysFull && approx(CtrCourseFarFactor(true, true, 1.0F, 1.0F, 0.0F), 6.5F);
+        }
+        Require(sawMarginOff && sawHeavyVista,
+                "normal open course at 130 draws/refresh confirms a heavy vista with the margin off");
+        Require(farAlwaysFull, "course far-clip stays 6.5x while the gate confirms a heavy vista");
+        gate.Reset();
+        total = 0U;
+        run(16U, 100U);
+        Require(gate.Enabled(), "light course keeps the shadow margin on before the heavy scene");
+        run(64U, 300U);
+        Require(!gate.Enabled() && gate.HeavyVistaConfirmed(),
+                "heavy scene (> 220 draws/refresh) drops the vertical shadow margin");
+        Require(approx(CtrCourseFarFactor(true, true, 1.0F, 1.0F, 0.0F), 6.5F),
+                "course far-clip stays 6.5x while the heavy scene has the margin off");
+        run(120U, 60U);
+        Require(gate.Enabled(), "the margin comes back on light play");
+        Require(approx(CtrCourseFarFactor(true, true, 1.0F, 1.0F, 0.0F), 6.5F),
+                "course far-clip stays 6.5x after the margin comes back");
+        // Zoomed out or tilted views reach 8.5x; a slight tilt lies between.
+        const float zoomOut = 1.0F / 0.8F;
+        Require(approx(CtrCourseFarFactor(true, true, zoomOut, zoomOut, 0.0F), 8.5F),
+                "zoomed-out course far-clip grows to 8.5x");
+        Require(approx(CtrCourseFarFactor(true, true, 1.2F, 1.0F, 0.2F), 8.5F),
+                "tilted course far-clip grows to 8.5x");
+        const float slight = CtrCourseFarFactor(true, true, 1.05F, 1.0F, 0.05F);
+        Require(slight > 6.5F && slight < 8.5F && approx(slight, 1.05F * 1.05F * 1.05F * 6.5F),
+                "slightly tilted course far-clip lies between 6.5x and 8.5x");
+        Require(approx(CtrCourseFarFactor(true, true, 0.5F, 1.0F, 0.0F), 6.5F),
+                "course far-clip never drops under 6.5x");
+        Require(approx(CtrCourseFarFactor(true, false, 1.0F, 1.0F, 0.0F), 1.0F),
+                "outside a course the far-clip stays stock at Normal zoom");
+        Require(approx(CtrCourseFarFactor(true, false, zoomOut, zoomOut, 0.0F), 8.5F),
+                "outside a course a zoomed-out camera still widens the far-clip");
+        Require(approx(CtrCourseFarFactor(false, true, 1.0F, 1.0F, 0.0F), 1.0F),
+                "frustum expansion off keeps the stock far-clip");
     }
 
     WidescreenMeasureTests::RunFastNdcEquivalenceTests();

@@ -533,10 +533,17 @@ struct Buttons {
     bool Plus = false;  // Plus / Start
     bool Minus = false; // Minus / Back
     // Stick click of a controller currently held as a single sideways Joy-Con
-    // (IsSwitchNpadSidewaysStyle). Set per controller by the input layer; it
-    // is a complete Settings shortcut on its own (same hold guard as the
-    // configured combo), whatever combo is configured. Upright controllers
-    // never set it, so L3 alone on them never opens Settings.
+    // (IsSwitchNpadSidewaysStyle), set per controller by the input layer. It is
+    // never L3 or R3 and never a shortcut on its own (too easy to press by
+    // accident): with a second controller's stick click it makes the L3 + R3
+    // pair (MergeSecondaryMenuButtons), and on a lone Joy-Con its menu button
+    // completes the solo shortcut (SoloJoyConShortcutHeld).
+    bool SideStick = false;
+    // A complete Settings shortcut made with single Joy-Cons (same hold guard
+    // as the configured combo, whatever combo is configured): the stick clicks
+    // of two controllers held together, at least one of them a single sideways
+    // Joy-Con, or the solo shortcut of a lone single Joy-Con. Set by
+    // MergeSecondaryMenuButtons and the input layer, never by one stick click.
     bool SingleJoyConShortcut = false;
 };
 
@@ -810,8 +817,26 @@ enum class FocusPane : uint8_t { Categories, Settings };
     return buttons.L3 && buttons.R3;
 }
 
-// True while the configured combo is held, or a single sideways Joy-Con holds
-// its stick click (Buttons::SingleJoyConShortcut).
+// Any stick click of one controller: L3, R3 or a single Joy-Con's stick.
+[[nodiscard]] constexpr bool AnyStickClickHeld(const Buttons& buttons) noexcept {
+    return buttons.SideStick || buttons.L3 || buttons.R3;
+}
+
+// The solo shortcut of a lone single sideways Joy-Con (no other controller
+// connected): its stick click with its menu button, Minus on a left Joy-Con
+// and Plus on a right one. Both reach Buttons as Plus (the Joy-Con's Start).
+[[nodiscard]] constexpr bool SoloJoyConShortcutHeld(const Buttons& buttons) noexcept {
+    return buttons.SideStick && buttons.Plus;
+}
+
+// The two-controller pair: the stick clicks of two controllers held together
+// (acting as L3 + R3), at least one of them a single sideways Joy-Con.
+[[nodiscard]] constexpr bool JoyConPairShortcutHeld(const Buttons& first, const Buttons& second) noexcept {
+    return (first.SideStick || second.SideStick) && AnyStickClickHeld(first) && AnyStickClickHeld(second);
+}
+
+// True while the configured combo is held, or single Joy-Cons hold their
+// shortcut (Buttons::SingleJoyConShortcut: the pair or the solo shortcut).
 [[nodiscard]] constexpr bool IsShortcutComboHeldFor(const Buttons& buttons,
                                                     ShortcutCombo combo) noexcept {
     return buttons.SingleJoyConShortcut || IsConfiguredShortcutComboHeldFor(buttons, combo);
@@ -819,7 +844,7 @@ enum class FocusPane : uint8_t { Categories, Settings };
 
 [[nodiscard]] constexpr bool AnyShortcutComboButtonHeldFor(const Buttons& buttons,
                                                            ShortcutCombo combo) noexcept {
-    if (buttons.SingleJoyConShortcut) return true;
+    if (buttons.SingleJoyConShortcut || buttons.SideStick) return true;
     switch (combo) {
     case ShortcutCombo::L3R3:      return buttons.L3 || buttons.R3;
     case ShortcutCombo::LRPlus:    return buttons.L || buttons.R || buttons.Plus;
@@ -832,15 +857,18 @@ enum class FocusPane : uint8_t { Categories, Settings };
 // Merges a secondary controller's buttons (e.g. Player 2 / pad1) into the
 // combined Settings menu input without allowing cross-controller half-chords
 // (e.g. P1 L3 + P2 R3) or leaking stray P2 gameplay buttons when the menu is
-// closed. Returns true iff `secondary` itself holds the complete active combo
-// (or, when it is a single sideways Joy-Con, its stick-click shortcut; that
-// flag is only ever copied from the controller that set it, so it never pairs
-// with another controller's buttons).
+// closed. Returns true iff `secondary` itself holds the complete active combo,
+// or its stick click completes the single Joy-Con pair with `primary`'s
+// (JoyConPairShortcutHeld; `primary` is Player 1's own buttons, `dst` when
+// null). The only cross-controller chord is that pair, and only when one of
+// the two is a single sideways Joy-Con; `secondary.SideStick` alone never
+// reaches `dst` except while the closed menu still holds input (release wait).
 inline bool MergeSecondaryMenuButtons(Buttons& dst, const Buttons& secondary,
                                       ShortcutCombo combo, bool acceptsNavigation,
-                                      bool menuHoldsInput) noexcept {
+                                      bool menuHoldsInput,
+                                      const Buttons* primary = nullptr) noexcept {
     const bool secondaryCombo = IsConfiguredShortcutComboHeldFor(secondary, combo);
-    const bool secondarySingle = secondary.SingleJoyConShortcut;
+    const bool secondarySingle = JoyConPairShortcutHeld(primary != nullptr ? *primary : dst, secondary);
     if (secondarySingle) {
         dst.SingleJoyConShortcut = true;
     }
@@ -901,6 +929,10 @@ inline bool MergeSecondaryMenuButtons(Buttons& dst, const Buttons& secondary,
         dst.B = dst.B || secondary.B;
         dst.X = dst.X || secondary.X;
         dst.Y = dst.Y || secondary.Y;
+        // A single Joy-Con's stick click still down after the pair closed
+        // the menu keeps the release wait (it cannot open anything: no
+        // shortcut reads SideStick).
+        dst.SideStick = dst.SideStick || secondary.SideStick;
         applyCombo(true);
         return secondaryCombo || secondarySingle;
     }

@@ -305,8 +305,9 @@ struct SwitchNpadMappedStick {
 // shoulders, their sole menu button (Minus on JoyLeft, Plus on JoyRight) to
 // Start (Pause), and stick click (StickL/StickR) to LeftStick ONLY. On a
 // single sideways Joy-Con the stick click is reserved for the Starboard
-// Settings shortcut (hold it, see SettingsMenu::Buttons::SingleJoyConShortcut)
-// and is stripped from gameplay (StripSingleJoyConSettingsStick), so it never
+// Settings shortcut (with a second controller's stick click, or with Minus /
+// Plus on a lone Joy-Con; see SettingsMenu::Buttons::SideStick) and is
+// stripped from gameplay (StripSingleJoyConSettingsStick), so it never
 // emits D-pad Up or any in-game action. Note: Horizon's HidNpadJoyHoldType_Horizontal only sets the
 // system pairing UI orientation; hidGetNpadStatesJoyLeft/Right always deliver
 // raw unrotated hardware bits and raw vertical stick axes, so sideways
@@ -374,14 +375,20 @@ inline constexpr uint32_t kSingleJoyConSettingsStickGamepadBit = uint32_t{1U} <<
            (gamepadMask & kSingleJoyConSettingsStickGamepadBit) != 0U;
 }
 
+// GamepadButton::Start bit: a single sideways Joy-Con's menu button (Minus on
+// a left Joy-Con, Plus on a right one).
+inline constexpr uint32_t kSingleJoyConMenuButtonGamepadBit = uint32_t{1U} << 6U;
+
 // Removes the Settings-reserved stick click from a single sideways Joy-Con's
 // mapped GamepadButton mask before gameplay bindings (and Button Mapping
-// capture) see it. Upright styles are returned unchanged.
+// capture) see it. While the stick click is held the menu button is left out
+// too: stick click + Minus / Plus is a lone Joy-Con's Settings shortcut and
+// must not pause the game. Upright styles are returned unchanged.
 [[nodiscard]] constexpr uint32_t StripSingleJoyConSettingsStick(
     uint32_t gamepadMask, SwitchNpadStyleKind style) noexcept {
-    return IsSwitchNpadSidewaysStyle(style)
-               ? (gamepadMask & ~kSingleJoyConSettingsStickGamepadBit)
-               : gamepadMask;
+    if (!IsSwitchNpadSidewaysStyle(style)) return gamepadMask;
+    if ((gamepadMask & kSingleJoyConSettingsStickGamepadBit) == 0U) return gamepadMask;
+    return gamepadMask & ~(kSingleJoyConSettingsStickGamepadBit | kSingleJoyConMenuButtonGamepadBit);
 }
 
 [[nodiscard]] constexpr SwitchNpadMappedStick MapSwitchNpadStyleSticks(

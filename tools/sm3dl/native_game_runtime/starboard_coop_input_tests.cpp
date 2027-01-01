@@ -343,6 +343,20 @@ void TestSidewaysStickClickIsSettingsOnly() {
     seat.TapLatchedButtons = 0U;
     CHECK(!StarboardCtr::CoopPortTriggersReserveItem(seat));
     CHECK(!StarboardCtr::CoopPortTriggersPause(seat));
+    // With the stick click held, Minus / Plus (the lone Joy-Con's Settings
+    // shortcut) is stripped too, so it never pauses the game or joins a seat;
+    // alone it still reaches gameplay as Start.
+    for (const auto style : {Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft,
+                             Sm3dlNativeGame::SwitchNpadStyleKind::JoyRight}) {
+        const bool left = style == Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft;
+        const uint64_t stickRaw = left ? (uint64_t{1U} << 4U) : (uint64_t{1U} << 5U);
+        const uint64_t menuRaw = left ? (uint64_t{1U} << 11U) : (uint64_t{1U} << 10U);
+        const uint32_t both = Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(stickRaw | menuRaw, style);
+        CHECK(Sm3dlNativeGame::StripSingleJoyConSettingsStick(both, style) == 0U);
+        const uint32_t menuOnly = Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(menuRaw, style);
+        CHECK(Sm3dlNativeGame::StripSingleJoyConSettingsStick(menuOnly, style) ==
+              Sm3dlNativeGame::kSingleJoyConMenuButtonGamepadBit);
+    }
 }
 
 // GBAtemp #6 & Akokoo rc.9 item 2: the console's pairing screen caps slots to

@@ -62,20 +62,13 @@ public:
     static constexpr float kEnableBelowDrawsPerRefresh = 110.0F;
     static constexpr float kCourseGameplayMinDrawsPerRefresh = 60.0F;
     static constexpr float kFlapLatchFactor = 0.75F;
-    // Reduced far-clip expansion cap once heavy draw pressure is confirmed
-    // (>220 draws/refresh while enabled, or >=110 draws/refresh on a heavy
-    // opening vista): still 3.25x stock 3DS far-clip (6500 vs 2000) while
-    // avoiding 600-draw CPU/render-thread spikes, and keeping light course
-    // entries / warp landings at full 6.5x far-clip with zero tree pop-in.
-    static constexpr float kHeavyVistaFarFactorCap = 3.25F;
-
     void Reset() noexcept { *this = CtrShadowMarginGate{}; }
 
     // Called when transitioning into a course so heavy opening flyovers (like
     // W1-1 FirstStage at ~600 draws/step) start lean on frame 0 instead of
-    // paying +14% vertical overscan for the first 8 refreshes. Far-clip stays
-    // uncapped (HeavyVistaFarCapped() == false) until an 8-refresh gameplay
-    // window actually observes heavy draw pressure (>= 110 draws/refresh).
+    // paying +14% vertical overscan for the first 8 refreshes. The gate only
+    // decides the vertical shadow margin: the course far-clip is never capped
+    // by it (CtrCourseFarFactor), whatever the draw pressure.
     // The opening hold waits for real gameplay draws (>= 60/refresh) before
     // counting down so dark fades, title cards, and low-draw intros never burn
     // the hold before gameplay frame 1.
@@ -164,7 +157,9 @@ public:
     }
 
     [[nodiscard]] bool Enabled() const noexcept { return mEnabled; }
-    [[nodiscard]] bool HeavyVistaFarCapped() const noexcept { return mConfirmedHeavyVista; }
+    // Diagnostic only: a window observed heavy draw pressure while the margin
+    // was off. It no longer changes the far-clip (CtrCourseFarFactor).
+    [[nodiscard]] bool HeavyVistaConfirmed() const noexcept { return mConfirmedHeavyVista; }
     [[nodiscard]] float LastMeanDraws() const noexcept { return mLastMean; }
     [[nodiscard]] float FlapLatchThreshold() const noexcept { return mFlapLatchThreshold; }
     [[nodiscard]] uint64_t Switches() const noexcept { return mSwitches; }
@@ -185,6 +180,25 @@ private:
     float mLastMean = 0.0F;
     uint64_t mSwitches = 0U;
 };
+
+// Far-clip factor of the CPU actor cull (stock far distance 2000 units). In a
+// course it is never under kCourseFarFactor (6.5x, 13000 units) and grows to
+// kMaxFarFactor (8.5x) when the camera is zoomed out or tilted, so distant
+// coins, blocks and enemies of long open views never pop in as the player
+// walks towards them. Outside a course it is 1 (stock) unless the camera is
+// zoomed out or tilted. It does not depend on CtrShadowMarginGate: the gate
+// drops only the vertical shadow margin on heavy scenes.
+inline constexpr float kCourseFarFactor = 6.5F;
+inline constexpr float kMaxFarFactor = 8.5F;
+
+[[nodiscard]] constexpr float CtrCourseFarFactor(bool enabled, bool inCourseCamera, float vertFactor,
+                                                 float zoomOut, float absPitch) noexcept {
+    if (!enabled || !(inCourseCamera || zoomOut > 1.0F || absPitch > 0.001F)) {
+        return 1.0F;
+    }
+    const float minFar = inCourseCamera ? kCourseFarFactor : 1.0F;
+    return std::clamp(vertFactor * vertFactor * vertFactor * kCourseFarFactor, minFar, kMaxFarFactor);
+}
 
 class CtrWidescreenFrustum {
   public:

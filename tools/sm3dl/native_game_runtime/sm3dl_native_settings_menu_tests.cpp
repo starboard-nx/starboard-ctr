@@ -58,65 +58,66 @@ void Step(Menu& menu, Buttons buttons, std::optional<Change>* change = nullptr) 
     if (change != nullptr) *change = result;
 }
 
-// A single sideways Joy-Con's stick click (Buttons::SingleJoyConShortcut) opens
-// and closes Settings with the combo's hold guard, whatever combo is set, for
-// Player 1 and for a secondary controller; upright L3 alone never does.
+// Single Joy-Con Settings shortcuts. A stick click alone (Buttons::SideStick)
+// never opens Settings. Two controllers' stick clicks held together (at least
+// one a single sideways Joy-Con) act as L3 + R3; a lone single Joy-Con uses its
+// stick click + Minus / Plus (both reach Buttons as Plus). Same hold guard as
+// the configured combo, whatever combo is set.
 void TestSingleJoyConShortcut() {
     constexpr double kDt = 1.0 / 30.0;
     Buttons idle{};
     Buttons stick{};
-    stick.SingleJoyConShortcut = true;
+    stick.SideStick = true;
+    Buttons solo = stick;
+    solo.Plus = true;
     for (const auto combo : {ShortcutCombo::L3R3, ShortcutCombo::LRPlus, ShortcutCombo::LRMinus,
                              ShortcutCombo::ZlZrMinus}) {
-        Require(IsShortcutComboHeldFor(stick, combo) && AnyShortcutComboButtonHeldFor(stick, combo) &&
-                    !IsConfiguredShortcutComboHeldFor(stick, combo),
-                "single Joy-Con: stick click is a complete shortcut for every combo");
+        Require(!IsShortcutComboHeldFor(stick, combo) && !IsConfiguredShortcutComboHeldFor(stick, combo),
+                "single Joy-Con: the stick click alone is never a shortcut");
+        Require(!stick.L3 && !stick.R3, "single Joy-Con: the stick click is never L3 or R3");
         Menu menu = MakeMenu();
         menu.SetShortcutCombo(combo);
-        // A quick click (0.2 s) never opens Settings.
-        for (int i = 0; i < 6; ++i) Step(menu, stick);
+        for (int i = 0; i < 90; ++i) Step(menu, stick);
         Step(menu, idle);
-        Require(!menu.Open() && !menu.HoldsInput(), "single Joy-Con: a quick stick click must not open Settings");
-        // Held for 0.5 s: opens.
-        for (int i = 0; i < 14; ++i) Step(menu, stick);
-        Require(!menu.Open(), "single Joy-Con: Settings must not open before the hold guard");
-        Step(menu, stick);
-        Require(menu.Open() && menu.HoldsInput(), "single Joy-Con: holding the stick click 0.5 s opens Settings");
-        Step(menu, stick);
+        Require(!menu.Open(), "single Joy-Con: holding the stick click alone for 3 s never opens Settings");
+    }
+    // Solo: stick + Minus (left Joy-Con) or stick + Plus (right Joy-Con).
+    Require(SoloJoyConShortcutHeld(solo) && !SoloJoyConShortcutHeld(stick),
+            "solo single Joy-Con: stick + menu button is the solo shortcut, the stick alone is not");
+    {
+        Buttons plusOnly{};
+        plusOnly.Plus = true;
+        Require(!SoloJoyConShortcutHeld(plusOnly), "solo single Joy-Con: the menu button alone is not the shortcut");
+    }
+    for (const auto combo : {ShortcutCombo::L3R3, ShortcutCombo::LRPlus, ShortcutCombo::ZlZrMinus}) {
+        Menu menu = MakeMenu();
+        menu.SetShortcutCombo(combo);
+        // The input layer sets SingleJoyConShortcut while a lone Joy-Con holds
+        // stick + its menu button.
+        Buttons soloHeld = solo;
+        soloHeld.SingleJoyConShortcut = SoloJoyConShortcutHeld(solo);
+        for (int i = 0; i < 6; ++i) Step(menu, soloHeld);
         Step(menu, idle);
-        Require(menu.Open(), "single Joy-Con: Settings stays open after the stick click is released");
-        // Rotated navigation reaches the menu: Down moves, A changes a value.
+        Require(!menu.Open(), "solo single Joy-Con: a quick stick + menu press must not open Settings");
+        for (int i = 0; i < 14; ++i) Step(menu, soloHeld);
+        Require(!menu.Open(), "solo single Joy-Con: Settings must not open before the hold guard");
+        Step(menu, soloHeld);
+        Require(menu.Open() && menu.HoldsInput(), "solo single Joy-Con: stick + menu held 0.5 s opens Settings");
+        Step(menu, idle);
         const size_t before = menu.Selected();
         Buttons down{};
         down.Down = true;
         Step(menu, down);
         Step(menu, idle);
-        Require(menu.Selected() != before, "single Joy-Con: rotated Down moves the selection");
-        Buttons a{};
-        a.A = true;
-        std::optional<Change> change;
-        Step(menu, a, &change);
-        Step(menu, idle);
-        Require(change.has_value(), "single Joy-Con: rotated A changes the selected row");
-        // Held again for 0.5 s: closes, and the game waits for the release.
-        for (int i = 0; i < 15; ++i) Step(menu, stick);
-        Require(!menu.Open() && menu.HoldsInput(),
-                "single Joy-Con: holding the stick click again closes Settings and holds the pad");
+        Require(menu.Selected() != before, "solo single Joy-Con: rotated Down moves the selection");
+        for (int i = 0; i < 15; ++i) Step(menu, soloHeld);
+        Require(!menu.Open() && menu.HoldsInput(), "solo single Joy-Con: stick + menu held again closes Settings");
         Step(menu, stick);
-        Require(menu.HoldsInput(), "single Joy-Con: stick still down keeps the pad from the game");
+        Require(menu.HoldsInput(), "solo single Joy-Con: the stick still down keeps the pad from the game");
         Step(menu, idle);
-        Require(!menu.HoldsInput(), "single Joy-Con: releasing the stick returns the pad to the game");
-        // Rotated B also backs out of Settings.
-        for (int i = 0; i < 15; ++i) Step(menu, stick);
-        Step(menu, idle);
-        Require(menu.Open(), "single Joy-Con: reopened");
-        Buttons b{};
-        b.B = true;
-        Step(menu, b);
-        Require(!menu.Open(), "single Joy-Con: rotated B closes Settings (no categories)");
-        Step(menu, idle);
+        Require(!menu.HoldsInput(), "solo single Joy-Con: releasing returns the pad to the game");
     }
-    // Upright L3 alone (Handheld / FullKey / JoyDual never set the flag).
+    // Upright L3 alone (Handheld / FullKey / JoyDual never set SideStick).
     for (const auto combo : {ShortcutCombo::L3R3, ShortcutCombo::LRPlus}) {
         Menu menu = MakeMenu();
         menu.SetShortcutCombo(combo);
@@ -126,50 +127,69 @@ void TestSingleJoyConShortcut() {
         Require(!menu.Open(), "upright: L3 alone must never open Settings");
         Require(!IsShortcutComboHeldFor(l3, combo), "upright: L3 alone is not a shortcut");
     }
-    // Secondary controller (Player 2) single Joy-Con.
+    // Split Joy-Cons: P1 stick + P2 stick together act as L3 + R3.
     {
+        Buttons dst{};
+        Require(!MergeSecondaryMenuButtons(dst, stick, ShortcutCombo::L3R3, false, false) &&
+                    !dst.SingleJoyConShortcut && !dst.SideStick && !dst.L3 && !dst.R3,
+                "split Joy-Cons: P2's stick click alone never reaches Player 1's buttons");
+        Buttons p1Stick = stick;
+        Buttons dst2 = p1Stick;
+        Require(MergeSecondaryMenuButtons(dst2, stick, ShortcutCombo::LRPlus, false, false, &p1Stick) &&
+                    dst2.SingleJoyConShortcut && IsShortcutComboHeldFor(dst2, ShortcutCombo::LRPlus),
+                "split Joy-Cons: P1 stick + P2 stick is a complete shortcut whatever combo is set");
+        Buttons p2Upright{};
+        p2Upright.R3 = true;
+        Buttons dst3 = p1Stick;
+        Require(MergeSecondaryMenuButtons(dst3, p2Upright, ShortcutCombo::L3R3, false, false, &p1Stick) &&
+                    dst3.SingleJoyConShortcut,
+                "P1 single Joy-Con stick + P2 upright stick click pairs as L3 + R3");
+        Buttons p1R3{};
+        p1R3.R3 = true;
+        Buttons p2L3{};
+        p2L3.L3 = true;
+        Buttons dst4 = p1R3;
+        Require(!MergeSecondaryMenuButtons(dst4, p2L3, ShortcutCombo::L3R3, false, false, &p1R3) &&
+                    !dst4.SingleJoyConShortcut && !IsConfiguredShortcutComboHeldFor(dst4, ShortcutCombo::L3R3),
+                "two upright controllers never pair their stick clicks across controllers");
+        Buttons dst5 = solo;
+        Require(!MergeSecondaryMenuButtons(dst5, idle, ShortcutCombo::L3R3, false, false, &solo) &&
+                    !dst5.SingleJoyConShortcut,
+                "split Joy-Cons: P1 stick + menu with a second controller connected is not the pair");
+
         Menu menu = MakeMenu();
         menu.SetShortcutCombo(ShortcutCombo::L3R3);
         const auto stepWithPads = [&](const Buttons& p1, const Buttons& p2) {
             Buttons combined = p1;
             const bool p2Combo = MergeSecondaryMenuButtons(combined, p2, menu.ActiveShortcutCombo(),
-                                                           menu.Open(), menu.HoldsInput());
+                                                           menu.Open(), menu.HoldsInput(), &p1);
             (void)menu.Update(combined, kDt);
-            return std::pair{p2Combo, combined};
+            return p2Combo;
         };
-        Buttons dst{};
-        Require(MergeSecondaryMenuButtons(dst, stick, ShortcutCombo::LRPlus, false, false) &&
-                    dst.SingleJoyConShortcut && !dst.L3 && !dst.L && !dst.R && !dst.Plus,
-                "p2 single Joy-Con: stick click merges only its own shortcut flag while closed");
-        Buttons p2Upright{};
-        p2Upright.L3 = true;
-        Buttons dst2{};
-        Require(!MergeSecondaryMenuButtons(dst2, p2Upright, ShortcutCombo::L3R3, false, false) &&
-                    !dst2.SingleJoyConShortcut && !dst2.L3,
-                "p2 upright: L3 alone is not a shortcut and must not leak");
-        // P1 upright R3 + P2 sideways stick: the flag comes from P2 alone, never L3.
-        Buttons p1R3{};
-        p1R3.R3 = true;
-        Buttons dst3 = p1R3;
-        (void)MergeSecondaryMenuButtons(dst3, stick, ShortcutCombo::L3R3, false, false);
-        Require(!dst3.L3 && !IsConfiguredShortcutComboHeldFor(dst3, ShortcutCombo::L3R3),
-                "p2 single Joy-Con: stick click never pairs as L3 with P1's R3");
+        for (int i = 0; i < 30; ++i) (void)stepWithPads(idle, stick);
+        (void)stepWithPads(idle, idle);
+        for (int i = 0; i < 30; ++i) (void)stepWithPads(stick, idle);
+        (void)stepWithPads(idle, idle);
+        Require(!menu.Open(), "split Joy-Cons: one stick click alone (P1 or P2) never opens Settings");
         bool reported = false;
-        for (int i = 0; i < 15; ++i) reported = stepWithPads(idle, stick).first || reported;
-        Require(reported && menu.Open(), "p2 single Joy-Con: holding the stick click 0.5 s opens Settings");
+        for (int i = 0; i < 6; ++i) reported = stepWithPads(stick, stick) || reported;
+        (void)stepWithPads(idle, idle);
+        Require(reported && !menu.Open(), "split Joy-Cons: a quick P1 + P2 stick press must not open Settings");
+        for (int i = 0; i < 15; ++i) (void)stepWithPads(stick, stick);
+        Require(menu.Open(), "split Joy-Cons: P1 stick + P2 stick held 0.5 s opens Settings");
         (void)stepWithPads(idle, idle);
         Buttons p2Down{};
         p2Down.Down = true;
         const size_t before = menu.Selected();
         (void)stepWithPads(idle, p2Down);
         (void)stepWithPads(idle, idle);
-        Require(menu.Selected() != before, "p2 single Joy-Con: navigation merges while Settings is open");
-        for (int i = 0; i < 15; ++i) (void)stepWithPads(idle, stick);
-        Require(!menu.Open() && menu.HoldsInput(), "p2 single Joy-Con: holding the stick click closes Settings");
+        Require(menu.Selected() != before, "split Joy-Cons: P2 navigation merges while Settings is open");
+        for (int i = 0; i < 15; ++i) (void)stepWithPads(stick, stick);
+        Require(!menu.Open() && menu.HoldsInput(), "split Joy-Cons: P1 stick + P2 stick held again closes Settings");
         (void)stepWithPads(idle, stick);
-        Require(menu.HoldsInput(), "p2 single Joy-Con: P2 stick still down keeps the pad");
+        Require(menu.HoldsInput(), "split Joy-Cons: P2 stick still down keeps the pad");
         (void)stepWithPads(idle, idle);
-        Require(!menu.HoldsInput(), "p2 single Joy-Con: release returns the pad");
+        Require(!menu.HoldsInput(), "split Joy-Cons: release returns the pad");
     }
 }
 } // namespace

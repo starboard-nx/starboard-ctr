@@ -654,6 +654,68 @@ void ResetSingleButtonBinding(State& state, size_t entryIdx) {
         std::string("button_map_reset=") + NativeControlActionName(kButtonMapEntries[entryIdx].Action));
 }
 
+std::string SingleJoyConMappingPath(const State& state) {
+    return state.ConfigDirectory.empty()
+               ? std::string{}
+               : state.ConfigDirectory + StarboardCtr::kSingleJoyConMappingFileName;
+}
+
+// Reads the single Joy-Con profile at start-up and makes it active.
+void LoadSingleJoyConMapping(State& state) {
+    StarboardCtr::SingleJoyConMapping m{};
+    (void)StarboardCtr::LoadSingleJoyConMappingFile(SingleJoyConMappingPath(state), m);
+    state.SingleJoyConMap = m;
+    StarboardCtr::SetActiveSingleJoyConMapping(m);
+}
+
+// One edit of the single Joy-Con list. Only the single Joy-Con profile and
+// its own file change; the full controller's bindings are never touched.
+void ApplySingleJoyConMapEdit(State& state, size_t slot, SingleJoyConMapEdit edit) {
+    if (slot >= StarboardCtr::kSingleJoyConSlotCount || edit == SingleJoyConMapEdit::None) return;
+    StarboardCtr::SingleJoyConMapping m = state.SingleJoyConMap;
+    const StarboardCtr::SingleJoyConMapping before = m;
+    size_t swapped = StarboardCtr::kSingleJoyConSlotCount;
+    switch (edit) {
+    case SingleJoyConMapEdit::Next: swapped = StarboardCtr::CycleSingleJoyConSlot(m, slot, 1); break;
+    case SingleJoyConMapEdit::Previous: swapped = StarboardCtr::CycleSingleJoyConSlot(m, slot, -1); break;
+    case SingleJoyConMapEdit::ResetSlot: swapped = StarboardCtr::ResetSingleJoyConSlot(m, slot); break;
+    case SingleJoyConMapEdit::ResetAll: m = StarboardCtr::DefaultSingleJoyConMapping(); break;
+    case SingleJoyConMapEdit::None: break;
+    }
+    if (m == before) {
+        SetButtonMapFeedback(state,
+                             edit == SingleJoyConMapEdit::ResetAll
+                                 ? std::string("Single Joy-Con mapping is already default")
+                                 : std::string(StarboardCtr::kSingleJoyConSlots[slot].Label) + " is already default",
+                             false);
+        return;
+    }
+    state.SingleJoyConMap = m;
+    StarboardCtr::SetActiveSingleJoyConMapping(m);
+    std::string err;
+    const std::string path = SingleJoyConMappingPath(state);
+    if (!path.empty() && !StarboardCtr::SaveSingleJoyConMappingFile(path, m, &err)) {
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU single Joy-Con mapping save failed: %s\n", err.c_str());
+    }
+    StarboardCtr::HdRumble::TriggerPreset(
+        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
+    std::string feedback;
+    if (edit == SingleJoyConMapEdit::ResetAll) {
+        feedback = "Single Joy-Con mapping reset";
+        state.LogLines.push_back("button_map_single_joycon=reset");
+    } else {
+        feedback = std::string(StarboardCtr::kSingleJoyConSlots[slot].Label) + " -> " +
+                   StarboardCtr::SingleJoyConTargetLabel(m.Targets[slot]);
+        if (swapped < StarboardCtr::kSingleJoyConSlotCount) {
+            feedback += std::string(" (swapped with ") + StarboardCtr::kSingleJoyConSlots[swapped].Label + ")";
+        }
+        state.LogLines.push_back(std::string("button_map_single_joycon_") +
+                                 StarboardCtr::kSingleJoyConSlots[slot].Key + "=" +
+                                 StarboardCtr::SingleJoyConTargetLabel(m.Targets[slot]));
+    }
+    SetButtonMapFeedback(state, std::move(feedback));
+}
+
 void PollBindingCaptureState(State& state, bool completedOrCancelledHint) {
     if (!state.ButtonMapCapturing || state.ButtonMapPendingB) return;
     if (state.ControlConfig == nullptr) {
@@ -3288,6 +3350,8 @@ void Apply(State& state, const Change& change) {
             const auto cfg = state.ControlConfig->Snapshot().Config;
             const auto activePreset = DetectActiveButtonMappingPreset(cfg);
             state.ButtonMapOpen = true;
+            state.ButtonMapSingleJoyCon = StarboardCtr::IsSingleSidewaysJoyConActive();
+            state.SingleJoyConMap = StarboardCtr::ActiveSingleJoyConMapping();
             state.ButtonMapWaitRelease = true;
             state.ButtonMapPresetFocused = false;
             state.ButtonMapPresetCursor = activePreset.has_value() ? static_cast<int>(*activePreset) : 0;
@@ -4097,6 +4161,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         }
     }
     state.ConfigDirectory = titleId.SwitchConfigDir();
+    LoadSingleJoyConMapping(state);
     if (Sm3dlNativeGame::SwitchBootConfigFilePresent("settings_menu_script")) {
         if (std::ifstream script(titleId.SwitchConfigPath("settings_menu_script")); script) {
             std::stringstream text;
@@ -4163,6 +4228,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const char* directory = std::getenv("SM3DL_SETTINGS_MENU_CONFIG_DIR")) {
         state.ConfigDirectory = std::string(directory) + "/";
     }
+    LoadSingleJoyConMapping(state);
     if (const char* script = std::getenv("SM3DL_SETTINGS_MENU_SCRIPT")) state.Script = ParseScript(script);
 #endif
     try {
@@ -4772,7 +4838,7 @@ bool Sample(Buttons buttons) {
                                  buttons.L || buttons.R || buttons.ZL || buttons.ZR ||
                                  buttons.L3 || buttons.R3 || buttons.Plus || buttons.Minus ||
                                  buttons.Up || buttons.Down || buttons.Left || buttons.Right ||
-                                 buttons.SingleJoyConShortcut;
+                                 buttons.SingleJoyConShortcut || buttons.SideStick;
             if (!anyDown) {
                 state.ButtonMapWaitRelease = false;
             }
@@ -4811,11 +4877,31 @@ bool Sample(Buttons buttons) {
             const bool yEdge = buttons.Y && !state.ButtonMapPrevY;
             const bool leftEdge = buttons.Left && !state.ButtonMapPrevLeft;
             const bool rightEdge = buttons.Right && !state.ButtonMapPrevRight;
-            const int entryCount = static_cast<int>(kButtonMapEntryCount);
+            const int entryCount = static_cast<int>(
+                state.ButtonMapSingleJoyCon ? StarboardCtr::kSingleJoyConSlotCount : kButtonMapEntryCount);
             state.ButtonMapPresetFocused = false;
             state.ButtonMapShow3dsDiagram = false;
 
-            if (xEdge) {
+            if (state.ButtonMapSingleJoyCon) {
+                const size_t slot = static_cast<size_t>(std::clamp(state.ButtonMapSelected, 0, entryCount - 1));
+                const SingleJoyConMapEdit edit =
+                    xEdge ? SingleJoyConMapEdit::ResetAll
+                    : yEdge ? SingleJoyConMapEdit::ResetSlot
+                    : moveStep ? SingleJoyConMapEdit::None
+                    : (aEdge || rightEdge) ? SingleJoyConMapEdit::Next
+                    : leftEdge ? SingleJoyConMapEdit::Previous
+                    : SingleJoyConMapEdit::None;
+                if (moveStep) {
+                    state.ButtonMapSelected =
+                        (state.ButtonMapSelected + (dir > 0 ? 1 : (entryCount - 1))) % entryCount;
+                } else if (edit != SingleJoyConMapEdit::None) {
+                    ApplySingleJoyConMapEdit(state, slot, edit);
+                } else if (bEdge || buttons.Key) {
+                    state.ButtonMapOpen = false;
+                    state.ButtonMapSingleJoyCon = false;
+                    state.ButtonMapWaitRelease = true;
+                }
+            } else if (xEdge) {
                 ApplyButtonMappingPreset(state, DefaultTitleButtonMappingPreset(), true);
             } else if (yEdge) {
                 const size_t idx = static_cast<size_t>(std::clamp(state.ButtonMapSelected, 0, entryCount - 1));

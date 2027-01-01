@@ -5,6 +5,7 @@
 #include "sm3dl_native_input_frame_delay.h"
 #include "sm3dl_native_input_latency.h"
 #include "starboard_button_mapping.h"
+#include "starboard_single_joycon_mapping.h"
 #include "starboard_title_hooks.h"
 
 #include <algorithm>
@@ -1940,6 +1941,153 @@ void TestMapWorldShortcut() {
     }
 }
 
+
+// Single Joy-Con Button Mapping: its own six-button list, its own profile file
+// (never config/button_map), and P1 / P2 sideways Joy-Cons routed through it
+// while upright controllers keep the full bindings.
+void TestSingleJoyConButtonMappingProfile() {
+    using GB = Sm3dlNativeGame::NativeGamepadButton;
+    using Action = Sm3dlNativeGame::NativeControlAction;
+    namespace SB = StarboardCtr;
+    const auto hid = [](GB b) { return SB::CanonicalCtrHidForGamepadBit(static_cast<unsigned>(b)); };
+    const auto gbit = [](GB b) { return uint32_t{1U} << static_cast<unsigned>(b); };
+    // List filtering: only buttons a single sideways Joy-Con has.
+    Require(SB::kSingleJoyConSlotCount == 6U, "single Joy-Con list has six rows");
+    const std::array<GB, 6> wantButtons{GB::A, GB::B, GB::X, GB::Y, GB::LeftShoulder, GB::RightShoulder};
+    const std::array<std::string_view, 6> wantLabels{"A (Right)", "B (Bottom)", "X (Top)", "Y (Left)", "SL", "SR"};
+    for (size_t i = 0U; i < SB::kSingleJoyConSlotCount; ++i) {
+        Require(SB::kSingleJoyConSlots[i].Button == wantButtons[i] &&
+                    std::string_view(SB::kSingleJoyConSlots[i].Label) == wantLabels[i],
+                "single Joy-Con list: rotated A/B/X/Y, SL and SR in order");
+        const GB b = SB::kSingleJoyConSlots[i].Button;
+        Require(b != GB::LeftTrigger && b != GB::RightTrigger && b != GB::DpadUp && b != GB::DpadDown &&
+                    b != GB::DpadLeft && b != GB::DpadRight && b != GB::LeftStick && b != GB::RightStick &&
+                    b != GB::Back && b != GB::Start,
+                "single Joy-Con list hides ZL, ZR, D-Pad, L3, R3, Select and Start rows");
+    }
+    // Profile edits swap so a target is on one button at most.
+    SB::SingleJoyConMapping m = SB::DefaultSingleJoyConMapping();
+    Require(SB::RebindSingleJoyConSlot(m, 0U, Action::B) == 1U && m.Targets[0] == Action::B &&
+                m.Targets[1] == Action::A,
+            "single Joy-Con: binding A (Right) to B swaps with B (Bottom)");
+    Require(SB::CycleSingleJoyConSlot(m, 4U, 1) == SB::kSingleJoyConSlotCount && m.Targets[4] == Action::Zl,
+            "single Joy-Con: SL steps L -> ZL");
+    Require(SB::ResetSingleJoyConSlot(m, 4U) == SB::kSingleJoyConSlotCount && m.Targets[4] == Action::L,
+            "single Joy-Con: reset row puts SL back on L");
+    SB::SingleJoyConMapping parsed{};
+    Require(SB::ParseSingleJoyConMapping(SB::SerializeSingleJoyConMapping(m), parsed) && parsed == m,
+            "single Joy-Con profile text round-trips");
+    Require(!SB::ParseSingleJoyConMapping("a=b\nzl=a\nbogus\n", parsed) && parsed.Targets[0] == Action::B,
+            "single Joy-Con profile parser keeps valid lines and rejects unknown ones");
+    // Separate file, atomic save, reset only the single Joy-Con profile.
+    const auto dir = std::filesystem::temp_directory_path() / "starboard_single_joycon_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string fullPath = (dir / "button_map").string();
+    const std::string singlePath = (dir / SB::kSingleJoyConMappingFileName).string();
+    {
+        std::FILE* f = std::fopen(fullPath.c_str(), "wb");
+        std::fputs("a=y\n", f);
+        std::fclose(f);
+    }
+    const auto readAll = [](const std::string& path) {
+        std::string text;
+        if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+            char c = 0;
+            while (std::fread(&c, 1U, 1U, f) == 1U) text.push_back(c);
+            std::fclose(f);
+        }
+        return text;
+    };
+    SB::SingleJoyConMapping loaded{};
+    Require(!SB::LoadSingleJoyConMappingFile(singlePath, loaded) && loaded == SB::DefaultSingleJoyConMapping(),
+            "missing single Joy-Con profile loads the defaults");
+    Require(SB::SaveSingleJoyConMappingFile(singlePath, m), "single Joy-Con profile saves");
+    Require(SB::SaveSingleJoyConMappingFile(singlePath, m), "single Joy-Con profile saves over itself");
+    Require(SB::LoadSingleJoyConMappingFile(singlePath, loaded) && loaded == m, "single Joy-Con profile loads back");
+    Require(!std::filesystem::exists(singlePath + ".tmp"), "single Joy-Con save leaves no temporary file");
+    Require(readAll(fullPath) == "a=y\n", "single Joy-Con save never touches config/button_map");
+    Require(SB::SaveSingleJoyConMappingFile(singlePath, SB::DefaultSingleJoyConMapping()) &&
+                SB::LoadSingleJoyConMappingFile(singlePath, loaded) && loaded == SB::DefaultSingleJoyConMapping() &&
+                readAll(fullPath) == "a=y\n",
+            "single Joy-Con reset restores only the single Joy-Con profile");
+    std::filesystem::remove_all(dir);
+    // Isolation: a full-controller rebind never reaches a sideways Joy-Con,
+    // and a single Joy-Con rebind never reaches an upright controller.
+    Sm3dlNativeGame::NativeControlConfig base{};
+    base.ControllerEnabled = true;
+    for (size_t idx = 0U; idx < Sm3dlNativeGame::kNativeControlActionCount; ++idx) {
+        base.Bindings[idx].Gamepad = GB::None;
+    }
+    const auto bind = [&](Action a, GB b) { base.Bindings[static_cast<size_t>(a)].Gamepad = b; };
+    bind(Action::A, GB::Y);  // full-controller custom: A action on Y, Y action on A
+    bind(Action::Y, GB::A);
+    bind(Action::B, GB::B);
+    bind(Action::X, GB::X);
+    bind(Action::L, GB::LeftShoulder);
+    bind(Action::R, GB::RightShoulder);
+    bind(Action::Zl, GB::LeftTrigger);
+    bind(Action::Zr, GB::RightTrigger);
+    bind(Action::Select, GB::Back);
+    bind(Action::Start, GB::Start);
+    const SB::ButtonMappingTable upright = SB::BuildButtonMappingTable(base);
+    const SB::SingleJoyConMapping single = m;  // A (Right) -> B, B (Bottom) -> A
+    const auto sidewaysCfg = SB::SingleJoyConControlConfig(base, single);
+    const SB::ButtonMappingTable sideways = SB::BuildButtonMappingTable(sidewaysCfg);
+    const SB::ButtonMappingTable direct = SB::BuildSingleJoyConButtonMappingTable(single);
+    Require(upright.Map(gbit(GB::A)) == hid(GB::Y) && upright.Map(gbit(GB::Y)) == hid(GB::A),
+            "upright controller keeps its full-controller rebind");
+    Require(sideways.Map(gbit(GB::A)) == hid(GB::B) && sideways.Map(gbit(GB::B)) == hid(GB::A) &&
+                sideways.Map(gbit(GB::Y)) == hid(GB::Y) && sideways.Map(gbit(GB::X)) == hid(GB::X) &&
+                sideways.Map(gbit(GB::LeftShoulder)) == hid(GB::LeftShoulder) &&
+                sideways.Map(gbit(GB::Start)) == hid(GB::Start),
+            "sideways Joy-Con follows only the single Joy-Con profile");
+    Require(sideways.Map(gbit(GB::LeftStick)) == 0U, "sideways Joy-Con stick click presses nothing");
+    for (unsigned bit : {0U, 1U, 2U, 3U, 6U, 7U, 9U, 10U}) {
+        Require(sideways.Map(uint32_t{1U} << bit) == direct.Map(uint32_t{1U} << bit),
+                "single Joy-Con published table equals the single Joy-Con bindings");
+    }
+    Require(SB::BuildButtonMappingTable(base).Map(gbit(GB::A)) == hid(GB::Y),
+            "single Joy-Con edits never change the full-controller table");
+    Require(sidewaysCfg.Bindings[static_cast<size_t>(Action::A)].Gamepad == GB::B &&
+                base.Bindings[static_cast<size_t>(Action::A)].Gamepad == GB::Y,
+            "single Joy-Con config is a copy; the base bindings stay as they were");
+    // Both players: the active single profile routes sideways masks (P1 and
+    // a P2 a title reads itself), the active full mapping routes upright ones.
+    SB::PublishActiveButtonMapping(base, 77U);
+    SB::SetActiveSingleJoyConMapping(single);
+    Require(SB::ActiveSingleJoyConMapping() == single, "active single Joy-Con profile is published");
+    for (const auto style : {Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft,
+                             Sm3dlNativeGame::SwitchNpadStyleKind::JoyRight}) {
+        // JoyLeft Down / JoyRight X is the rotated A (Right).
+        const uint64_t raw = style == Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft ? (uint64_t{1U} << 15U)
+                                                                                    : (uint64_t{1U} << 2U);
+        const uint32_t mask = Sm3dlNativeGame::StripSingleJoyConSettingsStick(
+            Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(raw, style), style);
+        Require(SB::MapActiveGamepadMaskToCtrHidButtons(mask, true) == hid(GB::B),
+                "P1/P2 sideways A (Right) goes through the single Joy-Con profile");
+        Require(SB::MapActiveGamepadMaskToCtrHidButtons(mask, false) == hid(GB::Y),
+                "the same mask from an upright controller uses the full mapping");
+    }
+    SB::ResetActiveSingleJoyConMapping();
+    SB::ResetActiveButtonMapping();
+    Require(SB::ActiveSingleJoyConMapping() == SB::DefaultSingleJoyConMapping(),
+            "reset puts the single Joy-Con profile back to defaults");
+    // The solo shortcut's menu button never reaches gameplay while the stick is held.
+    for (const auto style : {Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft,
+                             Sm3dlNativeGame::SwitchNpadStyleKind::JoyRight}) {
+        const bool left = style == Sm3dlNativeGame::SwitchNpadStyleKind::JoyLeft;
+        const uint64_t stickRaw = left ? (uint64_t{1U} << 4U) : (uint64_t{1U} << 5U);
+        const uint64_t menuRaw = left ? (uint64_t{1U} << 11U) : (uint64_t{1U} << 10U);
+        const uint32_t both = Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(stickRaw | menuRaw, style);
+        const uint32_t menuOnly = Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(menuRaw, style);
+        Require(Sm3dlNativeGame::StripSingleJoyConSettingsStick(both, style) == 0U,
+                "stick + Minus/Plus on a single Joy-Con never pauses the game");
+        Require(Sm3dlNativeGame::StripSingleJoyConSettingsStick(menuOnly, style) == gbit(GB::Start),
+                "Minus/Plus alone on a single Joy-Con still pauses the game");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--emit-mouse-aim") {
         EmitMouseAimTimeline(argv[2], argv[3]);
@@ -1949,6 +2097,7 @@ int main(int argc, char** argv) {
     TestShoulderMappings();
     TestSingleJoyConStickAndRemap();
     TestActiveButtonMappingForEveryPlayer();
+    TestSingleJoyConButtonMappingProfile();
     TestMapWorldShortcut();
     const auto mousePreset = NativeControlPreset(NativeControlProfile::KeyboardMouse);
     const auto controllerPreset = NativeControlPreset(NativeControlProfile::Controller);

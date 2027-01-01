@@ -13,6 +13,7 @@
 #include "sm3dl_native_controller_tap_latch.h"
 #include "sm3dl_native_hid_edge_capture.h"
 #include "starboard_button_mapping.h"
+#include "starboard_single_joycon_mapping.h"
 #include "starboard_coop_input.h"
 #include "starboard_title_identity.h"
 #include <SDL2/SDL.h>
@@ -970,6 +971,47 @@ static_assert(StarboardCtr::kButtonMappingGamepadBits ==
   return StarboardCtr::MapGamepadMaskThroughBindings(gamepadMask, config, includeStart);
 }
 
+// The bindings a single sideways Joy-Con plays with: `base` with its own
+// Button Mapping profile (starboard_single_joycon_mapping.h) in place of the
+// full controller's gamepad bindings, so editing one never changes the other.
+// Rebuilt only when the base configuration, the profile or `key` changes
+// (one cached copy for Player 1's effective config, one for the co-op base).
+[[nodiscard]] const Sm3dlNativeGame::NativeControlConfig &SingleJoyConBindingsFor(
+    const Sm3dlNativeGame::NativeControlConfig &base, int64_t key = 0) {
+  struct Entry {
+    const Sm3dlNativeGame::NativeControlConfig *Base = nullptr;
+    uint64_t BaseRevision = ~uint64_t{0U};
+    uint64_t ProfileRevision = ~uint64_t{0U};
+    int64_t Key = 0;
+    Sm3dlNativeGame::NativeControlConfig Config{};
+  };
+  static std::array<Entry, 2U> cache{};
+  static size_t nextVictim = 0U;
+  uint64_t baseRevision = 0U;
+  (void)StarboardCtr::ActiveButtonMappingPublished(&baseRevision);
+  const uint64_t profileRevision = StarboardCtr::ActiveSingleJoyConMappingRevision();
+  for (auto &e : cache) {
+    if (e.Base == &base && e.Key == key && e.BaseRevision == baseRevision &&
+        e.ProfileRevision == profileRevision) {
+      return e.Config;
+    }
+  }
+  Entry *slot = nullptr;
+  for (auto &e : cache) {
+    if (e.Base == &base) slot = &e;
+  }
+  if (slot == nullptr) {
+    slot = &cache[nextVictim];
+    nextVictim = (nextVictim + 1U) % cache.size();
+  }
+  slot->Base = &base;
+  slot->Key = key;
+  slot->BaseRevision = baseRevision;
+  slot->ProfileRevision = profileRevision;
+  slot->Config = StarboardCtr::SingleJoyConControlConfig(base, StarboardCtr::ActiveSingleJoyConMapping());
+  return slot->Config;
+}
+
 [[nodiscard]] uint32_t RawSdlButtonsToGamepadMask(uint32_t rawPadButtons) noexcept {
   // rawPadButtons stores SDL_CONTROLLER_BUTTON_* in bits 0..14 and triggers
   // in bits 30/31; convert to GamepadButton bitmask 0..16.
@@ -1122,7 +1164,8 @@ struct SwitchCoopNpadSlotReader {
         break;
       }
       // A single sideways Joy-Con's stick click is reserved for the Settings
-      // shortcut: strip it before Player 1's bindings map the seat's buttons.
+      // shortcut: strip it (and Minus / Plus while it is held) before the
+      // seat's bindings map its buttons.
       samples[validCount++] = {
           states[i].sampling_number,
           Sm3dlNativeGame::StripSingleJoyConSettingsStick(
@@ -1242,16 +1285,19 @@ struct SwitchCoopNpadSlotReader {
 // Read-only latest-sample peek of a Switch Npad slot (No1..No8) for Settings
 // menu shortcut detection and navigation. Never touches any co-op FIFO cursor,
 // so Player 2's 200 Hz gameplay button edges stay intact. A single sideways
-// Joy-Con reports its stick click as Buttons::SingleJoyConShortcut (never L3).
+// Joy-Con reports its stick click as Buttons::SideStick (never L3) and
+// `sidewaysOut` tells the caller it is one.
 // `captureRawOut` receives the rotated buttons in PollNativeA32Input's raw SDL
 // layout (GamepadMaskToRawSdlButtons, Settings stick stripped) for Button
 // Mapping capture.
 [[nodiscard]] bool PeekSwitchNpadMenuButtons(
     uint32_t deviceId, bool crossShoulders,
     Sm3dlNativeGame::SettingsMenu::Buttons &out,
-    int &stickDirX, int &stickDirY, uint32_t &captureRawOut) noexcept {
+    int &stickDirX, int &stickDirY, uint32_t &captureRawOut,
+    bool *sidewaysOut = nullptr) noexcept {
   out = {};
   captureRawOut = 0U;
+  if (sidewaysOut != nullptr) *sidewaysOut = false;
   if (deviceId > 7U) {
     stickDirX = 0;
     stickDirY = 0;
@@ -1322,7 +1368,8 @@ struct SwitchCoopNpadSlotReader {
   using B = Sm3dlNativeGame::ControllerTapLatch;
   out.L3 = !isSideways && bitHeld(SDL_CONTROLLER_BUTTON_LEFTSTICK);
   out.R3 = bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
-  out.SingleJoyConShortcut = Sm3dlNativeGame::SingleJoyConSettingsStickHeld(mask, style);
+  out.SideStick = Sm3dlNativeGame::SingleJoyConSettingsStickHeld(mask, style);
+  if (sidewaysOut != nullptr) *sidewaysOut = isSideways;
   captureRawOut = Sm3dlNativeGame::GamepadMaskToRawSdlButtons(
       Sm3dlNativeGame::StripSingleJoyConSettingsStick(mask, style));
   out.Up = !isSideways && bitHeld(SDL_CONTROLLER_BUTTON_DPAD_UP);
@@ -1808,15 +1855,19 @@ void PollCoopExtraPorts(Ship::ConnectedPhysicalDeviceManager *devices,
       const auto sw = state.SwitchFifo[port].SampleDevice(seat.DeviceId);
       if (sw.Connected && sw.Edges.HasSamples) {
         sideways = sw.Sideways;
+        // A single sideways Joy-Con seat plays with the single Joy-Con
+        // profile; upright controllers keep the full Button Mapping.
+        const auto &seatConfig =
+            sw.Sideways ? SingleJoyConBindingsFor(baseConfig) : baseConfig;
         out = MapCoopGamepadMask(sw.Edges.LatestButtons,
                                  sw.Sticks.LeftX, sw.Sticks.LeftY,
                                  sw.Sticks.RightX, sw.Sticks.RightY,
-                                 baseConfig, state.RightStick[port],
+                                 seatConfig, state.RightStick[port],
                                  samplePeriodSeconds);
         fifoRisingHid = MapGamepadMaskToCtrHidButtons(
-            sw.Edges.RisingEdges, baseConfig, /*includeStart=*/true);
+            sw.Edges.RisingEdges, seatConfig, /*includeStart=*/true);
         fifoFallingHid = MapGamepadMaskToCtrHidButtons(
-            sw.Edges.FallingEdges, baseConfig, /*includeStart=*/true);
+            sw.Edges.FallingEdges, seatConfig, /*includeStart=*/true);
       }
 #else
       for (const auto &[id, pad] : state.Pads) {
@@ -1847,11 +1898,20 @@ void PollCoopExtraPorts(Ship::ConnectedPhysicalDeviceManager *devices,
 // navigate/close it even before joining a co-op seat or on menus/world maps,
 // without stealing Player 1 gameplay inputs, consuming P2's 200 Hz FIFO edges,
 // or allowing cross-controller half-chords (e.g. P1 L3 + P2 R3).
-void MergeSecondarySettingsMenuInputs(
+struct SecondaryMenuInputsResult {
+  uint32_t Connected = 0U;  // other controllers connected (co-op seats included)
+  bool AnySideways = false; // one of them is a single sideways Joy-Con
+};
+
+SecondaryMenuInputsResult MergeSecondarySettingsMenuInputs(
     Sm3dlNativeGame::SettingsMenu::Buttons &menuButtons,
     Ship::ConnectedPhysicalDeviceManager *devices,
     int32_t primaryInstanceToSkip,
     int16_t triggerThreshold) noexcept {
+  SecondaryMenuInputsResult result{};
+  // Player 1's own buttons: the single Joy-Con pair (P1 stick + P2 stick) is
+  // judged against them, not against buttons merged from a third controller.
+  const Sm3dlNativeGame::SettingsMenu::Buttons primaryButtons = menuButtons;
   auto &state = CoopExtraPorts();
   state.SecondaryShortcutDeviceCount = 0U;
   state.SecondaryCaptureRawButtons = 0U;
@@ -1890,25 +1950,29 @@ void MergeSecondarySettingsMenuInputs(
     if (isBlockedByCoopSeat(slot)) {
       stickDirX[slot] = 0;
       stickDirY[slot] = 0;
+      ++result.Connected;
       continue;
     }
     Sm3dlNativeGame::SettingsMenu::Buttons sec{};
     uint32_t captureRaw = 0U;
+    bool sideways = false;
     if (!PeekSwitchNpadMenuButtons(slot, crossShoulders, sec, stickDirX[slot], stickDirY[slot],
-                                   captureRaw)) {
+                                   captureRaw, &sideways)) {
       continue;
     }
+    ++result.Connected;
+    result.AnySideways = result.AnySideways || sideways;
     if (bindingCapture) {
       state.SecondaryCaptureRawButtons |= captureRaw;
     }
     if (Sm3dlNativeGame::SettingsMenu::MergeSecondaryMenuButtons(
-            menuButtons, sec, combo, acceptsNav, holdsInput)) {
+            menuButtons, sec, combo, acceptsNav, holdsInput, &primaryButtons)) {
       noteShortcutDevice(slot);
     }
   }
 #else
   if (devices == nullptr) {
-    return;
+    return result;
   }
   static std::array<int, 16U> stickDirX{};
   static std::array<int, 16U> stickDirY{};
@@ -1930,8 +1994,10 @@ void MergeSecondarySettingsMenuInputs(
     }
     const uint32_t deviceId = static_cast<uint32_t>(id);
     if (isBlockedByCoopSeat(deviceId)) {
+      ++result.Connected;
       continue;
     }
+    ++result.Connected;
     const size_t stickSlot = idx < stickDirX.size() ? idx : (stickDirX.size() - 1U);
     ++idx;
     const auto held = [pad](SDL_GameControllerButton b) noexcept {
@@ -1974,11 +2040,12 @@ void MergeSecondarySettingsMenuInputs(
     sec.Left = sec.Left || stickDirX[stickSlot] < 0;
     sec.Right = sec.Right || stickDirX[stickSlot] > 0;
     if (Sm3dlNativeGame::SettingsMenu::MergeSecondaryMenuButtons(
-            menuButtons, sec, combo, acceptsNav, holdsInput)) {
+            menuButtons, sec, combo, acceptsNav, holdsInput, &primaryButtons)) {
       noteShortcutDevice(deviceId);
     }
   }
 #endif
+  return result;
 }
 
 void RefreshLiveCoopExtraPorts(const NativeControlPollingState &pollingState) noexcept {
@@ -2001,15 +2068,17 @@ void RefreshLiveCoopExtraPorts(const NativeControlPollingState &pollingState) no
 #if defined(__SWITCH__)
     const auto sw = state.SwitchFifo[port].SampleDevice(seat.DeviceId);
     if (sw.Connected && sw.Edges.HasSamples) {
+      const auto &seatConfig =
+          sw.Sideways ? SingleJoyConBindingsFor(baseConfig) : baseConfig;
       auto out = MapCoopGamepadMask(sw.Edges.LatestButtons,
                                     sw.Sticks.LeftX, sw.Sticks.LeftY,
                                     sw.Sticks.RightX, sw.Sticks.RightY,
-                                    baseConfig, state.RightStick[port],
+                                    seatConfig, state.RightStick[port],
                                     1.0 / 60.0);
       const uint32_t fifoRisingHid = MapGamepadMaskToCtrHidButtons(
-          sw.Edges.RisingEdges, baseConfig, /*includeStart=*/true);
+          sw.Edges.RisingEdges, seatConfig, /*includeStart=*/true);
       const uint32_t fifoFallingHid = MapGamepadMaskToCtrHidButtons(
-          sw.Edges.FallingEdges, baseConfig, /*includeStart=*/true);
+          sw.Edges.FallingEdges, seatConfig, /*includeStart=*/true);
       FinalizeAndLatchCoopPort(state, port, seat, sw.Sideways, out,
                                fifoRisingHid, fifoFallingHid);
       StarboardCtr::PublishCoopPort(port, out);
@@ -2140,7 +2209,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     selectedPad = pollingState.CachedSdlController;
     selectedInstanceId = pollingState.CachedSdlInstanceId;
   }
-  const auto &config = pollingState.CachedEffectiveConfig;
+  const auto &p1BaseConfig = pollingState.CachedEffectiveConfig;
   if (pollingState.ControllerInstance != selectedInstanceId) {
     pollingState.RightStickProfile = {};
     pollingState.VirtualMotion.ResetController();
@@ -2148,7 +2217,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   }
   pollingState.ControllerInstance = selectedInstanceId;
   const int16_t triggerThreshold = static_cast<int16_t>(
-      32767 * std::clamp(config.TriggerDeadZonePercent, 0, 95) / 100);
+      32767 * std::clamp(p1BaseConfig.TriggerDeadZonePercent, 0, 95) / 100);
   // Read all SDL controller buttons and stick axes once per poll instead of
   // re-entering SDL's joystick lock across menu, bindings, sample, and dev pad.
   bool padAttached =
@@ -2237,6 +2306,11 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     }
   }
 #endif
+  // Player 1 as a single sideways Joy-Con plays with the single Joy-Con
+  // Button Mapping profile; every other controller with the full bindings.
+  const auto &config = p1SidewaysJoyCon
+                           ? SingleJoyConBindingsFor(p1BaseConfig, selectedInstanceId)
+                           : p1BaseConfig;
   // In-game settings menu (sm3dl_native_settings_menu_runtime.h): both
   // stick buttons held for half a second open and close it (F3 on the
   // desktop). It takes the place of the upstream debug-menu toggle, which
@@ -2250,12 +2324,13 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       const auto held = [rawPadButtons](SDL_GameControllerButton button) noexcept {
         return (rawPadButtons & (uint32_t{1U} << static_cast<int>(button))) != 0U;
       };
-      // A single sideways Joy-Con's stick click is its dedicated Settings
-      // shortcut (held for SettingsMenu::Menu::kHoldSeconds), never L3, so it
-      // cannot pair with another controller's R3 or arm L3 + L/R savestates.
+      // A single sideways Joy-Con's stick click is never L3 (it cannot arm
+      // L3 + L/R savestates) and never a shortcut alone: with a second
+      // controller's stick click it is the L3 + R3 pair, on a lone Joy-Con
+      // stick + Minus / Plus (SettingsMenu::Buttons::SideStick).
       menuButtons.L3 = !p1SidewaysJoyCon && held(SDL_CONTROLLER_BUTTON_LEFTSTICK);
       menuButtons.R3 = held(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
-      menuButtons.SingleJoyConShortcut =
+      menuButtons.SideStick =
           p1SidewaysJoyCon && held(SDL_CONTROLLER_BUTTON_LEFTSTICK);
       menuButtons.Up = !p1SidewaysJoyCon && held(SDL_CONTROLLER_BUTTON_DPAD_UP);
       menuButtons.Down = held(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
@@ -2316,9 +2391,18 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.Right = menuButtons.Right || stickDirectionX > 0;
     }
     const Sm3dlNativeGame::SettingsMenu::Buttons p1MenuButtons = menuButtons;
-    MergeSecondarySettingsMenuInputs(
+    const auto secondaryMenu = MergeSecondarySettingsMenuInputs(
         menuButtons, devices.get(), padAttached ? selectedInstanceId : -1,
         triggerThreshold);
+    // A lone single sideways Joy-Con (no other controller connected) opens
+    // Settings with its stick click + Minus / Plus, never the stick alone.
+    if (p1SidewaysJoyCon && secondaryMenu.Connected == 0U &&
+        Sm3dlNativeGame::SettingsMenu::SoloJoyConShortcutHeld(p1MenuButtons)) {
+      menuButtons.SingleJoyConShortcut = true;
+    }
+    // The Settings menu's Button Mapping shows the single Joy-Con list while
+    // Player 1 or another controller is a single sideways Joy-Con.
+    StarboardCtr::SetSingleSidewaysJoyConSeats(p1SidewaysJoyCon, secondaryMenu.AnySideways);
 #if !defined(__SWITCH__)
     menuButtons.Key = window.IsKeyDown(Ship::KbScancode::LUS_KB_F3);
     if (Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
@@ -2402,6 +2486,12 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     // tap shorter than the hold guard (FIFO edges included).
     shortcutPadMask |= Sm3dlNativeGame::kSingleJoyConSettingsStickGamepadBit;
     shortcutTapMask |= Sm3dlNativeGame::kSingleJoyConSettingsStickGamepadBit;
+    if ((rawPadButtons & Sm3dlNativeGame::kSingleJoyConSettingsStickGamepadBit) != 0U) {
+      // With the stick click held, Minus / Plus is the lone Joy-Con's Settings
+      // shortcut: it must not pause the game.
+      shortcutPadMask |= Sm3dlNativeGame::kSingleJoyConMenuButtonGamepadBit;
+      shortcutTapMask |= Sm3dlNativeGame::kSingleJoyConMenuButtonGamepadBit;
+    }
   }
   if (!hostGuiVisible && menuUsesLRStartSelect && lrOrZlZrHeld) {
     const uint32_t startSelectMask =

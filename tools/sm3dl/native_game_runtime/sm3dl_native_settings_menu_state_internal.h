@@ -9,6 +9,7 @@
 #include "sm3dl_native_control_config.h"
 #include "sm3dl_savestate_library.h"
 #include "starboard_mii_bridge.h"
+#include "starboard_single_joycon_mapping.h"
 #include "starboard_title_hooks.h"
 
 #include <imgui.h>
@@ -55,6 +56,10 @@ constexpr std::array<ButtonMapEntry, 14> kButtonMapEntries{{
     {NativeControlAction::DpadRight, "D-Pad Right"},
 }};
 constexpr size_t kButtonMapEntryCount = kButtonMapEntries.size();
+
+// An edit of the single Joy-Con Button Mapping list (A / Right: next target,
+// Left: previous, Y: reset the row, X: reset the single Joy-Con profile).
+enum class SingleJoyConMapEdit : uint8_t { None, Next, Previous, ResetSlot, ResetAll };
 
 inline ButtonMappingPreset DefaultTitleButtonMappingPreset() noexcept {
     return StarboardCtr::GetTitleHooks().DefaultTriggersAsShoulders
@@ -339,6 +344,11 @@ struct State {
     NativeControlAction ButtonMapCaptureAction = NativeControlAction::A;
     std::chrono::steady_clock::time_point ButtonMapCaptureStartedAt{};
     Buttons ButtonMapLiveButtons{};
+    // Button Mapping opened while a single sideways Joy-Con is active: the
+    // list shows that Joy-Con's six buttons and edits its own profile
+    // (starboard_single_joycon_mapping.h), never the full controller's.
+    bool ButtonMapSingleJoyCon = false;
+    StarboardCtr::SingleJoyConMapping SingleJoyConMap{};
     std::string ButtonMapFeedbackText;
     std::chrono::steady_clock::time_point ButtonMapFeedbackExpiresAt{};
     bool TexPackOpen = false;

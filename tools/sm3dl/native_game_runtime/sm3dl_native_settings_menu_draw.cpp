@@ -3491,11 +3491,19 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float rightColMinX = leftColMaxX + colGap;
         const float rightColMaxX = mMax.x - modalPad;
 
-        const int totalItems = static_cast<int>(kButtonMapEntryCount);
+        // A single sideways Joy-Con lists only its own six buttons and the 3DS
+        // button each presses (its own profile); upright controllers list
+        // every 3DS action and the controller button bound to it.
+        const bool singleJoyCon = state.ButtonMapSingleJoyCon;
+        const int totalItems = static_cast<int>(
+            singleJoyCon ? StarboardCtr::kSingleJoyConSlotCount : kButtonMapEntryCount);
         const int cursor = std::clamp(state.ButtonMapSelected, 0, totalItems - 1);
-        const NativeGamepadButton highlightedBound = mapped[static_cast<size_t>(cursor)];
+        const NativeGamepadButton highlightedBound =
+            singleJoyCon ? StarboardCtr::kSingleJoyConSlots[static_cast<size_t>(cursor)].Button
+                         : mapped[static_cast<size_t>(cursor)];
         const std::optional<NativeControlAction> selected3dsAction =
-            kButtonMapEntries[static_cast<size_t>(cursor)].Action;
+            singleJoyCon ? state.SingleJoyConMap.Targets[static_cast<size_t>(cursor)]
+                         : kButtonMapEntries[static_cast<size_t>(cursor)].Action;
         const ControllerDiagramStyle activeDiagramStyle = DetectConnectedSwitchControllerStyle();
 
         // Left Column Card: Auto-Detected Switch Controller Silhouette + Live Highlights + Callout.
@@ -3651,10 +3659,15 @@ void DrawMenuImpl(State& state, float width, float height) {
                 if (idx >= totalItems) break;
                 const bool isFocused = !state.ButtonMapPresetFocused && (idx == cursor);
                 const bool isCapturingRow =
-                    state.ButtonMapCapturing &&
+                    !singleJoyCon && state.ButtonMapCapturing &&
                     (kButtonMapEntries[static_cast<size_t>(idx)].Action == state.ButtonMapCaptureAction);
-                const NativeGamepadButton bound = mapped[static_cast<size_t>(idx)];
-                const bool isModified = (bound != defaultMapped[static_cast<size_t>(idx)]);
+                const NativeGamepadButton bound =
+                    singleJoyCon ? StarboardCtr::kSingleJoyConSlots[static_cast<size_t>(idx)].Button
+                                 : mapped[static_cast<size_t>(idx)];
+                const bool isModified =
+                    singleJoyCon ? !StarboardCtr::IsSingleJoyConSlotDefault(state.SingleJoyConMap,
+                                                                             static_cast<size_t>(idx))
+                                 : (bound != defaultMapped[static_cast<size_t>(idx)]);
 
                 const ImVec2 iMin(itemLeft, std::round(iy));
                 const ImVec2 iMax(itemRight, std::round(iy + itemH));
@@ -3674,7 +3687,11 @@ void DrawMenuImpl(State& state, float width, float height) {
                 // Right-side Switch button pill badge (or glowing capture prompt).
                 const float pillH = std::round(itemH * 0.66F);
                 const char* pillLabel = TranslateUiCStr(
-                    isCapturingRow ? "Press a button..." : SwitchGamepadButtonLabel(bound), uiLang);
+                    isCapturingRow ? "Press a button..."
+                    : singleJoyCon ? StarboardCtr::SingleJoyConTargetLabel(
+                                         state.SingleJoyConMap.Targets[static_cast<size_t>(idx)])
+                                   : SwitchGamepadButtonLabel(bound),
+                    uiLang);
                 const float pillTxtW = TextWidth(BodyFont(fonts, pillTextSz), pillTextSz, pillLabel);
                 const float minPillW = isCapturingRow ? ((iMax.x - iMin.x) * 0.44F) : (itemH * 1.75F);
                 const float pillW = std::min((iMax.x - iMin.x) * 0.50F,
@@ -3700,8 +3717,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                                      pInk, pillLabel);
 
                 // Left-side 3DS action label + subtle modified indicator dot.
-                const char* actionLabel = TranslateButtonMapActionLabel(
-                    ButtonMapActionLabel(static_cast<size_t>(idx)), uiLang);
+                const char* actionLabel =
+                    singleJoyCon ? TranslateUiCStr(StarboardCtr::kSingleJoyConSlots[static_cast<size_t>(idx)].Label,
+                                                   uiLang)
+                                 : TranslateButtonMapActionLabel(ButtonMapActionLabel(static_cast<size_t>(idx)), uiLang);
                 const float lblX = std::round(iMin.x + itemH * 0.46F);
                 const float modSpace = isModified ? (itemH * 0.34F) : 0.0F;
                 const float maxLblW = std::max(40.0F, (pMin.x - itemH * 0.30F - modSpace) - lblX);

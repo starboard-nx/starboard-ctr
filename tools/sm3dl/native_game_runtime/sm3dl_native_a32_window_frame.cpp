@@ -308,21 +308,12 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
   if (submissionQueueStorage.has_value()) {
     shadowMarginGate.Observe(submissionQueueStorage->Counters().Draws);
   }
-  const float minFar = inCourseCamera ? 6.5F : 1.0F;
-  float farFactor =
-      (enabled && (inCourseCamera || zoomOut > 1.0F || absPitch > 0.001F))
-          ? std::clamp(vertFactor * vertFactor * vertFactor * 6.5F, minFar, 8.5F)
-          : 1.0F;
-  if (inCourseCamera && shadowMarginGate.HeavyVistaFarCapped()) {
-    // Confirmed heavy vista (>220 draws/refresh while enabled, or >=110
-    // draws/refresh on a dense opening vista): keep 3.25x+ stock 3DS far-clip
-    // (6500+ vs 2000) while capping extreme far-end actor CPU load, leaving
-    // unmeasured / light course entries and warp landings at full 6.5x.
-    const float heavyCap = std::max(
-        Sm3dlNativeGame::CtrShadowMarginGate::kHeavyVistaFarFactorCap,
-        Sm3dlNativeGame::CtrShadowMarginGate::kHeavyVistaFarFactorCap * zoomOut);
-    farFactor = std::min(farFactor, heavyCap);
-  }
+  // The course far-clip (6.5x, up to 8.5x zoomed out or tilted) is kept
+  // whatever the draw pressure: the shadow margin gate above only drops the
+  // vertical shadow margin on heavy scenes and never shortens the view, so
+  // distant coins and enemies of long open courses do not pop in.
+  const float farFactor = Sm3dlNativeGame::CtrCourseFarFactor(
+      enabled, inCourseCamera, vertFactor, zoomOut, absPitch);
   widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor,
                            shadowMarginGate.Enabled());
   const auto &stats = widescreenFrustum.GetStats();
