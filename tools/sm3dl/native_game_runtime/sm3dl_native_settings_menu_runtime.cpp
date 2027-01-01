@@ -4771,7 +4771,8 @@ bool Sample(Buttons buttons) {
             const bool anyDown = buttons.A || buttons.B || buttons.X || buttons.Y ||
                                  buttons.L || buttons.R || buttons.ZL || buttons.ZR ||
                                  buttons.L3 || buttons.R3 || buttons.Plus || buttons.Minus ||
-                                 buttons.Up || buttons.Down || buttons.Left || buttons.Right;
+                                 buttons.Up || buttons.Down || buttons.Left || buttons.Right ||
+                                 buttons.SingleJoyConShortcut;
             if (!anyDown) {
                 state.ButtonMapWaitRelease = false;
             }

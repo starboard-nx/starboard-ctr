@@ -96,6 +96,166 @@ void TestShoulderMappings() {
     Require(permutations == 24U, "not all shoulder/trigger assignments were exercised");
 }
 
+// PollNativeA32Input's raw SDL layout (LusHostButtonSource): bits 0..14 are
+// GamepadButton A..DpadRight, bit 30 = LeftTrigger, bit 31 = RightTrigger.
+class RawSdlMaskSource final : public ThreeDsRecomp::Input::HostButtonSource {
+  public:
+    uint32_t Raw = 0U;
+    bool IsKeyboardKeyHeld(NativeKeyboardKey) const noexcept override { return false; }
+    bool IsMouseButtonHeld(NativeMouseButton) const noexcept override { return false; }
+    bool IsGamepadButtonHeld(NativeGamepadButton button) const noexcept override {
+        if (button == NativeGamepadButton::LeftTrigger) return (Raw & (uint32_t{1U} << 30U)) != 0U;
+        if (button == NativeGamepadButton::RightTrigger) return (Raw & (uint32_t{1U} << 31U)) != 0U;
+        const int idx = static_cast<int>(button);
+        return idx >= 0 && idx <= static_cast<int>(NativeGamepadButton::DpadRight) &&
+               (Raw & (uint32_t{1U} << static_cast<unsigned>(idx))) != 0U;
+    }
+};
+
+// Co-op seat layout (MapCoopGamepadMask): GamepadButton mask, bit = button index.
+class GamepadMaskSource final : public ThreeDsRecomp::Input::HostButtonSource {
+  public:
+    uint32_t Mask = 0U;
+    bool IsKeyboardKeyHeld(NativeKeyboardKey) const noexcept override { return false; }
+    bool IsMouseButtonHeld(NativeMouseButton) const noexcept override { return false; }
+    bool IsGamepadButtonHeld(NativeGamepadButton button) const noexcept override {
+        const int bit = static_cast<int>(button);
+        return bit >= 0 && bit <= static_cast<int>(NativeGamepadButton::RightTrigger) &&
+               (Mask & (uint32_t{1U} << static_cast<unsigned>(bit))) != 0U;
+    }
+};
+
+// Single sideways Joy-Con: stick click is LeftStick only (never D-pad Up) and
+// reserved for the Settings shortcut; Button Mapping capture and gameplay
+// remaps see the rotated buttons for Player 1 (raw SDL layout) and Player 2
+// (co-op gamepad mask) alike.
+void TestSingleJoyConStickAndRemap() {
+    using ThreeDsRecomp::Input::BindingCapturePhase;
+    using ThreeDsRecomp::Input::BindingDevice;
+    using ThreeDsRecomp::Input::HostBindingCapture;
+    using ThreeDsRecomp::Input::IsHostBindingHeld;
+    using GB = NativeGamepadButton;
+    const auto gbit = [](GB b) noexcept { return uint32_t{1U} << static_cast<unsigned>(b); };
+    const auto npad = [](unsigned bit) noexcept { return uint64_t{1U} << bit; };
+    constexpr std::array uprights{SwitchNpadStyleKind::Handheld, SwitchNpadStyleKind::FullKey,
+                                  SwitchNpadStyleKind::JoyDual};
+
+    // 1. Stick click on either single sideways Joy-Con emits ONLY LeftStick.
+    for (const bool crossed : {false, true}) {
+        for (const auto& [style, stickBit] :
+             {std::pair{SwitchNpadStyleKind::JoyLeft, 4U}, std::pair{SwitchNpadStyleKind::JoyRight, 5U}}) {
+            const uint32_t m = MapSwitchNpadStyleButtonsToGamepadMask(npad(stickBit), style, crossed);
+            Require(m == gbit(GB::LeftStick), "single Joy-Con stick click must map to LeftStick only");
+            Require((m & gbit(GB::DpadUp)) == 0U, "single Joy-Con stick click must never emit DpadUp");
+            Require(SingleJoyConSettingsStickHeld(m, style),
+                    "single Joy-Con stick click must count as the Settings shortcut");
+            Require(StripSingleJoyConSettingsStick(m, style) == 0U,
+                    "single Joy-Con stick click must be stripped from gameplay");
+            // Other buttons survive the strip untouched.
+            const uint32_t withFace =
+                MapSwitchNpadStyleButtonsToGamepadMask(npad(stickBit) | npad(style == SwitchNpadStyleKind::JoyLeft ? 15U : 2U),
+                                                       style, crossed);
+            Require(StripSingleJoyConSettingsStick(withFace, style) == gbit(GB::A),
+                    "strip must keep the rotated A held with the stick click");
+        }
+        // 2. Upright controllers: L3 stays L3, never the single Joy-Con shortcut.
+        for (const auto style : uprights) {
+            const uint32_t m = MapSwitchNpadStyleButtonsToGamepadMask(npad(4U), style, crossed);
+            Require(m == gbit(GB::LeftStick), "upright StickL must map to LeftStick");
+            Require(!SingleJoyConSettingsStickHeld(m, style),
+                    "upright L3 alone must never count as the single Joy-Con Settings shortcut");
+            Require(StripSingleJoyConSettingsStick(m, style) == m, "upright L3 must not be stripped");
+        }
+    }
+    Require(MapSwitchNpadStyleButtonsToGamepadMask(npad(4U), SwitchNpadStyleKind::None) == 0U &&
+                !SingleJoyConSettingsStickHeld(gbit(GB::LeftStick), SwitchNpadStyleKind::None),
+            "style None must map nothing and never open Settings");
+
+    // 3. Button Mapping capture: the window feeds Player 1's rotated mask (raw
+    //    SDL layout, Settings stick stripped) and each secondary controller's
+    //    (PeekSwitchNpadMenuButtons captureRawOut) into HostBindingCapture.
+    const auto capture = [&](uint64_t buttons, SwitchNpadStyleKind style, BindingCapturePhase* phase) {
+        HostBindingCapture cap;
+        cap.Begin(BindingDevice::Gamepad);
+        RawSdlMaskSource src;
+        cap.Observe(src, false);  // the opening press is released
+        src.Raw = GamepadMaskToRawSdlButtons(StripSingleJoyConSettingsStick(
+            MapSwitchNpadStyleButtonsToGamepadMask(buttons, style, true), style));
+        cap.Observe(src, false);
+        const auto snap = cap.Snapshot();
+        if (phase != nullptr) *phase = snap.Phase;
+        return snap.Phase == BindingCapturePhase::Complete ? snap.Binding.Gamepad : GB::None;
+    };
+    struct Case { uint64_t Bits; GB Want; };
+    const std::array<Case, 7> joyLeft{{{npad(15U), GB::A}, {npad(12U), GB::B}, {npad(14U), GB::X},
+                                       {npad(13U), GB::Y}, {npad(24U), GB::LeftShoulder},
+                                       {npad(25U), GB::RightShoulder}, {npad(11U), GB::Start}}};
+    const std::array<Case, 7> joyRight{{{npad(2U), GB::A}, {npad(0U), GB::B}, {npad(3U), GB::X},
+                                        {npad(1U), GB::Y}, {npad(26U), GB::LeftShoulder},
+                                        {npad(27U), GB::RightShoulder}, {npad(10U), GB::Start}}};
+    for (const auto& c : joyLeft) {
+        Require(capture(c.Bits, SwitchNpadStyleKind::JoyLeft, nullptr) == c.Want,
+                "JoyLeft rebind must capture the rotated (intuitive) button");
+    }
+    for (const auto& c : joyRight) {
+        Require(capture(c.Bits, SwitchNpadStyleKind::JoyRight, nullptr) == c.Want,
+                "JoyRight rebind must capture the rotated (intuitive) button");
+    }
+    for (const auto& [style, stickBit] :
+         {std::pair{SwitchNpadStyleKind::JoyLeft, 4U}, std::pair{SwitchNpadStyleKind::JoyRight, 5U}}) {
+        BindingCapturePhase phase = BindingCapturePhase::Idle;
+        Require(capture(npad(stickBit), style, &phase) == GB::None &&
+                    phase == BindingCapturePhase::Listening,
+                "single Joy-Con Settings stick must not be captured as a binding (capture keeps listening)");
+    }
+    Require(capture(npad(4U), SwitchNpadStyleKind::FullKey, nullptr) == GB::LeftStick,
+            "upright L3 must still be capturable");
+
+    // 4. Gameplay remaps apply to the rotated buttons on both paths.
+    auto config = NativeControlPreset(NativeControlProfile::Controller);
+    config.Profile = NativeControlProfile::Custom;
+    for (auto& binding : config.Bindings) binding.Gamepad = GB::None;
+    config.Bindings[static_cast<size_t>(NativeControlAction::A)].Gamepad = GB::X;
+    config.Bindings[static_cast<size_t>(NativeControlAction::X)].Gamepad = GB::LeftStick;
+    const auto p1Frame = [&](uint64_t buttons, SwitchNpadStyleKind style) {
+        RawSdlMaskSource src;
+        src.Raw = GamepadMaskToRawSdlButtons(StripSingleJoyConSettingsStick(
+            MapSwitchNpadStyleButtonsToGamepadMask(buttons, style, true), style));
+        NativeControlHostInputState host;
+        for (size_t j = 0; j < host.Actions.size(); ++j)
+            host.Actions[j] = IsHostBindingHeld(config.Bindings[j], {}, src);
+        return MapNativeControlInput(config, host).Hid.Buttons;
+    };
+    const auto p2Frame = [&](uint64_t buttons, SwitchNpadStyleKind style) {
+        GamepadMaskSource src;
+        src.Mask = StripSingleJoyConSettingsStick(
+            MapSwitchNpadStyleButtonsToGamepadMask(buttons, style, true), style);
+        NativeControlHostInputState host;
+        for (size_t j = 0; j < host.Actions.size(); ++j)
+            host.Actions[j] = IsHostBindingHeld(config.Bindings[j], {}, src);
+        return MapNativeControlInput(config, host).Hid.Buttons;
+    };
+    const uint32_t hidA = NativeA32HidButtonMask(NativeA32HidButton::A);
+    const uint32_t hidX = NativeA32HidButtonMask(NativeA32HidButton::X);
+    Require(p1Frame(npad(14U), SwitchNpadStyleKind::JoyLeft) == hidA &&
+                p1Frame(npad(3U), SwitchNpadStyleKind::JoyRight) == hidA,
+            "P1 single Joy-Con: remap (3DS A <- rotated X) must apply");
+    Require(p2Frame(npad(14U), SwitchNpadStyleKind::JoyLeft) == hidA &&
+                p2Frame(npad(3U), SwitchNpadStyleKind::JoyRight) == hidA,
+            "P2 single Joy-Con: remap (3DS A <- rotated X) must apply through P1's bindings");
+    Require(p1Frame(npad(15U), SwitchNpadStyleKind::JoyLeft) == 0U &&
+                p2Frame(npad(2U), SwitchNpadStyleKind::JoyRight) == 0U,
+            "rotated A unbound by the remap must not press anything");
+    Require(p1Frame(npad(4U), SwitchNpadStyleKind::JoyLeft) == 0U &&
+                p1Frame(npad(5U), SwitchNpadStyleKind::JoyRight) == 0U &&
+                p2Frame(npad(4U), SwitchNpadStyleKind::JoyLeft) == 0U &&
+                p2Frame(npad(5U), SwitchNpadStyleKind::JoyRight) == 0U,
+            "single Joy-Con stick click must never reach gameplay, even when bound");
+    Require(p1Frame(npad(4U), SwitchNpadStyleKind::FullKey) == hidX &&
+                p2Frame(npad(4U), SwitchNpadStyleKind::Handheld) == hidX,
+            "upright L3 bound to an action must still reach gameplay");
+}
+
 void EmitMouseAimTimeline(const std::filesystem::path& path, std::string_view axis) {
     Require(axis == "pitch" || axis == "yaw", "probe axis must be pitch or yaw");
     const auto config = NativeControlPreset(NativeControlProfile::KeyboardMouse);
@@ -1668,6 +1828,7 @@ int main(int argc, char** argv) {
     }
     Require(argc == 1, "usage: [--emit-mouse-aim FILE pitch|yaw]");
     TestShoulderMappings();
+    TestSingleJoyConStickAndRemap();
     TestMapWorldShortcut();
     const auto mousePreset = NativeControlPreset(NativeControlProfile::KeyboardMouse);
     const auto controllerPreset = NativeControlPreset(NativeControlProfile::Controller);
@@ -3316,7 +3477,7 @@ int main(int argc, char** argv) {
                             MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 24U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::LeftShoulder) &&
                             MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 25U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::RightShoulder) &&
                             MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 11U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::Start) &&
-                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 4U, SwitchNpadStyleKind::JoyLeft, false, horiz) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 4U, SwitchNpadStyleKind::JoyLeft, false, horiz) == gb(GB::LeftStick),
                         "Switch JoyLeft sideways button rotation mismatch");
                 Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 2U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::A) &&
                             MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 0U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::B) &&
@@ -3325,7 +3486,7 @@ int main(int argc, char** argv) {
                             MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 26U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::LeftShoulder) &&
                             MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 27U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::RightShoulder) &&
                             MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 10U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::Start) &&
-                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 5U, SwitchNpadStyleKind::JoyRight, false, horiz) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
+                            MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 5U, SwitchNpadStyleKind::JoyRight, false, horiz) == gb(GB::LeftStick),
                         "Switch JoyRight sideways button rotation mismatch");
                 const auto leftStickRot = MapSwitchNpadStyleSticks(10000, 20000, 0, 0, SwitchNpadStyleKind::JoyLeft, horiz);
                 const auto rightStickRot = MapSwitchNpadStyleSticks(0, 0, 10000, 20000, SwitchNpadStyleKind::JoyRight, horiz);

@@ -85,9 +85,11 @@ struct CoopPortInput {
     int16_t CStickY = 0;
     // True when this port is driven by a single sideways Joy-Con.
     bool Sideways = false;
-    // True when this port triggered the reserve-item action (D-pad Up, or
-    // Minus/Select / stick click on a single sideways Joy-Con), including
-    // 200 Hz latched taps between 30 Hz guest steps.
+    // True when this port triggered the reserve-item action (D-pad Up after
+    // Player 1's button mapping), including 200 Hz latched taps between 30 Hz
+    // guest steps. A single sideways Joy-Con's stick click never counts: it is
+    // reserved for the Starboard Settings shortcut and stripped from gameplay;
+    // title hooks pick a sideways reserve-item button from `Sideways`.
     bool ReserveItemTriggered = false;
     // Rising-edge HID button taps latched at 200 Hz since the previous guest
     // step commit (including Start, Select, D-pad Up, and gameplay buttons).
@@ -113,9 +115,9 @@ struct CoopPortInput {
 }
 
 // True when a joined, connected co-op port is triggering the reserve-item
-// action (D-pad Up on upright controllers, or stick click on a single sideways
-// Joy-Con which sets ReserveItemTriggered / D-pad Up), including 200 Hz latched
-// taps.
+// action (D-pad Up after Player 1's button mapping, or ReserveItemTriggered),
+// including 200 Hz latched taps. A single sideways Joy-Con's stick click is
+// reserved for the Settings shortcut and never reaches this.
 [[nodiscard]] constexpr bool CoopPortTriggersReserveItem(const CoopPortInput& cp) noexcept {
     if (!cp.Joined || !cp.Connected) {
         return false;

@@ -532,6 +532,12 @@ struct Buttons {
     bool ZR = false;    // right trigger (ZR)
     bool Plus = false;  // Plus / Start
     bool Minus = false; // Minus / Back
+    // Stick click of a controller currently held as a single sideways Joy-Con
+    // (IsSwitchNpadSidewaysStyle). Set per controller by the input layer; it
+    // is a complete Settings shortcut on its own (same hold guard as the
+    // configured combo), whatever combo is configured. Upright controllers
+    // never set it, so L3 alone on them never opens Settings.
+    bool SingleJoyConShortcut = false;
 };
 
 enum class ConfirmKind : uint8_t {
@@ -791,8 +797,10 @@ struct AutoSaveCustomModalState {
 
 enum class FocusPane : uint8_t { Categories, Settings };
 
-[[nodiscard]] constexpr bool IsShortcutComboHeldFor(const Buttons& buttons,
-                                                    ShortcutCombo combo) noexcept {
+// True while every button of the configured combo is held on `buttons`
+// (ignores the single sideways Joy-Con stick shortcut).
+[[nodiscard]] constexpr bool IsConfiguredShortcutComboHeldFor(const Buttons& buttons,
+                                                              ShortcutCombo combo) noexcept {
     switch (combo) {
     case ShortcutCombo::L3R3:      return buttons.L3 && buttons.R3;
     case ShortcutCombo::LRPlus:    return buttons.L && buttons.R && buttons.Plus;
@@ -802,8 +810,16 @@ enum class FocusPane : uint8_t { Categories, Settings };
     return buttons.L3 && buttons.R3;
 }
 
+// True while the configured combo is held, or a single sideways Joy-Con holds
+// its stick click (Buttons::SingleJoyConShortcut).
+[[nodiscard]] constexpr bool IsShortcutComboHeldFor(const Buttons& buttons,
+                                                    ShortcutCombo combo) noexcept {
+    return buttons.SingleJoyConShortcut || IsConfiguredShortcutComboHeldFor(buttons, combo);
+}
+
 [[nodiscard]] constexpr bool AnyShortcutComboButtonHeldFor(const Buttons& buttons,
                                                            ShortcutCombo combo) noexcept {
+    if (buttons.SingleJoyConShortcut) return true;
     switch (combo) {
     case ShortcutCombo::L3R3:      return buttons.L3 || buttons.R3;
     case ShortcutCombo::LRPlus:    return buttons.L || buttons.R || buttons.Plus;
@@ -816,11 +832,18 @@ enum class FocusPane : uint8_t { Categories, Settings };
 // Merges a secondary controller's buttons (e.g. Player 2 / pad1) into the
 // combined Settings menu input without allowing cross-controller half-chords
 // (e.g. P1 L3 + P2 R3) or leaking stray P2 gameplay buttons when the menu is
-// closed. Returns true iff `secondary` itself holds the complete active combo.
+// closed. Returns true iff `secondary` itself holds the complete active combo
+// (or, when it is a single sideways Joy-Con, its stick-click shortcut; that
+// flag is only ever copied from the controller that set it, so it never pairs
+// with another controller's buttons).
 inline bool MergeSecondaryMenuButtons(Buttons& dst, const Buttons& secondary,
                                       ShortcutCombo combo, bool acceptsNavigation,
                                       bool menuHoldsInput) noexcept {
-    const bool secondaryCombo = IsShortcutComboHeldFor(secondary, combo);
+    const bool secondaryCombo = IsConfiguredShortcutComboHeldFor(secondary, combo);
+    const bool secondarySingle = secondary.SingleJoyConShortcut;
+    if (secondarySingle) {
+        dst.SingleJoyConShortcut = true;
+    }
     const auto applyCombo = [&](bool includePartial) noexcept {
         switch (combo) {
         case ShortcutCombo::L3R3:
@@ -871,7 +894,7 @@ inline bool MergeSecondaryMenuButtons(Buttons& dst, const Buttons& secondary,
             dst.Minus = dst.Minus || secondary.Minus;
         }
         applyCombo(false);
-        return secondaryCombo;
+        return secondaryCombo || secondarySingle;
     }
     if (menuHoldsInput) {
         dst.A = dst.A || secondary.A;
@@ -879,12 +902,12 @@ inline bool MergeSecondaryMenuButtons(Buttons& dst, const Buttons& secondary,
         dst.X = dst.X || secondary.X;
         dst.Y = dst.Y || secondary.Y;
         applyCombo(true);
-        return secondaryCombo;
+        return secondaryCombo || secondarySingle;
     }
     if (secondaryCombo) {
         applyCombo(false);
     }
-    return secondaryCombo;
+    return secondaryCombo || secondarySingle;
 }
 
 struct Change {

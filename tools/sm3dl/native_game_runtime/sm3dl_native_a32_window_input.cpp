@@ -1144,10 +1144,14 @@ struct SwitchCoopNpadSlotReader {
       if ((states[i].attributes & connectedMask) == 0U) {
         break;
       }
+      // A single sideways Joy-Con's stick click is reserved for the Settings
+      // shortcut: strip it before Player 1's bindings map the seat's buttons.
       samples[validCount++] = {
           states[i].sampling_number,
-          Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(
-              states[i].buttons, style, crossed, horizonHorizontalHold),
+          Sm3dlNativeGame::StripSingleJoyConSettingsStick(
+              Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(
+                  states[i].buttons, style, crossed, horizonHorizontalHold),
+              style),
       };
     }
     if (validCount == 0U) {
@@ -1260,12 +1264,17 @@ struct SwitchCoopNpadSlotReader {
 
 // Read-only latest-sample peek of a Switch Npad slot (No1..No8) for Settings
 // menu shortcut detection and navigation. Never touches any co-op FIFO cursor,
-// so Player 2's 200 Hz gameplay button edges stay intact.
+// so Player 2's 200 Hz gameplay button edges stay intact. A single sideways
+// Joy-Con reports its stick click as Buttons::SingleJoyConShortcut (never L3).
+// `captureRawOut` receives the rotated buttons in PollNativeA32Input's raw SDL
+// layout (GamepadMaskToRawSdlButtons, Settings stick stripped) for Button
+// Mapping capture.
 [[nodiscard]] bool PeekSwitchNpadMenuButtons(
     uint32_t deviceId, bool crossShoulders,
     Sm3dlNativeGame::SettingsMenu::Buttons &out,
-    int &stickDirX, int &stickDirY) noexcept {
+    int &stickDirX, int &stickDirY, uint32_t &captureRawOut) noexcept {
   out = {};
+  captureRawOut = 0U;
   if (deviceId > 7U) {
     stickDirX = 0;
     stickDirY = 0;
@@ -1334,8 +1343,11 @@ struct SwitchCoopNpadSlotReader {
   };
   const bool isSideways = Sm3dlNativeGame::IsSwitchNpadSidewaysStyle(style);
   using B = Sm3dlNativeGame::ControllerTapLatch;
-  out.L3 = bitHeld(SDL_CONTROLLER_BUTTON_LEFTSTICK);
+  out.L3 = !isSideways && bitHeld(SDL_CONTROLLER_BUTTON_LEFTSTICK);
   out.R3 = bitHeld(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+  out.SingleJoyConShortcut = Sm3dlNativeGame::SingleJoyConSettingsStickHeld(mask, style);
+  captureRawOut = Sm3dlNativeGame::GamepadMaskToRawSdlButtons(
+      Sm3dlNativeGame::StripSingleJoyConSettingsStick(mask, style));
   out.Up = !isSideways && bitHeld(SDL_CONTROLLER_BUTTON_DPAD_UP);
   out.Down = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
   out.Left = bitHeld(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
@@ -1399,6 +1411,11 @@ struct CoopExtraPortsState {
   std::array<bool, StarboardCtr::kCoopMaxExtraPorts + 1U> SeatSideways{};
   std::array<uint32_t, 8U> SecondaryShortcutDevices{};
   size_t SecondaryShortcutDeviceCount = 0U;
+  // Secondary controllers' held buttons (raw SDL layout: bits 0..14, 30 = LT,
+  // 31 = RT; single sideways Joy-Cons rotated, Settings stick stripped),
+  // gathered only while Button Mapping capture listens, so any controller can
+  // answer a rebind.
+  uint32_t SecondaryCaptureRawButtons = 0U;
   [[nodiscard]] bool IsDeviceHoldingSettingsShortcut(uint32_t deviceId) const noexcept {
     for (size_t i = 0U; i < SecondaryShortcutDeviceCount; ++i) {
       if (SecondaryShortcutDevices[i] == deviceId) {
@@ -1860,6 +1877,8 @@ void MergeSecondarySettingsMenuInputs(
     int16_t triggerThreshold) noexcept {
   auto &state = CoopExtraPorts();
   state.SecondaryShortcutDeviceCount = 0U;
+  state.SecondaryCaptureRawButtons = 0U;
+  const bool bindingCapture = Sm3dlNativeGame::SettingsMenuRuntime::BindingCaptureActive();
   const auto combo = Sm3dlNativeGame::SettingsMenuRuntime::ActiveShortcutCombo();
   const bool acceptsNav = Sm3dlNativeGame::SettingsMenuRuntime::AcceptsNavigationInput();
   const bool holdsInput = Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput();
@@ -1897,8 +1916,13 @@ void MergeSecondarySettingsMenuInputs(
       continue;
     }
     Sm3dlNativeGame::SettingsMenu::Buttons sec{};
-    if (!PeekSwitchNpadMenuButtons(slot, crossShoulders, sec, stickDirX[slot], stickDirY[slot])) {
+    uint32_t captureRaw = 0U;
+    if (!PeekSwitchNpadMenuButtons(slot, crossShoulders, sec, stickDirX[slot], stickDirY[slot],
+                                   captureRaw)) {
       continue;
+    }
+    if (bindingCapture) {
+      state.SecondaryCaptureRawButtons |= captureRaw;
     }
     if (Sm3dlNativeGame::SettingsMenu::MergeSecondaryMenuButtons(
             menuButtons, sec, combo, acceptsNav, holdsInput)) {
@@ -1955,6 +1979,17 @@ void MergeSecondarySettingsMenuInputs(
     sec.ZR = rt;
     sec.Plus = held(SDL_CONTROLLER_BUTTON_START);
     sec.Minus = held(SDL_CONTROLLER_BUTTON_BACK);
+    if (bindingCapture) {
+      uint32_t captureRaw = 0U;
+      for (int b = 0; b <= static_cast<int>(SDL_CONTROLLER_BUTTON_DPAD_RIGHT); ++b) {
+        if (held(static_cast<SDL_GameControllerButton>(b))) {
+          captureRaw |= uint32_t{1U} << static_cast<unsigned>(b);
+        }
+      }
+      if (lt) captureRaw |= uint32_t{1U} << 30;
+      if (rt) captureRaw |= uint32_t{1U} << 31;
+      state.SecondaryCaptureRawButtons |= captureRaw;
+    }
     updateAxis(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY), stickDirY[stickSlot]);
     updateAxis(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX), stickDirX[stickSlot]);
     sec.Up = sec.Up || stickDirY[stickSlot] < 0;
@@ -2232,8 +2267,13 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       const auto held = [rawPadButtons](SDL_GameControllerButton button) noexcept {
         return (rawPadButtons & (uint32_t{1U} << static_cast<int>(button))) != 0U;
       };
-      menuButtons.L3 = held(SDL_CONTROLLER_BUTTON_LEFTSTICK);
+      // A single sideways Joy-Con's stick click is its dedicated Settings
+      // shortcut (held for SettingsMenu::Menu::kHoldSeconds), never L3, so it
+      // cannot pair with another controller's R3 or arm L3 + L/R savestates.
+      menuButtons.L3 = !p1SidewaysJoyCon && held(SDL_CONTROLLER_BUTTON_LEFTSTICK);
       menuButtons.R3 = held(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+      menuButtons.SingleJoyConShortcut =
+          p1SidewaysJoyCon && held(SDL_CONTROLLER_BUTTON_LEFTSTICK);
       menuButtons.Up = !p1SidewaysJoyCon && held(SDL_CONTROLLER_BUTTON_DPAD_UP);
       menuButtons.Down = held(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
       menuButtons.Left = held(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
@@ -2373,6 +2413,13 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     maskBtn(menuButtons.Plus, SDL_CONTROLLER_BUTTON_START);
     maskBtn(menuButtons.Minus, SDL_CONTROLLER_BUTTON_BACK);
   }
+  if (p1SidewaysJoyCon) {
+    // The stick click of Player 1's single sideways Joy-Con is reserved for
+    // the Settings shortcut: it never reaches gameplay, not even as a quick
+    // tap shorter than the hold guard (FIFO edges included).
+    shortcutPadMask |= Sm3dlNativeGame::kSingleJoyConSettingsStickGamepadBit;
+    shortcutTapMask |= Sm3dlNativeGame::kSingleJoyConSettingsStickGamepadBit;
+  }
   if (!hostGuiVisible && menuUsesLRStartSelect && lrOrZlZrHeld) {
     const uint32_t startSelectMask =
         (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_START)) |
@@ -2479,7 +2526,20 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     } else {
       bindingCaptureTimer.Armed = false;
     }
-    LusHostButtonSource rawButtonSource(window, false, false, padAttached, rawPadButtons);
+    // Player 1's buttons are already rotated when it is a single sideways
+    // Joy-Con (direct Npad read above), so a rebind captures the intuitive
+    // button (e.g. JoyLeft Down -> A). Its Settings-reserved stick click is
+    // left out, and every secondary controller (Player 2 included, rotated
+    // the same way) can answer the capture too.
+    const uint32_t p1CaptureButtons =
+        p1SidewaysJoyCon
+            ? (rawPadButtons & ~Sm3dlNativeGame::kSingleJoyConSettingsStickGamepadBit)
+            : rawPadButtons;
+    const uint32_t secondaryCaptureButtons =
+        menuBindingCapture ? CoopExtraPorts().SecondaryCaptureRawButtons : 0U;
+    LusHostButtonSource rawButtonSource(
+        window, false, false, padAttached || secondaryCaptureButtons != 0U,
+        (padAttached ? p1CaptureButtons : 0U) | secondaryCaptureButtons);
     controls.ObserveBindingCapture(rawButtonSource, cancelCapture);
     if (menuBindingCapture) {
       const auto phase = controls.BindingCaptureStatus().Phase;

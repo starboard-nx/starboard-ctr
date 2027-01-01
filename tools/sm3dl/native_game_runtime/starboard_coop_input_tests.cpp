@@ -1,5 +1,6 @@
 // Host tests for starboard_coop_input.h. No framework: returns non-zero on failure.
 #include "starboard_coop_input.h"
+#include "sm3dl_native_hid_edge_capture.h"
 
 #include <array>
 #include <cstdio>
@@ -277,8 +278,9 @@ void TestPauseAndReserveItemParity() {
     CHECK(!AnyJoinedCoopPortTriggersPause());
 
     // Single sideways Joy-Con: Start (Left '-' / Right '+') triggers pause
-    // without dropping a reserve item; stick click (DpadUp / ReserveItemTriggered)
-    // drops the reserve item without pausing.
+    // without dropping a reserve item; D-pad Up after mapping (a title hook's
+    // sideways reserve button, never the stick click) drops the reserve item
+    // without pausing.
     CoopPortInput sideways{};
     sideways.Joined = true;
     sideways.Connected = true;
@@ -302,6 +304,45 @@ void TestPauseAndReserveItemParity() {
 
     SetCoopExtraPorts(0U);
     CHECK(!AnyJoinedCoopPortTriggersPause());
+}
+
+// A sideways seat's stick click is the Settings shortcut: the seat reader
+// strips it (StripSingleJoyConSettingsStick) before Player 1's bindings, so it
+// never becomes D-pad Up, a reserve item or pause. The seat keeps `Sideways`
+// for title hooks, and its rotated face buttons still arrive.
+void TestSidewaysStickClickIsSettingsOnly() {
+    using Sm3dlNativeGame::SwitchNpadStyleKind;
+    constexpr uint32_t kLeftStickGb = 1U << 7U;
+    constexpr uint32_t kDpadUpGb = 1U << 11U;
+    for (const auto style : {SwitchNpadStyleKind::JoyLeft, SwitchNpadStyleKind::JoyRight}) {
+        const uint64_t stick = uint64_t{1U} << (style == SwitchNpadStyleKind::JoyLeft ? 4U : 5U);
+        const uint32_t mapped = Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(stick, style);
+        CHECK(mapped == kLeftStickGb);
+        CHECK((mapped & kDpadUpGb) == 0U);
+        CHECK(Sm3dlNativeGame::SingleJoyConSettingsStickHeld(mapped, style));
+        CHECK(Sm3dlNativeGame::StripSingleJoyConSettingsStick(mapped, style) == 0U);
+        // Rotated face buttons held with it survive for the seat.
+        const uint64_t face = uint64_t{1U} << (style == SwitchNpadStyleKind::JoyLeft ? 15U : 2U);
+        CHECK(Sm3dlNativeGame::StripSingleJoyConSettingsStick(
+                  Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(stick | face, style), style) ==
+              (1U << 0U));
+    }
+    for (const auto style : {SwitchNpadStyleKind::Handheld, SwitchNpadStyleKind::FullKey,
+                             SwitchNpadStyleKind::JoyDual}) {
+        const uint32_t mapped =
+            Sm3dlNativeGame::MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 4U, style);
+        CHECK(!Sm3dlNativeGame::SingleJoyConSettingsStickHeld(mapped, style));
+        CHECK(Sm3dlNativeGame::StripSingleJoyConSettingsStick(mapped, style) == kLeftStickGb);
+    }
+    // A sideways seat holding only its stick click publishes nothing to the game.
+    StarboardCtr::CoopPortInput seat{};
+    seat.Joined = true;
+    seat.Connected = true;
+    seat.Sideways = true;
+    seat.GuestButtons = 0U;
+    seat.TapLatchedButtons = 0U;
+    CHECK(!StarboardCtr::CoopPortTriggersReserveItem(seat));
+    CHECK(!StarboardCtr::CoopPortTriggersPause(seat));
 }
 
 // GBAtemp #6 & Akokoo rc.9 item 2: the console's pairing screen caps slots to
@@ -360,6 +401,7 @@ int main() {
         {"circle pad directions", TestCirclePadDirections},
         {"shared ports", TestSharedPorts},
         {"pause and reserve item parity", TestPauseAndReserveItemParity},
+        {"sideways stick click is settings only", TestSidewaysStickClickIsSettingsOnly},
         {"supported npad players", TestSupportedNpadPlayers},
     };
     for (const Case& c : cases) {

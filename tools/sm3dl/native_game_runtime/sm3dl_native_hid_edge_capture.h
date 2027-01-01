@@ -303,8 +303,11 @@ struct SwitchNpadMappedStick {
 // and single sideways Joy-Con (JoyLeft/JoyRight) styles into the 17-bit
 // GamepadButton mask (0..16). Single sideways Joy-Cons map SL/SR to L/R
 // shoulders, their sole menu button (Minus on JoyLeft, Plus on JoyRight) to
-// Start (Pause), and stick click (StickL/StickR) to LeftStick | DpadUp
-// (reserve item). Note: Horizon's HidNpadJoyHoldType_Horizontal only sets the
+// Start (Pause), and stick click (StickL/StickR) to LeftStick ONLY. On a
+// single sideways Joy-Con the stick click is reserved for the Starboard
+// Settings shortcut (hold it, see SettingsMenu::Buttons::SingleJoyConShortcut)
+// and is stripped from gameplay (StripSingleJoyConSettingsStick), so it never
+// emits D-pad Up or any in-game action. Note: Horizon's HidNpadJoyHoldType_Horizontal only sets the
 // system pairing UI orientation; hidGetNpadStatesJoyLeft/Right always deliver
 // raw unrotated hardware bits and raw vertical stick axes, so sideways
 // rotation is always applied unconditionally.
@@ -347,15 +350,38 @@ struct SwitchNpadMappedStick {
     if (style == SwitchNpadStyleKind::JoyLeft) {
         if ((npadButtons & (uint64_t{1U} << 11U)) != 0U) mask |= (uint32_t{1U} << 6U);  // Minus -> Start (Pause)
         if ((npadButtons & (uint64_t{1U} << 4U)) != 0U) {
-            mask |= (uint32_t{1U} << 7U) | (uint32_t{1U} << 11U);  // StickL -> LeftStick + DpadUp (reserve)
+            mask |= (uint32_t{1U} << 7U);  // StickL -> LeftStick only (Settings shortcut)
         }
     } else {
         if ((npadButtons & (uint64_t{1U} << 10U)) != 0U) mask |= (uint32_t{1U} << 6U);  // Plus -> Start (Pause)
         if ((npadButtons & (uint64_t{1U} << 5U)) != 0U) {
-            mask |= (uint32_t{1U} << 7U) | (uint32_t{1U} << 11U);  // StickR -> LeftStick + DpadUp (reserve)
+            mask |= (uint32_t{1U} << 7U);  // StickR -> LeftStick only (Settings shortcut)
         }
     }
     return mask;
+}
+
+// GamepadButton::LeftStick bit: the stick click of a single sideways Joy-Con.
+inline constexpr uint32_t kSingleJoyConSettingsStickGamepadBit = uint32_t{1U} << 7U;
+
+// True while a single sideways Joy-Con (JoyLeft/JoyRight) holds its stick
+// click in a mapped GamepadButton mask. Upright styles (Handheld, FullKey,
+// JoyDual) never qualify, so L3 alone on a regular controller never opens
+// Settings.
+[[nodiscard]] constexpr bool SingleJoyConSettingsStickHeld(
+    uint32_t gamepadMask, SwitchNpadStyleKind style) noexcept {
+    return IsSwitchNpadSidewaysStyle(style) &&
+           (gamepadMask & kSingleJoyConSettingsStickGamepadBit) != 0U;
+}
+
+// Removes the Settings-reserved stick click from a single sideways Joy-Con's
+// mapped GamepadButton mask before gameplay bindings (and Button Mapping
+// capture) see it. Upright styles are returned unchanged.
+[[nodiscard]] constexpr uint32_t StripSingleJoyConSettingsStick(
+    uint32_t gamepadMask, SwitchNpadStyleKind style) noexcept {
+    return IsSwitchNpadSidewaysStyle(style)
+               ? (gamepadMask & ~kSingleJoyConSettingsStickGamepadBit)
+               : gamepadMask;
 }
 
 [[nodiscard]] constexpr SwitchNpadMappedStick MapSwitchNpadStyleSticks(
