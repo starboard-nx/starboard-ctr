@@ -10981,4 +10981,23 @@ class PicaSpareImageSlabController {
     uint64_t mLowWaterRequests = 0U;
 };
 
+// Decides whether the background predecode worker should transcode ETC1/ETC1A4
+// textures directly into hardware RGB_ETC2 blocks instead of decoding RGBA8.
+// Active color-transform hooks that match purely by modern native-byte hash
+// (!colorTransformNeedsLegacyHash) check for matches before UploadEtc2 and fall
+// through cleanly to RGBA8 only for the small set of matched textures, so
+// off-thread ETC2 predecoding remains safe and beneficial for all other textures.
+[[nodiscard]] constexpr bool ShouldEnableHardwareEtc2Predecode(
+    bool etc2Enabled, bool packBlocksEtc2Predecode, bool colorTransformActive,
+    bool colorTransformNeedsLegacyHash, bool uiUpscaleActive,
+    bool gpuScaleForceActive) noexcept {
+    if (!etc2Enabled || packBlocksEtc2Predecode) {
+        return false;
+    }
+    if (colorTransformActive && colorTransformNeedsLegacyHash) {
+        return false;
+    }
+    return !uiUpscaleActive || gpuScaleForceActive;
+}
+
 } // namespace Fast::Deko3d

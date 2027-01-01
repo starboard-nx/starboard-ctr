@@ -2260,9 +2260,9 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
         (!packRuntime.IsIndexReady() ||
          (packRuntime.HasIndexedTextures() &&
           (mDumpTextures || !packRuntime.PackUsesNewHash() || packRuntime.PackHasLegacyTextures())));
-    SetHardwareEtc2PredecodeBypassActive(
-        Sm3dl::PicaDeko3dEtc2Enabled() && !packBlocksEtc2Predecode && !ctHooks.Active() &&
-        (!mFrameUiUpscaleActive || mFrameGpuScaleForceActive));
+    SetHardwareEtc2PredecodeBypassActive(ShouldEnableHardwareEtc2Predecode(
+        Sm3dl::PicaDeko3dEtc2Enabled(), packBlocksEtc2Predecode, ctHooks.Active(),
+        ctHooks.NeedsLegacyHash, mFrameUiUpscaleActive, mFrameGpuScaleForceActive));
     RefreshSubTileRuleIndex();
     if (packActive != mLastTexturePackActive) {
         mLastTexturePackActive = packActive;

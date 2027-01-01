@@ -20678,6 +20678,66 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Phase 3 Wave D async spare slab + predecoded ETC2 parity: ok");
   }
+  {
+    using Fast::Deko3d::ShouldEnableHardwareEtc2Predecode;
+    // Hardware ETC2 predecode gating: modern-hash color-transform hooks
+    // (!colorTransformNeedsLegacyHash) allow off-render-thread ETC2 predecoding,
+    // while legacy-hash hooks still require RGBA8 predecode.
+    static_assert(ShouldEnableHardwareEtc2Predecode(
+                      /*etc2Enabled=*/true, /*packBlocksEtc2Predecode=*/false,
+                      /*colorTransformActive=*/true, /*colorTransformNeedsLegacyHash=*/false,
+                      /*uiUpscaleActive=*/false, /*gpuScaleForceActive=*/false),
+                  "constexpr: active color transform without legacy hash enables ETC2 predecode");
+    static_assert(!ShouldEnableHardwareEtc2Predecode(
+                      /*etc2Enabled=*/true, /*packBlocksEtc2Predecode=*/false,
+                      /*colorTransformActive=*/true, /*colorTransformNeedsLegacyHash=*/true,
+                      /*uiUpscaleActive=*/false, /*gpuScaleForceActive=*/false),
+                  "constexpr: active color transform requiring legacy hash disables ETC2 predecode");
+    static_assert(ShouldEnableHardwareEtc2Predecode(
+                      /*etc2Enabled=*/true, /*packBlocksEtc2Predecode=*/false,
+                      /*colorTransformActive=*/false, /*colorTransformNeedsLegacyHash=*/true,
+                      /*uiUpscaleActive=*/false, /*gpuScaleForceActive=*/false),
+                  "constexpr: inactive color transform ignores legacy hash flag");
+
+    Require(ShouldEnableHardwareEtc2Predecode(true, false, false, false, false, false),
+            "ShouldEnableHardwareEtc2Predecode: baseline enabled");
+    Require(!ShouldEnableHardwareEtc2Predecode(false, false, false, false, false, false),
+            "ShouldEnableHardwareEtc2Predecode: disabled when etc2Enabled is false");
+    Require(!ShouldEnableHardwareEtc2Predecode(true, true, false, false, false, false),
+            "ShouldEnableHardwareEtc2Predecode: disabled when pack blocks ETC2 predecode");
+    Require(ShouldEnableHardwareEtc2Predecode(true, false, true, false, false, false),
+            "ShouldEnableHardwareEtc2Predecode: enabled when colorTransformActive=true and NeedsLegacyHash=false");
+    Require(ShouldEnableHardwareEtc2Predecode(true, false, true, false, true, true),
+            "ShouldEnableHardwareEtc2Predecode: enabled when ctActive=true, NeedsLegacyHash=false, uiUpscale=true, gpuScaleForce=true");
+    Require(!ShouldEnableHardwareEtc2Predecode(true, false, true, true, false, false),
+            "ShouldEnableHardwareEtc2Predecode: disabled when colorTransformActive=true and NeedsLegacyHash=true");
+    Require(!ShouldEnableHardwareEtc2Predecode(true, false, true, true, false, true),
+            "ShouldEnableHardwareEtc2Predecode: disabled when ctActive=true and NeedsLegacyHash=true even with gpuScaleForce");
+    Require(ShouldEnableHardwareEtc2Predecode(true, false, false, true, false, false),
+            "ShouldEnableHardwareEtc2Predecode: enabled when ctActive=false regardless of NeedsLegacyHash");
+    Require(!ShouldEnableHardwareEtc2Predecode(true, false, false, false, true, false),
+            "ShouldEnableHardwareEtc2Predecode: disabled when uiUpscaleActive=true without gpuScaleForceActive");
+    Require(!ShouldEnableHardwareEtc2Predecode(true, false, true, false, true, false),
+            "ShouldEnableHardwareEtc2Predecode: disabled when ctActive=true, NeedsLegacyHash=false, uiUpscale=true, gpuScaleForce=false");
+    Require(ShouldEnableHardwareEtc2Predecode(true, false, false, false, true, true),
+            "ShouldEnableHardwareEtc2Predecode: enabled when uiUpscaleActive=true with gpuScaleForceActive=true");
+
+    // Exhaustive truth-table verification over all 64 flag combinations.
+    for (uint32_t mask = 0U; mask < 64U; ++mask) {
+      const bool etc2Enabled = (mask & 1U) != 0U;
+      const bool packBlocks = (mask & 2U) != 0U;
+      const bool ctActive = (mask & 4U) != 0U;
+      const bool ctNeedsLegacy = (mask & 8U) != 0U;
+      const bool uiUpscale = (mask & 16U) != 0U;
+      const bool gpuScaleForce = (mask & 32U) != 0U;
+      const bool expected = etc2Enabled && !packBlocks && !(ctActive && ctNeedsLegacy) &&
+                            (!uiUpscale || gpuScaleForce);
+      Require(ShouldEnableHardwareEtc2Predecode(etc2Enabled, packBlocks, ctActive,
+                                                ctNeedsLegacy, uiUpscale, gpuScaleForce) == expected,
+              "ShouldEnableHardwareEtc2Predecode: exhaustive 64-case truth table");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: hardware ETC2 predecode gating: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }
