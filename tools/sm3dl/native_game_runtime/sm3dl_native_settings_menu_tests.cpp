@@ -5743,6 +5743,41 @@ int main() {
                 Require(unpinnedCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
                         "filtered tailLate == false allows 384 -> 307 MHz step-down");
 
+                // Wave H6A-1: the Horizon FastLoad boost parks the GPU, so light
+                // loading frames must never step the Auto GPU tier down, and they
+                // must clear the calm-frame count so the full hold is needed after.
+                HandheldClockController fastLoadCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                    (void)fastLoadCtrl.Update(false, 6.5, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto, false, false);
+                }
+                Require(fastLoadCtrl.CurrentConfig() == kApmHandheldGpu460Ram1331,
+                        "fast-load test starts at 460 MHz after warmup");
+                Require(fastLoadCtrl.CurrentGpuStepDownHoldFrames() ==
+                            HandheldClockController::kGpuStepDownFrames,
+                        "fast-load test starts with the default step-down hold");
+                for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames + 60U; ++i) {
+                    Require(fastLoadCtrl.Update(false, 6.5, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                false, false, false, false, true) ==
+                                kApmHandheldGpu460Ram1331,
+                            "fastLoadActive == true blocks Auto GPU step-down on calm frames");
+                }
+                for (uint32_t i = 0U; i + 2U < HandheldClockController::kGpuStepDownFrames; ++i) {
+                    Require(fastLoadCtrl.Update(false, 6.5, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                false, false, false, false, false) ==
+                                kApmHandheldGpu460Ram1331,
+                            "calm frames counted during fast load do not carry over after it ends");
+                }
+                for (uint32_t i = 0U; i < 20U; ++i) {
+                    (void)fastLoadCtrl.Update(false, 6.5, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                              false, false, false, false, false);
+                }
+                Require(fastLoadCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                        "Auto GPU steps 460 -> 384 MHz normally once fast load ends");
+
                 // Wave 22: real-hardware 307 MHz 30fps clock death-spiral regression tests.
                 // 1. HandheldGpuDrainBatch keeps active Step 18.45 ms + tailLate=true even when
                 //    a trailing Dropped 0.72 ms + tailLate=false drains in the same FinishRenderFrameCost().
@@ -6920,6 +6955,69 @@ int main() {
                             probe.Applied[0] == kApmHandheldGpu384Ram1331 &&
                             probe.Applied[1] == kApmHandheldGpu460Ram1331,
                         "AsyncApmConfigDispatcher coalesces rapid requests to latest target and joins cleanly");
+            }
+
+            // Wave H6A-1: pre-started AsyncApmConfigDispatcher. Start() is idempotent,
+            // Enqueue() reuses the pre-started worker, rapid requests still coalesce,
+            // and Shutdown() joins cleanly with or without queued work.
+            {
+                struct StartProbe {
+                    std::mutex Mu;
+                    std::condition_variable Cv;
+                    bool FirstEntered = false;
+                    bool AllowFirstFinish = false;
+                    std::vector<uint32_t> Applied;
+                    std::vector<std::thread::id> Threads;
+                } probe;
+                AsyncApmConfigDispatcher disp;
+                Require(disp.WorkerSpawnCount() == 0U, "dispatcher spawns nothing before Start()");
+                disp.Start();
+                disp.Start();
+                Require(disp.WorkerSpawnCount() == 1U, "double Start() spawns exactly one worker");
+                auto applyFn = [](const ApmPerfDispatchRequest& req, void* user) {
+                    auto* p = static_cast<StartProbe*>(user);
+                    std::unique_lock lock(p->Mu);
+                    if (!p->FirstEntered) {
+                        p->FirstEntered = true;
+                        p->Cv.notify_all();
+                        p->Cv.wait(lock, [&]() { return p->AllowFirstFinish; });
+                    }
+                    p->Applied.push_back(req.Config);
+                    p->Threads.push_back(std::this_thread::get_id());
+                    p->Cv.notify_all();
+                };
+                disp.Enqueue({kApmHandheldGpu384Ram1331, 9.0, kBudget, false, false}, applyFn, &probe);
+                {
+                    std::unique_lock lock(probe.Mu);
+                    probe.Cv.wait(lock, [&]() { return probe.FirstEntered; });
+                }
+                disp.Enqueue({kApmHandheldGpu307Ram1331, 6.0, kBudget, false, false}, applyFn, &probe);
+                disp.Enqueue({kApmHandheldGpu460Ram1331, 15.5, kBudget, false, false}, applyFn, &probe);
+                Require(disp.WorkerSpawnCount() == 1U, "Enqueue() after Start() spawns no second worker");
+                {
+                    std::lock_guard lock(probe.Mu);
+                    probe.AllowFirstFinish = true;
+                }
+                probe.Cv.notify_all();
+                {
+                    std::unique_lock lock(probe.Mu);
+                    probe.Cv.wait(lock, [&]() { return probe.Applied.size() >= 2U; });
+                }
+                disp.Shutdown();
+                Require(probe.Applied.size() == 2U &&
+                            probe.Applied[0] == kApmHandheldGpu384Ram1331 &&
+                            probe.Applied[1] == kApmHandheldGpu460Ram1331 &&
+                            probe.Threads[0] == probe.Threads[1] &&
+                            probe.Threads[0] != std::this_thread::get_id(),
+                        "pre-started dispatcher coalesces on its one worker and joins cleanly");
+                Require(disp.WorkerSpawnCount() == 1U, "Shutdown() spawns nothing");
+
+                AsyncApmConfigDispatcher idle;
+                idle.Start();
+                idle.Shutdown();
+                idle.Shutdown();
+                Require(idle.WorkerSpawnCount() == 1U,
+                        "Start() then Shutdown() with zero enqueues joins cleanly");
             }
 
             // ResolveSwitchClockDisplayInfo & FormatSwitchClockOverlayText coverage.

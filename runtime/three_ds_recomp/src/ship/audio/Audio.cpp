@@ -107,23 +107,30 @@ AudioBackend Audio::GetSavedAudioBackend() {
 void Audio::SetCurrentAudioBackend(AudioBackend backend) {
     mAudioBackend = backend;
 
+    const char* backendName = "";
     switch (backend) {
         case AudioBackend::WASAPI:
-            mConfig->SetString("Window.AudioBackend", "wasapi");
+            backendName = "wasapi";
             break;
         case AudioBackend::COREAUDIO:
-            mConfig->SetString("Window.AudioBackend", "coreaudio");
+            backendName = "coreaudio";
             break;
         case AudioBackend::SDL:
-            mConfig->SetString("Window.AudioBackend", "sdl");
+            backendName = "sdl";
             break;
         case AudioBackend::NUL:
-            mConfig->SetString("Window.AudioBackend", "null");
+            backendName = "null";
             break;
         default:
-            mConfig->SetString("Window.AudioBackend", "");
+            backendName = "";
+            break;
     }
-    mConfig->Save();
+    // Save only on a change (GetString() reads "" for a missing or empty key,
+    // which stores the same value either way).
+    if (mConfig->GetString("Window.AudioBackend", "") != backendName) {
+        mConfig->SetString("Window.AudioBackend", backendName);
+        mConfig->Save();
+    }
 
     InitAudioPlayer();
 }

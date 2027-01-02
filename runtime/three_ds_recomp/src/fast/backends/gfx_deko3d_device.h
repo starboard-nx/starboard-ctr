@@ -458,6 +458,9 @@ class Device {
     PicaBlockServiceQueue<DkMemBlock> mBlockService;
     std::thread mBlockServiceThread;
     std::atomic<bool> mBlockServiceRunning{false};
+    // Kernel handle of the block service thread while it runs (0 otherwise);
+    // cleared under gBlockServiceBoostMutex before the thread ends.
+    std::atomic<uint32_t> mBlockServiceHandle{0U};
     std::mutex mPresentMutex;
     std::condition_variable mPresentReady;
     std::condition_variable mPresentDone;

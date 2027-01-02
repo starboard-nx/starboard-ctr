@@ -315,7 +315,8 @@ class HandheldClockController {
                                   bool isInterpFrame = false,
                                   bool tailLate = false,
                                   bool interpDropped = false,
-                                  bool rawTailMissedSwap = false) noexcept {
+                                  bool rawTailMissedSwap = false,
+                                  bool fastLoadActive = false) noexcept {
         if (docked) {
             mGpuStepUpGraceFrames = 0U;
             mRamStepUpGraceFrames = 0U;
@@ -656,7 +657,10 @@ class HandheldClockController {
 
         // Adaptive EMA-smoothed GPU step-DOWN with measured clock scaling ratio,
         // pair-peak safety guard, and exponential bounce-back hold window.
-        if (mGpuTier > 0U && mPostBlackoutBoostHoldFrames == 0U) {
+        // Never step the GPU down while the Horizon FastLoad boost is active:
+        // loading frames are light because the GPU is parked, not because the
+        // scene needs less clock.
+        if (mGpuTier > 0U && mPostBlackoutBoostHoldFrames == 0U && !fastLoadActive) {
             const double expectedRatio = ExpectedRatioForTier(mGpuTier);
             const double downThreshold = DownThresholdForTier(mGpuTier);
             const double peakPostLimit =
@@ -1191,6 +1195,24 @@ class AsyncApmConfigDispatcher {
     AsyncApmConfigDispatcher(const AsyncApmConfigDispatcher&) = delete;
     AsyncApmConfigDispatcher& operator=(const AsyncApmConfigDispatcher&) = delete;
 
+    // Pre-starts the worker thread during startup so the first live APM
+    // transition never pays std::thread / stack creation on the render thread.
+    // Idempotent: a started worker is reused; a stopping one is left alone.
+    void Start() {
+        std::lock_guard lock(mMutex);
+        if (mStopping || mStarted) {
+            return;
+        }
+        mStarted = true;
+        mWorker = std::thread([this]() { WorkerLoop(); });
+        mSpawnCount.fetch_add(1U, std::memory_order_relaxed);
+    }
+
+    // Number of worker threads created so far (tests and diagnostics).
+    [[nodiscard]] uint32_t WorkerSpawnCount() const noexcept {
+        return mSpawnCount.load(std::memory_order_relaxed);
+    }
+
     void Enqueue(const ApmPerfDispatchRequest& request, ApplyFn applyFn, void* user = nullptr) {
         if (request.Config == 0U || applyFn == nullptr) {
             return;
@@ -1207,6 +1229,7 @@ class AsyncApmConfigDispatcher {
             if (!mStarted) {
                 mStarted = true;
                 mWorker = std::thread([this]() { WorkerLoop(); });
+                mSpawnCount.fetch_add(1U, std::memory_order_relaxed);
             }
         }
         mWake.notify_one();
@@ -1265,11 +1288,20 @@ class AsyncApmConfigDispatcher {
     bool mHasPending = false;
     bool mStarted = false;
     bool mStopping = false;
+    std::atomic<uint32_t> mSpawnCount{0U};
 };
 
 inline AsyncApmConfigDispatcher& SwitchApmAsyncDispatcher() noexcept {
     static AsyncApmConfigDispatcher dispatcher;
     return dispatcher;
+}
+
+// Called from the early Switch I/O thread beside WarmSwitchClockReader().
+inline void WarmSwitchApmAsyncDispatcher() noexcept {
+    try {
+        SwitchApmAsyncDispatcher().Start();
+    } catch (...) {
+    }
 }
 
 inline void ShutdownSwitchApmAsyncDispatcher() noexcept {

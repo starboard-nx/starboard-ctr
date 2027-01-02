@@ -30,11 +30,19 @@
 #include <cstdio>
 #include <deque>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #if defined(__SWITCH__)
 #include <switch.h>
 #endif
@@ -119,10 +127,20 @@ class AsyncLineWriter final {
     // write starts a new file, so a session of many hours keeps the log at
     // about twice that size on the card (the start-up rotation alone let
     // perf.txt grow by 5-15 MB an hour).
+    // deferFlush (optional): asked on the writer thread, outside the mutex,
+    // before a batch is written; while it returns true the write waits in
+    // steps of 250 ms. It never holds a write back once the queue is half
+    // full (nothing is dropped for it) or once Stop() was called.
+    using DeferFlushFn = std::function<bool()>;
+
     explicit AsyncLineWriter(std::string path, size_t maxQueued = 32U, uint32_t gatherMs = 0U,
-                             uint64_t rotateBytes = 0U)
-        : mPath(std::move(path)), mMaxQueued(maxQueued == 0U ? 1U : maxQueued), mGatherMs(gatherMs),
-          mRotateBytes(rotateBytes) {}
+                             uint64_t rotateBytes = 0U, DeferFlushFn deferFlush = {})
+        : mPath(std::move(path)),
+          mRotatedPath(rotateBytes != 0U ? RotatedLogPath(mPath) : std::string()),
+          mMaxQueued(maxQueued == 0U ? 1U : maxQueued), mGatherMs(gatherMs),
+          mRotateBytes(rotateBytes),
+          mDeferFlush(deferFlush ? std::make_shared<const DeferFlushFn>(std::move(deferFlush))
+                                 : nullptr) {}
     ~AsyncLineWriter() { Stop(); }
     AsyncLineWriter(const AsyncLineWriter&) = delete;
     AsyncLineWriter& operator=(const AsyncLineWriter&) = delete;
@@ -136,6 +154,13 @@ class AsyncLineWriter final {
         }
     }
 
+    void SetDeferFlush(DeferFlushFn deferFlush) {
+        std::shared_ptr<const DeferFlushFn> next =
+            deferFlush ? std::make_shared<const DeferFlushFn>(std::move(deferFlush)) : nullptr;
+        std::lock_guard lock(mMutex);
+        mDeferFlush.swap(next);
+    }
+
     // False when the line was dropped (queue full).
     bool Push(std::string text) {
         bool notify = false;
@@ -145,7 +170,7 @@ class AsyncLineWriter final {
                 mThread = std::thread([this] { Loop(); });
             }
             if (mQueue.size() >= mMaxQueued) {
-                ++mDropped;
+                mDropped.fetch_add(1U, std::memory_order_relaxed);
                 return false;
             }
             mQueue.push_back(std::move(text));
@@ -163,9 +188,9 @@ class AsyncLineWriter final {
         mReady.notify_all();
         if (mThread.joinable()) mThread.join();
     }
-    [[nodiscard]] uint64_t Dropped() const {
-        std::lock_guard lock(mMutex);
-        return mDropped;
+    // Lock-free: the perf line reads it on the game thread every window.
+    [[nodiscard]] uint64_t Dropped() const noexcept {
+        return mDropped.load(std::memory_order_relaxed);
     }
     [[nodiscard]] uint64_t Written() const noexcept {
         return mWritten.load(std::memory_order_relaxed);
@@ -184,10 +209,18 @@ class AsyncLineWriter final {
   private:
     void Loop() {
 #if defined(__SWITCH__)
+        // Core 1 only: core 2 belongs to the render thread and core 0 to the
+        // game thread; a 0x6 mask let Horizon migrate this writer onto core 2.
+        if (R_FAILED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1))) {
+            (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6U);
+        }
         (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
-        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
 #endif
         std::deque<std::string> batch;
+        // One reused buffer per batch: a single write per open, no per-flush
+        // filebuf allocation under newlib's global malloc lock.
+        std::string scratch;
+        scratch.reserve(16384U);
         std::unique_lock lock(mMutex);
         for (;;) {
             if (mQueue.empty()) {
@@ -203,25 +236,68 @@ class AsyncLineWriter final {
                                 [&] { return mStopped || mQueue.size() * 2U >= mMaxQueued; });
                 mWaiting = false;
             }
+            while (!mStopped && mQueue.size() * 2U < mMaxQueued && mDeferFlush) {
+                const std::shared_ptr<const DeferFlushFn> deferFn = mDeferFlush;
+                lock.unlock();
+                const bool defer = (*deferFn)();
+                lock.lock();
+                if (!defer || mStopped || mQueue.size() * 2U >= mMaxQueued) {
+                    break;
+                }
+                mWaiting = true;
+                mReady.wait_for(lock, std::chrono::milliseconds(250),
+                                [&] { return mStopped || mQueue.size() * 2U >= mMaxQueued; });
+                mWaiting = false;
+            }
             batch.swap(mQueue);
             lock.unlock();
             const auto started = std::chrono::steady_clock::now();
+            scratch.clear();
+            for (const std::string& text : batch) {
+                scratch.append(text);
+            }
             bool rotate = false;
+#if !defined(_WIN32)
+            const int fd = ::open(mPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) {
+                const char* ptr = scratch.data();
+                size_t remaining = scratch.size();
+                while (remaining > 0U) {
+                    const ssize_t wrote = ::write(fd, ptr, remaining);
+                    if (wrote > 0) {
+                        ptr += wrote;
+                        remaining -= static_cast<size_t>(wrote);
+                    } else if (wrote < 0 && errno == EINTR) {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                if (mRotateBytes != 0U) {
+                    struct stat st {};
+                    if (::fstat(fd, &st) == 0 && st.st_size > 0 &&
+                        static_cast<uint64_t>(st.st_size) > mRotateBytes) {
+                        rotate = true;
+                    }
+                }
+                ::close(fd);
+            }
+#else
             {
                 std::ofstream output(mPath, std::ios::app | std::ios::binary);
-                for (const std::string& text : batch) {
-                    output.write(text.data(), static_cast<std::streamsize>(text.size()));
+                if (!scratch.empty()) {
+                    output.write(scratch.data(), static_cast<std::streamsize>(scratch.size()));
                 }
                 if (mRotateBytes != 0U && output) {
                     const std::streamoff end = output.tellp();
                     rotate = end > 0 && static_cast<uint64_t>(end) > mRotateBytes;
                 }
             }
+#endif
             if (rotate) {
                 // Horizon's FS cannot rename over an existing file: the old one goes first.
-                const std::string old = RotatedLogPath(mPath);
-                std::remove(old.c_str());
-                if (std::rename(mPath.c_str(), old.c_str()) == 0) {
+                std::remove(mRotatedPath.c_str());
+                if (std::rename(mPath.c_str(), mRotatedPath.c_str()) == 0) {
                     mRotations.fetch_add(1U, std::memory_order_relaxed);
                 }
             }
@@ -233,21 +309,28 @@ class AsyncLineWriter final {
             mWritten.fetch_add(batch.size(), std::memory_order_relaxed);
             mOpens.fetch_add(1U, std::memory_order_relaxed);
             batch.clear();
+            if (scratch.capacity() > (256U << 10U)) {
+                // A rare huge batch must not pin its buffer for the whole session.
+                std::string().swap(scratch);
+                scratch.reserve(16384U);
+            }
             lock.lock();
         }
     }
 
     std::string mPath;
+    std::string mRotatedPath;
     size_t mMaxQueued;
     uint32_t mGatherMs = 0U;
     uint64_t mRotateBytes = 0U;
+    std::shared_ptr<const DeferFlushFn> mDeferFlush;
     mutable std::mutex mMutex;
     std::condition_variable mReady;
     std::deque<std::string> mQueue;
     std::thread mThread;
     bool mWaiting = false;
     bool mStopped = false;
-    uint64_t mDropped = 0U;
+    std::atomic<uint64_t> mDropped{0U};
     std::atomic<uint64_t> mWritten{0};
     std::atomic<uint64_t> mOpens{0};
     std::atomic<uint64_t> mRotations{0};

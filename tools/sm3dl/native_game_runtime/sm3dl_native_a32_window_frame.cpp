@@ -5061,11 +5061,13 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
   const bool interpDroppedNow =
       handheldClockSampleDropped ||
       (visualInterpolationEnabled && cadenceGovernor.DropsInBetween());
+  const bool fastLoadActiveNow = Sm3dlNativeGame::IsSwitchFastLoadBoostActive();
   const uint32_t desiredCfg = handheldClockController.Update(
       switchDockedNow, clockGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldRamModeSetting(),
-      isInterpGpuSample, tailLateNow, interpDroppedNow, rawTailMissedSwapNow);
+      isInterpGpuSample, tailLateNow, interpDroppedNow, rawTailMissedSwapNow,
+      fastLoadActiveNow);
   if (desiredCfg == 0U) {
     return;
   }

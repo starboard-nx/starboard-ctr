@@ -63,6 +63,11 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
       static std::ostringstream perf = [] {
         std::ostringstream s;
         s.imbue(std::locale::classic());
+        // Give the reused buffer its working size once, so the first windows'
+        // 3-6 KiB lines do not grow it step by step on the game thread.
+        s.str(std::string(8192U, '\0'));
+        s.str("");
+        s.clear();
         return s;
       }();
       perf.str("");

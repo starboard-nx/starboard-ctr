@@ -246,6 +246,87 @@ std::atomic<uint32_t> gBlockFailures{0U};
 // on the shared nvdrv handles and fail with DkResult_Fail (2359-0001).
 std::mutex gMemBlockMutex;
 
+// Priority inheritance for gMemBlockMutex. The block service thread holds it
+// at 0x3B on core 1, where audio, the plan and GX workers and the step
+// pre-prepare thread preempt it; a render-thread MakeBlock / DestroyBlock
+// then waits on the mutex for as long as they run. A waiter lifts the service
+// thread (core mask 0x6 first, then priority 0x2D) until it gets the mutex.
+// gBlockServiceBoostMutex is a leaf: it is taken alone or while holding
+// gMemBlockMutex, never the other way round. No Log() under gMemBlockMutex.
+std::mutex gBlockServiceBoostMutex;
+std::atomic<uint32_t> gBlockServiceHandle{0U};
+uint32_t gBlockServiceBoostDepth = 0U;
+uint32_t gBlockServiceBasePriority = 0x3BU;
+constexpr uint32_t kBlockServiceIdlePriority = 0x3BU;
+constexpr uint32_t kBlockServiceAllocatePriority = 0x30U;
+constexpr uint32_t kBlockServiceBoostPriority = 0x2DU;
+
+// Called by the block service thread itself.
+void SetBlockServiceBasePriority(uint32_t priority) noexcept {
+    const std::lock_guard<std::mutex> boostLock(gBlockServiceBoostMutex);
+    if (gBlockServiceBasePriority == priority) {
+        return;
+    }
+    gBlockServiceBasePriority = priority;
+    if (gBlockServiceBoostDepth == 0U) {
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, priority);
+    }
+}
+
+class ScopedMemBlockLock {
+  public:
+    ScopedMemBlockLock() noexcept {
+        if (gMemBlockMutex.try_lock()) {
+            return;
+        }
+        const uint32_t selfHandle = static_cast<uint32_t>(threadGetCurHandle());
+        {
+            const std::lock_guard<std::mutex> boostLock(gBlockServiceBoostMutex);
+            const uint32_t worker = gBlockServiceHandle.load(std::memory_order_acquire);
+            if (worker != 0U && worker != selfHandle) {
+                if (gBlockServiceBoostDepth++ == 0U) {
+                    // Widen the core mask first (core 2 may run it), then raise.
+                    (void)svcSetThreadCoreMask(static_cast<Handle>(worker), 1, 0x6U);
+                    (void)svcSetThreadPriority(static_cast<Handle>(worker), kBlockServiceBoostPriority);
+                }
+                mBoosted = true;
+            }
+        }
+        gMemBlockMutex.lock();
+        // The holder has left gMemBlockMutex: its boost ends now.
+        ReleaseBoost();
+    }
+
+    ~ScopedMemBlockLock() noexcept {
+        ReleaseBoost();
+        gMemBlockMutex.unlock();
+    }
+
+    ScopedMemBlockLock(const ScopedMemBlockLock&) = delete;
+    ScopedMemBlockLock& operator=(const ScopedMemBlockLock&) = delete;
+
+  private:
+    void ReleaseBoost() noexcept {
+        if (!mBoosted) {
+            return;
+        }
+        mBoosted = false;
+        const std::lock_guard<std::mutex> boostLock(gBlockServiceBoostMutex);
+        if (gBlockServiceBoostDepth > 0U && --gBlockServiceBoostDepth == 0U) {
+            const uint32_t worker = gBlockServiceHandle.load(std::memory_order_acquire);
+            if (worker != 0U) {
+                // Lower the priority first, then narrow the mask back to core 1.
+                (void)svcSetThreadPriority(static_cast<Handle>(worker), gBlockServiceBasePriority);
+                if (R_FAILED(svcSetThreadCoreMask(static_cast<Handle>(worker), 1, 1U << 1))) {
+                    (void)svcSetThreadCoreMask(static_cast<Handle>(worker), 1, 0x6U);
+                }
+            }
+        }
+    }
+
+    bool mBoosted = false;
+};
+
 DkMemBlock MakeDeviceBlock(DkDevice device, uint32_t size, uint32_t flags, const char* what) {
     static_assert(MemoryPolicy::kBlockStorageAlignment == DK_MEMBLOCK_ALIGNMENT);
     if (device == nullptr) {
@@ -268,7 +349,7 @@ DkMemBlock MakeDeviceBlock(DkDevice device, uint32_t size, uint32_t flags, const
     maker.flags = flags;
     DkMemBlock block = nullptr;
     {
-        const std::lock_guard<std::mutex> lock(gMemBlockMutex);
+        const ScopedMemBlockLock lock;
         block = dkMemBlockCreate(&maker);
     }
     if (MemoryPolicy::ReleaseBlockAllocLeftovers(tBlockAllocHandoff, FreeAllocation)) {
@@ -480,7 +561,7 @@ void Device::DestroyBlock(DkMemBlock block) noexcept {
     if (block == nullptr) {
         return;
     }
-    const std::lock_guard<std::mutex> lock(gMemBlockMutex);
+    const ScopedMemBlockLock lock;
     dkMemBlockDestroy(block);
 }
 
@@ -495,6 +576,15 @@ void Device::StartBlockService() noexcept {
 }
 
 void Device::StopBlockService() noexcept {
+    // Clear the handle under the leaf boost mutex BEFORE the join, so no
+    // ScopedMemBlockLock can target a closed (or recycled) kernel handle.
+    {
+        const std::lock_guard<std::mutex> boostLock(gBlockServiceBoostMutex);
+        gBlockServiceHandle.store(0U, std::memory_order_release);
+        mBlockServiceHandle.store(0U, std::memory_order_release);
+        gBlockServiceBoostDepth = 0U;
+        gBlockServiceBasePriority = kBlockServiceIdlePriority;
+    }
     mBlockServiceRunning.store(false, std::memory_order_release);
     mBlockService.RequestStop();
     if (mBlockServiceThread.joinable()) {
@@ -513,19 +603,50 @@ void Device::BlockServiceLoop() noexcept {
     if (R_FAILED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1))) {
         (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6U);
     }
-    (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+    (void)svcSetThreadPriority(CUR_THREAD_HANDLE, kBlockServiceIdlePriority);
+    {
+        const std::lock_guard<std::mutex> boostLock(gBlockServiceBoostMutex);
+        const uint32_t selfHandle = static_cast<uint32_t>(threadGetCurHandle());
+        gBlockServiceBasePriority = kBlockServiceIdlePriority;
+        gBlockServiceBoostDepth = 0U;
+        if (mBlockServiceRunning.load(std::memory_order_acquire)) {
+            mBlockServiceHandle.store(selfHandle, std::memory_order_release);
+            gBlockServiceHandle.store(selfHandle, std::memory_order_release);
+        }
+    }
     PicaBlockServiceQueue<DkMemBlock>::WorkItem item{};
     while (mBlockService.WaitForWork(item)) {
         if (item.Action == PicaBlockServiceQueue<DkMemBlock>::WorkItem::Kind::Destroy) {
+            // A destroy ahead of a queued allocate delays that allocate too.
+            if (mBlockService.ActiveRequestCount() > 0U) {
+                SetBlockServiceBasePriority(kBlockServiceAllocatePriority);
+            }
             DestroyBlock(item.BlockToDestroy);
             mBlockService.NoteDestroyCompleted();
+            if (mBlockService.ActiveRequestCount() == 0U) {
+                SetBlockServiceBasePriority(kBlockServiceIdlePriority);
+            }
         } else if (item.Action == PicaBlockServiceQueue<DkMemBlock>::WorkItem::Kind::Allocate) {
+            // Above the 0x3B background threads while an allocate is in flight, so
+            // the spare slab is ready before the render thread falls back to a sync
+            // allocation; still below audio, render, the plan/GX workers.
+            SetBlockServiceBasePriority(kBlockServiceAllocatePriority);
             DkMemBlock block = MakeDeviceBlock(mDevice, item.Alloc.Bytes, item.Alloc.Flags, item.Alloc.Label);
             if (!mBlockService.CompleteRequest(item.Alloc.Token, block) && block != nullptr) {
                 DestroyBlock(block);
                 mBlockService.NoteDestroyCompleted();
             }
+            if (mBlockService.ActiveRequestCount() == 0U) {
+                SetBlockServiceBasePriority(kBlockServiceIdlePriority);
+            }
         }
+    }
+    // Clear the handle before this thread ends (and before the join returns).
+    {
+        const std::lock_guard<std::mutex> boostLock(gBlockServiceBoostMutex);
+        gBlockServiceHandle.store(0U, std::memory_order_release);
+        mBlockServiceHandle.store(0U, std::memory_order_release);
+        gBlockServiceBoostDepth = 0U;
     }
 }
 
@@ -1869,6 +1990,13 @@ const DkImageView& Device::AcquireWindow(AcquireHook hook) {
             }
             Submit();
             if (mAdoptedEarlyBootSwapchain) {
+                // Hold frame 1's handoff log lines in RAM as EnsureSwapchain()
+                // does; EndFrame() (or Resize() / Destroy()) ends the batch
+                // exactly once, so frame 1 pays one SD write, not three.
+                if (!gHandoffLogBatchActive) {
+                    BeginLogBatch();
+                    gHandoffLogBatchActive = true;
+                }
                 // Join the early-boot loading screen thread and wait for its
                 // tiny 2D-blit queue to finish presenting the last loading
                 // frame on this exact swapchain before mQueue acquires the

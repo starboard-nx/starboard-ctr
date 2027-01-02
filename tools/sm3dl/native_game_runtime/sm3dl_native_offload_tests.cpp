@@ -911,6 +911,114 @@ void TestLineWriterGathers() {
     std::filesystem::remove(path);
 }
 
+// A deferral callback holds writes below half the queue, never on Stop() or a
+// half-full queue; Dropped() is lock-free beside concurrent Push() calls; one
+// batch is one coalesced write.
+void TestLineWriterDeferFlush() {
+    const auto base = (std::filesystem::temp_directory_path() /
+                       ("sm3dl_offload_defer_" + std::to_string(::getpid())))
+                          .string();
+    const auto read = [](const std::string& file) {
+        std::ifstream input(file, std::ios::binary);
+        std::stringstream content;
+        content << input.rdbuf();
+        return content.str();
+    };
+    const auto waitWritten = [](const AsyncLineWriter& writer, uint64_t count) {
+        const auto started = std::chrono::steady_clock::now();
+        while (writer.Written() < count &&
+               std::chrono::steady_clock::now() - started < std::chrono::seconds(5))
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return writer.Written() == count;
+    };
+    {
+        // 1. Held while deferring, written in one coalesced batch once released.
+        const std::string path = base + ".hold.txt";
+        std::filesystem::remove(path);
+        auto defer = std::make_shared<std::atomic<bool>>(true);
+        auto calls = std::make_shared<std::atomic<uint32_t>>(0U);
+        AsyncLineWriter writer(path, 64U, 0U, 0U, [defer, calls]() {
+            calls->fetch_add(1U, std::memory_order_relaxed);
+            return defer->load(std::memory_order_relaxed);
+        });
+        writer.Start();
+        std::string expected;
+        for (int line = 0; line < 20; ++line) {
+            std::string text = "host_frames=" + std::to_string(line) + " held\n";
+            expected += text;
+            Require(writer.Push(std::move(text)), "a deferred line was dropped below the limit");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        Require(writer.Opens() == 0U && writer.Written() == 0U, "deferFlush == true did not hold the write");
+        Require(calls->load() >= 2U, "deferFlush was not asked again while holding");
+        defer->store(false);
+        Require(waitWritten(writer, 20U), "releasing deferFlush did not write the held lines");
+        Require(writer.Opens() == 1U, "the held batch was not one coalesced write");
+        writer.Stop();
+        Require(read(path) == expected, "the coalesced file is not the lines in order");
+        std::filesystem::remove(path);
+    }
+    {
+        // 2. Stop() writes everything at once even while deferring.
+        const std::string path = base + ".stop.txt";
+        std::filesystem::remove(path);
+        AsyncLineWriter writer(path, 64U, 30000U, 0U, [] { return true; });
+        for (int line = 0; line < 3; ++line) Require(writer.Push("stop\n"), "stop line dropped");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto started = std::chrono::steady_clock::now();
+        writer.Stop();
+        Require(std::chrono::steady_clock::now() - started < std::chrono::seconds(2),
+                "Stop() waited for the gather or the deferral");
+        Require(writer.Written() == 3U && writer.Dropped() == 0U, "Stop() lost deferred lines");
+        Require(read(path) == "stop\nstop\nstop\n", "Stop() wrote the wrong lines");
+        std::filesystem::remove(path);
+    }
+    {
+        // 3. A half-full queue writes even while deferring: nothing is dropped.
+        const std::string path = base + ".half.txt";
+        std::filesystem::remove(path);
+        AsyncLineWriter writer(path, 16U, 30000U, 0U, [] { return true; });
+        for (int line = 0; line < 8; ++line) Require(writer.Push("half\n"), "half line dropped");
+        Require(waitWritten(writer, 8U), "a half-full queue was held by deferFlush");
+        Require(writer.Dropped() == 0U, "a half-full deferred queue dropped lines");
+        writer.SetDeferFlush({});
+        Require(writer.Push("after\n"), "line after clearing deferFlush dropped");
+        writer.Stop();
+        Require(writer.Written() == 9U, "clearing deferFlush lost a line");
+        std::filesystem::remove(path);
+    }
+    {
+        // 4. Dropped() read concurrently with Push() from two threads.
+        const std::string path = base + ".drop.txt";
+        std::filesystem::remove(path);
+        AsyncLineWriter writer(path, 4U, 0U, 0U, [] { return true; });
+        std::atomic<bool> done{false};
+        std::atomic<uint64_t> maxSeen{0U};
+        std::thread reader([&] {
+            while (!done.load()) {
+                const uint64_t d = writer.Dropped();
+                if (d > maxSeen.load()) maxSeen.store(d);
+            }
+        });
+        std::atomic<uint64_t> accepted{0U};
+        const auto pusher = [&] {
+            for (int line = 0; line < 200; ++line)
+                if (writer.Push("d\n")) accepted.fetch_add(1U);
+        };
+        std::thread a(pusher);
+        std::thread b(pusher);
+        a.join();
+        b.join();
+        done.store(true);
+        reader.join();
+        writer.Stop();
+        Require(writer.Written() == accepted.load() && writer.Written() + writer.Dropped() == 400U,
+                "concurrent Dropped()/Push() lost count of lines");
+        Require(maxSeen.load() <= writer.Dropped(), "Dropped() went backwards");
+        std::filesystem::remove(path);
+    }
+}
+
 // A size limit sets the file aside as NAME.old.txt and starts a new one;
 // together the two files keep every line of the last rotation, in order.
 void TestLineWriterRotates() {
@@ -973,14 +1081,21 @@ void TestLineWriter() {
                        ("sm3dl_offload_writer_" + std::to_string(::getpid()) + ".txt"))
                           .string();
     std::filesystem::remove(path);
+    std::vector<std::string> lines;
+    lines.reserve(20000U);
     std::string expected;
+    expected.reserve(4U << 20U);
+    for (int line = 0; line < 20000; ++line) {
+        std::string text = "host_frames=" + std::to_string(line * 150) + " fps=59.9 x=" +
+                           std::string(static_cast<size_t>(line % 300), 'a') + '\n';
+        expected += text;
+        lines.push_back(std::move(text));
+    }
     {
         AsyncLineWriter writer(path, 1U << 20U);
         for (int line = 0; line < 20000; ++line) {
-            std::string text = "host_frames=" + std::to_string(line * 150) + " fps=59.9 x=" +
-                               std::string(static_cast<size_t>(line % 300), 'a') + '\n';
-            expected += text;
-            Require(writer.Push(std::move(text)), "a line was dropped below the limit");
+            Require(writer.Push(std::move(lines[static_cast<size_t>(line)])),
+                    "a line was dropped below the limit");
             if (line % 1000 == 0) std::this_thread::yield();
         }
         writer.Stop();
@@ -1118,6 +1233,7 @@ int main(int argc, char** argv) {
     TestLineWriter();
     TestLineWriterGathers();
     TestLineWriterRotates();
+    TestLineWriterDeferFlush();
     std::cout << "sm3dl_native_offload_tests: ok\n";
     return 0;
 }

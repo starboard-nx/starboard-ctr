@@ -122,8 +122,20 @@ std::shared_ptr<MouseStateManager> Window::GetMouseStateManager() {
 
 void Window::SetWindowBackend(int32_t backend) {
     mWindowBackend = backend;
-    mConfig->SetInt("Window.Backend.Id", GetWindowBackend());
-    mConfig->SetString("Window.Backend.Name", GetWindowBackendName());
+    const int32_t backendId = GetWindowBackend();
+    const std::string backendName = GetWindowBackendName();
+    // Save only on a change: an unchanged boot skips a config file write.
+    // Config::Contains() cannot tell a missing child key (Nested() falls back
+    // to the parent object), so compare with defaults that cannot match:
+    // a missing Id reads as backendId ^ 1; GetString() reads "" for both a
+    // missing and an empty name, which stores the same value either way.
+    const bool idChanged = mConfig->GetInt("Window.Backend.Id", backendId ^ 1) != backendId;
+    const bool nameChanged = mConfig->GetString("Window.Backend.Name", "") != backendName;
+    if (!idChanged && !nameChanged) {
+        return;
+    }
+    mConfig->SetInt("Window.Backend.Id", backendId);
+    mConfig->SetString("Window.Backend.Name", backendName);
     mConfig->Save();
 }
 
