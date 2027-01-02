@@ -636,7 +636,10 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
              << " gl_geometry_entries=" << gpu.GeometryRegistryEntries
              << " gl_ring_orphans=" << gpu.StreamRingOrphans
              << " gl_oom=" << gpu.OutOfMemoryEvents
-             << " gl_draws_skipped=" << gpu.SkippedDraws;
+             << " gl_draws_skipped=" << gpu.SkippedDraws
+             << " curtain_cap_lifts=" << transitionCurtainDrain.CapLifts()
+             << " pending_at_lift=" << transitionCurtainDrain.PendingAtLiftTotal()
+             << " hd_late_swaps=" << Fast::Deko3d::HdLateSwapsCount();
         // config/skip_bottom_screen: samples by decision (cumulative).
         if (picaPresentationScheduler.SkipBottomScreen()) {
           const auto bottom = picaPresentationScheduler.TakeBottomSkipCounters();

@@ -5440,6 +5440,7 @@ class TransitionCurtainDrainState {
             if (!anyPending && sig.Upper3dSceneSeen) {
                 ++mCleanReadyFrames;
                 if (mCleanReadyFrames >= kCleanReadyFramesRequired) {
+                    mLastPendingAtLift = 0U;
                     mHolding = false;
                     mSawBlackout = false;
                     mSawStageOrModeDuringBlackout = false;
@@ -5472,6 +5473,10 @@ class TransitionCurtainDrainState {
                     ? kActiveDrainMaxHoldFrames
                     : ((mDrainingProgressFrames >= 2U) ? kExtendedMaxHoldFrames : kDefaultMaxHoldFrames);
             if (mHeldFrames >= cap) {
+                ++mCapLifts;
+                const uint32_t pendingNow = sig.PendingPackLoads + (sig.PendingGpuUploads ? 1U : 0U);
+                mLastPendingAtLift = pendingNow;
+                mPendingAtLiftTotal += pendingNow;
                 mHolding = false;
                 mSawBlackout = false;
                 mSawStageOrModeDuringBlackout = false;
@@ -5506,6 +5511,14 @@ class TransitionCurtainDrainState {
                 ++mGapHoldFrames;
                 if (mGapHoldFrames < kExtendedMaxHoldFrames) {
                     return {true, true, 1.0F};
+                }
+                if (anyPending) {
+                    ++mCapLifts;
+                    const uint32_t pendingNow = sig.PendingPackLoads + (sig.PendingGpuUploads ? 1U : 0U);
+                    mLastPendingAtLift = pendingNow;
+                    mPendingAtLiftTotal += pendingNow;
+                } else {
+                    mLastPendingAtLift = 0U;
                 }
                 mSawBlackout = false;
                 mSawStageOrModeDuringBlackout = false;
@@ -5561,6 +5574,14 @@ class TransitionCurtainDrainState {
 
     [[nodiscard]] constexpr bool Holding() const noexcept { return mHolding; }
     [[nodiscard]] constexpr uint32_t HeldFrames() const noexcept { return mHeldFrames; }
+    [[nodiscard]] constexpr uint64_t CapLifts() const noexcept { return mCapLifts; }
+    [[nodiscard]] constexpr uint64_t PendingAtLiftTotal() const noexcept { return mPendingAtLiftTotal; }
+    [[nodiscard]] constexpr uint32_t LastPendingAtLift() const noexcept { return mLastPendingAtLift; }
+    constexpr void ResetTelemetry() noexcept {
+        mCapLifts = 0U;
+        mPendingAtLiftTotal = 0U;
+        mLastPendingAtLift = 0U;
+    }
 
   private:
     bool mSawBlackout = false;
@@ -5576,6 +5597,9 @@ class TransitionCurtainDrainState {
     uint64_t mLastCompletedGpuUploads = 0U;
     uint32_t mDrainingProgressFrames = 0U;
     uint32_t mStallFrames = 0U;
+    uint64_t mCapLifts = 0U;
+    uint64_t mPendingAtLiftTotal = 0U;
+    uint32_t mLastPendingAtLift = 0U;
 };
 
 // Starboard-wide Black-Curtain HD Readiness Hold tracker: active strictly
@@ -5951,14 +5975,31 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     if (draw.WidescreenPlacement == 2U) {
         return true;
     }
+    const bool hasPersp04 =
+        hasProjectionShapeAt(0U, Sm3dl::GlProjectionShape::Perspective) ||
+        hasProjectionShapeAt(4U, Sm3dl::GlProjectionShape::Perspective);
+    const bool hasOrtho04 =
+        hasProjectionShapeAt(0U, Sm3dl::GlProjectionShape::Orthographic) ||
+        hasProjectionShapeAt(4U, Sm3dl::GlProjectionShape::Orthographic);
+    // NW4C 3D shaders store their perspective projection at c86..c89 (row 86).
+    // Guard against sticky/stale c86..c89 left over on subsequent 2D draws by
+    // rejecting draws that carry an orthographic matrix in c0..c7 or whose
+    // prewarmed shader UBO range does not reach row 89.
+    constexpr size_t kNw4cProjEndBytes =
+        Sm3dl::kPicaPackedVertexFloatOffset + 90U * Sm3dl::kPicaPackedVec4Bytes;
+    const bool shaderCanReadRow86 =
+        draw.PrewarmedVertexUsedUniformBytes == 0U ||
+        draw.PrewarmedVertexUsedUniformBytes >= kNw4cProjEndBytes;
+    const bool hasNw4cPersp86 =
+        !hasOrtho04 && shaderCanReadRow86 &&
+        hasProjectionShapeAt(86U, Sm3dl::GlProjectionShape::Perspective);
     if (draw.WidescreenPlacement == 1U) {
         if (effectiveDepthTest) {
             return false;
         }
         // Depthless 3D perspective sky/cloud/atmosphere draws carry a perspective
         // projection matrix and belong to the 3D scene rather than 2D UI.
-        if (hasProjectionShapeAt(0U, Sm3dl::GlProjectionShape::Perspective) ||
-            hasProjectionShapeAt(4U, Sm3dl::GlProjectionShape::Perspective)) {
+        if (hasPersp04 || hasNw4cPersp86) {
             return false;
         }
         return true;
@@ -5966,12 +6007,10 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     // Check Perspective before Orthographic: a 3D draw with Perspective in c0..c3
     // and an affine 4x4 modelview matrix in c4..c7 (w-row 0,0,0,1) is 3D geometry,
     // even when depth testing is off (sky/cloud/atmosphere passes).
-    if (hasProjectionShapeAt(0U, Sm3dl::GlProjectionShape::Perspective) ||
-        hasProjectionShapeAt(4U, Sm3dl::GlProjectionShape::Perspective)) {
+    if (hasPersp04 || hasNw4cPersp86) {
         return false;
     }
-    if (hasProjectionShapeAt(0U, Sm3dl::GlProjectionShape::Orthographic) ||
-        hasProjectionShapeAt(4U, Sm3dl::GlProjectionShape::Orthographic)) {
+    if (hasOrtho04) {
         return true;
     }
     return !effectiveDepthTest;
@@ -8223,15 +8262,20 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
 // overshoots the real end-of-frame HUD, or after kUnusedDecayFrames unused frames.
 struct PicaTargetPostSplitGuard {
     static constexpr uint8_t kUnusedDecayFrames = 8U;
+    static constexpr uint8_t kOvershootResetFrames = 3U;
     static constexpr uint32_t kMinPostSplit3dDraws = 2U;
+    static constexpr uint32_t kMaxPostSplitFloor = 32U;
 
     uint32_t GuardMin3dDraws = 0U;      // calibrated minimum 3D draws before a non-explicit-UI split
+    uint32_t MinPostSplitFloor = kMinPostSplit3dDraws; // hysteresis floor raised when trailing 3D < DeferredDraws
     uint32_t Frame3dDraws = 0U;         // 3D world draws recorded on this target since last rearm
     uint32_t SplitAt3dDraws = 0U;       // Frame3dDraws when this frame's first draw split fired
     uint32_t MaxDeferredAt3dDraws = 0U; // highest Frame3dDraws where a split candidate was deferred
     uint32_t DeferredDraws = 0U;        // number of split-candidate draws deferred this frame
     uint32_t PostSplit3dDraws = 0U;     // primary-viewport depth/stencil 3D draws seen after split
     uint8_t UnusedFrames = 0U;          // consecutive active frames with GuardMin3dDraws > 0 and no defer
+    uint8_t OvershootFrames = 0U;       // consecutive overshoot frames before resetting GuardMin3dDraws
+    uint8_t CleanFloorDecayFrames = 0U; // consecutive active frames with 0 post-split 3D draws to decay floor
     bool SplitHappened = false;         // a draw-triggered 3D->2D split fired this frame
     bool SplitWasExplicitUi = false;    // that split carried explicit Ui/Screen domain or Ui layer
     bool DeferredThisFrame = false;     // at least one split candidate was deferred this frame
@@ -8279,25 +8323,52 @@ struct PicaTargetPostSplitGuard {
     constexpr void OnFrameRearm() noexcept {
         const bool hadActivity = Frame3dDraws > 0U || SplitHappened || DeferredThisFrame;
         if (hadActivity) {
-            if (SplitHappened && !SplitWasExplicitUi && PostSplit3dDraws >= kMinPostSplit3dDraws) {
+            const uint32_t postDefer3d =
+                Frame3dDraws > MaxDeferredAt3dDraws ? (Frame3dDraws - MaxDeferredAt3dDraws) : 0U;
+            const bool isOvershoot =
+                DeferredThisFrame && !SplitHappened &&
+                (postDefer3d == 0U || postDefer3d < DeferredDraws);
+            if (SplitHappened && !SplitWasExplicitUi && PostSplit3dDraws >= MinPostSplitFloor) {
                 const uint32_t nextMin = SplitAt3dDraws + 1U;
                 if (nextMin > GuardMin3dDraws) {
                     GuardMin3dDraws = nextMin;
                 }
+                MinPostSplitFloor = kMinPostSplit3dDraws;
                 UnusedFrames = 0U;
-            } else if (DeferredThisFrame && !SplitHappened &&
-                       (Frame3dDraws <= MaxDeferredAt3dDraws ||
-                        (Frame3dDraws - MaxDeferredAt3dDraws) < DeferredDraws)) {
-                // Guard overshot the real end-of-frame HUD (zero 3D draws followed,
-                // or a tiny trailing 3D overlay ran after a multi-draw HUD): reset.
-                GuardMin3dDraws = 0U;
+                OvershootFrames = 0U;
+                CleanFloorDecayFrames = 0U;
+            } else if (isOvershoot) {
                 UnusedFrames = 0U;
-            } else if (GuardMin3dDraws > 0U) {
-                if (DeferredThisFrame) {
-                    UnusedFrames = 0U;
-                } else if (++UnusedFrames >= kUnusedDecayFrames) {
+                if (++OvershootFrames >= kOvershootResetFrames) {
                     GuardMin3dDraws = 0U;
-                    UnusedFrames = 0U;
+                    OvershootFrames = 0U;
+                    if (postDefer3d > 0U) {
+                        const uint32_t raised = std::min<uint32_t>(postDefer3d + 1U, kMaxPostSplitFloor);
+                        if (raised > MinPostSplitFloor) {
+                            MinPostSplitFloor = raised;
+                        }
+                        CleanFloorDecayFrames = 0U;
+                    }
+                }
+            } else {
+                OvershootFrames = 0U;
+                if (GuardMin3dDraws > 0U) {
+                    if (DeferredThisFrame) {
+                        UnusedFrames = 0U;
+                    } else if (++UnusedFrames >= kUnusedDecayFrames) {
+                        GuardMin3dDraws = 0U;
+                        UnusedFrames = 0U;
+                    }
+                }
+                if (MinPostSplitFloor > kMinPostSplit3dDraws) {
+                    if (PostSplit3dDraws == 0U) {
+                        if (++CleanFloorDecayFrames >= kUnusedDecayFrames) {
+                            MinPostSplitFloor = kMinPostSplit3dDraws;
+                            CleanFloorDecayFrames = 0U;
+                        }
+                    } else {
+                        CleanFloorDecayFrames = 0U;
+                    }
                 }
             }
         }

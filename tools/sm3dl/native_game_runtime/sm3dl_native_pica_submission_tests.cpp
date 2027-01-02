@@ -3653,6 +3653,18 @@ int main() {
                     lt1.ContentHash == expectedLargeHash &&
                     lt1.BaseLevelContentHash == expectedLargeHash,
                 "relocated >=128 KiB texture must share Bytes + SharedPageHashes with 0 copy/hash");
+
+        // 5c: SetNextDrawTemporalIdentity stamps exactly one submitted draw and clears automatically.
+        const Fast::Renderer3ds::PicaTemporalIdentity expectedId{
+            0x4D41504641444550ULL, 1ULL, 2ULL, 3ULL, 7ULL};
+        rq.SetNextDrawTemporalIdentity(expectedId);
+        Require(rq.SubmitDrawPacket(makeTexDraw(kTex0, 64U, 64U, 0U, 0U), &error), error);
+        Require(rq.SubmitDrawPacket(makeTexDraw(kTex0, 64U, 64U, 0U, 0U), &error), error);
+        const auto idDraws = rq.TakePendingDraws();
+        Require(idDraws.size() == 2U &&
+                    idDraws[0].Packet.Composition.TemporalIdentity == expectedId &&
+                    !idDraws[1].Packet.Composition.TemporalIdentity.Available(),
+                "SetNextDrawTemporalIdentity must apply to next draw only");
     }
 
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";

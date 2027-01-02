@@ -2065,16 +2065,43 @@ void TestMapFadePatchesAndWorldWipe() {
                 Near(composer.HintStrength(), 1.0F, 1.0e-4F),
             "settled map frame did not arm map pieces at full strength");
 
-    // (1) World change: 256x512 frame copy + white 8x64 gradient layer (alpha 0.35).
+    // (1) World change: frame-0 alpha-0 anchor + alpha-0.35 follow-up.
     // Two patches (strip and track) -> two copy draws + two layer draws = 4 patch draws,
-    // each with an Include target scissor inside the 240x400 target, and HintStrength = 0.65.
+    // each with an Include target scissor inside the 240x400 target and stable
+    // PicaTemporalIdentity tuples matching 1:1 from frame 0 onward.
     const auto copyDraw = MakeFrameCaptureCopyDraw();
+    const auto whiteFade0 = MakeColoredDraw(Backdrop, Pass::Lower, {1.0F, 1.0F, 1.0F, 0.0F}, 8U, 64U);
     const auto whiteFade35 = MakeColoredDraw(Backdrop, Pass::Lower, {1.0F, 1.0F, 1.0F, 0.35F}, 8U, 64U);
-    FeedCustomLowerFrame(stream, {copyDraw, whiteFade35}, 12U);
+    std::array<Fast::Renderer3ds::PicaTemporalIdentity, 4> frame0Ids{};
+    FeedCustomLowerFrame(stream, {copyDraw, whiteFade0}, 12U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 6U,
+                "frame-0 alpha-0 map fade anchor must still emit all 4 patch draws (2 copy + 2 fade)");
+        for (size_t i = 0U; i < 4U; ++i) {
+            frame0Ids[i] = batch.Draws[2U + i].Packet.Composition.TemporalIdentity;
+            Require(frame0Ids[i].Available(), "map-fade patch draw must carry available PicaTemporalIdentity");
+        }
+        Require(frame0Ids[0].Owner == 0x4D41504641444550ULL && frame0Ids[0].Part == 1ULL && frame0Ids[0].Slot == 0ULL &&
+                    frame0Ids[1].Part == 1ULL && frame0Ids[1].Slot == 1ULL &&
+                    frame0Ids[2].Part == 2ULL && frame0Ids[2].Slot == 0ULL &&
+                    frame0Ids[3].Part == 2ULL && frame0Ids[3].Slot == 1ULL &&
+                    frame0Ids[0].Lifetime == frame0Ids[1].Lifetime &&
+                    frame0Ids[0].Lifetime == frame0Ids[2].Lifetime &&
+                    frame0Ids[0].Lifetime == frame0Ids[3].Lifetime &&
+                    frame0Ids[0].Lifetime >= 1ULL,
+                "frame-0 map-fade patch temporal identities must distinguish copy/fade parts and slots with shared epoch");
+        Require(composer.MapFadeActive() && composer.PiecesPlaced() &&
+                    Near(composer.HintStrength(), 1.0F, 1.0e-4F),
+                "frame-0 alpha-0 map fade did not keep MapFadeActive with full HintStrength");
+    }
+    FeedCustomLowerFrame(stream, {copyDraw, whiteFade35}, 13U);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
         Require(batch.Draws.size() == 6U, "expected two upper draws and two draws per map patch (four patch draws)");
         for (size_t i = 2U; i < 6U; ++i) {
+            Require(batch.Draws[i].Packet.Composition.TemporalIdentity == frame0Ids[i - 2U],
+                    "frame-1 map-fade patch draw must preserve exact PicaTemporalIdentity from frame-0 anchor");
             const auto& scissor = batch.Draws[i].State.Scissor;
             Require(scissor.Mode == Sm3dlPicaScissorMode::Include && scissor.X1 <= scissor.X2 &&
                         scissor.X2 < 240U && scissor.Y1 <= scissor.Y2 && scissor.Y2 < 400U &&
@@ -2100,7 +2127,7 @@ void TestMapFadePatchesAndWorldWipe() {
 
     // Consecutive world-change fade frame keeps patches armed.
     const auto whiteFade80 = MakeColoredDraw(Backdrop, Pass::Lower, {1.0F, 1.0F, 1.0F, 0.80F}, 8U, 64U);
-    FeedCustomLowerFrame(stream, {copyDraw, whiteFade80}, 13U);
+    FeedCustomLowerFrame(stream, {copyDraw, whiteFade80}, 14U);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
         Require(batch.Draws.size() == 6U && composer.MapFadeActive() && composer.PiecesPlaced() &&
@@ -2109,7 +2136,7 @@ void TestMapFadePatchesAndWorldWipe() {
     }
 
     // (2) Re-arm on the map, then feed the 256x512 copy followed by a black 8x8
-    // layer (Mario/Luigi switch or level wipe): disarms mMapFadeArmed so the
+    // layer (character switch or level wipe): disarms mMapFadeArmed so the
     // next frame draws NO patches.
     const std::vector<Sm3dlPicaDrawPacket> mapColoredLower{
         MakeDraw(Backdrop, Pass::Lower),
@@ -2117,24 +2144,58 @@ void TestMapFadePatchesAndWorldWipe() {
         MakeColoredDraw(MapTab, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
         MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
     };
-    FeedCustomLowerFrame(stream, mapColoredLower, 14U);
-    (void)fixture.Queue->TakePendingBatch();
     FeedCustomLowerFrame(stream, mapColoredLower, 15U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, mapColoredLower, 16U);
     (void)fixture.Queue->TakePendingBatch();
     Require(composer.Scene() == CtrSingleScreenScene::Map && composer.PiecesPlaced(), "map did not re-arm");
 
     const auto blackWipe = MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 0.50F}, 8U, 8U);
-    FeedCustomLowerFrame(stream, {copyDraw, blackWipe}, 16U);
+    FeedCustomLowerFrame(stream, {copyDraw, blackWipe}, 17U);
     {
         (void)fixture.Queue->TakePendingBatch();
         Require(!composer.MapFadeActive() && !composer.PiecesPlaced(),
                 "a black 8x8 layer after the 256x512 copy left map fade active");
     }
-    FeedCustomLowerFrame(stream, {copyDraw, whiteFade35}, 17U);
+    FeedCustomLowerFrame(stream, {copyDraw, whiteFade35}, 18U);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
         Require(batch.Draws.size() == 2U && !composer.MapFadeActive() && !composer.PiecesPlaced(),
                 "patches were still drawn in the frame after a black 8x8 wipe");
+    }
+
+    // (3) Re-arming after disarming increments mMapFadeIdentityEpoch cleanly:
+    // Frame 15-16 (post-fade return to map) bumped epoch once, and Frame 17-20
+    // (post-black-wipe return to map) bumped it again; another disarm+rearm
+    // cycle must advance Lifetime by exactly +1.
+    FeedCustomLowerFrame(stream, mapColoredLower, 19U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, mapColoredLower, 20U);
+    (void)fixture.Queue->TakePendingBatch();
+    uint64_t secondEpoch = 0U;
+    FeedCustomLowerFrame(stream, {copyDraw, whiteFade0}, 21U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 6U,
+                "re-armed map fade must emit all 4 patch draws");
+        secondEpoch = batch.Draws[2].Packet.Composition.TemporalIdentity.Lifetime;
+        Require(secondEpoch > frame0Ids[0].Lifetime &&
+                    batch.Draws[4].Packet.Composition.TemporalIdentity.Lifetime == secondEpoch,
+                "re-arming map fade after disarm must advance temporal identity epoch");
+    }
+    FeedCustomLowerFrame(stream, {copyDraw, blackWipe}, 22U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, mapColoredLower, 23U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, mapColoredLower, 24U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, {copyDraw, whiteFade0}, 25U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 6U &&
+                    batch.Draws[2].Packet.Composition.TemporalIdentity.Lifetime == secondEpoch + 1ULL &&
+                    batch.Draws[4].Packet.Composition.TemporalIdentity.Lifetime == secondEpoch + 1ULL,
+                "single disarm and re-arm cycle must increment temporal identity epoch by exactly 1");
     }
 }
 

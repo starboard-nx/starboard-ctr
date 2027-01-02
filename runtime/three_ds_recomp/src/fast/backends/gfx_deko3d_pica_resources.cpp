@@ -7587,6 +7587,7 @@ DkResHandle PicaResources::UploadReplacement(
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
     const bool curtainHdDrain = !livePreviewBoosted && CurtainHdDrainActive() && opaqueBlackout;
+    const bool curtainDrain = !livePreviewBoosted && packRuntime.TransitionCurtainDrainActive();
     if (curtainHdDrain &&
         (replacementPtr->PendingAlphaGlyphPatch || replacementPtr->PendingNativeAlphaRgbRepair || upgradePending)) {
         const uint32_t waitMs = EffectiveCurtainHdSyncWaitMs(
@@ -7775,6 +7776,10 @@ DkResHandle PicaResources::UploadReplacement(
             uint32_t finalImageSlot = texture.ImageSlot;
             Texture* storedPtr = nullptr;
             if (const auto existing = mTextures.find(key); existing != mTextures.end()) {
+                if (existing->second.ReplacementWidth == 0U &&
+                    !opaqueBlackout && !curtainDrain && !curtainHdDrain && !livePreviewBoosted) {
+                    RecordHdLateSwap();
+                }
                 mTextureBytes -= std::min(mTextureBytes, existing->second.Bytes);
                 RetireImage(existing->second, std::min(existing->second.LastUsedFrame, mFrame));
                 existing->second = texture;
@@ -7798,7 +7803,6 @@ DkResHandle PicaResources::UploadReplacement(
             return dkMakeTextureHandle(finalImageSlot, samplerSlot);
         }
     }
-    const bool curtainDrain = !livePreviewBoosted && packRuntime.TransitionCurtainDrainActive();
     const bool curtainOpaque = !livePreviewBoosted && opaqueBlackout;
     const bool curtainFastUpload = curtainDrain || curtainHdDrain || curtainOpaque;
     const bool transitionUploadBoost =
@@ -8046,6 +8050,10 @@ DkResHandle PicaResources::UploadReplacement(
     uint32_t finalImageSlot = texture.ImageSlot;
     Texture* storedPtr = nullptr;
     if (const auto existing = mTextures.find(key); existing != mTextures.end()) {
+        if (existing->second.ReplacementWidth == 0U &&
+            !opaqueBlackout && !curtainDrain && !curtainHdDrain && !livePreviewBoosted) {
+            RecordHdLateSwap();
+        }
         mTextureBytes -= std::min(mTextureBytes, existing->second.Bytes);
         RetireImage(existing->second, std::min(existing->second.LastUsedFrame, mFrame));
         existing->second = texture;

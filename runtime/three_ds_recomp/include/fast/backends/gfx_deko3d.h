@@ -60,6 +60,14 @@ inline std::atomic<uint64_t>& CompletedReplacementUploadsValue() noexcept {
     static std::atomic<uint64_t> count{0U};
     return count;
 }
+inline std::atomic<uint64_t>& HdLateSwapsValue() noexcept {
+    static std::atomic<uint64_t> count{0U};
+    return count;
+}
+inline std::atomic<bool>& BootPrepDoneFlag() noexcept {
+    static std::atomic<bool> done{false};
+    return done;
+}
 struct ResidentReplacementHashState {
     std::mutex Mutex;
     std::atomic<uint64_t> Count{0U};
@@ -308,6 +316,28 @@ inline void RecordCompletedReplacementUpload() noexcept {
 
 [[nodiscard]] inline uint64_t CompletedReplacementUploadsCount() noexcept {
     return detail::CompletedReplacementUploadsValue().load(std::memory_order_acquire);
+}
+
+inline void SetBootPrepDone(bool done) noexcept {
+    detail::BootPrepDoneFlag().store(done, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool IsBootPrepDone() noexcept {
+    return detail::BootPrepDoneFlag().load(std::memory_order_acquire);
+}
+
+inline void RecordHdLateSwap() noexcept {
+    if (IsBootPrepDone()) {
+        detail::HdLateSwapsValue().fetch_add(1U, std::memory_order_release);
+    }
+}
+
+[[nodiscard]] inline uint64_t HdLateSwapsCount() noexcept {
+    return detail::HdLateSwapsValue().load(std::memory_order_acquire);
+}
+
+inline void ResetHdLateSwapsCount() noexcept {
+    detail::HdLateSwapsValue().store(0U, std::memory_order_release);
 }
 
 // Thread-safe refcounted registry of HD texture-pack replacement hashes

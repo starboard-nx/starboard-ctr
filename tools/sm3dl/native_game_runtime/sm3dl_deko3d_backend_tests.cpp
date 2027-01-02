@@ -7850,6 +7850,64 @@ void TestTransitionCurtainDrainState() {
     Require(!afterFade.HoldBlackCurtain && !afterFade.DrainBoostActive,
             "DrainBoostActive clears once UpperFading finishes");
   }
+
+  // Wave H6A-3 P0-2 telemetry: clean lift vs hold-cap lift accounting,
+  // Reset() preserving monotonic counters, ResetTelemetry() zeroing them,
+  // and BootPrepDone gating RecordHdLateSwap().
+  {
+    TransitionCurtainDrainState tel{};
+    // Clean lift path: 3 blackout frames -> 1 pending -> 2 clean 3D frames.
+    for (uint32_t f = 0U; f < TransitionCurtainDrainState::kMinBlackoutFrames; ++f) {
+      (void)tel.Observe({.UpperBlackout = true, .PackActive = true});
+    }
+    (void)tel.Observe({.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 2U, .Upper3dSceneSeen = true});
+    for (uint32_t f = 0U; f < TransitionCurtainDrainState::kCleanReadyFramesRequired; ++f) {
+      (void)tel.Observe({.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 0U, .Upper3dSceneSeen = true});
+    }
+    Require(!tel.Holding() && tel.CapLifts() == 0U && tel.PendingAtLiftTotal() == 0U &&
+                tel.LastPendingAtLift() == 0U,
+            "P0-2 telemetry: clean lift must leave CapLifts/PendingAtLift at 0");
+
+    // Exhaust lift fade + cooldown, then trigger a hold-cap lift with 3 pending loads + GPU upload.
+    for (uint32_t f = 0U; f < TransitionCurtainDrainState::kLiftFadeFrames + TransitionCurtainDrainState::kCooldownFrames + 2U; ++f) {
+      (void)tel.Observe({.UpperBlackout = false, .PackActive = true, .Upper3dSceneSeen = true});
+    }
+    for (uint32_t f = 0U; f < TransitionCurtainDrainState::kMinBlackoutFrames; ++f) {
+      (void)tel.Observe({.UpperBlackout = true, .PackActive = true});
+    }
+    for (uint32_t f = 0U; f < TransitionCurtainDrainState::kDefaultMaxHoldFrames; ++f) {
+      (void)tel.Observe({
+          .UpperBlackout = false,
+          .PackActive = true,
+          .PendingPackLoads = 3U,
+          .PendingGpuUploads = true,
+          .Upper3dSceneSeen = true,
+      });
+    }
+    Require(!tel.Holding() && tel.CapLifts() == 1U && tel.LastPendingAtLift() == 4U &&
+                tel.PendingAtLiftTotal() == 4U,
+            "P0-2 telemetry: hold-cap lift must record CapLifts=1 and PendingAtLift=4");
+    tel.Reset();
+    Require(tel.CapLifts() == 1U && tel.LastPendingAtLift() == 4U && tel.PendingAtLiftTotal() == 4U,
+            "P0-2 telemetry: Reset() must preserve monotonic telemetry counters");
+    tel.ResetTelemetry();
+    Require(tel.CapLifts() == 0U && tel.LastPendingAtLift() == 0U && tel.PendingAtLiftTotal() == 0U,
+            "P0-2 telemetry: ResetTelemetry() must clear telemetry counters");
+
+    Fast::Deko3d::ResetHdLateSwapsCount();
+    Fast::Deko3d::SetBootPrepDone(false);
+    Fast::Deko3d::RecordHdLateSwap();
+    Require(Fast::Deko3d::HdLateSwapsCount() == 0U,
+            "P0-2 telemetry: RecordHdLateSwap must ignore swaps before BootPrepDone");
+    Fast::Deko3d::SetBootPrepDone(true);
+    Fast::Deko3d::RecordHdLateSwap();
+    Require(Fast::Deko3d::HdLateSwapsCount() == 1U,
+            "P0-2 telemetry: RecordHdLateSwap must increment after BootPrepDone");
+    Fast::Deko3d::ResetHdLateSwapsCount();
+    Require(Fast::Deko3d::HdLateSwapsCount() == 0U,
+            "P0-2 telemetry: ResetHdLateSwapsCount must zero counter");
+    Fast::Deko3d::SetBootPrepDone(false);
+  }
 }
 
 void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
@@ -17562,6 +17620,46 @@ int main() {
       d.WidescreenPlacement = 0U;
       Require(IsPica2dUiOrArtworkDrawPlan(d),
               "Wave 36A negative: placement 0 orthographic HUD stays 2D UI");
+
+      // Wave H6A-3 Bug B-1: NW4C perspective projection at c86..c89 (row 86)
+      // classifies depthless 3D sky/cloud/atmosphere draws as 3D while rejecting
+      // stale c86..c89 left on orthographic 2D layouts or trimmed clip-space fades.
+      constexpr size_t kNw4cProjEndBytes =
+          Fast::Sm3dl::kPicaPackedVertexFloatOffset + 90U * Fast::Sm3dl::kPicaPackedVec4Bytes;
+      std::array<uint8_t, kNw4cProjEndBytes> nw4cPersp86Ubo{};
+      std::memcpy(nw4cPersp86Ubo.data() + Fast::Sm3dl::kPicaPackedVertexFloatOffset +
+                      86U * Fast::Sm3dl::kPicaPackedVec4Bytes,
+                  perspRows.data(), sizeof(perspRows));
+      std::array<uint8_t, kNw4cProjEndBytes> orthoWithStale86Ubo = nw4cPersp86Ubo;
+      std::memcpy(orthoWithStale86Ubo.data() + Fast::Sm3dl::kPicaPackedVertexFloatOffset,
+                  orthoRows.data(), sizeof(orthoRows));
+
+      d.DepthTestEnabled = false;
+      d.WidescreenPlacement = 1U;
+      d.VertexUniformBytes = nw4cPersp86Ubo;
+      d.PrewarmedVertexUsedUniformBytes = 0U;
+      Require(!IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave H6A-3 B-1: placement 1 depthless NW4C c86..c89 perspective stays 3D (unknown UBO trim)");
+      d.PrewarmedVertexUsedUniformBytes = kNw4cProjEndBytes;
+      Require(!IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave H6A-3 B-1: placement 1 depthless NW4C c86..c89 perspective stays 3D (full UBO range)");
+      d.WidescreenPlacement = 0U;
+      Require(!IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave H6A-3 B-1: placement 0 depthless NW4C c86..c89 perspective stays 3D");
+
+      d.WidescreenPlacement = 2U;
+      Require(IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave H6A-3 B-1 negative: placement 2 HUD stays 2D UI even with c86..c89 perspective");
+      d.WidescreenPlacement = 1U;
+      d.VertexUniformBytes = orthoWithStale86Ubo;
+      d.PrewarmedVertexUsedUniformBytes = kNw4cProjEndBytes;
+      Require(IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave H6A-3 B-1 negative: ortho c0..c3 + stale c86..c89 perspective stays 2D UI");
+      d.VertexUniformBytes = nw4cPersp86Ubo;
+      d.PrewarmedVertexUsedUniformBytes =
+          Fast::Sm3dl::kPicaPackedVertexFloatOffset + 32U * Fast::Sm3dl::kPicaPackedVec4Bytes;
+      Require(IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave H6A-3 B-1 negative: trimmed clip-space 2D fade with stale c86..c89 stays 2D UI");
     }
 
     // 36B: Self-calibrating PicaTargetPostSplitGuard eliminates repeated mid-scene
@@ -17651,30 +17749,64 @@ int main() {
       Require(guard.GuardMin3dDraws == 0U,
               "Wave 36B negative: sub-viewport 3D HUD widgets and <2 trailing 3D draws never arm guard");
 
-      // Negative 3: Scene transition overshoot (tiny 2-draw room while GuardMin3dDraws == 10) resets immediately.
+      // Negative 3: Scene transition overshoot uses kOvershootResetFrames hysteresis
+      // so a 1-frame draw-count dip never causes 30 Hz oscillation, while a sustained
+      // tiny-room transition resets GuardMin3dDraws cleanly.
       guard.ResetAll();
       guard.GuardMin3dDraws = 10U;
-      guard.Note3dDraw(true, true, false);
-      guard.Note3dDraw(true, true, false);
-      Require(guard.ShouldDeferSplit(false), "Wave 36B negative: overshoot frame defers real HUD once");
-      guard.OnFrameRearm();
+      for (uint8_t f = 0U; f < PicaTargetPostSplitGuard::kOvershootResetFrames; ++f) {
+        guard.Note3dDraw(true, true, false);
+        guard.Note3dDraw(true, true, false);
+        Require(guard.ShouldDeferSplit(false), "Wave 36B negative: overshoot frame defers real HUD");
+        guard.OnFrameRearm();
+        if (f + 1U < PicaTargetPostSplitGuard::kOvershootResetFrames) {
+          Require(guard.GuardMin3dDraws == 10U,
+                  "Wave 36B negative: transient overshoot frame keeps GuardMin3dDraws (no 30 Hz oscillation)");
+        }
+      }
       Require(guard.GuardMin3dDraws == 0U,
-              "Wave 36B negative: overshoot with 0 post-defer 3D draws resets GuardMin3dDraws immediately");
+              "Wave 36B negative: sustained overshoot with 0 post-defer 3D draws resets GuardMin3dDraws");
 
-      // Negative 4: Multi-draw HUD deferred before tiny trailing 3D overlay resets immediately.
+      // Negative 4: Multi-draw HUD deferred before tiny trailing 3D overlay resets
+      // after kOvershootResetFrames AND raises MinPostSplitFloor so the same 2 trailing
+      // 3D draws cannot re-arm on the next frame (zero 30 Hz ping-pong).
       guard.ResetAll();
       guard.GuardMin3dDraws = 50U;
+      for (uint8_t f = 0U; f < PicaTargetPostSplitGuard::kOvershootResetFrames; ++f) {
+        for (uint32_t i = 0U; i < 40U; ++i) {
+          guard.Note3dDraw(true, true, false);
+        }
+        for (uint32_t h = 0U; h < 12U; ++h) {
+          Require(guard.ShouldDeferSplit(false), "Wave 36B negative: defers multi-draw HUD on overshoot");
+        }
+        guard.Note3dDraw(true, true, false);
+        guard.Note3dDraw(true, true, false); // 2 trailing 3D draws < 12 deferred HUD draws
+        guard.OnFrameRearm();
+      }
+      Require(guard.GuardMin3dDraws == 0U && guard.MinPostSplitFloor == 3U,
+              "Wave 36B negative: sustained overshoot raises MinPostSplitFloor to 3 and resets guard");
+      // Next frame with 40 3D draws + HUD split + 2 trailing 3D draws must NOT re-arm!
       for (uint32_t i = 0U; i < 40U; ++i) {
         guard.Note3dDraw(true, true, false);
       }
-      for (uint32_t h = 0U; h < 12U; ++h) {
-        Require(guard.ShouldDeferSplit(false), "Wave 36B negative: defers multi-draw HUD on overshoot");
-      }
+      Require(!guard.ShouldDeferSplit(false), "Wave 36B negative: uncalibrated guard allows real HUD split");
+      guard.NoteDrawSplit(false);
       guard.Note3dDraw(true, true, false);
-      guard.Note3dDraw(true, true, false); // 2 trailing 3D draws < 12 deferred HUD draws
+      guard.Note3dDraw(true, true, false);
       guard.OnFrameRearm();
-      Require(guard.GuardMin3dDraws == 0U,
-              "Wave 36B negative: fewer post-defer 3D draws than deferred HUD draws resets guard");
+      Require(guard.GuardMin3dDraws == 0U && guard.MinPostSplitFloor == 3U,
+              "Wave 36B negative: 2 trailing 3D draws stay below raised MinPostSplitFloor (zero 30 Hz ping-pong)");
+      // A genuine mid-scene split followed by 50 post-split 3D draws re-arms cleanly and resets floor.
+      for (uint32_t i = 0U; i < 40U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      guard.NoteDrawSplit(false);
+      for (uint32_t i = 0U; i < 50U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 41U && guard.MinPostSplitFloor == PicaTargetPostSplitGuard::kMinPostSplit3dDraws,
+              "Wave 36B negative: genuine mid-scene split with 50 post-split 3D draws re-arms cleanly");
 
       // Negative 5: Leaving zone (8 active frames with no deferrals) decays GuardMin3dDraws to 0.
       guard.ResetAll();

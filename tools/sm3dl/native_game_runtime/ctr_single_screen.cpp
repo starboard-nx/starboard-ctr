@@ -626,6 +626,7 @@ void CtrSingleScreenComposer::Reset() {
     mMapCurtainWipeThisFrame = false;
     mMapFadePatchesUncoveredThisFrame = false;
     mMapFadeAlpha = 0.0F;
+    mMapFadeIdentityEpoch = 0U;
     mMapRevealLayerMeasured = false;
     mMapRevealLayerApplied = false;
     mMapFrames = 0U;
@@ -2766,10 +2767,6 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
             // (character switch under the closing circle) still disarms patches.
             if (element.AfterFrameCapture && IsMapFadeLayer(element)) {
                 mMapFadeAlpha = std::clamp(element.Color[3], 0.0F, 1.0F);
-                if (mMapFadeAlpha <= 0.001F) {
-                    ++mStats.HiddenDraws;
-                    return true;
-                }
                 return DrawMapFadePatches(draw, state, placement, false, submit, error);
             }
             if ((mUpperCurtain.Active || IsLowerCurtainWipe(element)) &&
@@ -3238,7 +3235,8 @@ bool CtrSingleScreenComposer::DrawMapFadePatches(const DrawView& draw, const Sm3
                      static_cast<unsigned long long>(mStats.Frames));
     }
     bool anyDrawn = false;
-    for (const auto& patch : mMapFadePatches) {
+    for (size_t patchIndex = 0U; patchIndex < mMapFadePatches.size(); ++patchIndex) {
+        const auto& patch = mMapFadePatches[patchIndex];
         float clippedLeft = patch.Left;
         float clippedRight = patch.Right;
         if (mUpperCurtain.Active) {
@@ -3295,6 +3293,13 @@ bool CtrSingleScreenComposer::DrawMapFadePatches(const DrawView& draw, const Sm3
         mQueue.SetNextDrawViewport(viewport);
         if (mWideFactor > 1.0F) mQueue.SetNextDrawWidescreen(1U, 0.0F);
         mQueue.SetNextDrawTargetClip(clip);
+        mQueue.SetNextDrawTemporalIdentity({
+            0x4D41504641444550ULL, // "MAPFADEP"
+            1ULL,
+            copy ? 1ULL : 2ULL,
+            static_cast<uint64_t>(patchIndex),
+            std::max<uint64_t>(1ULL, mMapFadeIdentityEpoch),
+        });
         mQueue.SetNextDrawDecodedState(&state);
         if (!submit(error)) return false;
         ++mStats.RelocatedDraws;
@@ -3639,7 +3644,11 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
                 group.Bottom += 1.0F;
                 mMapFadePatches.push_back(group);
             }
+            const bool wasArmed = mMapFadeArmed;
             mMapFadeArmed = !mMapFadePatches.empty();
+            if (mMapFadeArmed && !wasArmed) {
+                ++mMapFadeIdentityEpoch;
+            }
         } else if (!mapFade) {
             mMapFadeArmed = false;
         }

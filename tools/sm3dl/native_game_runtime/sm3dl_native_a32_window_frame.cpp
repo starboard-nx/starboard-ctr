@@ -322,8 +322,12 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
   // whatever the draw pressure: the shadow margin gate above only drops the
   // vertical shadow margin on heavy scenes and never shortens the view, so
   // distant coins and enemies of long open courses do not pop in.
+  // Preserve course far-clip across transient 1-frame Unknown/Window blips
+  // (e.g. Warp Box transitions, flight cutscenes, modals) using the same
+  // lastFrustumInCourseCamera latch that clears on genuine non-course scenes.
+  const bool effectiveInCourse = inCourseCamera || lastFrustumInCourseCamera;
   const float farFactor = Sm3dlNativeGame::CtrCourseFarFactor(
-      enabled, inCourseCamera, vertFactor, zoomOut, absPitch);
+      enabled, effectiveInCourse, vertFactor, zoomOut, absPitch);
   widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor,
                            shadowMarginGate.Enabled());
   const auto &stats = widescreenFrustum.GetStats();
@@ -4934,6 +4938,7 @@ bool NativeA32WindowSession::RunFrame() {
         std::chrono::duration<double, std::milli>(completedFrameTime - lastCompletedFrameTime).count(),
         completedFrameTime);
     if (preparationScreen.Done()) {
+      Fast::Deko3d::SetBootPrepDone(true);
       const auto &fsCounters = Sm3dlNativeGame::GetHitchFileReadCounters();
       syncFsReadsAtPrepDone.store(
           fsCounters.SyncDiskCalls.load(std::memory_order_relaxed),

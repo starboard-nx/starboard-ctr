@@ -1236,6 +1236,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mMapCurtainWipeThisFrame = false; // level-entry curtain wipe over the copy
     bool mMapFadePatchesUncoveredThisFrame = false; // at least one patch remained uncovered
     float mMapFadeAlpha = 0.0F;      // the layer's alpha in this frame
+    uint64_t mMapFadeIdentityEpoch = 0U;
     // World map reveal wipe: on the first frames of a newly loaded world, the
     // lower screen draws its pieces and then the 8x64 vertical white gradient
     // layer over them while the upper screen uncovers from the top. Hold the

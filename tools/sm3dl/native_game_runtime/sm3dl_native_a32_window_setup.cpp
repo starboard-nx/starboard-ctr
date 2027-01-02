@@ -1759,6 +1759,8 @@ void NativeA32WindowSession::Setup() {
   // and the first frames run within budget, the window shows its progress.
   auto &preparationScreen = preparationScreenStorage.emplace(
       std::chrono::steady_clock::now());
+  Fast::Deko3d::SetBootPrepDone(false);
+  Fast::Deko3d::ResetHdLateSwapsCount();
   api.SetNativePicaGeometryCacheEnabled(
       !launch.DisableOpenGlPicaGeometryCache);
   titleRenderBackend =
