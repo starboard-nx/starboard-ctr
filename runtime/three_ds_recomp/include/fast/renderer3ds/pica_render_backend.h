@@ -76,6 +76,12 @@ struct PicaDrawView {
     // tiny DepthCompare=Always clear-quad candidates (3..6 verts), populated
     // even when TemporalVertexProgram is skipped on native 60 Hz titles.
     std::span<const std::array<float, 4>> PreEvaluatedClipPositions;
+    // Optional CPU-verified constant pica_primary_color (post-VS min(abs, 1.0),
+    // pre-fragment byteround) for tiny DepthCompare=Always clear-quad candidates.
+    // Bit c (0..3 -> R,G,B,A) in PreEvaluatedPrimaryColorMask is set iff every
+    // vertex of the primitive evaluated to the identical finite channel value.
+    std::array<float, 4> PreEvaluatedPrimaryColor{};
+    uint8_t PreEvaluatedPrimaryColorMask = 0U;
     // True when the vertex shader already canonicalizes pica_normquat into a
     // single hemisphere for this draw. Populated even for minimalView backends.
     bool NormquatCanonicalized = false;

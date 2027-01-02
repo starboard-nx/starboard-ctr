@@ -416,6 +416,23 @@ void TestClassificationRingAndFormat() {
     Require(formatted2.find("svc_top=0x32@0021c044:9.07 svc_name=SendSyncRequest:file:romfs:Read") !=
                 std::string::npos,
             "svc_name appended when svc_top >= 2 ms");
+
+    // Wave H6A-2: delay_ms, delay_cap_ms, and busy_hw_ms format cleanly inside char[512].
+    FrameSpikeRecord delayRec;
+    delayRec.Stage = SpikeStage::Guest;
+    delayRec.Sample.HostFrame = 88U;
+    delayRec.Sample.GuestFrame = 44U;
+    delayRec.Sample.InputDelayMs = 6.25F;
+    delayRec.Sample.DelayCapMs = 9.50F;
+    delayRec.Sample.PassBusyHighWaterMs = 11.75F;
+    char compactLine[512];
+    const int nDelay = FormatFrameSpike(delayRec, compactLine, sizeof(compactLine));
+    Require(nDelay > 0 && static_cast<size_t>(nDelay) < sizeof(compactLine),
+            "Wave H6A-2: spike line with delay fields fits in char[512]");
+    const std::string delayStr(compactLine, static_cast<size_t>(nDelay));
+    Require(delayStr.find("delay_ms=6.25 delay_cap_ms=9.50 busy_hw_ms=11.75\n") !=
+                std::string::npos,
+            "Wave H6A-2: FormatFrameSpike emits delay_ms, delay_cap_ms, and busy_hw_ms");
   }
 }
 
@@ -818,9 +835,10 @@ void TestDeko3dPresentFieldsAtTheEnd() {
   const int size = FormatFrameSpike(record, line, sizeof(line));
   Require(size > 0 && static_cast<size_t>(size) < sizeof(line), "line fits");
   const std::string text(line);
-  Require(text.find(" dk_present_ms=0.01 dk_wait_present_ms=23.50 dk_acquire_ms=0.25 dk_qb_ms=24.00\n") !=
+  Require(text.find(" dk_present_ms=0.01 dk_wait_present_ms=23.50 dk_acquire_ms=0.25 dk_qb_ms=24.00 "
+                    "delay_ms=0.00 delay_cap_ms=0.00 busy_hw_ms=0.00\n") !=
               std::string::npos,
-          "present fields at the end, in order");
+          "present and delay fields at the end, in order");
 }
 
 void TestParsePacerVsyncConfig() {

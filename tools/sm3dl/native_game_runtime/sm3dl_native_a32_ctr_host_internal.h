@@ -2108,8 +2108,10 @@ struct NativeA32CtrHostServices::RomFsBackingFile : public CtrRomFsBlockCache {
 // CtrLayeredRomFs base-image reads share the same coalesced 64 KiB block cache
 // and sequential read-ahead as direct RomFS reads.
 std::shared_ptr<NativeA32CtrFile>
-CreateCachedCtrRomFsBackingFile(const std::filesystem::path& path);
+CreateCachedCtrRomFsBackingFile(const std::filesystem::path& path,
+                                bool skipSyncReadAhead = false);
 std::shared_ptr<NativeA32CtrFile>
-WrapCtrRomFsBackingFile(std::shared_ptr<CtrRomFsBlockCache> backing);
+WrapCtrRomFsBackingFile(std::shared_ptr<CtrRomFsBlockCache> backing,
+                        bool skipSyncReadAhead = false);
 
 } // namespace Sm3dlNativeGame

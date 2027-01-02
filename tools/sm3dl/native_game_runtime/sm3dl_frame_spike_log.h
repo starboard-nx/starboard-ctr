@@ -106,6 +106,9 @@ struct FrameSpikeSample {
   uint32_t SvcTopPc = 0U;
   float SvcTopMs = 0.0F;
   std::array<char, 96> SvcTopName{};
+  float InputDelayMs = 0.0F;
+  float DelayCapMs = 0.0F;
+  float PassBusyHighWaterMs = 0.0F;
 };
 
 struct FrameSpikeRecord {
@@ -305,7 +308,8 @@ inline int FormatFrameSpike(const FrameSpikeRecord &record, char *out, size_t si
       "guest_ms=%.2f game_ms=%.2f render_ms=%.2f render_wait_ms=%.2f pacer_ms=%.2f "
       "swap_ms=%.2f gpu_ms=%.2f top=%s top_ms=%.2f ctx=%s tex_new=%u prog_new=%u "
       "shader_new=%u dk_finish_ms=%.2f dk_fence_ms=%.2f dk_submit_ms=%.2f dk_present_ms=%.2f "
-      "dk_wait_present_ms=%.2f dk_acquire_ms=%.2f dk_qb_ms=%.2f%s\n",
+      "dk_wait_present_ms=%.2f dk_acquire_ms=%.2f dk_qb_ms=%.2f "
+      "delay_ms=%.2f delay_cap_ms=%.2f busy_hw_ms=%.2f%s\n",
       s.TimeSeconds, static_cast<unsigned long long>(s.HostFrame),
       static_cast<unsigned long long>(s.GuestFrame), SpikeFrameKindName(s.Kind),
       static_cast<unsigned>(s.Refreshes), static_cast<unsigned>(s.Expected),
@@ -314,6 +318,7 @@ inline int FormatFrameSpike(const FrameSpikeRecord &record, char *out, size_t si
       s.TopStageMs, context, static_cast<unsigned>(s.TexturesNew),
       static_cast<unsigned>(s.ProgramsNew), static_cast<unsigned>(s.ShadersNew), s.DkFinishMs, s.DkFenceMs,
       s.DkSubmitMs, s.DkPresentMs, s.DkWaitPresentMs, s.DkAcquireMs, s.DkQueueBufferMs,
+      s.InputDelayMs, s.DelayCapMs, s.PassBusyHighWaterMs,
       guestExtra);
 }
 

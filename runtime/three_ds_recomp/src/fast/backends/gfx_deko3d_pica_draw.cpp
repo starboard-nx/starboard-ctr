@@ -1705,6 +1705,9 @@ void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView
     depth.DepthClearDepth = depthValue;
     depth.DepthClearStencilMask = stencilMask;
     depth.DepthClearStencil = stencil;
+    if ((stencilMask & Deko3d::kPicaCutoutStencilTagBit) != 0U) {
+        depth.StencilHighBitClean = (stencil & Deko3d::kPicaCutoutStencilTagBit) == 0U;
+    }
     depth.DepthClearWidth = clearW;
     depth.DepthClearHeight = clearH;
     rearmPairedTargetsOnDepthClear();
@@ -3076,6 +3079,19 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                         mDevice.NoteCompressedTargetWrite();
                     }
                     depth->MsaaAuthoritative = useClearMsaa;
+                    const bool depthFullTarget =
+                        depthRect.X == 0 && depthRect.Y == 0 &&
+                        depthScissor.width >= target.Extent.Width &&
+                        depthScissor.height >= target.Extent.Height &&
+                        depthScissor.width >= depth->ActiveWidth &&
+                        depthScissor.height >= depth->ActiveHeight;
+                    const bool syncsAlternateSurface =
+                        clearQuad.StencilMask == 0xFFU ||
+                        depth->MsaaSamples <= 1U || depth->MsaaMemory == nullptr;
+                    depth->StencilHighBitClean = Deko3d::UpdatePicaDepthStencilHighBitClean(
+                        depth->StencilHighBitClean, clearQuad.ClearStencil,
+                        clearQuad.StencilMask, clearQuad.StencilValue,
+                        depthFullTarget, syncsAlternateSurface);
                     if (clearQuad.StencilMask == 0xFFU) {
                         if (useClearMsaa) {
                             depth->Pending1xClear = true;

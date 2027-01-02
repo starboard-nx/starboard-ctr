@@ -14778,6 +14778,83 @@ int main() {
                 Require(!clearNeedsBarrier && !afterClear.InvalidateBefore,
                         "Rank #4: promoted full-alloc depth clear resets ZCULL with zero barriers");
               }
+              // (g) Wave H6A-2: PrimaryColor (TEV src 0) constant promotion,
+              //     gradient/lit rejection, and StencilHighBitClean reset rules.
+              {
+                using Fast::Deko3d::UpdatePicaDepthStencilHighBitClean;
+                TevProg primaryTev = makePassTev();
+                primaryTev.Stages[0] = makeTevStage(0U, 15U, 15U, 0U, 0U, 0U, 0U,
+                                                    0U, 15U, 15U, 0U, 0U, 0U, 0U);
+                const std::array<float, 4> kClearPrimary{
+                    32.0F / 255.0F, 96.0F / 255.0F, 160.0F / 255.0F, 1.0F};
+                std::array<float, 4> primaryEval{};
+                // Without verified PrimaryColor mask, TEV src 0 still rejects.
+                Require(!TryEvaluatePicaTevConstantRgba(primaryTev, tevConsts, combBuf, 0xFU, primaryEval),
+                        "Wave H6A-2: TEV src 0 rejects when no constant PrimaryColor is provided");
+                // With verified constant PrimaryColor mask 0xF, TEV src 0 evaluates exact RGBA.
+                Require(TryEvaluatePicaTevConstantRgba(primaryTev, tevConsts, combBuf, 0xFU,
+                                                       primaryEval, &kClearPrimary, 0xFU) &&
+                            std::fabs(primaryEval[0] - 32.0F / 255.0F) < 1.0e-5F &&
+                            std::fabs(primaryEval[1] - 96.0F / 255.0F) < 1.0e-5F &&
+                            std::fabs(primaryEval[2] - 160.0F / 255.0F) < 1.0e-5F &&
+                            std::fabs(primaryEval[3] - 1.0F) < 1.0e-5F,
+                        "Wave H6A-2: TEV src 0 evaluates exact constant PrimaryColor RGBA");
+                // Partial channel mask (RGB constant, A varying): accepts 0x7, rejects 0xF.
+                Require(TryEvaluatePicaTevConstantRgba(primaryTev, tevConsts, combBuf, 0x7U,
+                                                       primaryEval, &kClearPrimary, 0x7U) &&
+                            !TryEvaluatePicaTevConstantRgba(primaryTev, tevConsts, combBuf, 0xFU,
+                                                            primaryEval, &kClearPrimary, 0x7U),
+                        "Wave H6A-2: TEV src 0 enforces per-channel constant PrimaryColor mask");
+
+                // Fullscreen strip clear quad using TEV src 0 promotes when
+                // PreEvaluatedPrimaryColorMask covers written channels.
+                auto primaryDraw = stripDraw;
+                primaryDraw.TevProgram = &primaryTev;
+                primaryDraw.PreEvaluatedPrimaryColor = kClearPrimary;
+                primaryDraw.PreEvaluatedPrimaryColorMask = 0xFU;
+                primaryDraw.Stencil.Pass = S::Zero;
+                primaryDraw.Stencil.WriteMask = 0xFFU;
+                const auto pMatch = TryMatchPicaFullscreenClearQuad(
+                    primaryDraw, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                    true, false, false, false, PicaAlphaTestOutcome::Dynamic);
+                Require(pMatch.Matched && pMatch.ClearColor &&
+                            std::fabs(pMatch.ColorRgba[0] - 32.0F / 255.0F) < 1.0e-5F &&
+                            std::fabs(pMatch.ColorRgba[2] - 160.0F / 255.0F) < 1.0e-5F &&
+                            pMatch.ClearStencil && pMatch.StencilMask == 0xFFU &&
+                            pMatch.StencilValue == 0U,
+                        "Wave H6A-2: fullscreen PrimaryColor clear quad promotes cleanly");
+
+                // Gradient quad (varying RGB -> mask missing R bit) rejects.
+                auto gradDraw = primaryDraw;
+                gradDraw.PreEvaluatedPrimaryColorMask = 0xEU; // R varying
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            gradDraw, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Wave H6A-2 negative: gradient PrimaryColor quad rejects");
+
+                // Lit quad (FragmentLightingEnabled) rejects even with constant PrimaryColor.
+                auto litDraw = primaryDraw;
+                litDraw.FragmentLightingEnabled = true;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            litDraw, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Wave H6A-2 negative: FragmentLightingEnabled quad rejects");
+
+                // StencilHighBitClean transition helper:
+                // 1) Clearing bit 0x80 to 0 on full target resets dirty -> clean.
+                Require(UpdatePicaDepthStencilHighBitClean(false, true, 0xFFU, 0x00U, true, true),
+                        "Wave H6A-2: full-target stencil clear (mask 0xFF, val 0) restores StencilHighBitClean");
+                Require(UpdatePicaDepthStencilHighBitClean(false, true, 0x80U, 0x00U, true, true),
+                        "Wave H6A-2: mask 0x80, val 0 on 1x target restores StencilHighBitClean");
+                // 2) Setting bit 0x80 non-zero marks dirty.
+                Require(!UpdatePicaDepthStencilHighBitClean(true, true, 0xFFU, 0x80U, true, true),
+                        "Wave H6A-2: stencil clear with bit 0x80 set marks StencilHighBitClean dirty");
+                // 3) Partial mask not touching 0x80 or partial rect preserves dirty state.
+                Require(!UpdatePicaDepthStencilHighBitClean(false, true, 0x7FU, 0x00U, true, true) &&
+                            !UpdatePicaDepthStencilHighBitClean(false, true, 0xFFU, 0x00U, false, true) &&
+                            !UpdatePicaDepthStencilHighBitClean(false, true, 0x80U, 0x00U, true, false),
+                        "Wave H6A-2: non-0x80 mask, partial rect, or unsynced MSAA keeps dirty StencilHighBitClean");
+              }
             }
           }
         }

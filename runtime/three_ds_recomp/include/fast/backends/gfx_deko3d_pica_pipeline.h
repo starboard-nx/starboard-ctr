@@ -4915,14 +4915,17 @@ struct PicaTargetFailureAccounting {
 
 // Statically proves whether every enabled channel in `colorMask` (R=1, G=2,
 // B=4, A=8) produced by the 6 PICA TEV stages is an exact fragment-independent
-// constant (depends ONLY on Constant, Previous, and PreviousBuffer -- never
-// PrimaryColor, lighting, Texture0..2, or ProcTex). Evaluates the exact RGBA
+// constant (depends ONLY on Constant, Previous, PreviousBuffer, and any
+// vertex-proven constant PrimaryColor channels in `constantPrimaryColorMask` --
+// never lighting, Texture0..2, or ProcTex). Evaluates the exact RGBA
 // using PICA's 8-bit quantization, clamping, and 1x/2x/4x scale rules.
 [[nodiscard]] inline bool TryEvaluatePicaTevConstantRgba(
     const Renderer3ds::PicaTevProgram& program,
     const std::array<std::array<float, 4>, 6>& tevConstants,
     const std::array<float, 4>& combinerBufferColor, uint8_t colorMask,
-    std::array<float, 4>& outRgba) noexcept {
+    std::array<float, 4>& outRgba,
+    const std::array<float, 4>* constantPrimaryColor = nullptr,
+    uint8_t constantPrimaryColorMask = 0U) noexcept {
     outRgba = {0.0F, 0.0F, 0.0F, 0.0F};
     const uint8_t mask = static_cast<uint8_t>(colorMask & 0xFU);
     if (mask == 0U) {
@@ -5010,6 +5013,18 @@ struct PicaTargetFailureAccounting {
     KnownVec4 previous{{{true, 0.0F}, {true, 0.0F}, {true, 0.0F}, {true, 0.0F}}};
 
     const auto resolveSource = [&](uint32_t src, size_t stage) noexcept -> KnownVec4 {
+        if (src == 0U && constantPrimaryColor != nullptr && constantPrimaryColorMask != 0U) {
+            KnownVec4 primary{};
+            for (size_t c = 0U; c < 4U; ++c) {
+                if ((constantPrimaryColorMask & (1U << c)) != 0U) {
+                    const KnownScalar s = makeConst((*constantPrimaryColor)[c]);
+                    if (s.Known) {
+                        primary[c] = {true, round255(s.Value)};
+                    }
+                }
+            }
+            return primary;
+        }
         if (src == 13U) {
             return buffer;
         }
@@ -5106,6 +5121,22 @@ struct PicaTargetFailureAccounting {
     return true;
 }
 
+// Updates a depth target's StencilHighBitClean (bit 0x80) flag after a
+// hardware depth/stencil clear promoted from a fullscreen clear quad.
+[[nodiscard]] constexpr bool UpdatePicaDepthStencilHighBitClean(
+    bool currentClean, bool clearStencil, uint8_t stencilMask,
+    uint8_t stencilValue, bool fullTargetClear,
+    bool syncsAlternateSurface) noexcept {
+    constexpr uint8_t kStencilHighBit = 0x80U;
+    if (!clearStencil || (stencilMask & kStencilHighBit) == 0U) {
+        return currentClean;
+    }
+    if ((stencilValue & kStencilHighBit) != 0U) {
+        return false;
+    }
+    return (fullTargetClear && syncsAlternateSurface) ? true : currentClean;
+}
+
 struct PicaFullscreenClearQuadMatch {
     bool Matched = false;
     bool ClearColor = false;
@@ -5142,8 +5173,10 @@ struct PicaFullscreenClearQuadMatch {
     PicaFullscreenClearQuadMatch result{};
     if (!hasDepthTarget || draw.DepthOnly || draw.FragmentOperationMode != 0U ||
         draw.WBuffering || draw.GlyphOutline > 0.0F || bottomScrimActive ||
-        draw.FogEnabled || draw.FragmentFeatures.FogEnabled || cullInvert ||
-        depthBiasEnabled || targetExtentWidth == 0U || targetExtentHeight == 0U) {
+        draw.FogEnabled || draw.FragmentFeatures.FogEnabled ||
+        draw.FragmentLightingEnabled || draw.FragmentFeatures.FragmentLightingEnabled ||
+        cullInvert || depthBiasEnabled ||
+        targetExtentWidth == 0U || targetExtentHeight == 0U) {
         return result;
     }
     if (!std::isfinite(draw.DepthRange) || !std::isfinite(draw.NearPlane)) {
@@ -5224,8 +5257,18 @@ struct PicaFullscreenClearQuadMatch {
         std::memcpy(combinerBufferColor.data(),
                     draw.FragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
                     sizeof(combinerBufferColor));
+        const size_t preEvalIndexSize = draw.IndicesAre16Bit ? 2U : 1U;
+        const size_t preEvalCount =
+            draw.Indexed ? std::min<size_t>(draw.VertexCount, draw.IndexBytes.size() / preEvalIndexSize)
+                         : draw.VertexCount;
+        const bool hasVerifiedPrimaryColor =
+            draw.PreEvaluatedPrimaryColorMask != 0U &&
+            preEvalCount >= 3U &&
+            draw.PreEvaluatedClipPositions.size() == preEvalCount;
         if (!TryEvaluatePicaTevConstantRgba(
-                *tev, tevConstants, combinerBufferColor, merger.ColorMask, clearColorRgba)) {
+                *tev, tevConstants, combinerBufferColor, merger.ColorMask, clearColorRgba,
+                hasVerifiedPrimaryColor ? &draw.PreEvaluatedPrimaryColor : nullptr,
+                hasVerifiedPrimaryColor ? draw.PreEvaluatedPrimaryColorMask : 0U)) {
             return result;
         }
     }

@@ -453,7 +453,8 @@ struct Sm3dlPicaVulkanDrawPlan {
           Indexed(false),
           IndicesAre16Bit(false),
           GeometryIdentityAvailable(false),
-          PreEvaluatedClipPositionCount(0U) {}
+          PreEvaluatedClipPositionCount(0U),
+          PreEvaluatedPrimaryColorMask(0U) {}
     explicit Sm3dlPicaVulkanDrawPlan(Sm3dlPicaUninitializedTag tag)
         : HudViewportLinear(),
           LightBindingFlags(kLightBindingUninitializedFlag),
@@ -528,6 +529,10 @@ struct Sm3dlPicaVulkanDrawPlan {
             if (PreEvaluatedClipPositionCount != 0U) {
                 PreEvaluatedClipPositions = other.PreEvaluatedClipPositions;
             }
+            PreEvaluatedPrimaryColorMask = other.PreEvaluatedPrimaryColorMask;
+            if (PreEvaluatedPrimaryColorMask != 0U) {
+                PreEvaluatedPrimaryColor = other.PreEvaluatedPrimaryColor;
+            }
             VertexShader = other.VertexShader;
             FragmentShader = other.FragmentShader;
         }
@@ -594,6 +599,10 @@ struct Sm3dlPicaVulkanDrawPlan {
         PreEvaluatedClipPositionCount = other.PreEvaluatedClipPositionCount;
         if (PreEvaluatedClipPositionCount != 0U) {
             PreEvaluatedClipPositions = other.PreEvaluatedClipPositions;
+        }
+        PreEvaluatedPrimaryColorMask = other.PreEvaluatedPrimaryColorMask;
+        if (PreEvaluatedPrimaryColorMask != 0U) {
+            PreEvaluatedPrimaryColor = other.PreEvaluatedPrimaryColor;
         }
         VertexShader = other.VertexShader;
         FragmentShader = other.FragmentShader;
@@ -666,6 +675,10 @@ struct Sm3dlPicaVulkanDrawPlan {
             PreEvaluatedClipPositionCount = other.PreEvaluatedClipPositionCount;
             if (PreEvaluatedClipPositionCount != 0U) {
                 PreEvaluatedClipPositions = other.PreEvaluatedClipPositions;
+            }
+            PreEvaluatedPrimaryColorMask = other.PreEvaluatedPrimaryColorMask;
+            if (PreEvaluatedPrimaryColorMask != 0U) {
+                PreEvaluatedPrimaryColor = other.PreEvaluatedPrimaryColor;
             }
             DeferredMetaValid = std::move(other.DeferredMetaValid);
             LightBindingFlags =
@@ -753,6 +766,10 @@ struct Sm3dlPicaVulkanDrawPlan {
         if (PreEvaluatedClipPositionCount != 0U) {
             PreEvaluatedClipPositions = other.PreEvaluatedClipPositions;
         }
+        PreEvaluatedPrimaryColorMask = other.PreEvaluatedPrimaryColorMask;
+        if (PreEvaluatedPrimaryColorMask != 0U) {
+            PreEvaluatedPrimaryColor = other.PreEvaluatedPrimaryColor;
+        }
         DeferredMetaValid = std::move(other.DeferredMetaValid);
         LightBindingFlags =
             other.LightBindingFlags & ~kLightBindingUninitializedFlag;
@@ -819,6 +836,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         FragmentShader.TevProgramValid = false;
         NoDiscardFragmentShader = {};
         PreEvaluatedClipPositionCount = 0U;
+        PreEvaluatedPrimaryColorMask = 0U;
         FragmentShader.Uniforms.FogLut.ResetToZero();
         FragmentShader.Uniforms.ProcTexProgram.Lut.ResetToZero();
         SkinnedAnchorCache.Reset();
@@ -897,7 +915,9 @@ struct Sm3dlPicaVulkanDrawPlan {
     bool IndicesAre16Bit;
     bool GeometryIdentityAvailable;
     uint8_t PreEvaluatedClipPositionCount;
+    uint8_t PreEvaluatedPrimaryColorMask;
     std::array<std::array<float, 4>, 6> PreEvaluatedClipPositions;
+    std::array<float, 4> PreEvaluatedPrimaryColor;
     Fast::Renderer3ds::PicaNativeLightBinding LightBinding;
     Sm3dlPicaSmallTrivialVector<Sm3dlPicaVulkanVertexAttribute, 16> VertexAttributes;
     Sm3dlPicaGeneratedVertexShader VertexShader;

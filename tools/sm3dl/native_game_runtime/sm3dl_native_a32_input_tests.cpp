@@ -905,9 +905,9 @@ void TestSingleScreenInput() {
                 InputFrameDelay testMiss = cross;
                 testMiss.ObserveRenderHeadroom(Bucket::SingleStep, {1.5, 6.5, 5.5, true, true});
                 Require(testMiss.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
-                            std::fabs(testMiss.Stage1DelayMs(Bucket::SingleStep) -
-                                      (9.0 - InputFrameDelay::kStage1DeadlineMissStepDownMs)) < 1e-9,
-                        "DeadlineMissed with GpuFinishedBeforeSwap=true immediately zeroes Stage 2 and backs off Stage 1 by 2.5 ms");
+                            testMiss.Stage1DelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(testMiss.DelayCeilingMsForBucket(Bucket::SingleStep) - 7.5) < 1e-9,
+                        "DeadlineMissed with active delay enters 30-pass cooldown (0 ms) and halves DelayCeilingMs");
             }
             // Tight (but on-time) render slack steps Stage 2 down proportionally
             // without sawtoothing to 0 when totalHeadroom > kRenderMarginMs, and
@@ -966,31 +966,40 @@ void TestSingleScreenInput() {
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, tightOnly);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "tight slack alone must not penalise Stage 1");
-                // Causal misses while Stage 2 is off step Stage 1 down smoothly:
-                // render-starved late GPU steps down by 1.0 ms; DeadlineMissed steps down by 2.5 ms.
+                // Causal misses while Stage 2 is off:
+                // - render-starved late GPU steps Stage 1 down by 1.0 ms and recovers cleanly.
+                // - DeadlineMissed with active delay enters 30-pass cooldown (0 ms) and halves DelayCeilingMs.
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9,
                         "render-starved late GPU while Stage 2 is off steps Stage 1 down by 1.0 ms");
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissNoIdle);
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 5.5) < 1e-9,
-                        "DeadlineMissed with GpuFinishedBeforeSwap=true and zero idle immediately backs off Stage 1 by 2.5 ms");
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 3.0) < 1e-9,
-                        "second DeadlineMissed backs off Stage 1 by another 2.5 ms");
-                // Clean passes recover Stage 1 by 1.0 ms every kStage1RenderRecoveryPasses (6),
-                // keeping Stage 2 disabled until penalty (6.0 ms) fully clears.
+                InputFrameDelay nonDeadlineRecovery = backoff;
+                nonDeadlineRecovery.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
+                Require(std::fabs(nonDeadlineRecovery.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9 &&
+                            nonDeadlineRecovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "second render-starved late GPU steps Stage 1 down by another 1.0 ms");
                 for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
-                    backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                    nonDeadlineRecovery.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 4.0) < 1e-9 &&
-                            backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                Require(std::fabs(nonDeadlineRecovery.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9 &&
+                            nonDeadlineRecovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "6 clean passes recover 1.0 ms of Stage 1 while keeping Stage 2 off");
-                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses * 5U; ++i) {
-                    backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    nonDeadlineRecovery.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
-                            backoff.CrossBoundaryDelayMs(Bucket::SingleStep) > 0.0,
+                Require(std::fabs(nonDeadlineRecovery.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
+                            nonDeadlineRecovery.CrossBoundaryDelayMs(Bucket::SingleStep) > 0.0,
                         "full recovery restores Stage 1 and allows Stage 2 to resume");
+
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissNoIdle);
+                Require(backoff.Stage1DelayMs(Bucket::SingleStep) == 0.0 &&
+                            backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(backoff.DelayCeilingMsForBucket(Bucket::SingleStep) - 7.5) < 1e-9,
+                        "DeadlineMissed with GpuFinishedBeforeSwap=true and zero idle enters 30-pass cooldown and halves DelayCeilingMs");
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
+                Require(backoff.Stage1DelayMs(Bucket::SingleStep) == 0.0 &&
+                            backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(backoff.DelayCeilingMsForBucket(Bucket::SingleStep) - 7.5) < 1e-9,
+                        "second DeadlineMissed preserves 0 ms cooldown and halved DelayCeilingMs");
 
                 // Regression: Stage 1 penalty must recover smoothly under repeated
                 // non-causal !GpuFinishedBeforeSwap && !DeadlineMissed && RenderIdleMs <= 0.25
@@ -1019,39 +1028,44 @@ void TestSingleScreenInput() {
 
                 // PrePrepare starvation: when Render misses deadline while blocked on
                 // StepPrePrepare (PrePrepareWaitMs > 0.25) even with RenderIdleMs == 0,
-                // Stage 1 steps down immediately by max(1.0, PrePrepareWaitMs) and recovers
-                // cleanly once headroom returns.
+                // Stage 1 and Stage 2 zero immediately into 30-pass cooldown with halved ceiling.
                 InputFrameDelay prePrep = cross;
                 const Headroom prePrepStarved{0.0, 0.0, 2.0, true, true, 5.5};
                 prePrep.ObserveRenderHeadroom(Bucket::SingleStep, prePrepStarved);
                 Require(prePrep.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
-                            std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 3.5) < 1e-9,
-                        "StepPrePrepare starvation with DeadlineMissed immediately trims Stage 1 by PrePrepareWaitMs");
+                            prePrep.Stage1DelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(prePrep.DelayCeilingMsForBucket(Bucket::SingleStep) - 7.5) < 1e-9,
+                        "StepPrePrepare starvation with DeadlineMissed zeroes Stage 1+2 and halves DelayCeilingMs");
                 // Proactive PrePrepare pressure BEFORE any deadline miss:
                 // - PrePrepareWaitMs > 0.5 with DeadlineMissed == false blocks
                 //   Stage 1 penalty unwind and subtracts wait time from headroom.
                 // - PrePrepareWaitMs = 3.0 (> 1.0) with DeadlineMissed == false
                 //   stops Stage 1 unwind, zeroes Stage 2, and steps Stage 1 down
                 //   proactively before Game ratchets into a deadline miss.
+                InputFrameDelay prePrepOnTime = cross;
+                const Headroom prePrepOnTimeStall{0.0, 8.0, 8.0, true, false, 3.0};
+                prePrepOnTime.ObserveRenderHeadroom(Bucket::SingleStep, prePrepOnTimeStall);
+                Require(std::fabs(prePrepOnTime.Stage1DelayMs(Bucket::SingleStep) - 7.5) < 1e-9 &&
+                            prePrepOnTime.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "PrePrepareWaitMs = 3.0 with DeadlineMissed == false establishes proactive 1.5 ms backoff");
                 for (uint32_t i = 0U; i + 1U < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
-                    prePrep.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                    prePrepOnTime.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
                 const Headroom prePrepMildPressure{0.0, 10.0, 9.5, true, false, 0.75};
                 for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
-                    prePrep.ObserveRenderHeadroom(Bucket::SingleStep, prePrepMildPressure);
+                    prePrepOnTime.ObserveRenderHeadroom(Bucket::SingleStep, prePrepMildPressure);
                 }
-                Require(std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 3.5) < 1e-9 &&
-                            prePrep.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                Require(std::fabs(prePrepOnTime.Stage1DelayMs(Bucket::SingleStep) - 7.5) < 1e-9 &&
+                            prePrepOnTime.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "PrePrepareWaitMs > 0.5 with DeadlineMissed == false blocks Stage 1 unwind");
-                const Headroom prePrepOnTimeStall{0.0, 8.0, 8.0, true, false, 3.0};
-                prePrep.ObserveRenderHeadroom(Bucket::SingleStep, prePrepOnTimeStall);
-                Require(std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 2.0) < 1e-9 &&
-                            prePrep.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                prePrepOnTime.ObserveRenderHeadroom(Bucket::SingleStep, prePrepOnTimeStall);
+                Require(std::fabs(prePrepOnTime.Stage1DelayMs(Bucket::SingleStep) - 6.0) < 1e-9 &&
+                            prePrepOnTime.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "PrePrepareWaitMs = 3.0 with DeadlineMissed == false stops unwind and backs off Stage 1");
                 for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
-                    prePrep.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                    prePrepOnTime.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
-                Require(std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 3.0) < 1e-9,
+                Require(std::fabs(prePrepOnTime.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9,
                         "Stage 1 recovers smoothly once PrePrepareWaitMs returns to zero");
                 InputFrameDelay prePrepEarly = cross;
                 prePrepEarly.ObserveRenderHeadroom(Bucket::SingleStep, prePrepOnTimeStall);
@@ -1448,9 +1462,9 @@ void TestSingleScreenInput() {
                     missBackoff.ObserveRenderHeadroom(
                         Bucket::Native30, {0.0, 0.0, 0.0, true, true, 0.0, 10.0, kPeriod60});
                     Require(missBackoff.CrossBoundaryDelayMs(Bucket::Native30) == 0.0 &&
-                                std::fabs(missBackoff.Stage1DelayMs(Bucket::Native30) -
-                                          (9.5 - InputFrameDelay::kStage1DeadlineMissStepDownMs)) < 1e-9,
-                            "DeadlineMissed with GpuFinishedBeforeSwap=true immediately backs off Stage 1 by 2.5 ms even when Stage 2 was active");
+                                missBackoff.Stage1DelayMs(Bucket::Native30) == 0.0 &&
+                                std::fabs(missBackoff.DelayCeilingMsForBucket(Bucket::Native30) - 4.75) < 1e-9,
+                            "DeadlineMissed with active delay enters 30-pass cooldown and halves DelayCeilingMs to 4.75 ms");
 
                     // Tight-GPU early_tail_late (!GpuFinishedBeforeSwap with tight
                     // GpuWallSlackMs / heavy GpuMs) backs Stage 1 down smoothly to 0.0 ms.
@@ -1599,6 +1613,124 @@ void TestSingleScreenInput() {
                     gameCapDelay.Reset();
                     Require(gameCapDelay.GamePairP90Ms() == 0.0,
                             "InputFrameDelay::Reset clears stored GamePairP90Ms");
+                }
+
+                // 8) Wave H6A-2: 64-pass PassBusyMs high-water ring, budget-relative
+                //    cap, non-shortenable 30-pass miss cooldown + halved ceiling +
+                //    120-pass recovery, and cadence-change bucket reset.
+                {
+                    constexpr double kPeriod60 = 1000.0 / 60.0;
+                    // 8a) 64-entry PassBusyMs ring retains a periodic spike for 64 passes
+                    //     and evicts cleanly after 64 clean passes.
+                    InputFrameDelay busyCap;
+                    busyCap.SetUnifiedAdaptiveEnabled(true);
+                    busyCap.SetGamePairP90Ms(kPeriod60, 0.0);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        busyCap.Observe(Bucket::Native30, 12.0, 0.0);
+                        busyCap.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 13.0, 10.0, true, false, 0.0, 5.0, kPeriod60});
+                    }
+                    // Budget-relative cap before any PassBusyMs sample: 16.6667 - 3.0 = 13.6667 ms.
+                    const double expBudgetCap = kPeriod60 - InputFrameDelay::kPassBusySafetyMarginMs;
+                    Require(busyCap.ChainCapMsForBucket(Bucket::Native30) < 0.0 &&
+                                std::fabs(busyCap.ActiveTotalCapMsForBucket(Bucket::Native30) - expBudgetCap) < 1e-6 &&
+                                busyCap.DelayMs(Bucket::Native30) <= expBudgetCap + 1e-6,
+                            "Wave H6A-2: budget-relative cap replaces fixed 22 ms when singlePeriodMs > 0");
+                    const double expPairBudgetCap = 2.0 * kPeriod60 - InputFrameDelay::kPassBusySafetyMarginMs;
+                    Require(std::fabs(busyCap.ActiveTotalCapMsForBucket(Bucket::Pair) - expPairBudgetCap) < 1e-6,
+                            "Wave H6A-2: Pair budget-relative cap replaces fixed 36 ms when singlePeriodMs > 0");
+
+                    // Inject a 9.0 ms busy spike: chainCap = 16.6667 - 9.0 - 3.0 = 4.6667 ms.
+                    busyCap.ObservePassBusy(Bucket::Native30, 9.0);
+                    const double expSpikeChainCap =
+                        kPeriod60 - 9.0 - InputFrameDelay::kPassBusySafetyMarginMs;
+                    Require(std::fabs(busyCap.PassBusyHighWaterMs(Bucket::Native30) - 9.0) < 1e-9 &&
+                                std::fabs(busyCap.ChainCapMsForBucket(Bucket::Native30) - expSpikeChainCap) < 1e-6 &&
+                                std::fabs(busyCap.Stage1DelayMs(Bucket::Native30) - expSpikeChainCap) < 1e-6 &&
+                                std::fabs(busyCap.DelayMs(Bucket::Native30) - expSpikeChainCap) < 1e-6,
+                            "Wave H6A-2: PassBusyMs high-water clamps Stage 1 and total delay to chainCap");
+                    // 63 clean 4.0 ms passes still retain the 9.0 ms spike in the 64-entry ring.
+                    for (size_t i = 0U; i < InputFrameDelay::kPassBusyWindow - 1U; ++i) {
+                        busyCap.ObservePassBusy(Bucket::Native30, 4.0);
+                    }
+                    Require(std::fabs(busyCap.PassBusyHighWaterMs(Bucket::Native30) - 9.0) < 1e-9 &&
+                                std::fabs(busyCap.ChainCapMsForBucket(Bucket::Native30) - expSpikeChainCap) < 1e-6,
+                            "Wave H6A-2: 64-entry PassBusyMs ring retains spike through pass 63");
+                    // 64th clean 4.0 ms pass evicts the 9.0 ms spike cleanly.
+                    busyCap.ObservePassBusy(Bucket::Native30, 4.0);
+                    const double expCleanChainCap =
+                        kPeriod60 - 4.0 - InputFrameDelay::kPassBusySafetyMarginMs;
+                    Require(std::fabs(busyCap.PassBusyHighWaterMs(Bucket::Native30) - 4.0) < 1e-9 &&
+                                std::fabs(busyCap.ChainCapMsForBucket(Bucket::Native30) - expCleanChainCap) < 1e-6 &&
+                                std::fabs(busyCap.Stage1DelayMs(Bucket::Native30) - expCleanChainCap) < 1e-6,
+                            "Wave H6A-2: 64th clean pass evicts old spike and restores higher chainCap");
+
+                    // 8b) Non-shortenable 30-pass deadline-miss cooldown + halved ceiling + 120-pass recovery.
+                    InputFrameDelay missCool;
+                    missCool.SetUnifiedAdaptiveEnabled(true);
+                    missCool.SetGamePairP90Ms(kPeriod60, 0.0);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        missCool.Observe(Bucket::Native30, 2.0, 10.0);
+                        missCool.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 12.0, 8.0, true, false, 0.0, 6.0, kPeriod60});
+                    }
+                    missCool.ObserveRenderHeadroom(
+                        Bucket::Native30, {0.0, 0.0, 0.0, true, true, 0.0, 6.0, kPeriod60});
+                    Require(missCool.DelayMs(Bucket::Native30) == 0.0 &&
+                                std::fabs(missCool.DelayCeilingMsForBucket(Bucket::Native30) - 5.0) < 1e-9,
+                            "Wave H6A-2: deadline miss arms 30-pass cooldown and halves ceiling to 5.0 ms");
+                    // A hard near-miss during cooldown must NEVER shorten 30 passes down to 6!
+                    missCool.Observe(Bucket::Native30, 0.0, 0.0);
+                    for (uint32_t i = 0U; i < InputFrameDelay::kDeadlineMissCooldownPasses - 1U; ++i) {
+                        missCool.Observe(Bucket::Native30, 12.0, 0.0);
+                        missCool.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 12.0, 8.0, true, false, 0.0, 6.0, kPeriod60});
+                        Require(missCool.DelayMs(Bucket::Native30) == 0.0,
+                                "Wave H6A-2: hard near-miss must not shorten 30-pass deadline-miss cooldown");
+                    }
+                    // Pass 30 expires cooldown: delay resumes capped at DelayCeilingMs (5.0 ms).
+                    missCool.Observe(Bucket::Native30, 12.0, 0.0);
+                    missCool.ObserveRenderHeadroom(
+                        Bucket::Native30, {0.0, 12.0, 8.0, true, false, 0.0, 6.0, kPeriod60});
+                    Require(std::fabs(missCool.Stage1DelayMs(Bucket::Native30) - 5.0) < 1e-9 &&
+                                std::fabs(missCool.DelayMs(Bucket::Native30) - 5.0) < 1e-9,
+                            "Wave H6A-2: after 30 clean passes delay resumes capped at halved DelayCeilingMs");
+                    // 120 clean post-cooldown render frames raise DelayCeilingMs by +1.0 ms (5.0 -> 6.0).
+                    // Pass 30 above was already clean post-cooldown frame #1 (Cooldown hit 0 before ObserveRenderHeadroom).
+                    for (uint32_t i = 0U; i < InputFrameDelay::kDelayCeilingRecoveryPasses - 2U; ++i) {
+                        missCool.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 12.0, 8.0, true, false, 0.0, 6.0, kPeriod60});
+                    }
+                    Require(std::fabs(missCool.DelayCeilingMsForBucket(Bucket::Native30) - 5.0) < 1e-9,
+                            "Wave H6A-2: ceiling holds until 120 clean post-cooldown frames");
+                    missCool.ObserveRenderHeadroom(
+                        Bucket::Native30, {0.0, 12.0, 8.0, true, false, 0.0, 6.0, kPeriod60});
+                    Require(std::fabs(missCool.DelayCeilingMsForBucket(Bucket::Native30) - 6.0) < 1e-9,
+                            "Wave H6A-2: 120 clean post-cooldown frames recover DelayCeilingMs by +1.0 ms");
+                    // CoolForSceneTransition clears PassBusyMs ring and DelayCeilingMs.
+                    missCool.ObservePassBusy(Bucket::Native30, 11.0);
+                    missCool.CoolForSceneTransition();
+                    Require(missCool.PassBusyHighWaterMs(Bucket::Native30) == 0.0 &&
+                                missCool.DelayCeilingMsForBucket(Bucket::Native30) == 0.0,
+                            "Wave H6A-2: CoolForSceneTransition clears busy ring and DelayCeilingMs");
+
+                    // 8c) NotifyCadenceChange resets bucket and holds 6-pass cooldown.
+                    InputFrameDelay cadence = busyCap;
+                    Require(cadence.DelayMs(Bucket::Native30) > 0.0,
+                            "Wave H6A-2: bucket warmed before NotifyCadenceChange");
+                    cadence.NotifyCadenceChange(Bucket::Native30);
+                    Require(cadence.DelayMs(Bucket::Native30) == 0.0 &&
+                                cadence.PassBusyHighWaterMs(Bucket::Native30) == 0.0 &&
+                                cadence.DelayCeilingMsForBucket(Bucket::Native30) == 0.0,
+                            "Wave H6A-2: NotifyCadenceChange clears bucket immediately");
+                    for (uint32_t i = 0U; i < InputFrameDelay::kCooldownPasses - 1U; ++i) {
+                        cadence.Observe(Bucket::Native30, 12.0, 0.0);
+                        Require(cadence.DelayMs(Bucket::Native30) == 0.0,
+                                "Wave H6A-2: NotifyCadenceChange holds 0 ms through 6-pass cooldown");
+                    }
+                    cadence.Observe(Bucket::Native30, 12.0, 0.0);
+                    Require(cadence.Stage1DelayMs(Bucket::Native30) > 0.0,
+                            "Wave H6A-2: NotifyCadenceChange resumes after 6th clean pass in unified adaptive mode");
                 }
             }
         }

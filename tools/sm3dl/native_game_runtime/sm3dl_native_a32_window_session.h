@@ -840,6 +840,7 @@ private:
   std::string lastDrsNonEmptyStageName;
   Sm3dlNativeGame::DynamicResolutionPrepassExemptTracker drsPrepassExemptTracker;
   Sm3dlNativeGame::DynamicResolutionPairingTracker drsPairingTracker;
+  Sm3dlNativeGame::DynamicResolutionEmptyStage3dTracker drsEmptyStage3dTracker;
   Sm3dlNativeGame::DrsPairPressureTracker drsPairPressure;
   // Presentation cadence (render thread): counters and the locked 30.
   Sm3dlNativeGame::NativeCadenceGovernor cadenceGovernor;
@@ -882,6 +883,8 @@ private:
   std::atomic<uint64_t> hitchSoundFrames{0U};
   double hitchGuestMs = 0.0;
   double hitchInputDelayMs = -1.0;
+  double hitchDelayCapMs = 0.0;
+  double hitchPassBusyHighWaterMs = 0.0;
   Sm3dlNativeGame::NativeA32GuestSpikeProfile hitchGuestSpike;
   std::array<std::atomic<uint64_t>, static_cast<size_t>(Sm3dlNativeGame::HitchCause::Count)>
       hitchCounts{};
@@ -945,6 +948,7 @@ private:
   Fast::Deko3d::TransitionCurtainDrainState transitionCurtainDrain{};
   Fast::Deko3d::CurtainHdReadinessTracker curtainHdReadiness{};
   float lastFrameTransitionCurtainAlpha = 0.0F;
+  uint32_t lastFrameTransitionCurtainRgb = 0U;
   uint64_t sceneTransitionPrevFsBytes = 0U;
   uint64_t sceneTransitionPrevFsCalls = 0U;
   std::string sceneTransitionPrevStage;

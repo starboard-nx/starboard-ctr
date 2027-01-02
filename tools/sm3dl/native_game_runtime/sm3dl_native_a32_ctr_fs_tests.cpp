@@ -3187,6 +3187,76 @@ void TestPrewarmExtDataAndMiiSync() {
     fs::remove_all(root, ec);
 }
 
+void TestCachedRomFsSkipSyncReadAhead() {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path root = fs::temp_directory_path() /
+                          ("starboard_ctr_cached_romfs_r3_" + std::to_string(stamp));
+    std::error_code ec;
+    fs::create_directories(root, ec);
+    const fs::path romfsPath = root / "romfs.bin";
+    constexpr size_t kBlockBytes = 64U * 1024U;
+    constexpr size_t kReadBytes = 16U * 1024U;
+    std::vector<uint8_t> image(8U * kBlockBytes, 0U);
+    for (size_t i = 0U; i < image.size(); ++i) {
+        image[i] = static_cast<uint8_t>((i * 131U + 17U) & 0xFFU);
+    }
+    {
+        std::ofstream out(romfsPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(image.data()),
+                  static_cast<std::streamsize>(image.size()));
+        Require(static_cast<bool>(out), "write temp romfs.bin");
+    }
+
+    // 1. AsyncBackgroundFileReads=false: sequential miss on block 1 pulls block 2+ synchronously.
+    {
+        NativeA32CtrHostConfig cfg = MakeConfig();
+        cfg.AsyncBackgroundFileReads = false;
+        NativeA32CtrHostServices host(std::move(cfg));
+        auto file = host.SharedRomFsBackingFile(romfsPath);
+        Require(file != nullptr, "SharedRomFsBackingFile(async=false) null");
+        std::vector<uint8_t> buf(kReadBytes, 0U);
+        uint32_t got = 0U;
+        Require(file->Read(0U, buf, &got) && got == kReadBytes, "read block 0 (async=false)");
+        // Block 1 read within 64 KiB of previous end (16 KiB -> 64 KiB, gap 48 KiB) triggers sequential read-ahead.
+        Require(file->Read(kBlockBytes, buf, &got) && got == kReadBytes, "read block 1 (async=false)");
+        Require(!file->NeedsAsyncWarm(2U * kBlockBytes, kBlockBytes, 1U),
+                "async=false should synchronously read-ahead block 2 on sequential miss");
+    }
+
+    // 2. AsyncBackgroundFileReads=true: skips sync read-ahead on both cold and sequential misses,
+    //    and PlanPostReadPrefetch queues trailing blocks for background warming.
+    {
+        NativeA32CtrHostConfig cfg = MakeConfig();
+        cfg.AsyncBackgroundFileReads = true;
+        NativeA32CtrHostServices host(std::move(cfg));
+        auto file = host.SharedRomFsBackingFile(romfsPath);
+        Require(file != nullptr, "SharedRomFsBackingFile(async=true) null");
+        std::vector<uint8_t> buf(kReadBytes, 0U);
+        uint32_t got = 0U;
+        Require(file->Read(0U, buf, &got) && got == kReadBytes &&
+                    std::equal(buf.begin(), buf.end(), image.begin()),
+                "cold read block 0 (async=true)");
+        Require(file->NeedsAsyncWarm(kBlockBytes, kBlockBytes, 1U),
+                "async=true cold read must not synchronously read-ahead block 1");
+        uint64_t pfOff = 0U;
+        size_t pfSize = 0U;
+        Require(file->PlanPostReadPrefetch(kReadBytes, pfOff, pfSize) && pfOff == kBlockBytes,
+                "async=true cold miss must plan post-miss prefetch for block 1");
+        // Second sequential read (block 1): must still skip sync read-ahead of block 2.
+        Require(file->Read(kBlockBytes, buf, &got) && got == kReadBytes &&
+                    std::equal(buf.begin(), buf.end(), image.begin() + kBlockBytes),
+                "sequential read block 1 (async=true)");
+        Require(file->NeedsAsyncWarm(2U * kBlockBytes, kBlockBytes, 1U),
+                "async=true sequential miss must skip sync read-ahead of block 2");
+        Require(file->PlanPostReadPrefetch(kBlockBytes + kReadBytes, pfOff, pfSize) &&
+                    pfOff == 2U * kBlockBytes,
+                "async=true sequential miss must plan background prefetch for block 2");
+    }
+
+    fs::remove_all(root, ec);
+}
+
 int main(int argc, char** argv) {
     // No argument: all. With names: only those (to see one test fail alone).
     const std::vector<std::pair<std::string_view, void (*)()>> tests{
@@ -3230,6 +3300,7 @@ int main(int argc, char** argv) {
         {"TestAsyncBufferedSaveCommit", TestAsyncBufferedSaveCommit},
         {"TestExtDataRamCacheAndInvalidation", TestExtDataRamCacheAndInvalidation},
         {"TestPrewarmExtDataAndMiiSync", TestPrewarmExtDataAndMiiSync},
+        {"TestCachedRomFsSkipSyncReadAhead", TestCachedRomFsSkipSyncReadAhead},
     };
     for (const auto& [name, test] : tests) {
         bool selected = argc <= 1;

@@ -416,6 +416,11 @@ struct TitleCheatsProvider {
     // >= 0.99 when the guest fader holds a full-screen opaque transition blackout
     // even if a small corner loading indicator is drawn over the black clear).
     float (*GuestFadeAlpha)() noexcept = nullptr;
+    // Optional packed 24-bit fade curtain color R | (G << 8) | (B << 16)
+    // (0x000000 = black, 0x00FFFFFF = white) matching GuestFadeAlpha().
+    // Latched while opaque blackout is armed and held through curtain lift so
+    // white or colored transitions never flash black under the drain curtain.
+    uint32_t (*GuestFadeColorRgb)() noexcept = nullptr;
     // Optional count of title-managed asynchronous scene texture-pack prewarm
     // jobs currently pending or in flight (0 when idle). Included in the
     // black-curtain transition drain signal so room transitions wait for both

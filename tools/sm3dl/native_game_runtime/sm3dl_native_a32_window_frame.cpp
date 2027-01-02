@@ -177,6 +177,11 @@ struct FrameDelaySessionState {
   bool LastPassCrossBoundaryActive = false;
   double PrevPassRenderIdleMs = 0.0;
   double PrevHostFrameInputDelayMs = 0.0;
+  double PrevHostFrameDelayCapMs = 0.0;
+  double PrevHostFramePassBusyHighWaterMs = 0.0;
+  Sm3dlNativeGame::InputFrameDelay::CadenceBucket LastSubmittedBucket =
+      Sm3dlNativeGame::InputFrameDelay::CadenceBucket::Native30;
+  bool LastSubmittedDelayEligible = false;
   uint64_t SubmittedPassToken = 0U;
   bool LastSubmittedEndSerialValid = false;
   uint64_t LastSubmittedEndSerial = 0U;
@@ -192,6 +197,11 @@ struct FrameDelaySessionState {
     LastPassCrossBoundaryActive = false;
     PrevPassRenderIdleMs = 0.0;
     PrevHostFrameInputDelayMs = 0.0;
+    PrevHostFrameDelayCapMs = 0.0;
+    PrevHostFramePassBusyHighWaterMs = 0.0;
+    LastSubmittedBucket =
+        Sm3dlNativeGame::InputFrameDelay::CadenceBucket::Native30;
+    LastSubmittedDelayEligible = false;
     LastSubmittedEndSerialValid = false;
     PrevSubmittedEndSerialValid = false;
     gRenderHeadroomQueue.Clear();
@@ -699,6 +709,7 @@ bool NativeA32WindowSession::RunFrame() {
   }
   const double presentationElapsedSeconds =
       resumeDiscontinuity ? 0.0 : rawElapsedSeconds;
+  static Sm3dlNativeGame::InputFrameDelay inputFrameDelay;
   // Presentation cadence (config/fps60_mode): the previous host frame's
   // game-thread cost (its duration minus the waits for the renderer) goes
   // to the render thread's governor.
@@ -715,13 +726,19 @@ bool NativeA32WindowSession::RunFrame() {
           static_cast<double>(waitNanoseconds - previous.WaitNanoseconds) /
           1.0e6;
       const double inputDelayMs = gFrameDelayState.PrevHostFrameInputDelayMs;
+      const double delayCapMs = gFrameDelayState.PrevHostFrameDelayCapMs;
+      const double passBusyHwMs = gFrameDelayState.PrevHostFramePassBusyHighWaterMs;
       const double busyMs = std::max(0.0, frameMs - waitMs - inputDelayMs);
+      if (gFrameDelayState.LastSubmittedDelayEligible && !resumeDiscontinuity) {
+        inputFrameDelay.ObservePassBusy(gFrameDelayState.LastSubmittedBucket, busyMs);
+      }
       const double guestMs =
           (phaseTiming.GuestSeconds - previous.GuestSeconds) * 1000.0;
       const auto guestSpike = processStorage.has_value()
                                   ? processStorage->TakeGuestSpikeProfile()
                                   : Sm3dlNativeGame::NativeA32GuestSpikeProfile{};
-      renderStream.Submit([&, busyMs, guestMs, inputDelayMs, guestSpike,
+      renderStream.Submit([&, busyMs, guestMs, inputDelayMs, delayCapMs, passBusyHwMs,
+                           guestSpike,
                            refreshes = previous.Refreshes,
                            step = hostFrameCompletedStep] {
         cadenceGovernor.ObserveGameFrame(busyMs, guestMs, refreshes, step);
@@ -730,6 +747,8 @@ bool NativeA32WindowSession::RunFrame() {
         hitchGameBusyMs = busyMs;
         hitchGuestMs = guestMs;
         hitchInputDelayMs = inputDelayMs;
+        hitchDelayCapMs = delayCapMs;
+        hitchPassBusyHighWaterMs = passBusyHwMs;
         hitchGuestSpike = guestSpike;
       });
 #if defined(__SWITCH__)
@@ -806,6 +825,8 @@ bool NativeA32WindowSession::RunFrame() {
     previous.GuestSeconds = phaseTiming.GuestSeconds;
     previous.WaitNanoseconds = waitNanoseconds;
     gFrameDelayState.PrevHostFrameInputDelayMs = 0.0;
+    gFrameDelayState.PrevHostFrameDelayCapMs = 0.0;
+    gFrameDelayState.PrevHostFramePassBusyHighWaterMs = 0.0;
     hostFrameCompletedStep = false;
   }
   // adaptive at 60: one refresh per host frame (a refresh of debt instead
@@ -1867,7 +1888,6 @@ bool NativeA32WindowSession::RunFrame() {
     return value == nullptr || value[0] != '0';
 #endif
   }();
-  static Sm3dlNativeGame::InputFrameDelay inputFrameDelay;
   static std::string lastDelayStageName;
   static Sm3dlNativeGame::CtrSingleScreenScene lastDelayComposerScene =
       Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
@@ -2259,6 +2279,10 @@ bool NativeA32WindowSession::RunFrame() {
                    : 0.0);
   inputFrameDelayTotalMs += actualSleptDelayMs;
   gFrameDelayState.PrevHostFrameInputDelayMs = actualSleptDelayMs;
+  gFrameDelayState.PrevHostFrameDelayCapMs =
+      inputFrameDelay.ActiveTotalCapMsForBucket(predictedDelayBucket);
+  gFrameDelayState.PrevHostFramePassBusyHighWaterMs =
+      inputFrameDelay.PassBusyHighWaterMs(predictedDelayBucket);
   const auto inputPhaseStart = std::chrono::steady_clock::now();
   auto stepPollTime = inputPhaseStart;
   CurrentStepPollTime() = stepPollTime;
@@ -3225,6 +3249,7 @@ bool NativeA32WindowSession::RunFrame() {
     curtainHdReadiness.Reset();
     Fast::Deko3d::SetCurtainHdDrainActive(false);
     lastFrameTransitionCurtainAlpha = 0.0F;
+    lastFrameTransitionCurtainRgb = 0U;
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTransitionCurtainDrainActive(false);
     // The guest waits for the initial preparation: its clock does not run
     // and the frame shows the progress instead of a game image.
@@ -4177,6 +4202,10 @@ bool NativeA32WindowSession::RunFrame() {
         transitionCheatsPost.GuestFadeAlpha != nullptr
             ? transitionCheatsPost.GuestFadeAlpha()
             : 0.0F;
+    const uint32_t guestFadeColorRgbPost =
+        transitionCheatsPost.GuestFadeColorRgb != nullptr
+            ? (transitionCheatsPost.GuestFadeColorRgb() & 0x00FFFFFFU)
+            : 0U;
     const bool guestBlackoutArmedPost =
         guestFadeAlphaPost >=
         Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
@@ -4268,6 +4297,14 @@ bool NativeA32WindowSession::RunFrame() {
     };
     const auto curtainState = transitionCurtainDrain.Observe(curtainSignals);
     lastFrameTransitionCurtainAlpha = curtainState.CurtainAlpha;
+    if (upperBlackoutNow) {
+      lastFrameTransitionCurtainRgb =
+          guestBlackoutArmedPost ? guestFadeColorRgbPost : 0U;
+    } else if (!curtainState.HoldBlackCurtain &&
+               curtainState.CurtainAlpha <= 0.001F &&
+               !transitionCurtainDrain.PendingBlackoutExit()) {
+      lastFrameTransitionCurtainRgb = 0U;
+    }
     packRuntime.SetTransitionCurtainDrainActive(curtainState.DrainBoostActive);
     Fast::SetDeko3dOpaqueBlackoutActive(
         solidBlackoutNow || curtainState.HoldBlackCurtain ||
@@ -4309,7 +4346,10 @@ bool NativeA32WindowSession::RunFrame() {
       ImGui::GetForegroundDrawList()->AddRectFilled(
           ImVec2(0.0F, 0.0F),
           ImVec2(static_cast<float>(width), static_cast<float>(height)),
-          IM_COL32(0, 0, 0, curtainAlphaByte));
+          IM_COL32(lastFrameTransitionCurtainRgb & 0xFFU,
+                   (lastFrameTransitionCurtainRgb >> 8U) & 0xFFU,
+                   (lastFrameTransitionCurtainRgb >> 16U) & 0xFFU,
+                   curtainAlphaByte));
     }
   };
   // The first frames render under the preparation screen.
@@ -4727,6 +4767,8 @@ bool NativeA32WindowSession::RunFrame() {
                               effectiveDelayFromBoundaryMs,
                               expectedCrossBoundaryMs,
                               gameObservedRenderIdleMs);
+    } else if (!pairBoundaryMatches) {
+      inputFrameDelay.NotifyCadenceChange(actualDelayBucket);
     }
     gFrameDelayState.PrevPassRenderIdleMs = gameObservedRenderIdleMs;
     gFrameDelayState.LastPassCrossBoundaryActive =
@@ -4741,6 +4783,8 @@ bool NativeA32WindowSession::RunFrame() {
     gFrameDelayState.LastSubmittedEndSerial =
         pairPass ? (presentationFrameCount + 1U) : presentationFrameCount;
     gFrameDelayState.LastSubmittedWasPair = pairPass;
+    gFrameDelayState.LastSubmittedBucket = actualDelayBucket;
+    gFrameDelayState.LastSubmittedDelayEligible = delayEligible;
     frameSlotWaitTotalMs += submitWaitMs;
 #if !defined(__SWITCH__)
     // SM3DL_FRAME_DELAY_DEBUG=1: each pass's pair flag, wait and delay.

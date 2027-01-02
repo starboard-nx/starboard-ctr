@@ -154,6 +154,11 @@ class InputFrameDelay {
     static constexpr double kAdaptiveTotalDelayCapMs = 22.0;
     static constexpr double kAdaptivePairTotalDelayCapMs = 36.0;
     static constexpr double kAdaptiveBackoffSlackGuardMs = 0.5;
+    static constexpr size_t kPassBusyWindow = 64U;
+    static constexpr double kPassBusySafetyMarginMs = 3.0;
+    static constexpr uint32_t kDeadlineMissCooldownPasses = 30U;
+    static constexpr uint32_t kDelayCeilingRecoveryPasses = 120U;
+    static constexpr double kDelayCeilingRecoveryStepMs = 1.0;
 
     [[nodiscard]] static constexpr double CapMsForBucket(CadenceBucket bucket) noexcept {
         if (bucket == CadenceBucket::Pair) return kPairCapMs;
@@ -264,12 +269,80 @@ class InputFrameDelay {
         return std::max(0.0, base - mExtraSafetyMarginMs);
     }
 
+    void ObservePassBusy(CadenceBucket bucket, double passBusyMs) noexcept {
+        if (!std::isfinite(passBusyMs) || passBusyMs < 0.0) {
+            return;
+        }
+        BucketState& state = mBuckets[BucketIndex(bucket)];
+        state.PassBusyMs[state.PassBusyNext] = passBusyMs;
+        state.PassBusyNext = (state.PassBusyNext + 1U) % kPassBusyWindow;
+        state.PassBusyCount = std::min(state.PassBusyCount + 1U, kPassBusyWindow);
+    }
+
+    [[nodiscard]] double PassBusyHighWaterMs(CadenceBucket bucket) const noexcept {
+        const BucketState& state = mBuckets[BucketIndex(bucket)];
+        if (state.PassBusyCount == 0U) {
+            return 0.0;
+        }
+        double highest = state.PassBusyMs[0];
+        for (size_t i = 1U; i < state.PassBusyCount; ++i) {
+            highest = std::max(highest, state.PassBusyMs[i]);
+        }
+        return highest;
+    }
+
+    [[nodiscard]] double PassBudgetMsForBucket(CadenceBucket bucket) const noexcept {
+        if (!(mGameBudgetSinglePeriodMs > 0.0)) {
+            return 0.0;
+        }
+        return (bucket == CadenceBucket::Pair)
+                   ? (2.0 * mGameBudgetSinglePeriodMs)
+                   : mGameBudgetSinglePeriodMs;
+    }
+
+    // Returns -1.0 when PassBusyMs ring or singlePeriodMs is not populated yet.
+    [[nodiscard]] double ChainCapMsForBucket(CadenceBucket bucket) const noexcept {
+        const double passBudget = PassBudgetMsForBucket(bucket);
+        const BucketState& state = mBuckets[BucketIndex(bucket)];
+        if (!(passBudget > 0.0) || state.PassBusyCount == 0U) {
+            return -1.0;
+        }
+        return std::max(0.0, passBudget - PassBusyHighWaterMs(bucket) - kPassBusySafetyMarginMs);
+    }
+
+    [[nodiscard]] double DelayCeilingMsForBucket(CadenceBucket bucket) const noexcept {
+        return mBuckets[BucketIndex(bucket)].DelayCeilingMs;
+    }
+
+    // Resets a cadence bucket and arms a 6-pass cooldown on cadence transitions.
+    void NotifyCadenceChange(CadenceBucket bucket) noexcept {
+        Reset(bucket);
+        BucketState& state = mBuckets[BucketIndex(bucket)];
+        state.Cooldown = kCooldownPasses;
+        state.RenderCooldown = kCooldownPasses;
+    }
+
     [[nodiscard]] double ActiveTotalCapMsForBucket(CadenceBucket bucket) const noexcept {
-        const double base = !mUnifiedAdaptiveEnabled
-                                ? TotalCapMsForBucket(bucket)
-                                : (bucket == CadenceBucket::Pair ? kAdaptivePairTotalDelayCapMs
-                                                                 : kAdaptiveTotalDelayCapMs);
-        return std::max(0.0, base - mExtraSafetyMarginMs);
+        const double legacyBase = !mUnifiedAdaptiveEnabled
+                                      ? TotalCapMsForBucket(bucket)
+                                      : (bucket == CadenceBucket::Pair
+                                             ? kAdaptivePairTotalDelayCapMs
+                                             : kAdaptiveTotalDelayCapMs);
+        double cap = std::max(0.0, legacyBase - mExtraSafetyMarginMs);
+        const double passBudget = PassBudgetMsForBucket(bucket);
+        if (passBudget > 0.0) {
+            const double budgetCap = std::max(0.0, passBudget - kPassBusySafetyMarginMs);
+            cap = std::min(cap, budgetCap);
+            const double chainCap = ChainCapMsForBucket(bucket);
+            if (chainCap >= 0.0) {
+                cap = std::min(cap, chainCap);
+            }
+        }
+        const BucketState& state = mBuckets[BucketIndex(bucket)];
+        if (state.DelayCeilingMs > 0.0) {
+            cap = std::min(cap, state.DelayCeilingMs);
+        }
+        return cap;
     }
 
     void SetExtraSafetyMarginMs(double marginMs) noexcept {
@@ -309,9 +382,9 @@ class InputFrameDelay {
                  double renderIdleMs = 0.0) noexcept {
         BucketState& state = mBuckets[BucketIndex(bucket)];
         if (!std::isfinite(submitWaitMs)) {
-            state.Cooldown = kCooldownPasses;
+            state.Cooldown = std::max(state.Cooldown, kCooldownPasses);
             state.Count = 0U;
-            state.RenderCooldown = kRenderCooldownPasses;
+            state.RenderCooldown = std::max(state.RenderCooldown, kRenderCooldownPasses);
             state.RenderCount = 0U;
             state.LastAppliedDelayMs = 0.0;
             return;
@@ -335,9 +408,9 @@ class InputFrameDelay {
         const double slack = std::max(0.0, wait + applied - idle);
 
         if (effectiveWait < kHardNearMissMs) {
-            state.Cooldown = kCooldownPasses;
+            state.Cooldown = std::max(state.Cooldown, kCooldownPasses);
             state.Count = 0U;
-            state.RenderCooldown = kRenderCooldownPasses;
+            state.RenderCooldown = std::max(state.RenderCooldown, kRenderCooldownPasses);
             state.RenderCount = 0U;
             return;
         }
@@ -430,9 +503,10 @@ class InputFrameDelay {
             !invalid && (sample.DeadlineMissed || !sample.GpuFinishedBeforeSwap) &&
             (sample.GpuWallSlackMs < kRenderMarginMs ||
              (hasGpuTiming && gpuFreeMs < kStage1GpuFullHeadroomMs));
+        const double stage1BeforeMiss = Stage1DelayMs(bucket);
         const bool deadlineMissWithActiveDelay =
             !invalid && sample.DeadlineMissed &&
-            (state.LastAppliedDelayMs > 0.0 || Stage1DelayMs(bucket) > 0.0);
+            (state.LastAppliedDelayMs > 0.0 || stage1BeforeMiss > 0.0);
         const bool stage1CausalLate =
             invalid ||
             ((sample.DeadlineMissed || !sample.GpuFinishedBeforeSwap) &&
@@ -445,10 +519,26 @@ class InputFrameDelay {
         if (gpuOrDeadlineLate) {
             const bool stage2AlreadyOff =
                 state.RenderCooldown > 0U || !mCrossBoundaryEnabled;
-            state.RenderCooldown = kRenderCooldownPasses;
+            state.RenderCooldown = std::max(state.RenderCooldown, kRenderCooldownPasses);
             state.RenderCount = 0U;
             if (stage1CausalLate) {
                 state.Stage1RenderCleanStreak = 0U;
+                if (deadlineMissWithActiveDelay) {
+                    const double activeDelay =
+                        state.LastAppliedDelayMs > 0.0 ? state.LastAppliedDelayMs : stage1BeforeMiss;
+                    state.Cooldown = std::max(state.Cooldown, kDeadlineMissCooldownPasses);
+                    state.Count = 0U;
+                    state.RenderCooldown = std::max(state.RenderCooldown, kDeadlineMissCooldownPasses);
+                    state.RenderCount = 0U;
+                    const double halved = activeDelay * 0.5;
+                    if (halved > 0.0) {
+                        state.DelayCeilingMs =
+                            (state.DelayCeilingMs > 0.0)
+                                ? std::min(state.DelayCeilingMs, halved)
+                                : halved;
+                        state.DelayCeilingCleanStreak = 0U;
+                    }
+                }
                 if (stage2AlreadyOff || prePrepareStarved || prePrepareBackoff ||
                     gpuTightLate || deadlineMissWithActiveDelay) {
                     const double baseStep =
@@ -530,6 +620,17 @@ class InputFrameDelay {
                         0.0, state.Stage1RenderPenaltyMs - kStage1RenderRecoveryStepMs);
                 }
             }
+            if (state.Cooldown == 0U && state.DelayCeilingMs > 0.0) {
+                if (++state.DelayCeilingCleanStreak >= kDelayCeilingRecoveryPasses) {
+                    state.DelayCeilingCleanStreak = 0U;
+                    state.DelayCeilingMs += kDelayCeilingRecoveryStepMs;
+                    const double uncapLimit = std::max(
+                        ActiveCapMsForBucket(bucket), PassBudgetMsForBucket(bucket));
+                    if (state.DelayCeilingMs >= uncapLimit) {
+                        state.DelayCeilingMs = 0.0;
+                    }
+                }
+            }
             if (state.RenderCooldown > 0U) --state.RenderCooldown;
         }
         state.RenderHeadroom[state.RenderNext] = totalHeadroom;
@@ -558,7 +659,9 @@ class InputFrameDelay {
                 : baseCap;
         const double gameCap = ComputeStage1GameBudgetCapMs(
             bucket, mGameBudgetSinglePeriodMs, mGamePairP90Ms, baseCap);
-        const double effectiveCap = std::min(std::min(baseCap, gpuCap), gameCap);
+        const double totalCap = ActiveTotalCapMsForBucket(bucket);
+        const double effectiveCap =
+            std::min(std::min(baseCap, gpuCap), std::min(gameCap, totalCap));
         const double raw = std::clamp(
             smallest - kMarginMs - extraMargin - mExtraSafetyMarginMs, 0.0,
             effectiveCap);
@@ -659,6 +762,10 @@ class InputFrameDelay {
             state.Stage1RenderPenaltyMs = 0.0;
             state.Stage1RenderCleanStreak = 0U;
             state.LastAppliedDelayMs = 0.0;
+            state.PassBusyCount = 0U;
+            state.PassBusyNext = 0U;
+            state.DelayCeilingMs = 0.0;
+            state.DelayCeilingCleanStreak = 0U;
         }
     }
 
@@ -714,6 +821,11 @@ class InputFrameDelay {
         double Stage1RenderPenaltyMs = 0.0;
         uint32_t Stage1RenderCleanStreak = 0U;
         double LastAppliedDelayMs = 0.0;
+        std::array<double, kPassBusyWindow> PassBusyMs{};
+        size_t PassBusyNext = 0U;
+        size_t PassBusyCount = 0U;
+        double DelayCeilingMs = 0.0; // 0.0 = uncapped; > 0.0 = post-miss ceiling (0.5 * activeDelay)
+        uint32_t DelayCeilingCleanStreak = 0U;
     };
 
     [[nodiscard]] static double MinSlack(const BucketState& state) noexcept {

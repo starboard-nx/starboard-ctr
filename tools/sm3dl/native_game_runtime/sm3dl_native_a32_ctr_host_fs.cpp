@@ -75,8 +75,11 @@ std::string NormalizeExtDataCacheKey(const std::filesystem::path& path) {
 
 class CachedRomFsCtrFile final : public NativeA32CtrFile {
   public:
-    CachedRomFsCtrFile(std::shared_ptr<CtrRomFsBlockCache> backing, uint64_t size)
-        : mBacking(std::move(backing)), mSize(size) {}
+    CachedRomFsCtrFile(std::shared_ptr<CtrRomFsBlockCache> backing, uint64_t size,
+                       bool skipSyncReadAhead = false)
+        : mBacking(std::move(backing)),
+          mSize(size),
+          mSkipSyncReadAhead(skipSyncReadAhead) {}
 
     bool Read(uint64_t offset, std::span<uint8_t> destination,
               uint32_t* returnedSize) override {
@@ -96,15 +99,17 @@ class CachedRomFsCtrFile final : public NativeA32CtrFile {
             return true;
         }
         bool opened = false;
+        bool hitDisk = false;
         if (!mBacking->ReadWithSink(
                 offset, toRead,
                 [&](size_t dstOffset, std::span<const uint8_t> chunk) {
                     std::memcpy(destination.data() + dstOffset, chunk.data(), chunk.size());
                     return true;
                 },
-                &opened, nullptr, nullptr, /*skipSyncReadAhead=*/false)) {
+                &opened, nullptr, &hitDisk, mSkipSyncReadAhead)) {
             return false;
         }
+        mLastReadHitDisk.store(hitDisk, std::memory_order_relaxed);
         if (returnedSize != nullptr) {
             *returnedSize = static_cast<uint32_t>(toRead);
         }
@@ -134,31 +139,45 @@ class CachedRomFsCtrFile final : public NativeA32CtrFile {
 
     bool PlanPostReadPrefetch(uint64_t readEnd, uint64_t& outOffset,
                               size_t& outSize) const override {
-        return mBacking && mBacking->PlanSequentialPrefetch(readEnd, outOffset, outSize);
+        if (!mBacking) {
+            return false;
+        }
+        if (mBacking->PlanSequentialPrefetch(readEnd, outOffset, outSize)) {
+            return true;
+        }
+        return mSkipSyncReadAhead &&
+               mLastReadHitDisk.exchange(false, std::memory_order_relaxed) &&
+               mBacking->PlanPostMissPrefetch(readEnd, outOffset, outSize);
     }
 
   private:
     std::shared_ptr<CtrRomFsBlockCache> mBacking;
     uint64_t mSize = 0U;
+    bool mSkipSyncReadAhead = false;
+    mutable std::atomic<bool> mLastReadHitDisk{false};
 };
 
 } // namespace
 
 std::shared_ptr<NativeA32CtrFile>
-WrapCtrRomFsBackingFile(std::shared_ptr<CtrRomFsBlockCache> backing) {
+WrapCtrRomFsBackingFile(std::shared_ptr<CtrRomFsBlockCache> backing,
+                        bool skipSyncReadAhead) {
     if (!backing || !backing->EnsureOpen()) {
         return nullptr;
     }
     const uint64_t fileSize = backing->FileSizeBytes();
-    return std::make_shared<CachedRomFsCtrFile>(std::move(backing), fileSize);
+    return std::make_shared<CachedRomFsCtrFile>(std::move(backing), fileSize,
+                                                skipSyncReadAhead);
 }
 
 std::shared_ptr<NativeA32CtrFile>
-CreateCachedCtrRomFsBackingFile(const std::filesystem::path& path) {
+CreateCachedCtrRomFsBackingFile(const std::filesystem::path& path,
+                                bool skipSyncReadAhead) {
     if (path.empty()) {
         return nullptr;
     }
-    return WrapCtrRomFsBackingFile(std::make_shared<CtrRomFsBlockCache>(path));
+    return WrapCtrRomFsBackingFile(std::make_shared<CtrRomFsBlockCache>(path),
+                                   skipSyncReadAhead);
 }
 
 std::shared_ptr<NativeA32CtrHostServices::RomFsBackingFile>
@@ -177,7 +196,8 @@ NativeA32CtrHostServices::SharedRomFsBackingFile(const std::filesystem::path& pa
     if (path.empty()) {
         return nullptr;
     }
-    return WrapCtrRomFsBackingFile(SharedRomFsBacking(path));
+    return WrapCtrRomFsBackingFile(SharedRomFsBacking(path),
+                                   mConfig.AsyncBackgroundFileReads);
 }
 
 CtrBootRomFsWarmSummary NativeA32CtrHostServices::StartBootRomFsBackgroundWarm(

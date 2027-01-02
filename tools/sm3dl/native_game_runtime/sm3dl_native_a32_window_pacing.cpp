@@ -219,6 +219,7 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
         std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
     drsConsecutiveUploadSuppressFrames = 0U;
     drsConsecutiveShaderCompileSuppressFrames = 0U;
+    drsEmptyStage3dTracker.Reset();
     backendScale.Requested =
         (dynamicResolutionActive && dynamicResolution.Level() > 0U)
             ? dynamicResolution.Scale()
@@ -382,6 +383,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
         std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
     drsConsecutiveUploadSuppressFrames = 0U;
     drsConsecutiveShaderCompileSuppressFrames = 0U;
+    drsEmptyStage3dTracker.Reset();
   }
   const bool fastLoadActiveOrGrace =
       Sm3dlNativeGame::IsSwitchFastLoadBoostActive() || fastLoadDrsGraceFrames > 0U;
@@ -414,6 +416,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     drsConsecutiveUploadSuppressFrames = 0U;
     drsConsecutiveShaderCompileSuppressFrames = 0U;
     drsUploadStatsInitialized = false;
+    drsEmptyStage3dTracker.Reset();
   }
   const auto &backendScaleNow = Fast::PicaGlDynamicScale::gState;
   if (dynamicResolutionOptionEnabled && dynamicResolutionBudgetMs > 0.0 &&
@@ -439,6 +442,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
         std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
     drsConsecutiveUploadSuppressFrames = 0U;
     drsConsecutiveShaderCompileSuppressFrames = 0U;
+    drsEmptyStage3dTracker.Reset();
     std::lock_guard lock(interpolationPerfMutex);
     interpolationPerf.DrsActive = dynamicResolutionActive;
     interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;
@@ -481,6 +485,9 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   }
   if (drsStageChangedNow && dynamicResolutionActive) {
     dynamicResolution.NotifyStageChange();
+  }
+  if (drsStageChangedNow) {
+    drsEmptyStage3dTracker.Reset();
   }
   const auto drsGpuStats = apiPointer->GetNativePicaBackendStats();
   bool uploadBurstNow = false;
@@ -556,13 +563,25 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
       drsScene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect ||
       drsScene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo ||
       drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Menu;
-  const bool non3dOrTransitionNow =
-      !Sm3dlNativeGame::Sm3dlPicaLastPictureHad3dDraws() ||
+  const bool has3dDrawsNow = Sm3dlNativeGame::Sm3dlPicaLastPictureHad3dDraws();
+  const bool loadingModeNow = Sm3dlNativeGame::IsLoadingModeMarker(drsModeName);
+  const bool fadeOrTransitionNow =
       sceneTransitionActiveForRender.load(std::memory_order_acquire) ||
       upperFadeActiveForRender.load(std::memory_order_acquire);
+  const bool non3dOrTransitionNow =
+      !has3dDrawsNow || fadeOrTransitionNow || loadingModeNow;
+  const bool transientHoldNow =
+      warmupOrUploadActive || autoSaveDrsGrace || pauseOrResumeGrace ||
+      screenshotDrsGrace;
+  const bool emptyStage3dActive =
+      drsStageHooks.CurrentStageName != nullptr &&
+      drsEmptyStage3dTracker.ObserveFrame(
+          drsStageView.empty(), has3dDrawsNow,
+          fastLoadActiveOrGrace || fadeOrTransitionNow || loadingModeNow,
+          transientHoldNow);
   const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
       fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr,
-      drsStageName, drsActiveNonStageScene,
+      drsStageName, drsActiveNonStageScene || emptyStage3dActive,
       autoSaveDrsGrace || pauseOrResumeGrace || screenshotDrsGrace,
       non3dOrTransitionNow, warmupOrUploadActive);
   Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
@@ -1041,6 +1060,10 @@ void NativeA32WindowSession::ObserveFrameSpike(uint8_t frameKind,
     spikePending->SvcTopMs =
         static_cast<float>(hitchGuestSpike.MaxSvcNanoseconds) / 1.0e6F;
     spikePending->SvcTopName = hitchGuestSpike.MaxSvcName;
+    spikePending->InputDelayMs =
+        hitchInputDelayMs > 0.0 ? static_cast<float>(hitchInputDelayMs) : 0.0F;
+    spikePending->DelayCapMs = static_cast<float>(hitchDelayCapMs);
+    spikePending->PassBusyHighWaterMs = static_cast<float>(hitchPassBusyHighWaterMs);
     (void)Sm3dlNativeGame::ObserveFrameSpike(*spikePending, spikePendingPeriodMs,
                                              spikeTotals, spikeRing);
     spikePending.reset();

@@ -167,6 +167,7 @@ inline constexpr uint32_t kDrsPrepassToggleGraceFrames = 4U;
 // 60 Hz presentation (e.g. native 60 FPS non-stage 3D menus/maps inside a
 // 30->60 interpolated session) and apply the single-refresh 16.67 ms budget.
 inline constexpr uint32_t kDrsUnpairedNativeStepThreshold = 4U;
+inline constexpr uint32_t kDrsEmptyStageActive3dThreshold = 30U;
 
 // Tracks depth-prepass Trial/Check blocks and prepass ON/OFF toggle transitions
 // so DRS sampling skips probe/transition frames (while still letting the
@@ -232,6 +233,36 @@ struct DynamicResolutionPairingTracker {
       UnpairedNativeActive = true;
     }
     return UnpairedNativeActive;
+  }
+};
+
+struct DynamicResolutionEmptyStage3dTracker {
+  uint32_t ConsecutiveActive3dFrames = 0U;
+  bool Active3dEmptyStage = false;
+
+  void Reset() noexcept {
+    ConsecutiveActive3dFrames = 0U;
+    Active3dEmptyStage = false;
+  }
+
+  [[nodiscard]] bool ObserveFrame(bool stageNameEmpty,
+                                  bool has3dDraws,
+                                  bool hardResetCondition,
+                                  bool transientHoldCondition) noexcept {
+    if (!stageNameEmpty || !has3dDraws || hardResetCondition) {
+      Reset();
+      return false;
+    }
+    if (transientHoldCondition) {
+      return Active3dEmptyStage;
+    }
+    if (ConsecutiveActive3dFrames < kDrsEmptyStageActive3dThreshold) {
+      ++ConsecutiveActive3dFrames;
+    }
+    if (ConsecutiveActive3dFrames >= kDrsEmptyStageActive3dThreshold) {
+      Active3dEmptyStage = true;
+    }
+    return Active3dEmptyStage;
   }
 };
 
@@ -429,6 +460,29 @@ inline void ApplyDynamicResolutionBackendProfile(
     return false;
   const std::string_view view(modeMarker);
   constexpr std::string_view kNeedle = "pause";
+  if (view.size() < kNeedle.size())
+    return false;
+  for (size_t i = 0U; i + kNeedle.size() <= view.size(); ++i) {
+    bool match = true;
+    for (size_t j = 0U; j < kNeedle.size(); ++j) {
+      const char c = view[i + j];
+      const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+      if (lower != kNeedle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match)
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsLoadingModeMarker(const char *modeMarker) noexcept {
+  if (modeMarker == nullptr || modeMarker[0] == '\0')
+    return false;
+  const std::string_view view(modeMarker);
+  constexpr std::string_view kNeedle = "load";
   if (view.size() < kNeedle.size())
     return false;
   for (size_t i = 0U; i + kNeedle.size() <= view.size(); ++i) {

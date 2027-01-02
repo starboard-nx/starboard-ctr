@@ -2005,6 +2005,67 @@ void TestPairPressureLeavesOnTimePairsUntouched() {
   CHECK(tracked.Level() == 0U);
 }
 
+void TestEmptyStage3dTrackerAndLoadingMarker() {
+  using Sm3dlNativeGame::DynamicResolutionEmptyStage3dTracker;
+  using Sm3dlNativeGame::IsLoadingModeMarker;
+  using Sm3dlNativeGame::kDrsEmptyStageActive3dThreshold;
+  using Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample;
+
+  static_assert(kDrsEmptyStageActive3dThreshold == 30U);
+
+  // IsLoadingModeMarker: case-insensitive "load" detection.
+  CHECK(!IsLoadingModeMarker(nullptr));
+  CHECK(!IsLoadingModeMarker(""));
+  CHECK(!IsLoadingModeMarker("gameplay"));
+  CHECK(!IsLoadingModeMarker("cutscene"));
+  CHECK(IsLoadingModeMarker("loading"));
+  CHECK(IsLoadingModeMarker("AreaLoad"));
+  CHECK(IsLoadingModeMarker("SCENE_LOADING"));
+
+  // DynamicResolutionEmptyStage3dTracker:
+  // 1) 29 clean empty-stage 3D frames stay false; frame 30 activates true.
+  DynamicResolutionEmptyStage3dTracker tracker;
+  for (uint32_t f = 1U; f < kDrsEmptyStageActive3dThreshold; ++f) {
+    CHECK(!tracker.ObserveFrame(true, true, false, false));
+    CHECK(tracker.ConsecutiveActive3dFrames == f);
+  }
+  // Transient hold before threshold preserves streak without advancing or resetting.
+  CHECK(!tracker.ObserveFrame(true, true, false, true));
+  CHECK(tracker.ConsecutiveActive3dFrames == kDrsEmptyStageActive3dThreshold - 1U);
+  CHECK(!tracker.Active3dEmptyStage);
+
+  // 30th clean frame activates empty-stage 3D DRS sampling.
+  CHECK(tracker.ObserveFrame(true, true, false, false));
+  CHECK(tracker.ConsecutiveActive3dFrames == kDrsEmptyStageActive3dThreshold);
+  CHECK(tracker.Active3dEmptyStage);
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "", true, false, false, false));
+
+  // Transient hold after threshold preserves active state.
+  CHECK(tracker.ObserveFrame(true, true, false, true));
+  CHECK(tracker.Active3dEmptyStage);
+  CHECK(tracker.ConsecutiveActive3dFrames == kDrsEmptyStageActive3dThreshold);
+
+  // Hard resets clear immediately:
+  // (a) Non-empty stage name.
+  {
+    auto t = tracker;
+    CHECK(!t.ObserveFrame(false, true, false, false));
+    CHECK(t.ConsecutiveActive3dFrames == 0U && !t.Active3dEmptyStage);
+  }
+  // (b) No 3D draws (2D card/menu).
+  {
+    auto t = tracker;
+    CHECK(!t.ObserveFrame(true, false, false, false));
+    CHECK(t.ConsecutiveActive3dFrames == 0U && !t.Active3dEmptyStage);
+  }
+  // (c) Hard reset condition (fade/transition, FastLoad, or loading mode).
+  {
+    auto t = tracker;
+    CHECK(!t.ObserveFrame(true, true, true, false));
+    CHECK(t.ConsecutiveActive3dFrames == 0U && !t.Active3dEmptyStage);
+  }
+}
+
 int main() {
   TestPairPressureHelperMatchesTheFlightLogs();
   TestPairPressureTrackerStreak();
@@ -2028,6 +2089,7 @@ int main() {
   TestPrepassTrialAndToggleDrsExemption();
   TestUnpairedNative60HzBudgetSwitching();
   TestUploadBurstAndWarmupSuppression();
+  TestEmptyStage3dTrackerAndLoadingMarker();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();

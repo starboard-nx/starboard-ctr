@@ -1709,6 +1709,14 @@ bool WithSm3dlPicaVulkanDrawView(
                   plan.PreEvaluatedClipPositions.data(),
                   plan.PreEvaluatedClipPositionCount)
             : std::span<const std::array<float, 4>>{};
+    if (!hasVertexOverride && plan.PreEvaluatedClipPositionCount != 0U &&
+        plan.PreEvaluatedPrimaryColorMask != 0U) {
+        draw.PreEvaluatedPrimaryColor = plan.PreEvaluatedPrimaryColor;
+        draw.PreEvaluatedPrimaryColorMask = plan.PreEvaluatedPrimaryColorMask;
+    } else {
+        draw.PreEvaluatedPrimaryColor = {};
+        draw.PreEvaluatedPrimaryColorMask = 0U;
+    }
     draw.NormquatCanonicalized = canonicalizeNormquat;
     if (!minimalView) {
         draw.FragmentFeatures.SurfaceColorResponse = plan.FragmentFeatures.SurfaceColorResponse;

@@ -2883,6 +2883,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     plan.VertexCount = submission.State.VertexInput.VertexCount;
     if (plan.VertexCount == 0U) {
         plan.PreEvaluatedClipPositionCount = 0U;
+        plan.PreEvaluatedPrimaryColorMask = 0U;
         plan.Indexed = false;
         plan.IndicesAre16Bit = false;
         plan.BaseVertex = 0;
@@ -3265,6 +3266,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     }
     if constexpr (PreparationOnly) {
         plan.PreEvaluatedClipPositionCount = 0U;
+        plan.PreEvaluatedPrimaryColorMask = 0U;
         plan.GeometryIdentity = 0U;
         plan.GeometryContentVersion = 0U;
         plan.GeometryIdentityAvailable = false;
@@ -3273,6 +3275,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     }
     FinalizeGeometryContract(plan, submission.State.Topology, l1, useNewCaches);
     plan.PreEvaluatedClipPositionCount = 0U;
+    plan.PreEvaluatedPrimaryColorMask = 0U;
     {
         // Pre-evaluate PICA clip positions for tiny DepthCompare=Always clear-quad
         // candidates (3..6 vertices) so the backend can promote fullscreen clear
@@ -3326,38 +3329,36 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             blendAllowsClear &&
             vs.ProgramWordCount > 0U && vs.ProgramWordCount <= vs.Program.size() &&
             submission.State.ShaderInterface.VertexMainOffset < vs.ProgramWordCount) {
-            uint8_t posReg = 0U;
-            std::array<uint8_t, 4> posComp{0U, 1U, 2U, 3U};
-            bool posFound = false;
+            struct SemSlot {
+                bool Present = false;
+                uint8_t Reg = 0U;
+                uint8_t Comp = 0U;
+            };
+            std::array<SemSlot, 4> posSem{};
+            std::array<SemSlot, 4> colorSem{};
             uint32_t outMask = submission.Packet.Registers[0x2BDU] & 0xFFFFU;
             unsigned mapIndex = 0U;
             while (outMask != 0U && mapIndex < 7U) {
                 const unsigned reg = static_cast<unsigned>(std::countr_zero(outMask));
                 outMask &= outMask - 1U;
                 const uint32_t map = submission.Packet.Registers[0x050U + mapIndex++];
-                if ((map & 0x1F1F1F1FU) == 0x03020100U) {
-                    posReg = static_cast<uint8_t>(reg);
-                    posComp = {0U, 1U, 2U, 3U};
-                    posFound = true;
-                    break;
-                }
-                uint8_t seenMask = 0U;
-                std::array<uint8_t, 4> comp{0U, 1U, 2U, 3U};
                 for (unsigned c = 0U; c < 4U; ++c) {
                     const uint32_t sem = (map >> (c * 8U)) & 0x1FU;
                     if (sem < 4U) {
-                        comp[sem] = static_cast<uint8_t>(c);
-                        seenMask |= static_cast<uint8_t>(1U << sem);
+                        posSem[sem] = {true, static_cast<uint8_t>(reg), static_cast<uint8_t>(c)};
+                    } else if (sem >= 8U && sem <= 11U) {
+                        colorSem[sem - 8U] = {true, static_cast<uint8_t>(reg), static_cast<uint8_t>(c)};
                     }
                 }
-                if (seenMask == 0x0FU) {
-                    posReg = static_cast<uint8_t>(reg);
-                    posComp = comp;
-                    posFound = true;
-                    break;
-                }
             }
+            const bool posFound =
+                posSem[0].Present && posSem[1].Present && posSem[2].Present && posSem[3].Present &&
+                posSem[1].Reg == posSem[0].Reg && posSem[2].Reg == posSem[0].Reg &&
+                posSem[3].Reg == posSem[0].Reg;
             if (posFound) {
+                const uint8_t posReg = posSem[0].Reg;
+                const std::array<uint8_t, 4> posComp{
+                    posSem[0].Comp, posSem[1].Comp, posSem[2].Comp, posSem[3].Comp};
                 std::array<std::array<float, 4>, 96> vsFloatUniforms{};
                 vs.FloatUniforms.CopyTo(vsFloatUniforms);
                 PicaVertexProgramCpuInput cpuIn{};
@@ -3374,6 +3375,59 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 cpuIn.SwizzleIdentity = vs.Swizzles.MutationIdentity();
                 PicaVertexProgramOutputSession clearSession;
                 const bool sessionOk = clearSession.Init(cpuIn, posReg);
+
+                // Only allocate extra VS output sessions for PrimaryColor when color
+                // writes are enabled, fragment lighting is off, and TEV reads src 0.
+                const bool tevReadsPrimaryColor = [&]() noexcept -> bool {
+                    if (!plan.FragmentShader.TevProgramValid) {
+                        return true;
+                    }
+                    const auto& stages = plan.FragmentShader.Uniforms.TevProgram.Stages;
+                    for (size_t s = 0U; s < stages.size(); ++s) {
+                        const uint32_t srcWord = stages[s][0];
+                        for (uint32_t inp = 0U; inp < 3U; ++inp) {
+                            if (((srcWord >> (inp * 4U)) & 0xFU) == 0U ||
+                                ((srcWord >> (16U + inp * 4U)) & 0xFU) == 0U) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }();
+                bool evalPrimaryColor =
+                    sessionOk && (om.ColorWriteMask & 0xFU) != 0U &&
+                    !plan.FragmentFeatures.FragmentLightingEnabled &&
+                    tevReadsPrimaryColor;
+                std::array<uint8_t, 4> extraColorRegs{};
+                size_t extraColorRegCount = 0U;
+                std::array<uint8_t, 4> colorRegSlot{0xFFU, 0xFFU, 0xFFU, 0xFFU};
+                std::array<PicaVertexProgramOutputSession, 4> extraColorSessions;
+                if (evalPrimaryColor) {
+                    for (size_t ch = 0U; ch < 4U; ++ch) {
+                        if (!colorSem[ch].Present || colorSem[ch].Reg == posReg) {
+                            continue;
+                        }
+                        size_t foundSlot = extraColorRegCount;
+                        for (size_t k = 0U; k < extraColorRegCount; ++k) {
+                            if (extraColorRegs[k] == colorSem[ch].Reg) {
+                                foundSlot = k;
+                                break;
+                            }
+                        }
+                        if (foundSlot == extraColorRegCount) {
+                            extraColorRegs[extraColorRegCount] = colorSem[ch].Reg;
+                            if (!extraColorSessions[extraColorRegCount].Init(cpuIn, colorSem[ch].Reg)) {
+                                evalPrimaryColor = false;
+                                break;
+                            }
+                            ++extraColorRegCount;
+                        }
+                        colorRegSlot[ch] = static_cast<uint8_t>(foundSlot);
+                    }
+                }
+                uint8_t primaryConstMask = evalPrimaryColor ? 0xFU : 0U;
+                std::array<float, 4> refPrimaryColor{1.0F, 1.0F, 1.0F, 1.0F};
+
                 bool allOk = sessionOk;
                 for (size_t item = 0U; allOk && item < count; ++item) {
                     uint32_t idx = static_cast<uint32_t>(item);
@@ -3473,9 +3527,49 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     plan.PreEvaluatedClipPositions[item] = {
                         rawOut[posComp[0]], rawOut[posComp[1]],
                         rawOut[posComp[2]], rawOut[posComp[3]]};
+                    if (evalPrimaryColor && primaryConstMask != 0U) {
+                        std::array<std::array<float, 4>, 4> extraColorOuts{};
+                        for (size_t k = 0U; k < extraColorRegCount; ++k) {
+                            if (!extraColorSessions[k].Eval(vsInputs, extraColorOuts[k])) {
+                                evalPrimaryColor = false;
+                                primaryConstMask = 0U;
+                                break;
+                            }
+                        }
+                        if (evalPrimaryColor) {
+                            for (size_t ch = 0U; ch < 4U; ++ch) {
+                                if ((primaryConstMask & (1U << ch)) == 0U) {
+                                    continue;
+                                }
+                                float rawC = 1.0F;
+                                if (colorSem[ch].Present) {
+                                    if (colorSem[ch].Reg == posReg) {
+                                        rawC = rawOut[colorSem[ch].Comp];
+                                    } else {
+                                        rawC = extraColorOuts[colorRegSlot[ch]][colorSem[ch].Comp];
+                                    }
+                                }
+                                if (!std::isfinite(rawC)) {
+                                    primaryConstMask &= static_cast<uint8_t>(~(1U << ch));
+                                    continue;
+                                }
+                                // Match PICA VS clamp: pica_primary_color = min(abs(raw), 1.0).
+                                const float clampedC = std::min(std::fabs(rawC), 1.0F);
+                                if (item == 0U) {
+                                    refPrimaryColor[ch] = clampedC;
+                                } else if (std::fabs(clampedC - refPrimaryColor[ch]) > 1.0e-5F) {
+                                    primaryConstMask &= static_cast<uint8_t>(~(1U << ch));
+                                }
+                            }
+                        }
+                    }
                 }
                 if (allOk) {
                     plan.PreEvaluatedClipPositionCount = static_cast<uint8_t>(count);
+                    if (evalPrimaryColor && primaryConstMask != 0U) {
+                        plan.PreEvaluatedPrimaryColorMask = primaryConstMask;
+                        plan.PreEvaluatedPrimaryColor = refPrimaryColor;
+                    }
                 }
             }
         }

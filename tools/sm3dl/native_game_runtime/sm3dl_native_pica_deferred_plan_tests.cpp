@@ -2025,6 +2025,107 @@ void TestWave37PrimaryAlphaCacheClearQuadAndEarlyConstWProbe() {
         }
     }
 
+    // 2b. Wave H6A-2: Clear-quad pre-evaluation proves exact constant PrimaryColor
+    //     (TEV src == 0) across all vertices and rejects per-vertex gradients cleanly.
+    {
+        auto makeColorClearSub = [](uint64_t id,
+                                    const std::array<std::array<float, 4>, 4>& colors) {
+            Sm3dlPicaDrawSubmission sub = MakeSubmission(id, 0U, 0x18100000U, false);
+            sub.State.Topology = Sm3dlPicaPrimitiveTopology::TriangleStrip;
+            sub.State.VertexInput.Indexed = false;
+            sub.State.VertexInput.VertexCount = 4U;
+            sub.State.OutputMerger.FragmentOperationMode = 0U;
+            sub.State.OutputMerger.ColorWriteMask = 0xFU;
+            sub.State.OutputMerger.Depth.TestEnabled = true;
+            sub.State.OutputMerger.Depth.WriteEnabled = true;
+            sub.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Always;
+            sub.State.OutputMerger.Blend.Enabled = false;
+            sub.State.ShaderInterface.OutputMask = 0x3U;
+            sub.State.ShaderInterface.VertexMainOffset = 0U;
+            sub.State.ShaderInterface.InputRegisterByAttribute[0] = 0U;
+            sub.State.ShaderInterface.InputRegisterByAttribute[1] = 1U;
+            sub.Packet.Registers[0x04FU] = 1U;
+            sub.Packet.Registers[0x050U] = 0x03020100U;
+            sub.Packet.Registers[0x051U] = 0x0B0A0908U; // o1 = PrimaryColor RGBA
+            sub.Packet.Registers[0x2BDU] = 0x3U;
+            // TEV stage 0 reads src 0 (PrimaryColor) for RGB and A.
+            sub.Packet.Registers[0x0C0U] = 0U;
+            const uint32_t kIdSwiz = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+            sub.Packet.VertexShader.Swizzles[0] = kIdSwiz;
+            sub.Packet.VertexShader.SwizzleWordCount = 1U;
+            sub.Packet.VertexShader.Program[0] = (0x13U << 26U) | (0U << 21U) | (0U << 12U) | 0U; // MOV o0, v0
+            sub.Packet.VertexShader.Program[1] = (0x13U << 26U) | (1U << 21U) | (1U << 12U) | 0U; // MOV o1, v1
+            sub.Packet.VertexShader.Program[2] = 0x22U << 26U; // END
+            sub.Packet.VertexShader.ProgramWordCount = 3U;
+
+            struct PosColorVert {
+                std::array<float, 4> Pos;
+                std::array<float, 4> Color;
+            };
+            const std::array<std::array<float, 4>, 4> corners{{
+                {-1.0F, -1.0F, 0.5F, 1.0F},
+                { 1.0F, -1.0F, 0.5F, 1.0F},
+                {-1.0F,  1.0F, 0.5F, 1.0F},
+                { 1.0F,  1.0F, 0.5F, 1.0F},
+            }};
+            std::array<PosColorVert, 4> verts{};
+            for (size_t i = 0U; i < 4U; ++i) {
+                verts[i] = {corners[i], colors[i]};
+            }
+            for (auto& res : sub.Resources) {
+                if (res.Kind == Sm3dlPicaResourceKind::VertexLoader && res.Slot == 0U) {
+                    auto vb = std::make_shared<std::vector<uint8_t>>(sizeof(verts));
+                    std::memcpy(vb->data(), verts.data(), sizeof(verts));
+                    res.SharedBytes = std::move(vb);
+                    res.SharedByteOffset = 0U;
+                    res.SharedByteSize = sizeof(verts);
+                    res.Bytes.clear();
+                }
+            }
+            sub.State.VertexInput.AttributeCount = 2U;
+            sub.State.VertexInput.Attributes[0] = {Sm3dlPicaVertexFormat::Float, 4U, false};
+            sub.State.VertexInput.Attributes[1] = {Sm3dlPicaVertexFormat::Float, 4U, false};
+            sub.State.VertexInput.Loaders[0].ByteStride = sizeof(PosColorVert);
+            sub.State.VertexInput.Loaders[0].ComponentCount = 2U;
+            sub.State.VertexInput.Loaders[0].Components[0] = 0U;
+            sub.State.VertexInput.Loaders[0].Components[1] = 1U;
+            return sub;
+        };
+
+        const std::array<float, 4> kConstRgba{0.25F, 0.50F, 0.75F, 1.00F};
+        const std::array<std::array<float, 4>, 4> constColors{
+            kConstRgba, kConstRgba, kConstRgba, kConstRgba};
+        Sm3dlPicaVulkanShaderSourceCache cache;
+        std::string err;
+
+        // Constant per-vertex RGBA proves all 4 channels constant.
+        {
+            Sm3dlPicaDrawSubmission sub = makeColorClearSub(9003U, constColors);
+            Sm3dlPicaVulkanDrawPlan plan;
+            Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+            Require(plan.PreEvaluatedClipPositionCount == 4U &&
+                        plan.PreEvaluatedPrimaryColorMask == 0xFU &&
+                        std::fabs(plan.PreEvaluatedPrimaryColor[0] - 0.25F) < 1.0e-5F &&
+                        std::fabs(plan.PreEvaluatedPrimaryColor[1] - 0.50F) < 1.0e-5F &&
+                        std::fabs(plan.PreEvaluatedPrimaryColor[2] - 0.75F) < 1.0e-5F &&
+                        std::fabs(plan.PreEvaluatedPrimaryColor[3] - 1.00F) < 1.0e-5F,
+                    "Wave H6A-2: constant PrimaryColor clear quad must prove mask 0xF and exact RGBA");
+        }
+
+        // Varying vertex 3 R channel (0.25 -> 0.50) clears R bit while preserving GBA bits.
+        {
+            auto gradColors = constColors;
+            gradColors[3][0] = 0.50F;
+            Sm3dlPicaDrawSubmission sub = makeColorClearSub(9004U, gradColors);
+            Sm3dlPicaVulkanDrawPlan plan;
+            Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+            Require(plan.PreEvaluatedClipPositionCount == 4U &&
+                        (plan.PreEvaluatedPrimaryColorMask & 0x1U) == 0U &&
+                        (plan.PreEvaluatedPrimaryColorMask & 0xEU) == 0xEU,
+                    "Wave H6A-2: gradient vertex color must clear varying R bit without false positive");
+        }
+    }
+
     // 3. CtrWidescreenMeasureDetail::MeasureNdcFastUncached early 5-vertex streaming
     //    requireConstantW probe for large (>16 vertex) draws.
     {
