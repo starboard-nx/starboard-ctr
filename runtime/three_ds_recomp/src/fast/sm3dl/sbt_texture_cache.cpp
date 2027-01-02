@@ -2332,7 +2332,33 @@ uint64_t ScanSbtCacheBytes(const std::filesystem::path& cacheDir) noexcept {
     return total;
 }
 
-uint64_t EnforceSbtCacheQuota(const std::filesystem::path& cacheDir, uint64_t maxBytes) noexcept {
+namespace {
+[[nodiscard]] bool ParseSbtFilenameHash(std::string_view name, uint64_t& outHash) noexcept {
+    if (name.size() != 20U || !name.ends_with(".sbt")) {
+        return false;
+    }
+    uint64_t value = 0U;
+    for (size_t i = 0U; i < 16U; ++i) {
+        const char ch = name[i];
+        uint64_t digit = 0U;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<uint64_t>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            digit = static_cast<uint64_t>(10 + (ch - 'a'));
+        } else if (ch >= 'A' && ch <= 'F') {
+            digit = static_cast<uint64_t>(10 + (ch - 'A'));
+        } else {
+            return false;
+        }
+        value = (value << 4U) | digit;
+    }
+    outHash = value;
+    return true;
+}
+} // namespace
+
+uint64_t EnforceSbtCacheQuota(const std::filesystem::path& cacheDir, uint64_t maxBytes,
+                              const std::unordered_set<uint64_t>* protectedSrcPathHashes) noexcept {
     if (cacheDir.empty() || maxBytes == 0U) {
         return 0U;
     }
@@ -2363,7 +2389,14 @@ uint64_t EnforceSbtCacheQuota(const std::filesystem::path& cacheDir, uint64_t ma
         int64_t mtime = 0;
         if (QueryFileSizeAndMtime(dirEntry.path(), sz, mtime)) {
             totalBytes += sz;
-            entries.push_back({dirEntry.path(), sz, mtime});
+            uint64_t fileHash = 0U;
+            const bool isProtected =
+                protectedSrcPathHashes != nullptr &&
+                ParseSbtFilenameHash(name, fileHash) &&
+                protectedSrcPathHashes->contains(fileHash);
+            if (!isProtected) {
+                entries.push_back({dirEntry.path(), sz, mtime});
+            }
         }
     }
     if (totalBytes <= maxBytes) {

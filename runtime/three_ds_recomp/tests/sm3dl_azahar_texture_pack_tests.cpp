@@ -6852,6 +6852,57 @@ TEST_F(Sm3dlAzaharTexturePackTest, EagerTexCachePrecleanRunsAtStartupWithoutEnco
     }
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, DeferredTexCachePrecleanWaitsUntilBootPrepDone) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "deferred_preclean_pack";
+    const auto cacheDir = Root / "deferred_preclean_cache";
+    std::filesystem::create_directories(packDir);
+    std::filesystem::create_directories(cacheDir);
+
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Deferred Preclean Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    const auto orphan = cacheDir / "0123456789abcdef.sbt.tmp";
+    const auto keep = cacheDir / "0123456789abcdef.sbt";
+    {
+        std::ofstream f1(orphan, std::ios::binary);
+        f1 << "partial";
+        std::ofstream f2(keep, std::ios::binary);
+        f2 << "valid";
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+        .TextureCacheEnabled = true,
+        .TextureCacheDirectory = cacheDir,
+        .TextureCacheMaxBytes = 64ULL << 20,
+        .DeferTexCachePrecleanUntilBootDone = true,
+    });
+    rt.WaitForPendingLoads();
+    rt.WaitForPendingTexCacheEncodes();
+    EXPECT_TRUE(std::filesystem::exists(orphan));
+    EXPECT_TRUE(std::filesystem::exists(keep));
+
+    rt.NotifyBootPreparationDone();
+    rt.WaitForPendingTexCacheEncodes();
+    EXPECT_FALSE(std::filesystem::exists(orphan));
+    EXPECT_TRUE(std::filesystem::exists(keep));
+
+    // Safe to call NotifyBootPreparationDone() multiple times.
+    rt.NotifyBootPreparationDone();
+    rt.WaitForPendingTexCacheEncodes();
+    rt.Shutdown();
+}
+
 TEST_F(Sm3dlAzaharTexturePackTest, OverlayCacheRaisedTransientBudgetSupportsLargeAndManySmallUiIcons) {
     using namespace Sm3dl::Renderer;
 

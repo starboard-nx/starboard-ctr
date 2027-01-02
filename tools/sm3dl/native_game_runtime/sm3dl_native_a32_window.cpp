@@ -40,7 +40,8 @@ namespace Sm3dlA32Window {
 #if defined(__SWITCH__)
 namespace {
 bool IsCoalescedIntermediateBootStage(std::string_view stage) noexcept {
-  return stage == "process_image_mounted" ||
+  return stage == "manifest_loaded" ||
+         stage == "process_image_mounted" ||
          stage == "host_context_initialized" ||
          stage == "opengl_renderer_initialized" ||
          stage == "ui_runtime_initialized" ||
@@ -176,8 +177,8 @@ void WriteSwitchBootStage(const char* stage) {
   (void)Sm3dlNativeGame::RecordBootTimelineStage(stageView);
   // Coalesce SD truncates: record every milestone in the in-memory boot timeline
   // and stderr immediately, and only flush boot-status.txt to SD at key
-  // milestones (manifest_loaded, runtime_running, preparation_done, and
-  // exit/error) so cold boot avoids ~10 synchronous microSD truncates.
+  // milestones (runtime_running, preparation_done, and exit/error) so cold
+  // boot avoids ~11 synchronous microSD truncates.
   if (IsCoalescedIntermediateBootStage(stageView)) {
     return;
   }
@@ -237,14 +238,12 @@ void WriteSwitchBootStage(const char* stage) {
 
   const std::string statusPath = titleId.SwitchPath("boot-status.txt");
   std::string body = payload.str();
-  // Cold-boot manifest_loaded (right after main() already synced status=launching
-  // + plugin range) and live-loop receipts ("runtime_running", "preparation_done")
-  // write off Core 0 on a background thread so microSD truncates never stall
-  // cold boot or spike a rendered frame; exit/error stages drain and flush
-  // synchronously, and ~NativeA32WindowSession() drains before returning to main().
+  // Live-loop receipts ("runtime_running", "preparation_done") write off Core 0
+  // on a background thread so microSD truncates never spike a rendered frame;
+  // exit/error stages drain and flush synchronously, and
+  // ~NativeA32WindowSession() drains before returning to main().
   auto& asyncWriter = SwitchBootStatusAsyncWriter();
   const bool asyncStage =
-      stageView == "manifest_loaded" ||
       stageView == "runtime_running" ||
       stageView == "preparation_done";
   if (asyncStage) {

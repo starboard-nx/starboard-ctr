@@ -5321,23 +5321,118 @@ void TestDeko3dConfigDirIndex() {
   const fs::path root = fs::temp_directory_path() / "sm3dl_deko3d_config_index_test";
   std::error_code ec;
   fs::remove_all(root, ec);
-  fs::create_directories(root / "config", ec);
+  fs::create_directories(root / "config" / "subdir_entry", ec);
   {
-    std::ofstream out(root / "config" / "fxaa");
-    out << "1\n";
+    std::ofstream out(root / "config" / "fxaa", std::ios::binary);
+    out << "1\nsecond_line\n";
+  }
+  {
+    std::ofstream emptyOut(root / "config" / "deko3d_cutout_prepass", std::ios::binary);
+  }
+  const std::string largeA(5000U, 'a');
+  const std::string largeB(5000U, 'b');
+  {
+    std::ofstream largeOut(root / "config" / "large_cfg", std::ios::binary);
+    largeOut << largeA;
   }
   Fast::Deko3d::SetSwitchRootDir(root.string());
   Require(Fast::Deko3d::ConfigFilePresent("fxaa"), "existing config/fxaa detected");
   Require(Fast::Deko3d::ConfigFilePresent("config/fxaa"), "config/ prefix stripped cleanly");
   Require(!Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "missing config/deko3d_zcull avoided without SD open");
-  // Live file creation tracked via NoteConfigFileChange without rescanning.
-  Fast::Deko3d::NoteConfigFileChange((root / "config" / "deko3d_zcull").string(), true);
-  Require(Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "NoteConfigFileChange adds new config entry");
+
+  // Absent state.
+  {
+    bool readable = true;
+    const auto line = Fast::Deko3d::ReadConfigFirstLineCached("deko3d_zcull", &readable);
+    const auto snap = Fast::Deko3d::ReadConfigFileSnapshot("deko3d_zcull");
+    Require(snap.State == Fast::Deko3d::ConfigFileState::Absent && !snap.Present() &&
+                !snap.Readable() && !readable && !line.has_value(),
+            "missing config file returns Absent snapshot");
+  }
+
+  // Empty 0-byte opt-in file: Readable() == true, FirstLine() == nullopt.
+  {
+    bool readable = false;
+    const auto line = Fast::Deko3d::ReadConfigFirstLineCached("deko3d_cutout_prepass", &readable);
+    const auto snap = Fast::Deko3d::ReadConfigFileSnapshot("deko3d_cutout_prepass");
+    Require(snap.State == Fast::Deko3d::ConfigFileState::Empty && snap.Present() &&
+                snap.Readable() && readable && !line.has_value(),
+            "empty config file preserves Readable()==true and FirstLine()==nullopt");
+  }
+
+  // Small Text file (<= 4 KiB) is cached in RAM across disk deletion.
+  {
+    bool readable = false;
+    const auto line = Fast::Deko3d::ReadConfigFirstLineCached("fxaa", &readable);
+    Require(readable && line.has_value() && *line == "1",
+            "ReadConfigFirstLineCached returns first line of text config");
+    fs::remove(root / "config" / "fxaa", ec);
+    const auto cachedSnap = Fast::Deko3d::ReadConfigFileSnapshot("fxaa");
+    Require(cachedSnap.State == Fast::Deko3d::ConfigFileState::Text &&
+                cachedSnap.Content == "1\nsecond_line\n" &&
+                cachedSnap.FirstLine().value_or("") == "1",
+            "small config snapshot served from RAM cache without re-opening disk");
+    // Restore fxaa on disk for subsequent invalidation checks.
+    std::ofstream out(root / "config" / "fxaa", std::ios::binary);
+    out << "1\nsecond_line\n";
+  }
+
+  // Large file (> 4 KiB) reads directly without caching in RAM.
+  {
+    const auto snapA = Fast::Deko3d::ReadConfigFileSnapshot("large_cfg");
+    Require(snapA.State == Fast::Deko3d::ConfigFileState::Text && snapA.Content == largeA,
+            ">4 KiB config file reads full content directly");
+    {
+      std::ofstream largeOut(root / "config" / "large_cfg", std::ios::binary | std::ios::trunc);
+      largeOut << largeB;
+    }
+    const auto snapB = Fast::Deko3d::ReadConfigFileSnapshot("large_cfg");
+    Require(snapB.State == Fast::Deko3d::ConfigFileState::Text && snapB.Content == largeB,
+            ">4 KiB config file is not cached and reflects live disk edits");
+  }
+
+  // Directory entry under config/ returns Unreadable cleanly (no crash/OOM).
+  {
+    bool readable = true;
+    const auto line = Fast::Deko3d::ReadConfigFirstLineCached("subdir_entry", &readable);
+    const auto snap = Fast::Deko3d::ReadConfigFileSnapshot("subdir_entry");
+    Require(snap.State == Fast::Deko3d::ConfigFileState::Unreadable && snap.Present() &&
+                !snap.Readable() && !readable && !line.has_value(),
+            "directory entry under config/ returns Unreadable safely");
+  }
+
+  // Live file updates via NoteConfigFileChange (content, empty, nullopt, delete).
+  Fast::Deko3d::NoteConfigFileChange((root / "config" / "deko3d_zcull").string(), true, "2\n");
+  {
+    const auto snap = Fast::Deko3d::ReadConfigFileSnapshot("deko3d_zcull");
+    Require(Fast::Deko3d::ConfigFilePresent("deko3d_zcull") &&
+                snap.State == Fast::Deko3d::ConfigFileState::Text &&
+                snap.FirstLine().value_or("") == "2",
+            "NoteConfigFileChange caches updated text immediately");
+  }
+  Fast::Deko3d::NoteConfigFileChange("deko3d_zcull", true, "");
+  {
+    const auto snap = Fast::Deko3d::ReadConfigFileSnapshot("deko3d_zcull");
+    Require(snap.State == Fast::Deko3d::ConfigFileState::Empty && snap.Readable() &&
+                !snap.FirstLine().has_value(),
+            "NoteConfigFileChange caches empty file state immediately");
+  }
+  Fast::Deko3d::NoteConfigFileChange("deko3d_zcull", true, std::nullopt);
+  {
+    const auto snap = Fast::Deko3d::ReadConfigFileSnapshot("deko3d_zcull");
+    Require(snap.State == Fast::Deko3d::ConfigFileState::Absent,
+            "NoteConfigFileChange with nullopt content evicts RAM cache entry");
+  }
   Fast::Deko3d::NoteConfigFileChange("fxaa", false);
-  Require(!Fast::Deko3d::ConfigFilePresent("fxaa"), "NoteConfigFileChange removes deleted config entry");
-  // Explicit invalidation rescans disk state cleanly.
+  Require(!Fast::Deko3d::ConfigFilePresent("fxaa") &&
+              !Fast::Deko3d::ReadConfigFileSnapshot("fxaa").Present(),
+          "NoteConfigFileChange removes deleted config entry and caches Absent");
+
+  // Explicit invalidation and SetSwitchRootDir rescan disk state cleanly.
   Fast::Deko3d::InvalidateConfigDirIndex();
-  Require(Fast::Deko3d::ConfigFilePresent("fxaa"), "InvalidateConfigDirIndex restores actual disk entry");
+  Require(Fast::Deko3d::ConfigFilePresent("fxaa") &&
+              Fast::Deko3d::ReadConfigFirstLineCached("fxaa").value_or("") == "1",
+          "InvalidateConfigDirIndex restores actual disk entry");
   Require(!Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "InvalidateConfigDirIndex clears transient entry");
   fs::remove_all(root, ec);
   Fast::Deko3d::SetSwitchRootDir(prevRoot);

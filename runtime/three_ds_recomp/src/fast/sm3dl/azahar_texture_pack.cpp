@@ -5104,6 +5104,7 @@ class AzaharTexturePackRuntime::Impl {
             mTexCacheQueuedHashes.clear();
             mTexCacheQueuedBytes = 0U;
             mTexCachePrecleanDir.clear();
+            mDeferredTexCachePrecleanDir.clear();
         }
         clearedTexCacheJobs.clear();
         mTexCacheCv.notify_all();
@@ -5136,6 +5137,7 @@ class AzaharTexturePackRuntime::Impl {
         configuration = NormalizeConfiguration(std::move(configuration));
         std::filesystem::path precleanDir;
         bool shouldPreclean = false;
+        bool deferPreclean = false;
         {
             std::scoped_lock lock(mMutex);
             if (mConfigured && configuration == mConfiguration) return;
@@ -5144,6 +5146,8 @@ class AzaharTexturePackRuntime::Impl {
             mConfiguredAtomic.store(true, std::memory_order_release);
             mLoadCustomAtomic.store(mConfiguration.LoadCustomTextures, std::memory_order_release);
             mLoadPackFontsAtomic.store(mConfiguration.LoadPackFonts, std::memory_order_release);
+            deferPreclean = mConfiguration.DeferTexCachePrecleanUntilBootDone;
+            mDeferTexCacheUntilBootDoneAtomic.store(deferPreclean, std::memory_order_release);
             shouldPreclean = mConfiguration.LoadCustomTextures &&
                              mConfiguration.TextureCacheEnabled &&
                              !mConfiguration.TextureCacheDirectory.empty();
@@ -5216,7 +5220,19 @@ class AzaharTexturePackRuntime::Impl {
         }
         ClearTexCacheQueue();
         if (shouldPreclean && !precleanDir.empty()) {
-            ScheduleTexCachePreclean(std::move(precleanDir));
+            if (deferPreclean && !mBootPrepDoneAtomic.load(std::memory_order_acquire)) {
+                std::scoped_lock lock(mTexCacheMutex);
+                mDeferredTexCachePrecleanDir = std::move(precleanDir);
+            } else {
+                {
+                    std::scoped_lock lock(mTexCacheMutex);
+                    mDeferredTexCachePrecleanDir.clear();
+                }
+                ScheduleTexCachePreclean(std::move(precleanDir));
+            }
+        } else {
+            std::scoped_lock lock(mTexCacheMutex);
+            mDeferredTexCachePrecleanDir.clear();
         }
     }
 
@@ -6938,6 +6954,20 @@ class AzaharTexturePackRuntime::Impl {
     }
     bool TransitionCurtainDrainActive() const noexcept {
         return mTransitionCurtainDrainAtomic.load(std::memory_order_acquire);
+    }
+    void NotifyBootPreparationDone() noexcept {
+        mBootPrepDoneAtomic.store(true, std::memory_order_release);
+        std::filesystem::path deferredDir;
+        {
+            std::scoped_lock lock(mTexCacheMutex);
+            deferredDir = std::move(mDeferredTexCachePrecleanDir);
+            mDeferredTexCachePrecleanDir.clear();
+        }
+        if (!deferredDir.empty()) {
+            ScheduleTexCachePreclean(std::move(deferredDir));
+        } else {
+            mTexCacheCv.notify_all();
+        }
     }
     bool HasPendingLoads() const noexcept {
         return mHasPendingLoadsAtomic.load(std::memory_order_acquire);
@@ -8674,7 +8704,9 @@ class AzaharTexturePackRuntime::Impl {
     }
 
     [[nodiscard]] bool ShouldYieldTexCache() const noexcept {
-        return mHasPendingDemandLoadsAtomic.load(std::memory_order_acquire) ||
+        return (mDeferTexCacheUntilBootDoneAtomic.load(std::memory_order_acquire) &&
+                !mBootPrepDoneAtomic.load(std::memory_order_acquire)) ||
+               mHasPendingDemandLoadsAtomic.load(std::memory_order_acquire) ||
                mSyncWaiters.load(std::memory_order_acquire) != 0U ||
                mSceneTransitionSyncAtomic.load(std::memory_order_acquire) ||
                mTransitionCurtainDrainAtomic.load(std::memory_order_acquire) ||
@@ -9043,6 +9075,7 @@ class AzaharTexturePackRuntime::Impl {
 #endif
         std::filesystem::path lastCleanedDir;
         uint64_t cachedBytesEstimate = 0U;
+        std::unordered_set<uint64_t> sessionWrittenHashes;
         std::vector<uint8_t> payload;
         std::vector<uint8_t> mipEncoded;
         for (;;) {
@@ -9279,9 +9312,11 @@ class AzaharTexturePackRuntime::Impl {
                                 std::span<const uint8_t>(job.Rgba8->data(), static_cast<size_t>(baseBytes)),
                                 &writtenBytes)) {
                             mTexCacheEncodedAtomic.fetch_add(1U, std::memory_order_acq_rel);
+                            sessionWrittenHashes.insert(job.SrcPathHash);
                             cachedBytesEstimate += writtenBytes;
                             if (cachedBytesEstimate > job.MaxBytes) {
-                                cachedBytesEstimate = EnforceSbtCacheQuota(job.CacheDirectory, job.MaxBytes);
+                                cachedBytesEstimate = EnforceSbtCacheQuota(
+                                    job.CacheDirectory, job.MaxBytes, &sessionWrittenHashes);
                             }
                         }
                     } else {
@@ -9337,9 +9372,11 @@ class AzaharTexturePackRuntime::Impl {
                             if (WriteSbtFileAtomic(job.CacheDirectory, job.SrcPathHash, header, payload,
                                                    &writtenBytes)) {
                                 mTexCacheEncodedAtomic.fetch_add(1U, std::memory_order_acq_rel);
+                                sessionWrittenHashes.insert(job.SrcPathHash);
                                 cachedBytesEstimate += writtenBytes;
                                 if (cachedBytesEstimate > job.MaxBytes) {
-                                    cachedBytesEstimate = EnforceSbtCacheQuota(job.CacheDirectory, job.MaxBytes);
+                                    cachedBytesEstimate = EnforceSbtCacheQuota(
+                                        job.CacheDirectory, job.MaxBytes, &sessionWrittenHashes);
                                 }
                             }
                         }
@@ -9396,6 +9433,9 @@ class AzaharTexturePackRuntime::Impl {
     IdleTexCacheConfig mTexCacheIdleConfig{};
     std::unordered_set<uint64_t> mTexCacheQueuedHashes;
     std::filesystem::path mTexCachePrecleanDir;
+    std::filesystem::path mDeferredTexCachePrecleanDir;
+    std::atomic<bool> mBootPrepDoneAtomic{false};
+    std::atomic<bool> mDeferTexCacheUntilBootDoneAtomic{false};
     std::atomic<bool> mTexCacheStoppingAtomic{false};
     std::atomic<size_t> mTexCacheHitsAtomic{0U};
     std::atomic<size_t> mTexCacheEncodedAtomic{0U};
@@ -9572,6 +9612,10 @@ void AzaharTexturePackRuntime::SetTransitionCurtainDrainActive(bool active) noex
 
 bool AzaharTexturePackRuntime::TransitionCurtainDrainActive() const noexcept {
     return mImpl->TransitionCurtainDrainActive();
+}
+
+void AzaharTexturePackRuntime::NotifyBootPreparationDone() noexcept {
+    mImpl->NotifyBootPreparationDone();
 }
 
 void AzaharTexturePackRuntime::SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {

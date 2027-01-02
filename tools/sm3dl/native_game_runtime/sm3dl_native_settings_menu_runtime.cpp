@@ -82,11 +82,11 @@ std::optional<std::string> ReadSetting(const char* file, const char* env) {
     }
     const std::string path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file);
     SettingWriter().FlushIfPending(path);
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return std::nullopt;
-    std::string text;
-    std::getline(in, text);
-    return text;
+    const auto snap = Fast::Deko3d::ReadConfigFileSnapshot(file);
+    if (!snap.Readable()) {
+        return std::nullopt;
+    }
+    return snap.FirstLine().value_or(std::string{});
 #else
     (void)file;
     const char* value = env != nullptr ? std::getenv(env) : nullptr;
@@ -103,11 +103,11 @@ std::optional<std::string> ReadMultilineSetting(const char* file, const char* en
     }
     const std::string path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file);
     SettingWriter().FlushIfPending(path);
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return std::nullopt;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
+    const auto snap = Fast::Deko3d::ReadConfigFileSnapshot(file);
+    if (!snap.Readable()) {
+        return std::nullopt;
+    }
+    return snap.Content;
 #else
     (void)file;
     const char* value = env != nullptr ? std::getenv(env) : nullptr;
@@ -217,8 +217,9 @@ Row OnOff(std::string key, std::string label, Applies when, bool configuredOn, u
 // and update the in-memory config index immediately on Core 0.
 void WriteSettingFile(const std::string& path, const std::optional<std::string>& text) {
 #if defined(__SWITCH__)
-    Sm3dlNativeGame::NoteSwitchBootConfigFileChange(path, text.has_value());
-    Fast::Deko3d::NoteConfigFileChange(path, text.has_value());
+    Fast::Deko3d::NoteConfigFileChange(
+        path, text.has_value(),
+        text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt);
 #endif
     SettingWriter().Enqueue(path, text);
 }

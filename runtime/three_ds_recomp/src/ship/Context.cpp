@@ -4,6 +4,11 @@
 #include <iostream>
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
+#if defined(__SWITCH__)
+#include <memory>
+#include <mutex>
+#include <spdlog/sinks/base_sink.h>
+#endif
 #include "ship/install_config.h"
 #include "ship/config/ConsoleVariable.h"
 #include "ship/controller/controldeck/ControlDeck.h"
@@ -29,6 +34,57 @@
 #endif
 
 namespace Ship {
+#if defined(__SWITCH__)
+namespace {
+class LazySwitchRotatingFileSink final : public spdlog::sinks::base_sink<std::mutex> {
+  public:
+    LazySwitchRotatingFileSink(std::string path, size_t maxSize, size_t maxFiles, bool rotateOnOpen)
+        : mPath(std::move(path)), mMaxSize(maxSize), mMaxFiles(maxFiles), mRotateOnOpen(rotateOnOpen) {}
+
+  protected:
+    void sink_it_(const spdlog::details::log_msg& msg) override {
+        if (!mInner) {
+            mInner = std::make_unique<spdlog::sinks::rotating_file_sink_st>(
+                mPath, mMaxSize, mMaxFiles, mRotateOnOpen);
+            if (formatter_) {
+                mInner->set_formatter(formatter_->clone());
+            } else {
+                mInner->set_pattern(mPattern);
+            }
+            mInner->set_level(spdlog::level::trace);
+        }
+        mInner->log(msg);
+    }
+    void flush_() override {
+        if (mInner) {
+            mInner->flush();
+        }
+    }
+    void set_pattern_(const std::string& pattern) override {
+        mPattern = pattern;
+        spdlog::sinks::base_sink<std::mutex>::set_pattern_(pattern);
+        if (mInner) {
+            mInner->set_pattern(pattern);
+        }
+    }
+    void set_formatter_(std::unique_ptr<spdlog::formatter> sinkFormatter) override {
+        spdlog::sinks::base_sink<std::mutex>::set_formatter_(std::move(sinkFormatter));
+        if (mInner && formatter_) {
+            mInner->set_formatter(formatter_->clone());
+        }
+    }
+
+  private:
+    std::string mPath;
+    size_t mMaxSize = 0U;
+    size_t mMaxFiles = 0U;
+    bool mRotateOnOpen = false;
+    std::string mPattern = "[%Y-%m-%d %H:%M:%S.%e] [%@] [%l] %v";
+    std::unique_ptr<spdlog::sinks::rotating_file_sink_st> mInner;
+};
+} // namespace
+#endif
+
 std::unique_ptr<Context> Context::mContext;
 
 Context* Context::GetRawInstance() {
@@ -130,7 +186,6 @@ bool Context::InitLogging(spdlog::level::level_enum debugBuildLogLevel,
 
     try {
         // Setup Logging
-        spdlog::init_thread_pool(8192, 1);
         std::vector<spdlog::sink_ptr> sinks;
 
 #if (!defined(_WIN32)) || defined(_DEBUG)
@@ -181,8 +236,13 @@ bool Context::InitLogging(spdlog::level::level_enum debugBuildLogLevel,
 #else
         constexpr bool kRotateOnOpen = true;
 #endif
+#if defined(__SWITCH__)
+        auto fileSink = std::make_shared<LazySwitchRotatingFileSink>(logPath, 1024 * 1024 * 10, 10,
+                                                                     kRotateOnOpen);
+#else
         auto fileSink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(logPath, 1024 * 1024 * 10, 10,
                                                                                kRotateOnOpen);
+#endif
         sinks.push_back(fileSink);
 #ifdef _DEBUG
         mLogger = std::make_shared<spdlog::logger>("multi_sink", sinks.begin(), sinks.end());

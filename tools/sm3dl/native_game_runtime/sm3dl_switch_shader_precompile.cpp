@@ -4639,52 +4639,37 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     return true;
 #else
     const auto readSwitchFlagDefaultOn = [&](const char* name) -> bool {
-        if (!SwitchBootConfigFilePresent(name)) {
+        bool readable = false;
+        const auto line = ReadSwitchBootConfigFirstLine(name, &readable);
+        if (!readable || !line.has_value() || line->empty()) {
             return true;
         }
-        if (std::FILE* f = std::fopen((switchRootDir / "config" / name).c_str(), "rb")) {
-            const int ch = std::fgetc(f);
-            std::fclose(f);
-            return ch != '0';
-        }
-        return true;
+        return (*line)[0] != '0';
     };
     const auto readSwitchFlagDefaultOff = [&](const char* name) -> bool {
-        if (!SwitchBootConfigFilePresent(name)) {
-            return false;
-        }
-        if (std::FILE* f = std::fopen((switchRootDir / "config" / name).c_str(), "rb")) {
-            const int ch = std::fgetc(f);
-            std::fclose(f);
-            return ch == '1';
-        }
-        return false;
+        bool readable = false;
+        const auto line = ReadSwitchBootConfigFirstLine(name, &readable);
+        return readable && line.has_value() && !line->empty() && (*line)[0] == '1';
     };
     const auto readFastMathV8Override = [&]() -> FastMathV8Override {
-        if (!SwitchBootConfigFilePresent(kLegacyShaderFastV8ConfigName)) {
-            return FastMathV8Override::Auto;
-        }
-        if (std::FILE* f = std::fopen((switchRootDir / "config" / kLegacyShaderFastV8ConfigName).c_str(), "rb")) {
-            const int ch = std::fgetc(f);
-            std::fclose(f);
-            if (ch == '0') return FastMathV8Override::ForceLegacyV7;
-            if (ch == '1') return FastMathV8Override::ForceV8;
+        bool readable = false;
+        const auto line = ReadSwitchBootConfigFirstLine(kLegacyShaderFastV8ConfigName, &readable);
+        if (readable && line.has_value() && !line->empty()) {
+            if ((*line)[0] == '0') return FastMathV8Override::ForceLegacyV7;
+            if ((*line)[0] == '1') return FastMathV8Override::ForceV8;
         }
         return FastMathV8Override::Auto;
     };
     const auto readSwitchTriStateFlag = [&](const char* name) -> int {
-        if (!SwitchBootConfigFilePresent(name)) {
+        bool readable = false;
+        const auto line = ReadSwitchBootConfigFirstLine(name, &readable);
+        if (!readable) {
             return -1;
         }
-        std::ifstream file(switchRootDir / "config" / name);
-        if (!file.is_open()) {
-            return -1;
-        }
-        std::string line;
-        if (!std::getline(file, line)) {
+        if (!line.has_value()) {
             return 1;
         }
-        for (const char ch : line) {
+        for (const char ch : *line) {
             if (ch == '0' || ch == 'f' || ch == 'F' || ch == 'n' || ch == 'N') {
                 return 0;
             }

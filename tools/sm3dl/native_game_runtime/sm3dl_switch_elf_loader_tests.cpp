@@ -831,6 +831,118 @@ int main(int argc, char** argv) {
                     "expected 1 cross-shift imm32 patch spec applied at 1 site");
             Require(readU32(kFnGoodOff + 48U) == 0x52A00039U,
                     "expected movz w25, #1, lsl #16 (0x10000) preserving w25");
+
+            // Fused single-pass dispatch-bounds verification across multiple
+            // PatchAtEntry owners (adjacent safe owner + overlapping stub
+            // target owner) paired with multi-function imm32 patching.
+            {
+                constexpr uint64_t kFnFusedA = 0x0600U;
+                constexpr uint64_t kFnFusedB = 0x0800U;
+                constexpr uint64_t kFnFusedImm = 0x0A00U;
+                constexpr uint64_t kFnFusedNext = 0x0A80U;
+                // 7 dispatch entries sorted by guest PC:
+                //   0x100100 (good), 0x100200 (bad),
+                //   0x100300 (fusedA owner) + 0x100340 (fusedA sub),
+                //   0x100400 (fusedB owner) + 0x100410 (fusedB sub with incoming execOff inside stub),
+                //   0x100500 (fusedImm owner), 0x100600 (fusedNext boundary).
+                WriteU32(synth, kPageOff + 4U, 8U);
+                WriteU32(synth, kDispOff + 24U, 0x00100300U);
+                WriteU32(synth, kDispOff + 28U, 0x00100300U);
+                WriteU32(synth, kDispOff + 32U, static_cast<uint32_t>(kFnFusedA));
+                WriteU32(synth, kDispOff + 36U, 0x00100340U);
+                WriteU32(synth, kDispOff + 40U, 0x00100300U);
+                WriteU32(synth, kDispOff + 44U, static_cast<uint32_t>(kFnFusedA));
+                WriteU32(synth, kDispOff + 48U, 0x00100400U);
+                WriteU32(synth, kDispOff + 52U, 0x00100400U);
+                WriteU32(synth, kDispOff + 56U, static_cast<uint32_t>(kFnFusedB));
+                WriteU32(synth, kDispOff + 60U, 0x00100410U);
+                WriteU32(synth, kDispOff + 64U, 0x00100400U);
+                WriteU32(synth, kDispOff + 68U, static_cast<uint32_t>(kFnFusedB + 16U)); // overlaps 32B stub!
+                WriteU32(synth, kDispOff + 72U, 0x00100500U);
+                WriteU32(synth, kDispOff + 76U, 0x00100500U);
+                WriteU32(synth, kDispOff + 80U, static_cast<uint32_t>(kFnFusedImm));
+                WriteU32(synth, kDispOff + 84U, 0x00100600U);
+                WriteU32(synth, kDispOff + 88U, 0x00100600U);
+                WriteU32(synth, kDispOff + 92U, static_cast<uint32_t>(kFnFusedNext));
+
+                // Safe multi-entry owner at kFnFusedA (32B stub, resume target at +40B).
+                WriteU32(synth, kFnFusedA + 0U, 0xF81F0FF8U);
+                WriteU32(synth, kFnFusedA + 4U, 0x29401EA8U);
+                WriteU32(synth, kFnFusedA + 8U, 0x370003C0U); // tbnz w0, #0, +30 words (+128B)
+                WriteU32(synth, kFnFusedA + 12U, 0xF85E02C3U);
+                WriteU32(synth, kFnFusedA + 16U, 0x34000504U);
+                WriteU32(synth, kFnFusedA + 20U, 0x51000484U);
+                WriteU32(synth, kFnFusedA + 24U, 0x2A1F03E6U);
+                WriteU32(synth, kFnFusedA + 28U, 0x53027D0AU);
+                WriteU32(synth, kFnFusedA + 128U, 0x1000008CU);
+                WriteU32(synth, kFnFusedA + 132U, 0x2A1F03EAU);
+                WriteU32(synth, kFnFusedA + 136U, 0x5280002BU);
+                WriteU32(synth, kFnFusedA + 140U, 0x6B0B015FU);
+                WriteU32(synth, kFnFusedA + 144U, 0x40U);
+                WriteU32(synth, kFnFusedA + 148U, static_cast<uint32_t>(-104));
+
+                // Overlapping-stub multi-entry owner at kFnFusedB (must be skipped via bounds.NextAfter).
+                WriteU32(synth, kFnFusedB + 0U, 0xF81F0FF8U);
+                WriteU32(synth, kFnFusedB + 4U, 0x29401EA8U);
+                WriteU32(synth, kFnFusedB + 8U, 0x370003C0U);
+                WriteU32(synth, kFnFusedB + 12U, 0xF85E02C3U);
+                WriteU32(synth, kFnFusedB + 16U, 0x34000504U);
+                WriteU32(synth, kFnFusedB + 20U, 0x51000484U);
+                WriteU32(synth, kFnFusedB + 24U, 0x2A1F03E6U);
+                WriteU32(synth, kFnFusedB + 28U, 0x53027D0AU);
+                WriteU32(synth, kFnFusedB + 128U, 0x1000008CU);
+                WriteU32(synth, kFnFusedB + 132U, 0x2A1F03EAU);
+                WriteU32(synth, kFnFusedB + 136U, 0x5280002BU);
+                WriteU32(synth, kFnFusedB + 140U, 0x6B0B015FU);
+                WriteU32(synth, kFnFusedB + 144U, 0x10U);
+                WriteU32(synth, kFnFusedB + 148U, static_cast<uint32_t>(-104));
+
+                // Adjacent imm32 target functions kFnFusedImm and kFnFusedNext.
+                WriteU32(synth, kFnFusedImm + 8U, 0x52A044C9U);   // movz w9, #0x226, lsl #16
+                WriteU32(synth, kFnFusedNext + 8U, 0x52A044C9U);  // identical instruction in next fn
+
+                constexpr uintptr_t kFusedTarget = 0x7255667788ULL;
+                const std::array<SwitchElfAotProloguePatch, 2> fusedPrologues{{
+                    {0x00100300U, kFusedTarget, "fused_safe", true},
+                    {0x00100400U, kFusedTarget, "fused_overlap_skip", true},
+                }};
+                Require(ApplySwitchElfAotProloguePatches(synth, kSynthBias, kQueryOff, fusedPrologues) == 1U,
+                        "fused scan applies safe multi-entry owner and skips overlapping stub target");
+                Require(readU32(kFnFusedA + 0U) == 0x370000A0U &&
+                            readU64(kFnFusedA + 12U) == kFusedTarget,
+                        "fused safe multi-entry owner stub written cleanly");
+                Require(readU32(kFnFusedB + 0U) == 0xF81F0FF8U,
+                        "fused overlapping-stub multi-entry owner left untouched");
+
+                const std::array<SwitchElfAotImm32Patch, 1> fusedImm{{
+                    {0x00100500U, 0x02260000U, 0x03370000U, 2U},
+                }};
+                size_t fusedSites = 0U;
+                Require(ApplySwitchElfAotImm32Patches(synth, kSynthBias, kQueryOff, fusedImm, &fusedSites) == 1U &&
+                            fusedSites == 1U,
+                        "fused imm32 patch bounded cleanly by adjacent function offset");
+                Require(readU32(kFnFusedImm + 8U) == 0x52A066E9U &&
+                            readU32(kFnFusedNext + 8U) == 0x52A044C9U,
+                        "fused imm32 patch rewrote target function without touching adjacent function");
+                WriteU32(synth, kPageOff + 4U, 2U);
+            }
+
+            // One-shot post-read callback registration, invocation, and cancellation.
+            {
+                SetSwitchElfPostReadCallback({});
+                Require(!InvokeSwitchElfPostReadCallbackOnce(),
+                        "empty post-read callback returns false");
+                int calls = 0;
+                SetSwitchElfPostReadCallback([&]() { ++calls; });
+                Require(InvokeSwitchElfPostReadCallbackOnce() && calls == 1,
+                        "post-read callback invokes once and returns true");
+                Require(!InvokeSwitchElfPostReadCallbackOnce() && calls == 1,
+                        "second InvokeSwitchElfPostReadCallbackOnce is a no-op returning false");
+                SetSwitchElfPostReadCallback([&]() { ++calls; });
+                SetSwitchElfPostReadCallback({});
+                Require(!InvokeSwitchElfPostReadCallbackOnce() && calls == 1,
+                        "SetSwitchElfPostReadCallback({}) cancels callback before firing");
+            }
         }
 
         // 8. Cold-boot prologue patch cache, code.bin single-read handoff, and

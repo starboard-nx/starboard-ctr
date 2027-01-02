@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -282,6 +283,8 @@ void ResetBootTimelineForTest();
 // main(), window setup, demo host, and settings menu share one directory scan
 // instead of scanning config/ three times during cold boot.
 [[nodiscard]] bool SwitchBootConfigFilePresent(std::string_view name);
+[[nodiscard]] std::optional<std::string> ReadSwitchBootConfigFirstLine(
+    std::string_view name, bool* outReadable = nullptr);
 void NoteSwitchBootConfigFileChange(std::string_view path, bool exists);
 void InvalidateSwitchBootConfigDirIndex();
 

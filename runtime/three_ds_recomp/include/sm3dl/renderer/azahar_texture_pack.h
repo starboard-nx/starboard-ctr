@@ -258,6 +258,10 @@ struct AzaharTexturePackConfiguration {
 #endif
     std::filesystem::path TextureCacheDirectory;
     uint64_t TextureCacheMaxBytes = 1024ULL << 20;
+    // Defer startup texcache preclean and background .sbt writes until
+    // NotifyBootPreparationDone() so cold boot avoids microSD contention.
+    // Default false preserves eager host-test and desktop behavior.
+    bool DeferTexCachePrecleanUntilBootDone = false;
 
     bool operator==(const AzaharTexturePackConfiguration&) const = default;
 };
@@ -762,6 +766,9 @@ class AzaharTexturePackRuntime final {
     // auxiliary Switch decode worker assists on-demand loads.
     void SetTransitionCurtainDrainActive(bool active) noexcept;
     [[nodiscard]] bool TransitionCurtainDrainActive() const noexcept;
+    // Releases deferred texcache preclean and background .sbt encoding once
+    // cold-boot preparation finishes. Safe to call multiple times.
+    void NotifyBootPreparationDone() noexcept;
     // Sets preferred priority order (highest priority first) and per-pack
     // enabled/disabled flags by pack ID (as returned by DiscoveredPacks()).
     // Unlisted packs default to enabled and follow alphabetically.

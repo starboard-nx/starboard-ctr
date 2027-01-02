@@ -886,6 +886,8 @@ inline void WritePatchLe64(uint8_t* p, uint64_t v) noexcept {
 std::mutex gPendingProloguePatchMutex;
 std::vector<SwitchElfAotProloguePatch> gPendingProloguePatches;
 std::vector<SwitchElfAotImm32Patch> gPendingImm32Patches;
+std::mutex gPostReadCallbackMutex;
+std::function<void()> gPostReadCallback;
 
 struct ParsedRustAotDispatchTable {
     uint32_t DispatchPageShift = 0U;
@@ -1016,6 +1018,749 @@ bool LookupRustAotDispatchEntry(std::span<const uint8_t> materializedImage,
     return false;
 }
 
+struct DispatchScanBounds {
+    std::vector<uint64_t> SortedQueryOffs;
+    std::vector<uint64_t> NextExecOffs;
+
+    [[nodiscard]] uint64_t NextAfter(uint64_t fnOff, uint64_t fallback) const noexcept {
+        const auto it = std::lower_bound(SortedQueryOffs.begin(), SortedQueryOffs.end(), fnOff);
+        if (it == SortedQueryOffs.end() || *it != fnOff) {
+            return fallback;
+        }
+        const size_t idx = static_cast<size_t>(it - SortedQueryOffs.begin());
+        return std::min(NextExecOffs[idx], fallback);
+    }
+};
+
+DispatchScanBounds ComputeNextExecuteOffsets(
+    std::span<const uint8_t> materializedImage,
+    const ParsedRustAotDispatchTable& table,
+    std::vector<uint64_t> queryFnOffs,
+    const std::unordered_set<uint32_t>* patchEntryOwners = nullptr,
+    uint32_t minPatchPc = 0U,
+    uint32_t maxPatchPc = 0U,
+    std::unordered_set<uint32_t>* outOwnersWithSubEntries = nullptr) {
+    DispatchScanBounds bounds{};
+    std::sort(queryFnOffs.begin(), queryFnOffs.end());
+    queryFnOffs.erase(std::unique(queryFnOffs.begin(), queryFnOffs.end()), queryFnOffs.end());
+    bounds.SortedQueryOffs = std::move(queryFnOffs);
+    bounds.NextExecOffs.assign(bounds.SortedQueryOffs.size(), materializedImage.size());
+    const bool checkOffsets = !bounds.SortedQueryOffs.empty();
+    const bool checkOwners =
+        patchEntryOwners != nullptr && !patchEntryOwners->empty() && outOwnersWithSubEntries != nullptr;
+    if (!checkOffsets && !checkOwners) {
+        return bounds;
+    }
+    const uint64_t minQueryOff = checkOffsets ? bounds.SortedQueryOffs.front() : UINT64_MAX;
+    const uint8_t* const dispBase = materializedImage.data() + table.DispOff;
+    for (uint32_t entryIdx = 0U; entryIdx < table.TotalEntries; ++entryIdx) {
+        const uint8_t* const ep = dispBase + static_cast<uint64_t>(entryIdx) * 12U;
+        if (checkOwners) {
+            const uint32_t entryPc = ReadPatchLe32(ep + 0U);
+            const uint32_t entryOwner = ReadPatchLe32(ep + 4U);
+            if (entryPc != entryOwner && entryOwner >= minPatchPc && entryOwner <= maxPatchPc &&
+                patchEntryOwners->contains(entryOwner)) {
+                outOwnersWithSubEntries->insert(entryOwner);
+            }
+        }
+        if (checkOffsets) {
+            const uint64_t candOff = ReadPatchLe32(ep + 8U);
+            if (candOff > minQueryOff) {
+                const auto it = std::lower_bound(
+                    bounds.SortedQueryOffs.begin(), bounds.SortedQueryOffs.end(), candOff);
+                const size_t q = static_cast<size_t>(it - bounds.SortedQueryOffs.begin()) - 1U;
+                if (candOff < bounds.NextExecOffs[q]) {
+                    bounds.NextExecOffs[q] = candOff;
+                }
+            }
+        }
+    }
+    for (size_t q = bounds.NextExecOffs.size(); q > 1U; --q) {
+        if (bounds.NextExecOffs[q - 1U] < bounds.NextExecOffs[q - 2U]) {
+            bounds.NextExecOffs[q - 2U] = bounds.NextExecOffs[q - 1U];
+        }
+    }
+    return bounds;
+}
+
+size_t ApplySwitchElfAotProloguePatchesWithTable(
+    std::span<uint8_t> materializedImage,
+    const ParsedRustAotDispatchTable& table,
+    std::span<const SwitchElfAotProloguePatch> patches,
+    const DispatchScanBounds* precomputedBounds,
+    const std::unordered_set<uint32_t>* precomputedOwnersWithSubEntries) noexcept {
+    try {
+        if (patches.empty()) {
+            return 0U;
+        }
+        struct ResolvedPatchEntry {
+            bool Found = false;
+            uint32_t OwnerEntry = 0U;
+            uint32_t ExecOff = 0U;
+        };
+        std::vector<ResolvedPatchEntry> resolved(patches.size());
+        std::unordered_set<uint32_t> patchEntryOwners;
+        std::vector<uint64_t> queryFnOffs;
+        uint32_t minPatchPc = std::numeric_limits<uint32_t>::max();
+        uint32_t maxPatchPc = 0U;
+        const bool needLocalScan =
+            precomputedBounds == nullptr || precomputedOwnersWithSubEntries == nullptr;
+        for (size_t pIdx = 0U; pIdx < patches.size(); ++pIdx) {
+            const SwitchElfAotProloguePatch& patch = patches[pIdx];
+            if (patch.GuestPc == 0U || patch.TargetHostAddress == 0U) {
+                continue;
+            }
+            uint32_t ownerEntry = 0U;
+            uint32_t execOff = 0U;
+            if (!LookupRustAotDispatchEntry(materializedImage, table, patch.GuestPc, ownerEntry, execOff)) {
+                continue;
+            }
+            resolved[pIdx] = {true, ownerEntry, execOff};
+            if (needLocalScan && patch.PatchAtEntry) {
+                patchEntryOwners.insert(patch.GuestPc);
+                if (patch.GuestPc < minPatchPc) minPatchPc = patch.GuestPc;
+                if (patch.GuestPc > maxPatchPc) maxPatchPc = patch.GuestPc;
+                if (ownerEntry == patch.GuestPc && (execOff & 3U) == 0U &&
+                    static_cast<uint64_t>(execOff) + 64U <= materializedImage.size()) {
+                    queryFnOffs.push_back(execOff);
+                }
+            }
+        }
+
+        // Precompute which patched GuestPcs own mid-function dispatch entries
+        // (`OwnerEntry == patch.GuestPc && Pc != patch.GuestPc`) and the next
+        // distinct ExecuteOffset after each PatchAtEntry function in one fused
+        // dispatch-table pass.
+        DispatchScanBounds localBounds{};
+        std::unordered_set<uint32_t> localOwnersWithSubEntries;
+        const DispatchScanBounds* activeBounds = precomputedBounds;
+        const std::unordered_set<uint32_t>* activeOwnersWithSubEntries = precomputedOwnersWithSubEntries;
+        if (needLocalScan) {
+            localOwnersWithSubEntries.reserve(patchEntryOwners.size());
+            localBounds = ComputeNextExecuteOffsets(
+                materializedImage, table, std::move(queryFnOffs),
+                &patchEntryOwners, minPatchPc, maxPatchPc, &localOwnersWithSubEntries);
+            activeBounds = &localBounds;
+            activeOwnersWithSubEntries = &localOwnersWithSubEntries;
+        }
+        std::vector<uint8_t> hasSubEntries(patches.size(), 0U);
+        if (activeOwnersWithSubEntries != nullptr && !activeOwnersWithSubEntries->empty()) {
+            for (size_t pIdx = 0U; pIdx < patches.size(); ++pIdx) {
+                if (patches[pIdx].PatchAtEntry &&
+                    activeOwnersWithSubEntries->contains(patches[pIdx].GuestPc)) {
+                    hasSubEntries[pIdx] = 1U;
+                }
+            }
+        }
+
+        const auto decodePcRelBranchTargetWord = [](int64_t wordIdx, uint32_t w, int64_t& outTarget) noexcept -> bool {
+            const uint32_t op26 = w >> 26U;
+            if (op26 == 0x05U || op26 == 0x25U) { // b, bl
+                int32_t imm = static_cast<int32_t>(w & 0x03FFFFFFU);
+                if ((imm & 0x02000000) != 0) {
+                    imm |= static_cast<int32_t>(0xFC000000U);
+                }
+                outTarget = wordIdx + static_cast<int64_t>(imm);
+                return true;
+            }
+            const uint32_t op24 = w >> 24U;
+            if (op24 == 0x54U || op24 == 0x34U || op24 == 0x35U ||
+                op24 == 0xB4U || op24 == 0xB5U) { // b.cond, cbz, cbnz
+                int32_t imm = static_cast<int32_t>((w >> 5U) & 0x7FFFFU);
+                if ((imm & 0x40000) != 0) {
+                    imm |= static_cast<int32_t>(0xFFF80000U);
+                }
+                outTarget = wordIdx + static_cast<int64_t>(imm);
+                return true;
+            }
+            if (op24 == 0x36U || op24 == 0x37U || op24 == 0xB6U || op24 == 0xB7U) { // tbz, tbnz
+                int32_t imm = static_cast<int32_t>((w >> 5U) & 0x3FFFU);
+                if ((imm & 0x2000) != 0) {
+                    imm |= static_cast<int32_t>(0xFFFFC000U);
+                }
+                outTarget = wordIdx + static_cast<int64_t>(imm);
+                return true;
+            }
+            return false;
+        };
+
+        const auto isPositionIndependentPrologueWord = [](uint32_t w) noexcept -> bool {
+            // Reject adr/adrp, literal ldr/ldrsw/prfm, and PC-relative branches.
+            if ((w & 0x1F000000U) == 0x10000000U) {
+                return false;
+            }
+            if ((w & 0x3B000000U) == 0x18000000U) {
+                return false;
+            }
+            if ((w & 0x1C000000U) == 0x14000000U) {
+                return false;
+            }
+            // The multi-entry stub tests `w0 & 1` BEFORE running the relocated
+            // prologue, so reject any instruction that could write `x0`/`w0`
+            // (including LDP with Rt2==0 or writeback stores targeting Rn==0).
+            const bool isStorePair = (w & 0x3B400000U) == 0x28000000U;
+            const bool isLoadPair = (w & 0x3B400000U) == 0x28400000U;
+            const bool isSingleStore = (w & 0x3B400000U) == 0x38000000U;
+            if (isStorePair || isSingleStore) {
+                // Pure stores only read Rt (bits 4..0); reject base writeback on x0.
+                const uint32_t rn = (w >> 5U) & 0x1FU;
+                if (rn == 0U) {
+                    return false;
+                }
+                return true;
+            }
+            if ((w & 0x1FU) == 0U) {
+                return false;
+            }
+            if (isLoadPair && (((w >> 10U) & 0x1FU) == 0U || ((w >> 5U) & 0x1FU) == 0U)) {
+                return false;
+            }
+            return true;
+        };
+
+        size_t applied = 0U;
+        for (size_t patchIdx = 0U; patchIdx < patches.size(); ++patchIdx) {
+            const SwitchElfAotProloguePatch& patch = patches[patchIdx];
+            if (!resolved[patchIdx].Found) {
+                continue;
+            }
+            const uint32_t ownerEntry = resolved[patchIdx].OwnerEntry;
+            const uint32_t execOff = resolved[patchIdx].ExecOff;
+            const bool isSubEntryPatch = !patch.PatchAtEntry && ownerEntry != patch.GuestPc &&
+                                         patch.GuestPc > ownerEntry;
+            if (ownerEntry != patch.GuestPc && !isSubEntryPatch) {
+                continue;
+            }
+            const uint64_t fnOff = execOff;
+            if ((fnOff & 3U) != 0U || fnOff + 64U > materializedImage.size()) {
+                continue;
+            }
+            const auto fnWord = [&](uint32_t idx) noexcept -> uint32_t {
+                return ReadPatchLe32(materializedImage.data() + fnOff + static_cast<uint64_t>(idx) * 4U);
+            };
+            if (isSubEntryPatch) {
+                // Mid-function resume sub-entry patch (e.g. KclCollisionInit + 0x8C
+                // after operator new[] returns across BlockLimit/SVC): validate the
+                // owner function's 48-byte prologue and binary-search resume jump
+                // table, resolve the exact target block for delta = GuestPc - ownerEntry,
+                // verify the target block header and clearance, and emit the 16-byte
+                // trampoline directly at tgtOff.
+                if (fnWord(0U) != 0xA9BD63F7U ||
+                    fnWord(1U) != 0xA9016BF9U ||
+                    fnWord(2U) != 0xA90273FBU) {
+                    continue;
+                }
+                uint32_t subTbnzIdx = 0U;
+                for (uint32_t idx = 3U; idx <= 12U; ++idx) {
+                    if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
+                        subTbnzIdx = idx;
+                        break;
+                    }
+                }
+                if (subTbnzIdx == 0U) {
+                    continue;
+                }
+                int64_t subResumeWord = 0;
+                if (!decodePcRelBranchTargetWord(static_cast<int64_t>(subTbnzIdx),
+                                                 fnWord(subTbnzIdx), subResumeWord) ||
+                    subResumeWord <= static_cast<int64_t>(subTbnzIdx + 4U)) {
+                    continue;
+                }
+                const uint64_t maxWordsInImage = (materializedImage.size() - fnOff) / 4U;
+                const uint64_t resumeScanEnd = std::min<uint64_t>(
+                    static_cast<uint64_t>(subResumeWord) + 32U, maxWordsInImage);
+                int64_t jumpTableOff = -1;
+                uint32_t jumpTableCount = 0U;
+                for (uint64_t idx = static_cast<uint64_t>(subResumeWord);
+                     idx + 3U < resumeScanEnd; ++idx) {
+                    const uint32_t w0 = fnWord(static_cast<uint32_t>(idx));
+                    const uint32_t w1 = fnWord(static_cast<uint32_t>(idx + 1U));
+                    const uint32_t w2 = fnWord(static_cast<uint32_t>(idx + 2U));
+                    const uint32_t w3 = fnWord(static_cast<uint32_t>(idx + 3U));
+                    if ((w0 & 0x9F00001FU) == 0x1000000CU && // adr x12, #imm21
+                        w1 == 0x2A1F03EAU &&                 // mov w10, wzr
+                        (w2 & 0xFFE0001FU) == 0x5280000BU && // movz w11, #imm16
+                        w3 == 0x6B0B015FU) {                 // cmp w10, w11
+                        const uint32_t immlo = (w0 >> 29U) & 0x3U;
+                        const uint32_t immhi = (w0 >> 5U) & 0x7FFFFU;
+                        int32_t imm = static_cast<int32_t>((immhi << 2U) | immlo);
+                        if ((imm & (1 << 20)) != 0) {
+                            imm |= static_cast<int32_t>(0xFFE00000U);
+                        }
+                        jumpTableOff =
+                            static_cast<int64_t>(fnOff + idx * 4U) + static_cast<int64_t>(imm);
+                        jumpTableCount = (w2 >> 5U) & 0xFFFFU;
+                        break;
+                    }
+                }
+                if (jumpTableOff < 0 || jumpTableCount == 0U) {
+                    continue;
+                }
+                const uint64_t tblOff = static_cast<uint64_t>(jumpTableOff);
+                if (tblOff > materializedImage.size() ||
+                    static_cast<uint64_t>(jumpTableCount) * 8U > materializedImage.size() - tblOff) {
+                    continue;
+                }
+                const uint32_t wantDelta = patch.GuestPc - ownerEntry;
+                int64_t targetOff = -1;
+                for (uint32_t j = 0U; j < jumpTableCount; ++j) {
+                    const uint32_t delta = ReadPatchLe32(
+                        materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U);
+                    if (delta == wantDelta) {
+                        const int32_t rel = static_cast<int32_t>(ReadPatchLe32(
+                            materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U + 4U));
+                        targetOff = jumpTableOff + static_cast<int64_t>(rel);
+                        break;
+                    }
+                }
+                const uint64_t minSubOff = fnOff + static_cast<uint64_t>(subTbnzIdx + 5U) * 4U;
+                if (targetOff < static_cast<int64_t>(minSubOff) ||
+                    (static_cast<uint64_t>(targetOff) & 3U) != 0U ||
+                    static_cast<uint64_t>(targetOff) + 16U > materializedImage.size()) {
+                    continue;
+                }
+                const uint64_t tgtOff = static_cast<uint64_t>(targetOff);
+                const uint64_t resumeByteOff = fnOff + static_cast<uint64_t>(subResumeWord) * 4U;
+                if (resumeByteOff >= tgtOff && resumeByteOff < tgtOff + 16U) {
+                    continue;
+                }
+                bool overlapOtherTarget = false;
+                for (uint32_t j = 0U; j < jumpTableCount; ++j) {
+                    const int32_t rel = static_cast<int32_t>(ReadPatchLe32(
+                        materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U + 4U));
+                    const int64_t otherOff = jumpTableOff + static_cast<int64_t>(rel);
+                    if (otherOff > targetOff && otherOff < targetOff + 16) {
+                        overlapOtherTarget = true;
+                        break;
+                    }
+                }
+                if (overlapOtherTarget) {
+                    continue;
+                }
+                const uint32_t bw0 = ReadPatchLe32(materializedImage.data() + tgtOff + 0U);
+                const uint32_t bw1 = ReadPatchLe32(materializedImage.data() + tgtOff + 4U);
+                const uint32_t bw2 = ReadPatchLe32(materializedImage.data() + tgtOff + 8U);
+                const uint32_t bw3 = ReadPatchLe32(materializedImage.data() + tgtOff + 12U);
+                const bool hdrDirect =
+                    (bw0 & 0xFF00001FU) == 0x34000004U && bw1 == 0x51000484U;
+                const bool hdrWithLdur =
+                    bw0 == 0xF85E02C3U && (bw1 & 0xFF00001FU) == 0x34000004U &&
+                    bw2 == 0x51000484U;
+                if (!hdrDirect && !hdrWithLdur) {
+                    continue;
+                }
+                const uint32_t tailStart = hdrWithLdur ? 3U : 2U;
+                const std::array<uint32_t, 4> blockWords{bw0, bw1, bw2, bw3};
+                bool blockBodySafe = true;
+                for (uint32_t wIdx = tailStart; wIdx < 4U; ++wIdx) {
+                    const uint32_t w = blockWords[wIdx];
+                    if ((w >> 26U) == 0x05U || (w & 0xFE1F0000U) == 0xD61F0000U) {
+                        blockBodySafe = false;
+                        break;
+                    }
+                    if ((w & 0xFF00001FU) == 0x34000004U && wIdx + 1U < 4U &&
+                        blockWords[wIdx + 1U] == 0x51000484U) {
+                        blockBodySafe = false;
+                        break;
+                    }
+                }
+                if (!blockBodySafe) {
+                    continue;
+                }
+                uint8_t* const site = materializedImage.data() + tgtOff;
+                WritePatchLe32(site + 0U, 0x58000050U);
+                WritePatchLe32(site + 4U, 0xD61F0200U);
+                WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
+                ++applied;
+                continue;
+            }
+            if (patch.PatchAtEntry) {
+                // Validate that fnOff is a genuine fast-ABI compiled guest function
+                // entry (either contains `tbnz w0, #0, <resume_disp>` within words
+                // [1..14] for multi-block functions, or the exact single-block entry
+                // sequence `ldur x3, [x22, #-32]; cbz w4, ...; sub w4, w4, #1`
+                // within words [0..14]).
+                uint32_t entryTbnzIdx = 0U;
+                for (uint32_t idx = 1U; idx <= 14U; ++idx) {
+                    if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
+                        entryTbnzIdx = idx;
+                        break;
+                    }
+                }
+                bool validSingleBlock = false;
+                if (entryTbnzIdx == 0U) {
+                    for (uint32_t idx = 0U; idx <= 12U; ++idx) {
+                        if (fnWord(idx) == 0xF85E02C3U &&
+                            (fnWord(idx + 1U) & 0xFF00001FU) == 0x34000004U &&
+                            fnWord(idx + 2U) == 0x51000484U) {
+                            validSingleBlock = true;
+                            break;
+                        }
+                    }
+                }
+                if (entryTbnzIdx == 0U && !validSingleBlock) {
+                    continue;
+                }
+                if (entryTbnzIdx != 0U && hasSubEntries[patchIdx] != 0U) {
+                    // Multi-block function with mid-function dispatch sub-entries:
+                    // emit a mid-function-safe entry stub that tests `w0 & 1` first
+                    // and runs the relocated original prologue before branching to
+                    // the original resume dispatcher when resuming mid-function:
+                    //   +0:            tbnz w0, #0, #20
+                    //   +4:            ldr  x16, #8
+                    //   +8:            br   x16
+                    //   +12:           .quad TargetHostAddress
+                    //   +20:           <original fnWord(0..entryTbnzIdx-1)>
+                    //   +20+4*tbnzIdx: b    resumeTarget
+                    int64_t resumeWord = 0;
+                    if (!decodePcRelBranchTargetWord(static_cast<int64_t>(entryTbnzIdx),
+                                                     fnWord(entryTbnzIdx), resumeWord)) {
+                        continue;
+                    }
+                    const uint32_t needWords = 5U + entryTbnzIdx + 1U;
+                    const uint64_t maxWordsInImage = (materializedImage.size() - fnOff) / 4U;
+                    if (resumeWord < static_cast<int64_t>(needWords) ||
+                        static_cast<uint64_t>(needWords) > maxWordsInImage) {
+                        continue;
+                    }
+                    bool proOk = true;
+                    std::array<uint32_t, 16> origPrologue{};
+                    for (uint32_t idx = 0U; idx < entryTbnzIdx; ++idx) {
+                        const uint32_t w = fnWord(idx);
+                        if (!isPositionIndependentPrologueWord(w)) {
+                            proOk = false;
+                            break;
+                        }
+                        origPrologue[idx] = w;
+                    }
+                    if (!proOk) {
+                        continue;
+                    }
+                    // Verify block 0 runs at least through [0..needWords-1] without
+                    // hitting an unconditional terminator or the next block's header.
+                    uint32_t bodyStart = entryTbnzIdx + 1U;
+                    if (bodyStart < maxWordsInImage && fnWord(bodyStart) == 0xF85E02C3U) {
+                        ++bodyStart;
+                    }
+                    if (bodyStart + 1U < maxWordsInImage &&
+                        (fnWord(bodyStart) & 0xFF00001FU) == 0x34000004U &&
+                        fnWord(bodyStart + 1U) == 0x51000484U) {
+                        bodyStart += 2U;
+                    }
+                    bool block0Safe = true;
+                    for (uint32_t idx = bodyStart; idx < needWords; ++idx) {
+                        const uint32_t w = fnWord(idx);
+                        if ((w >> 26U) == 0x05U || (w & 0xFE1F0000U) == 0xD61F0000U) {
+                            block0Safe = false;
+                            break;
+                        }
+                        if ((w & 0xFF00001FU) == 0x34000004U &&
+                            idx + 1U < maxWordsInImage &&
+                            fnWord(idx + 1U) == 0x51000484U) {
+                            block0Safe = false;
+                            break;
+                        }
+                    }
+                    if (!block0Safe) {
+                        std::fprintf(stderr,
+                                     "SM3DL_SWITCH_ELF skipped multi-entry patch %s (pc=0x%08X): block 0 shorter than safe stub\n",
+                                     patch.Label != nullptr ? patch.Label : "unknown", patch.GuestPc);
+                        continue;
+                    }
+                    // Look up the tight upper bound of this function body from
+                    // the fused single-pass dispatch-table bounds table.
+                    const uint64_t stubEndOff = fnOff + static_cast<uint64_t>(needWords) * 4U;
+                    const uint64_t nextFnOff = activeBounds->NextAfter(fnOff, materializedImage.size());
+                    bool hasIncoming = nextFnOff < stubEndOff;
+                    const uint64_t fnMaxWords =
+                        std::min<uint64_t>((nextFnOff - fnOff) / 4U, maxWordsInImage);
+                    const uint64_t scanEnd = std::min<uint64_t>(
+                        std::max<uint64_t>(static_cast<uint64_t>(resumeWord) + 256U, fnMaxWords),
+                        maxWordsInImage);
+                    for (uint64_t idx = static_cast<uint64_t>(entryTbnzIdx) + 1U;
+                         !hasIncoming && idx < scanEnd; ++idx) {
+                        int64_t targetWord = 0;
+                        if (decodePcRelBranchTargetWord(static_cast<int64_t>(idx),
+                                                        fnWord(static_cast<uint32_t>(idx)),
+                                                        targetWord) &&
+                            targetWord >= 0 &&
+                            targetWord < static_cast<int64_t>(needWords)) {
+                            hasIncoming = true;
+                            break;
+                        }
+                    }
+                    // Inspect the resume dispatcher's exact binary-search header
+                    // emitted by starboard-recomp (`adr x12, <tbl>; mov w10, wzr;
+                    // movz w11, #count; cmp w10, w11`, followed by 8-byte
+                    // `{u32 delta, i32 rel}` entries resolved via `tbl + rel`) so
+                    // no indirect `br x12` resume target lands inside the
+                    // overwritten [0..needWords*4) stub. Requiring the exact 4-word
+                    // header automatically fails closed on `movk w11` (>65535
+                    // entries), `adrp+add`, or any unrecognized dispatcher layout.
+                    if (!hasIncoming) {
+                        const uint64_t resumeScanEnd = std::min<uint64_t>(
+                            static_cast<uint64_t>(resumeWord) + 32U, maxWordsInImage);
+                        int64_t jumpTableOff = -1;
+                        uint32_t jumpTableCount = 0U;
+                        for (uint64_t idx = static_cast<uint64_t>(resumeWord);
+                             idx + 3U < resumeScanEnd; ++idx) {
+                            const uint32_t w0 = fnWord(static_cast<uint32_t>(idx));
+                            const uint32_t w1 = fnWord(static_cast<uint32_t>(idx + 1U));
+                            const uint32_t w2 = fnWord(static_cast<uint32_t>(idx + 2U));
+                            const uint32_t w3 = fnWord(static_cast<uint32_t>(idx + 3U));
+                            if ((w0 & 0x9F00001FU) == 0x1000000CU && // adr x12, #imm21
+                                w1 == 0x2A1F03EAU &&                 // mov w10, wzr
+                                (w2 & 0xFFE0001FU) == 0x5280000BU && // movz w11, #imm16
+                                w3 == 0x6B0B015FU) {                 // cmp w10, w11
+                                const uint32_t immlo = (w0 >> 29U) & 0x3U;
+                                const uint32_t immhi = (w0 >> 5U) & 0x7FFFFU;
+                                int32_t imm = static_cast<int32_t>((immhi << 2U) | immlo);
+                                if ((imm & (1 << 20)) != 0) {
+                                    imm |= static_cast<int32_t>(0xFFE00000U);
+                                }
+                                jumpTableOff =
+                                    static_cast<int64_t>(fnOff + idx * 4U) + static_cast<int64_t>(imm);
+                                jumpTableCount = (w2 >> 5U) & 0xFFFFU;
+                                break;
+                            }
+                        }
+                        if (jumpTableOff < 0 || jumpTableCount == 0U) {
+                            hasIncoming = true;
+                        } else {
+                            const uint64_t tblOff = static_cast<uint64_t>(jumpTableOff);
+                            if (tblOff > materializedImage.size() ||
+                                static_cast<uint64_t>(jumpTableCount) * 8U > materializedImage.size() - tblOff) {
+                                hasIncoming = true;
+                            } else {
+                                const int64_t stubStart = static_cast<int64_t>(fnOff);
+                                const int64_t stubEnd = stubStart + static_cast<int64_t>(needWords) * 4;
+                                for (uint32_t j = 0U; j < jumpTableCount; ++j) {
+                                    const int32_t rel = static_cast<int32_t>(
+                                        ReadPatchLe32(materializedImage.data() + tblOff +
+                                                      static_cast<uint64_t>(j) * 8U + 4U));
+                                    const int64_t tgtOff = jumpTableOff + static_cast<int64_t>(rel);
+                                    if (tgtOff >= stubStart && tgtOff < stubEnd) {
+                                        hasIncoming = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (hasIncoming) {
+                        std::fprintf(stderr,
+                                     "SM3DL_SWITCH_ELF skipped multi-entry patch %s (pc=0x%08X): resume target overlaps stub\n",
+                                     patch.Label != nullptr ? patch.Label : "unknown", patch.GuestPc);
+                        continue;
+                    }
+                    const int64_t branchDisp = resumeWord - static_cast<int64_t>(5U + entryTbnzIdx);
+                    if (branchDisp < -(1LL << 25) || branchDisp >= (1LL << 25)) {
+                        continue;
+                    }
+                    uint8_t* const site = materializedImage.data() + fnOff;
+                    WritePatchLe32(site + 0U, 0x370000A0U); // tbnz w0, #0, #20
+                    WritePatchLe32(site + 4U, 0x58000050U); // ldr  x16, #8
+                    WritePatchLe32(site + 8U, 0xD61F0200U); // br   x16
+                    WritePatchLe64(site + 12U, static_cast<uint64_t>(patch.TargetHostAddress));
+                    for (uint32_t idx = 0U; idx < entryTbnzIdx; ++idx) {
+                        WritePatchLe32(site + 20U + static_cast<uint64_t>(idx) * 4U, origPrologue[idx]);
+                    }
+                    const uint32_t branchWord =
+                        0x14000000U | (static_cast<uint32_t>(branchDisp) & 0x03FFFFFFU);
+                    WritePatchLe32(site + 20U + static_cast<uint64_t>(entryTbnzIdx) * 4U, branchWord);
+                    ++applied;
+                    continue;
+                }
+                uint8_t* const site = materializedImage.data() + fnOff;
+                WritePatchLe32(site + 0U, 0x58000050U);
+                WritePatchLe32(site + 4U, 0xD61F0200U);
+                WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
+                ++applied;
+                continue;
+            }
+            // Strict AArch64 fast-ABI prologue check:
+            //   +0: stp x23, x24, [sp, #-48]! (0xA9BD63F7)
+            //   +4: stp x25, x26, [sp, #16]   (0xA9016BF9)
+            //   +8: stp x27, x28, [sp, #32]   (0xA90273FB)
+            if (fnWord(0U) != 0xA9BD63F7U ||
+                fnWord(1U) != 0xA9016BF9U ||
+                fnWord(2U) != 0xA90273FBU) {
+                continue;
+            }
+            // Locate `tbnz w0, #0, <resume_disp>` within words [3..12].
+            uint32_t tbnzIdx = 0U;
+            for (uint32_t idx = 3U; idx <= 12U; ++idx) {
+                if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
+                    tbnzIdx = idx;
+                    break;
+                }
+            }
+            if (tbnzIdx == 0U || fnOff + static_cast<uint64_t>(tbnzIdx + 5U) * 4U > materializedImage.size()) {
+                continue;
+            }
+            // Verify exact non-loop entry sequence right after `tbnz`:
+            //   +4:  ldur x3, [x22, #-32]  (0xF85E02C3)
+            //   +8:  cbz  w4, <blim>       ((w & 0xFF00001F) == 0x34000004)
+            //   +12: sub  w4, w4, #1       (0x51000484)
+            if (fnWord(tbnzIdx + 1U) != 0xF85E02C3U ||
+                (fnWord(tbnzIdx + 2U) & 0xFF00001FU) != 0x34000004U ||
+                fnWord(tbnzIdx + 3U) != 0x51000484U) {
+                continue;
+            }
+            // Emit 16-byte trampoline at `tbnz_off + 4` so mid-function resume (`w0 != 0`)
+            // continues executing original compiled code untouched:
+            //   ldr x16, #8            (0x58000050)
+            //   br  x16                (0xD61F0200)
+            //   .quad TargetHostAddress
+            uint8_t* const site = materializedImage.data() + fnOff + static_cast<uint64_t>(tbnzIdx + 1U) * 4U;
+            WritePatchLe32(site + 0U, 0x58000050U);
+            WritePatchLe32(site + 4U, 0xD61F0200U);
+            WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
+            ++applied;
+        }
+        return applied;
+    } catch (...) {
+        return 0U;
+    }
+}
+
+size_t ApplySwitchElfAotImm32PatchesWithTable(
+    std::span<uint8_t> materializedImage,
+    const ParsedRustAotDispatchTable& table,
+    std::span<const SwitchElfAotImm32Patch> patches,
+    size_t* outSitesPatched,
+    const DispatchScanBounds* precomputedBounds) noexcept {
+    if (outSitesPatched != nullptr) {
+        *outSitesPatched = 0U;
+    }
+    try {
+        if (patches.empty()) {
+            return 0U;
+        }
+        // Single-instruction AArch64 `movz wRd, #imm16{, lsl #16}` encoder:
+        // accepts any 32-bit value expressible in one `movz` (either low-16 only
+        // or high-16 only; rejects values with both halves non-zero).
+        const auto encodeMovzW = [](uint32_t imm32, uint32_t& outOpcode, uint32_t& outImm16) noexcept -> bool {
+            if ((imm32 & 0xFFFF0000U) == 0U) {
+                outOpcode = 0x52800000U; // movz wRd, #imm16, lsl #0
+                outImm16 = imm32;
+                return true;
+            }
+            if ((imm32 & 0x0000FFFFU) == 0U) {
+                outOpcode = 0x52A00000U; // movz wRd, #imm16, lsl #16
+                outImm16 = imm32 >> 16U;
+                return true;
+            }
+            return false;
+        };
+
+        struct ResolvedImm32Patch {
+            bool Valid = false;
+            uint32_t OldOpcode = 0U;
+            uint32_t OldImm16 = 0U;
+            uint32_t NewOpcode = 0U;
+            uint32_t NewImm16 = 0U;
+            uint64_t FnOff = 0U;
+        };
+        std::vector<ResolvedImm32Patch> resolved(patches.size());
+        std::vector<uint64_t> queryFnOffs;
+        for (size_t idx = 0U; idx < patches.size(); ++idx) {
+            const SwitchElfAotImm32Patch& patch = patches[idx];
+            uint32_t oldOpcode = 0U;
+            uint32_t oldImm16 = 0U;
+            uint32_t newOpcode = 0U;
+            uint32_t newImm16 = 0U;
+            if (patch.OwnerGuestPc == 0U || patch.MaxMatches == 0U ||
+                patch.OldImm32 == patch.NewImm32 ||
+                !encodeMovzW(patch.OldImm32, oldOpcode, oldImm16) ||
+                !encodeMovzW(patch.NewImm32, newOpcode, newImm16)) {
+                continue;
+            }
+            uint32_t ownerEntry = 0U;
+            uint32_t execOff = 0U;
+            if (!LookupRustAotDispatchEntry(materializedImage, table, patch.OwnerGuestPc, ownerEntry, execOff) ||
+                ownerEntry != patch.OwnerGuestPc) {
+                continue;
+            }
+            const uint64_t fnOff = execOff;
+            if ((fnOff & 3U) != 0U || fnOff + 4U > materializedImage.size()) {
+                continue;
+            }
+            resolved[idx] = {true, oldOpcode, oldImm16, newOpcode, newImm16, fnOff};
+            if (precomputedBounds == nullptr) {
+                queryFnOffs.push_back(fnOff);
+            }
+        }
+
+        DispatchScanBounds localBounds{};
+        const DispatchScanBounds* activeBounds = precomputedBounds;
+        if (activeBounds == nullptr) {
+            localBounds = ComputeNextExecuteOffsets(materializedImage, table, std::move(queryFnOffs));
+            activeBounds = &localBounds;
+        }
+
+        constexpr uint32_t kMovzWOpcodeMask = 0xFFE00000U;
+        size_t appliedSpecs = 0U;
+        size_t totalSitesPatched = 0U;
+        for (size_t idx = 0U; idx < patches.size(); ++idx) {
+            const ResolvedImm32Patch& rp = resolved[idx];
+            if (!rp.Valid) {
+                continue;
+            }
+            const SwitchElfAotImm32Patch& patch = patches[idx];
+            const uint64_t fnOff = rp.FnOff;
+            uint64_t fnEnd = activeBounds->NextAfter(fnOff, materializedImage.size());
+            if (table.DispOff > fnOff && table.DispOff < fnEnd) {
+                fnEnd = table.DispOff;
+            }
+            if (table.PageOff > fnOff && table.PageOff < fnEnd) {
+                fnEnd = table.PageOff;
+            }
+            fnEnd &= ~uint64_t{3U};
+            if (fnEnd <= fnOff) {
+                continue;
+            }
+
+            // First pass: validate exact match count before mutating any instruction.
+            uint32_t matchCount = 0U;
+            for (uint64_t off = fnOff; off + 4U <= fnEnd; off += 4U) {
+                const uint32_t w = ReadPatchLe32(materializedImage.data() + off);
+                if ((w & kMovzWOpcodeMask) == rp.OldOpcode &&
+                    ((w >> 5U) & 0xFFFFU) == rp.OldImm16) {
+                    ++matchCount;
+                    if (matchCount > patch.MaxMatches) {
+                        break;
+                    }
+                }
+            }
+            if (matchCount == 0U || matchCount > patch.MaxMatches) {
+                continue;
+            }
+
+            // Second pass: rewrite opcode shift + 16-bit immediate while preserving Rd.
+            for (uint64_t off = fnOff; off + 4U <= fnEnd; off += 4U) {
+                const uint32_t w = ReadPatchLe32(materializedImage.data() + off);
+                if ((w & kMovzWOpcodeMask) == rp.OldOpcode &&
+                    ((w >> 5U) & 0xFFFFU) == rp.OldImm16) {
+                    const uint32_t patched = rp.NewOpcode | (rp.NewImm16 << 5U) | (w & 0x1FU);
+                    WritePatchLe32(materializedImage.data() + off, patched);
+                    ++totalSitesPatched;
+                }
+            }
+            ++appliedSpecs;
+        }
+        if (outSitesPatched != nullptr) {
+            *outSitesPatched = totalSitesPatched;
+        }
+        return appliedSpecs;
+    } catch (...) {
+        if (outSitesPatched != nullptr) {
+            *outSitesPatched = 0U;
+        }
+        return 0U;
+    }
+}
+
 } // namespace
 
 void SetSwitchElfAotProloguePatches(std::span<const SwitchElfAotProloguePatch> patches) {
@@ -1028,6 +1773,28 @@ void SetSwitchElfAotImm32Patches(std::span<const SwitchElfAotImm32Patch> patches
     gPendingImm32Patches.assign(patches.begin(), patches.end());
 }
 
+void SetSwitchElfPostReadCallback(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(gPostReadCallbackMutex);
+    gPostReadCallback = std::move(callback);
+}
+
+bool InvokeSwitchElfPostReadCallbackOnce() noexcept {
+    std::function<void()> callback;
+    {
+        std::lock_guard<std::mutex> lock(gPostReadCallbackMutex);
+        callback = std::move(gPostReadCallback);
+        gPostReadCallback = nullptr;
+    }
+    if (!callback) {
+        return false;
+    }
+    try {
+        callback();
+    } catch (...) {
+    }
+    return true;
+}
+
 size_t ApplySwitchElfAotProloguePatches(
     std::span<uint8_t> materializedImage,
     uintptr_t runtimeLoadBias,
@@ -1037,532 +1804,7 @@ size_t ApplySwitchElfAotProloguePatches(
     if (patches.empty() || !ParseRustAotDispatchTable(materializedImage, runtimeLoadBias, queryExportOffset, table)) {
         return 0U;
     }
-
-    // Precompute which patched GuestPcs own mid-function dispatch entries
-    // (`OwnerEntry == patch.GuestPc && Pc != patch.GuestPc`). Functions with
-    // sub-entries can be entered via `w0 = targetPc | 1` (e.g., another
-    // function tail-branching into a shared block and resuming after a block
-    // limit), so PatchAtEntry must preserve the `tbnz w0, #0` resume path.
-    std::vector<uint8_t> hasSubEntries(patches.size(), 0U);
-    std::unordered_set<uint32_t> patchEntryOwners;
-    uint32_t minPatchPc = std::numeric_limits<uint32_t>::max();
-    uint32_t maxPatchPc = 0U;
-    for (const SwitchElfAotProloguePatch& patch : patches) {
-        if (patch.PatchAtEntry && patch.GuestPc != 0U && patch.TargetHostAddress != 0U) {
-            patchEntryOwners.insert(patch.GuestPc);
-            if (patch.GuestPc < minPatchPc) minPatchPc = patch.GuestPc;
-            if (patch.GuestPc > maxPatchPc) maxPatchPc = patch.GuestPc;
-        }
-    }
-    if (!patchEntryOwners.empty()) {
-        std::unordered_set<uint32_t> ownersWithSubEntries;
-        ownersWithSubEntries.reserve(patchEntryOwners.size());
-        const uint8_t* const dispBase = materializedImage.data() + table.DispOff;
-        for (uint32_t entryIdx = 0U; entryIdx < table.TotalEntries; ++entryIdx) {
-            const uint8_t* const ep = dispBase + static_cast<uint64_t>(entryIdx) * 12U;
-            const uint32_t entryPc = ReadPatchLe32(ep + 0U);
-            const uint32_t entryOwner = ReadPatchLe32(ep + 4U);
-            if (entryPc == entryOwner || entryOwner < minPatchPc || entryOwner > maxPatchPc) {
-                continue;
-            }
-            if (patchEntryOwners.contains(entryOwner)) {
-                ownersWithSubEntries.insert(entryOwner);
-            }
-        }
-        if (!ownersWithSubEntries.empty()) {
-            for (size_t pIdx = 0U; pIdx < patches.size(); ++pIdx) {
-                if (patches[pIdx].PatchAtEntry && ownersWithSubEntries.contains(patches[pIdx].GuestPc)) {
-                    hasSubEntries[pIdx] = 1U;
-                }
-            }
-        }
-    }
-
-    const auto decodePcRelBranchTargetWord = [](int64_t wordIdx, uint32_t w, int64_t& outTarget) noexcept -> bool {
-        const uint32_t op26 = w >> 26U;
-        if (op26 == 0x05U || op26 == 0x25U) { // b, bl
-            int32_t imm = static_cast<int32_t>(w & 0x03FFFFFFU);
-            if ((imm & 0x02000000) != 0) {
-                imm |= static_cast<int32_t>(0xFC000000U);
-            }
-            outTarget = wordIdx + static_cast<int64_t>(imm);
-            return true;
-        }
-        const uint32_t op24 = w >> 24U;
-        if (op24 == 0x54U || op24 == 0x34U || op24 == 0x35U ||
-            op24 == 0xB4U || op24 == 0xB5U) { // b.cond, cbz, cbnz
-            int32_t imm = static_cast<int32_t>((w >> 5U) & 0x7FFFFU);
-            if ((imm & 0x40000) != 0) {
-                imm |= static_cast<int32_t>(0xFFF80000U);
-            }
-            outTarget = wordIdx + static_cast<int64_t>(imm);
-            return true;
-        }
-        if (op24 == 0x36U || op24 == 0x37U || op24 == 0xB6U || op24 == 0xB7U) { // tbz, tbnz
-            int32_t imm = static_cast<int32_t>((w >> 5U) & 0x3FFFU);
-            if ((imm & 0x2000) != 0) {
-                imm |= static_cast<int32_t>(0xFFFFC000U);
-            }
-            outTarget = wordIdx + static_cast<int64_t>(imm);
-            return true;
-        }
-        return false;
-    };
-
-    const auto isPositionIndependentPrologueWord = [](uint32_t w) noexcept -> bool {
-        // Reject adr/adrp, literal ldr/ldrsw/prfm, and PC-relative branches.
-        if ((w & 0x1F000000U) == 0x10000000U) {
-            return false;
-        }
-        if ((w & 0x3B000000U) == 0x18000000U) {
-            return false;
-        }
-        if ((w & 0x1C000000U) == 0x14000000U) {
-            return false;
-        }
-        // The multi-entry stub tests `w0 & 1` BEFORE running the relocated
-        // prologue, so reject any instruction that could write `x0`/`w0`
-        // (including LDP with Rt2==0 or writeback stores targeting Rn==0).
-        const bool isStorePair = (w & 0x3B400000U) == 0x28000000U;
-        const bool isLoadPair = (w & 0x3B400000U) == 0x28400000U;
-        const bool isSingleStore = (w & 0x3B400000U) == 0x38000000U;
-        if (isStorePair || isSingleStore) {
-            // Pure stores only read Rt (bits 4..0); reject base writeback on x0.
-            const uint32_t rn = (w >> 5U) & 0x1FU;
-            if (rn == 0U) {
-                return false;
-            }
-            return true;
-        }
-        if ((w & 0x1FU) == 0U) {
-            return false;
-        }
-        if (isLoadPair && (((w >> 10U) & 0x1FU) == 0U || ((w >> 5U) & 0x1FU) == 0U)) {
-            return false;
-        }
-        return true;
-    };
-
-    size_t applied = 0U;
-    for (size_t patchIdx = 0U; patchIdx < patches.size(); ++patchIdx) {
-        const SwitchElfAotProloguePatch& patch = patches[patchIdx];
-        if (patch.GuestPc == 0U || patch.TargetHostAddress == 0U) {
-            continue;
-        }
-        uint32_t ownerEntry = 0U;
-        uint32_t execOff = 0U;
-        if (!LookupRustAotDispatchEntry(materializedImage, table, patch.GuestPc, ownerEntry, execOff)) {
-            continue;
-        }
-        const bool isSubEntryPatch = !patch.PatchAtEntry && ownerEntry != patch.GuestPc &&
-                                     patch.GuestPc > ownerEntry;
-        if (ownerEntry != patch.GuestPc && !isSubEntryPatch) {
-            continue;
-        }
-        const uint64_t fnOff = execOff;
-        if ((fnOff & 3U) != 0U || fnOff + 64U > materializedImage.size()) {
-            continue;
-        }
-        const auto fnWord = [&](uint32_t idx) noexcept -> uint32_t {
-            return ReadPatchLe32(materializedImage.data() + fnOff + static_cast<uint64_t>(idx) * 4U);
-        };
-        if (isSubEntryPatch) {
-            // Mid-function resume sub-entry patch (e.g. KclCollisionInit + 0x8C
-            // after operator new[] returns across BlockLimit/SVC): validate the
-            // owner function's 48-byte prologue and binary-search resume jump
-            // table, resolve the exact target block for delta = GuestPc - ownerEntry,
-            // verify the target block header and clearance, and emit the 16-byte
-            // trampoline directly at tgtOff.
-            if (fnWord(0U) != 0xA9BD63F7U ||
-                fnWord(1U) != 0xA9016BF9U ||
-                fnWord(2U) != 0xA90273FBU) {
-                continue;
-            }
-            uint32_t subTbnzIdx = 0U;
-            for (uint32_t idx = 3U; idx <= 12U; ++idx) {
-                if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
-                    subTbnzIdx = idx;
-                    break;
-                }
-            }
-            if (subTbnzIdx == 0U) {
-                continue;
-            }
-            int64_t subResumeWord = 0;
-            if (!decodePcRelBranchTargetWord(static_cast<int64_t>(subTbnzIdx),
-                                             fnWord(subTbnzIdx), subResumeWord) ||
-                subResumeWord <= static_cast<int64_t>(subTbnzIdx + 4U)) {
-                continue;
-            }
-            const uint64_t maxWordsInImage = (materializedImage.size() - fnOff) / 4U;
-            const uint64_t resumeScanEnd = std::min<uint64_t>(
-                static_cast<uint64_t>(subResumeWord) + 32U, maxWordsInImage);
-            int64_t jumpTableOff = -1;
-            uint32_t jumpTableCount = 0U;
-            for (uint64_t idx = static_cast<uint64_t>(subResumeWord);
-                 idx + 3U < resumeScanEnd; ++idx) {
-                const uint32_t w0 = fnWord(static_cast<uint32_t>(idx));
-                const uint32_t w1 = fnWord(static_cast<uint32_t>(idx + 1U));
-                const uint32_t w2 = fnWord(static_cast<uint32_t>(idx + 2U));
-                const uint32_t w3 = fnWord(static_cast<uint32_t>(idx + 3U));
-                if ((w0 & 0x9F00001FU) == 0x1000000CU && // adr x12, #imm21
-                    w1 == 0x2A1F03EAU &&                 // mov w10, wzr
-                    (w2 & 0xFFE0001FU) == 0x5280000BU && // movz w11, #imm16
-                    w3 == 0x6B0B015FU) {                 // cmp w10, w11
-                    const uint32_t immlo = (w0 >> 29U) & 0x3U;
-                    const uint32_t immhi = (w0 >> 5U) & 0x7FFFFU;
-                    int32_t imm = static_cast<int32_t>((immhi << 2U) | immlo);
-                    if ((imm & (1 << 20)) != 0) {
-                        imm |= static_cast<int32_t>(0xFFE00000U);
-                    }
-                    jumpTableOff =
-                        static_cast<int64_t>(fnOff + idx * 4U) + static_cast<int64_t>(imm);
-                    jumpTableCount = (w2 >> 5U) & 0xFFFFU;
-                    break;
-                }
-            }
-            if (jumpTableOff < 0 || jumpTableCount == 0U) {
-                continue;
-            }
-            const uint64_t tblOff = static_cast<uint64_t>(jumpTableOff);
-            if (tblOff > materializedImage.size() ||
-                static_cast<uint64_t>(jumpTableCount) * 8U > materializedImage.size() - tblOff) {
-                continue;
-            }
-            const uint32_t wantDelta = patch.GuestPc - ownerEntry;
-            int64_t targetOff = -1;
-            for (uint32_t j = 0U; j < jumpTableCount; ++j) {
-                const uint32_t delta = ReadPatchLe32(
-                    materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U);
-                if (delta == wantDelta) {
-                    const int32_t rel = static_cast<int32_t>(ReadPatchLe32(
-                        materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U + 4U));
-                    targetOff = jumpTableOff + static_cast<int64_t>(rel);
-                    break;
-                }
-            }
-            const uint64_t minSubOff = fnOff + static_cast<uint64_t>(subTbnzIdx + 5U) * 4U;
-            if (targetOff < static_cast<int64_t>(minSubOff) ||
-                (static_cast<uint64_t>(targetOff) & 3U) != 0U ||
-                static_cast<uint64_t>(targetOff) + 16U > materializedImage.size()) {
-                continue;
-            }
-            const uint64_t tgtOff = static_cast<uint64_t>(targetOff);
-            const uint64_t resumeByteOff = fnOff + static_cast<uint64_t>(subResumeWord) * 4U;
-            if (resumeByteOff >= tgtOff && resumeByteOff < tgtOff + 16U) {
-                continue;
-            }
-            bool overlapOtherTarget = false;
-            for (uint32_t j = 0U; j < jumpTableCount; ++j) {
-                const int32_t rel = static_cast<int32_t>(ReadPatchLe32(
-                    materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U + 4U));
-                const int64_t otherOff = jumpTableOff + static_cast<int64_t>(rel);
-                if (otherOff > targetOff && otherOff < targetOff + 16) {
-                    overlapOtherTarget = true;
-                    break;
-                }
-            }
-            if (overlapOtherTarget) {
-                continue;
-            }
-            const uint32_t bw0 = ReadPatchLe32(materializedImage.data() + tgtOff + 0U);
-            const uint32_t bw1 = ReadPatchLe32(materializedImage.data() + tgtOff + 4U);
-            const uint32_t bw2 = ReadPatchLe32(materializedImage.data() + tgtOff + 8U);
-            const uint32_t bw3 = ReadPatchLe32(materializedImage.data() + tgtOff + 12U);
-            const bool hdrDirect =
-                (bw0 & 0xFF00001FU) == 0x34000004U && bw1 == 0x51000484U;
-            const bool hdrWithLdur =
-                bw0 == 0xF85E02C3U && (bw1 & 0xFF00001FU) == 0x34000004U &&
-                bw2 == 0x51000484U;
-            if (!hdrDirect && !hdrWithLdur) {
-                continue;
-            }
-            const uint32_t tailStart = hdrWithLdur ? 3U : 2U;
-            const std::array<uint32_t, 4> blockWords{bw0, bw1, bw2, bw3};
-            bool blockBodySafe = true;
-            for (uint32_t wIdx = tailStart; wIdx < 4U; ++wIdx) {
-                const uint32_t w = blockWords[wIdx];
-                if ((w >> 26U) == 0x05U || (w & 0xFE1F0000U) == 0xD61F0000U) {
-                    blockBodySafe = false;
-                    break;
-                }
-                if ((w & 0xFF00001FU) == 0x34000004U && wIdx + 1U < 4U &&
-                    blockWords[wIdx + 1U] == 0x51000484U) {
-                    blockBodySafe = false;
-                    break;
-                }
-            }
-            if (!blockBodySafe) {
-                continue;
-            }
-            uint8_t* const site = materializedImage.data() + tgtOff;
-            WritePatchLe32(site + 0U, 0x58000050U);
-            WritePatchLe32(site + 4U, 0xD61F0200U);
-            WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
-            ++applied;
-            continue;
-        }
-        if (patch.PatchAtEntry) {
-            // Validate that fnOff is a genuine fast-ABI compiled guest function
-            // entry (either contains `tbnz w0, #0, <resume_disp>` within words
-            // [1..14] for multi-block functions, or the exact single-block entry
-            // sequence `ldur x3, [x22, #-32]; cbz w4, ...; sub w4, w4, #1`
-            // within words [0..14]).
-            uint32_t entryTbnzIdx = 0U;
-            for (uint32_t idx = 1U; idx <= 14U; ++idx) {
-                if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
-                    entryTbnzIdx = idx;
-                    break;
-                }
-            }
-            bool validSingleBlock = false;
-            if (entryTbnzIdx == 0U) {
-                for (uint32_t idx = 0U; idx <= 12U; ++idx) {
-                    if (fnWord(idx) == 0xF85E02C3U &&
-                        (fnWord(idx + 1U) & 0xFF00001FU) == 0x34000004U &&
-                        fnWord(idx + 2U) == 0x51000484U) {
-                        validSingleBlock = true;
-                        break;
-                    }
-                }
-            }
-            if (entryTbnzIdx == 0U && !validSingleBlock) {
-                continue;
-            }
-            if (entryTbnzIdx != 0U && hasSubEntries[patchIdx] != 0U) {
-                // Multi-block function with mid-function dispatch sub-entries:
-                // emit a mid-function-safe entry stub that tests `w0 & 1` first
-                // and runs the relocated original prologue before branching to
-                // the original resume dispatcher when resuming mid-function:
-                //   +0:            tbnz w0, #0, #20
-                //   +4:            ldr  x16, #8
-                //   +8:            br   x16
-                //   +12:           .quad TargetHostAddress
-                //   +20:           <original fnWord(0..entryTbnzIdx-1)>
-                //   +20+4*tbnzIdx: b    resumeTarget
-                int64_t resumeWord = 0;
-                if (!decodePcRelBranchTargetWord(static_cast<int64_t>(entryTbnzIdx),
-                                                 fnWord(entryTbnzIdx), resumeWord)) {
-                    continue;
-                }
-                const uint32_t needWords = 5U + entryTbnzIdx + 1U;
-                const uint64_t maxWordsInImage = (materializedImage.size() - fnOff) / 4U;
-                if (resumeWord < static_cast<int64_t>(needWords) ||
-                    static_cast<uint64_t>(needWords) > maxWordsInImage) {
-                    continue;
-                }
-                bool proOk = true;
-                std::array<uint32_t, 16> origPrologue{};
-                for (uint32_t idx = 0U; idx < entryTbnzIdx; ++idx) {
-                    const uint32_t w = fnWord(idx);
-                    if (!isPositionIndependentPrologueWord(w)) {
-                        proOk = false;
-                        break;
-                    }
-                    origPrologue[idx] = w;
-                }
-                if (!proOk) {
-                    continue;
-                }
-                // Verify block 0 runs at least through [0..needWords-1] without
-                // hitting an unconditional terminator or the next block's header.
-                uint32_t bodyStart = entryTbnzIdx + 1U;
-                if (bodyStart < maxWordsInImage && fnWord(bodyStart) == 0xF85E02C3U) {
-                    ++bodyStart;
-                }
-                if (bodyStart + 1U < maxWordsInImage &&
-                    (fnWord(bodyStart) & 0xFF00001FU) == 0x34000004U &&
-                    fnWord(bodyStart + 1U) == 0x51000484U) {
-                    bodyStart += 2U;
-                }
-                bool block0Safe = true;
-                for (uint32_t idx = bodyStart; idx < needWords; ++idx) {
-                    const uint32_t w = fnWord(idx);
-                    if ((w >> 26U) == 0x05U || (w & 0xFE1F0000U) == 0xD61F0000U) {
-                        block0Safe = false;
-                        break;
-                    }
-                    if ((w & 0xFF00001FU) == 0x34000004U &&
-                        idx + 1U < maxWordsInImage &&
-                        fnWord(idx + 1U) == 0x51000484U) {
-                        block0Safe = false;
-                        break;
-                    }
-                }
-                if (!block0Safe) {
-                    std::fprintf(stderr,
-                                 "SM3DL_SWITCH_ELF skipped multi-entry patch %s (pc=0x%08X): block 0 shorter than safe stub\n",
-                                 patch.Label != nullptr ? patch.Label : "unknown", patch.GuestPc);
-                    continue;
-                }
-                // Compute the tight upper bound of this function body from the
-                // next distinct ExecuteOffset in the dispatch table (or fall
-                // back to resumeWord + 256) so every direct branch in the
-                // function is scanned.
-                uint64_t nextFnOff = materializedImage.size();
-                bool hasIncoming = false;
-                const uint64_t stubEndOff = fnOff + static_cast<uint64_t>(needWords) * 4U;
-                for (uint32_t entryIdx = 0U; entryIdx < table.TotalEntries; ++entryIdx) {
-                    const uint8_t* const ep =
-                        materializedImage.data() + table.DispOff + static_cast<uint64_t>(entryIdx) * 12U;
-                    const uint32_t candOff = ReadPatchLe32(ep + 8U);
-                    if (static_cast<uint64_t>(candOff) > fnOff) {
-                        if (static_cast<uint64_t>(candOff) < stubEndOff) {
-                            hasIncoming = true;
-                            break;
-                        }
-                        if (static_cast<uint64_t>(candOff) < nextFnOff) {
-                            nextFnOff = static_cast<uint64_t>(candOff);
-                        }
-                    }
-                }
-                const uint64_t fnMaxWords =
-                    std::min<uint64_t>((nextFnOff - fnOff) / 4U, maxWordsInImage);
-                const uint64_t scanEnd = std::min<uint64_t>(
-                    std::max<uint64_t>(static_cast<uint64_t>(resumeWord) + 256U, fnMaxWords),
-                    maxWordsInImage);
-                for (uint64_t idx = static_cast<uint64_t>(entryTbnzIdx) + 1U;
-                     !hasIncoming && idx < scanEnd; ++idx) {
-                    int64_t targetWord = 0;
-                    if (decodePcRelBranchTargetWord(static_cast<int64_t>(idx),
-                                                    fnWord(static_cast<uint32_t>(idx)),
-                                                    targetWord) &&
-                        targetWord >= 0 &&
-                        targetWord < static_cast<int64_t>(needWords)) {
-                        hasIncoming = true;
-                        break;
-                    }
-                }
-                // Inspect the resume dispatcher's exact binary-search header
-                // emitted by starboard-recomp (`adr x12, <tbl>; mov w10, wzr;
-                // movz w11, #count; cmp w10, w11`, followed by 8-byte
-                // `{u32 delta, i32 rel}` entries resolved via `tbl + rel`) so
-                // no indirect `br x12` resume target lands inside the
-                // overwritten [0..needWords*4) stub. Requiring the exact 4-word
-                // header automatically fails closed on `movk w11` (>65535
-                // entries), `adrp+add`, or any unrecognized dispatcher layout.
-                if (!hasIncoming) {
-                    const uint64_t resumeScanEnd = std::min<uint64_t>(
-                        static_cast<uint64_t>(resumeWord) + 32U, maxWordsInImage);
-                    int64_t jumpTableOff = -1;
-                    uint32_t jumpTableCount = 0U;
-                    for (uint64_t idx = static_cast<uint64_t>(resumeWord);
-                         idx + 3U < resumeScanEnd; ++idx) {
-                        const uint32_t w0 = fnWord(static_cast<uint32_t>(idx));
-                        const uint32_t w1 = fnWord(static_cast<uint32_t>(idx + 1U));
-                        const uint32_t w2 = fnWord(static_cast<uint32_t>(idx + 2U));
-                        const uint32_t w3 = fnWord(static_cast<uint32_t>(idx + 3U));
-                        if ((w0 & 0x9F00001FU) == 0x1000000CU && // adr x12, #imm21
-                            w1 == 0x2A1F03EAU &&                 // mov w10, wzr
-                            (w2 & 0xFFE0001FU) == 0x5280000BU && // movz w11, #imm16
-                            w3 == 0x6B0B015FU) {                 // cmp w10, w11
-                            const uint32_t immlo = (w0 >> 29U) & 0x3U;
-                            const uint32_t immhi = (w0 >> 5U) & 0x7FFFFU;
-                            int32_t imm = static_cast<int32_t>((immhi << 2U) | immlo);
-                            if ((imm & (1 << 20)) != 0) {
-                                imm |= static_cast<int32_t>(0xFFE00000U);
-                            }
-                            jumpTableOff =
-                                static_cast<int64_t>(fnOff + idx * 4U) + static_cast<int64_t>(imm);
-                            jumpTableCount = (w2 >> 5U) & 0xFFFFU;
-                            break;
-                        }
-                    }
-                    if (jumpTableOff < 0 || jumpTableCount == 0U) {
-                        hasIncoming = true;
-                    } else {
-                        const uint64_t tblOff = static_cast<uint64_t>(jumpTableOff);
-                        if (tblOff > materializedImage.size() ||
-                            static_cast<uint64_t>(jumpTableCount) * 8U > materializedImage.size() - tblOff) {
-                            hasIncoming = true;
-                        } else {
-                            const int64_t stubStart = static_cast<int64_t>(fnOff);
-                            const int64_t stubEnd = stubStart + static_cast<int64_t>(needWords) * 4;
-                            for (uint32_t j = 0U; j < jumpTableCount; ++j) {
-                                const int32_t rel = static_cast<int32_t>(
-                                    ReadPatchLe32(materializedImage.data() + tblOff +
-                                                  static_cast<uint64_t>(j) * 8U + 4U));
-                                const int64_t tgtOff = jumpTableOff + static_cast<int64_t>(rel);
-                                if (tgtOff >= stubStart && tgtOff < stubEnd) {
-                                    hasIncoming = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if (hasIncoming) {
-                    std::fprintf(stderr,
-                                 "SM3DL_SWITCH_ELF skipped multi-entry patch %s (pc=0x%08X): resume target overlaps stub\n",
-                                 patch.Label != nullptr ? patch.Label : "unknown", patch.GuestPc);
-                    continue;
-                }
-                const int64_t branchDisp = resumeWord - static_cast<int64_t>(5U + entryTbnzIdx);
-                if (branchDisp < -(1LL << 25) || branchDisp >= (1LL << 25)) {
-                    continue;
-                }
-                uint8_t* const site = materializedImage.data() + fnOff;
-                WritePatchLe32(site + 0U, 0x370000A0U); // tbnz w0, #0, #20
-                WritePatchLe32(site + 4U, 0x58000050U); // ldr  x16, #8
-                WritePatchLe32(site + 8U, 0xD61F0200U); // br   x16
-                WritePatchLe64(site + 12U, static_cast<uint64_t>(patch.TargetHostAddress));
-                for (uint32_t idx = 0U; idx < entryTbnzIdx; ++idx) {
-                    WritePatchLe32(site + 20U + static_cast<uint64_t>(idx) * 4U, origPrologue[idx]);
-                }
-                const uint32_t branchWord =
-                    0x14000000U | (static_cast<uint32_t>(branchDisp) & 0x03FFFFFFU);
-                WritePatchLe32(site + 20U + static_cast<uint64_t>(entryTbnzIdx) * 4U, branchWord);
-                ++applied;
-                continue;
-            }
-            uint8_t* const site = materializedImage.data() + fnOff;
-            WritePatchLe32(site + 0U, 0x58000050U);
-            WritePatchLe32(site + 4U, 0xD61F0200U);
-            WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
-            ++applied;
-            continue;
-        }
-        // Strict AArch64 fast-ABI prologue check:
-        //   +0: stp x23, x24, [sp, #-48]! (0xA9BD63F7)
-        //   +4: stp x25, x26, [sp, #16]   (0xA9016BF9)
-        //   +8: stp x27, x28, [sp, #32]   (0xA90273FB)
-        if (fnWord(0U) != 0xA9BD63F7U ||
-            fnWord(1U) != 0xA9016BF9U ||
-            fnWord(2U) != 0xA90273FBU) {
-            continue;
-        }
-        // Locate `tbnz w0, #0, <resume_disp>` within words [3..12].
-        uint32_t tbnzIdx = 0U;
-        for (uint32_t idx = 3U; idx <= 12U; ++idx) {
-            if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
-                tbnzIdx = idx;
-                break;
-            }
-        }
-        if (tbnzIdx == 0U || fnOff + static_cast<uint64_t>(tbnzIdx + 5U) * 4U > materializedImage.size()) {
-            continue;
-        }
-        // Verify exact non-loop entry sequence right after `tbnz`:
-        //   +4:  ldur x3, [x22, #-32]  (0xF85E02C3)
-        //   +8:  cbz  w4, <blim>       ((w & 0xFF00001F) == 0x34000004)
-        //   +12: sub  w4, w4, #1       (0x51000484)
-        if (fnWord(tbnzIdx + 1U) != 0xF85E02C3U ||
-            (fnWord(tbnzIdx + 2U) & 0xFF00001FU) != 0x34000004U ||
-            fnWord(tbnzIdx + 3U) != 0x51000484U) {
-            continue;
-        }
-        // Emit 16-byte trampoline at `tbnz_off + 4` so mid-function resume (`w0 != 0`)
-        // continues executing original compiled code untouched:
-        //   ldr x16, #8            (0x58000050)
-        //   br  x16                (0xD61F0200)
-        //   .quad TargetHostAddress
-        uint8_t* const site = materializedImage.data() + fnOff + static_cast<uint64_t>(tbnzIdx + 1U) * 4U;
-        WritePatchLe32(site + 0U, 0x58000050U);
-        WritePatchLe32(site + 4U, 0xD61F0200U);
-        WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
-        ++applied;
-    }
-    return applied;
+    return ApplySwitchElfAotProloguePatchesWithTable(materializedImage, table, patches, nullptr, nullptr);
 }
 
 size_t ApplySwitchElfAotImm32Patches(
@@ -1578,104 +1820,7 @@ size_t ApplySwitchElfAotImm32Patches(
     if (patches.empty() || !ParseRustAotDispatchTable(materializedImage, runtimeLoadBias, queryExportOffset, table)) {
         return 0U;
     }
-
-    // Single-instruction AArch64 `movz wRd, #imm16{, lsl #16}` encoder:
-    // accepts any 32-bit value expressible in one `movz` (either low-16 only
-    // or high-16 only; rejects values with both halves non-zero).
-    const auto encodeMovzW = [](uint32_t imm32, uint32_t& outOpcode, uint32_t& outImm16) noexcept -> bool {
-        if ((imm32 & 0xFFFF0000U) == 0U) {
-            outOpcode = 0x52800000U; // movz wRd, #imm16, lsl #0
-            outImm16 = imm32;
-            return true;
-        }
-        if ((imm32 & 0x0000FFFFU) == 0U) {
-            outOpcode = 0x52A00000U; // movz wRd, #imm16, lsl #16
-            outImm16 = imm32 >> 16U;
-            return true;
-        }
-        return false;
-    };
-
-    size_t appliedSpecs = 0U;
-    size_t totalSitesPatched = 0U;
-    for (const SwitchElfAotImm32Patch& patch : patches) {
-        uint32_t oldOpcode = 0U;
-        uint32_t oldImm16 = 0U;
-        uint32_t newOpcode = 0U;
-        uint32_t newImm16 = 0U;
-        if (patch.OwnerGuestPc == 0U || patch.MaxMatches == 0U ||
-            patch.OldImm32 == patch.NewImm32 ||
-            !encodeMovzW(patch.OldImm32, oldOpcode, oldImm16) ||
-            !encodeMovzW(patch.NewImm32, newOpcode, newImm16)) {
-            continue;
-        }
-        uint32_t ownerEntry = 0U;
-        uint32_t execOff = 0U;
-        if (!LookupRustAotDispatchEntry(materializedImage, table, patch.OwnerGuestPc, ownerEntry, execOff) ||
-            ownerEntry != patch.OwnerGuestPc) {
-            continue;
-        }
-        const uint64_t fnOff = execOff;
-        if ((fnOff & 3U) != 0U || fnOff + 4U > materializedImage.size()) {
-            continue;
-        }
-
-        // Determine the exact upper bound of this compiled function from the
-        // next higher function entry offset in the dispatch table.
-        uint64_t fnEnd = materializedImage.size();
-        if (table.DispOff > fnOff && table.DispOff < fnEnd) {
-            fnEnd = table.DispOff;
-        }
-        if (table.PageOff > fnOff && table.PageOff < fnEnd) {
-            fnEnd = table.PageOff;
-        }
-        for (uint32_t i = 0U; i < table.TotalEntries; ++i) {
-            const uint8_t* const ep =
-                materializedImage.data() + table.DispOff + static_cast<uint64_t>(i) * 12U;
-            const uint64_t entryExec = ReadPatchLe32(ep + 8U);
-            if (entryExec > fnOff && entryExec < fnEnd) {
-                fnEnd = entryExec;
-            }
-        }
-        fnEnd &= ~uint64_t{3U};
-        if (fnEnd <= fnOff) {
-            continue;
-        }
-
-        constexpr uint32_t kMovzWOpcodeMask = 0xFFE00000U;
-
-        // First pass: validate exact match count before mutating any instruction.
-        uint32_t matchCount = 0U;
-        for (uint64_t off = fnOff; off + 4U <= fnEnd; off += 4U) {
-            const uint32_t w = ReadPatchLe32(materializedImage.data() + off);
-            if ((w & kMovzWOpcodeMask) == oldOpcode &&
-                ((w >> 5U) & 0xFFFFU) == oldImm16) {
-                ++matchCount;
-                if (matchCount > patch.MaxMatches) {
-                    break;
-                }
-            }
-        }
-        if (matchCount == 0U || matchCount > patch.MaxMatches) {
-            continue;
-        }
-
-        // Second pass: rewrite opcode shift + 16-bit immediate while preserving Rd.
-        for (uint64_t off = fnOff; off + 4U <= fnEnd; off += 4U) {
-            const uint32_t w = ReadPatchLe32(materializedImage.data() + off);
-            if ((w & kMovzWOpcodeMask) == oldOpcode &&
-                ((w >> 5U) & 0xFFFFU) == oldImm16) {
-                const uint32_t patched = newOpcode | (newImm16 << 5U) | (w & 0x1FU);
-                WritePatchLe32(materializedImage.data() + off, patched);
-                ++totalSitesPatched;
-            }
-        }
-        ++appliedSpecs;
-    }
-    if (outSitesPatched != nullptr) {
-        *outSitesPatched = totalSitesPatched;
-    }
-    return appliedSpecs;
+    return ApplySwitchElfAotImm32PatchesWithTable(materializedImage, table, patches, outSitesPatched, nullptr);
 }
 
 std::vector<SwitchElfUnmapSpan> PlanSwitchElfUnmapSpans(
@@ -2230,6 +2375,7 @@ bool SwitchElfModule::LoadFromFile(const char* path,
             return SetError(error, "ZSTD module decompression ended incomplete");
         }
         fdGuard.Close();
+        (void)InvokeSwitchElfPostReadCallbackOnce();
         std::vector<uint8_t>().swap(inChunk);
         std::vector<uint8_t>().swap(outScratch);
         return LoadFromBytes(
@@ -2276,6 +2422,7 @@ bool SwitchElfModule::LoadFromFile(const char* path,
         }
     }
     fdGuard.Close();
+    (void)InvokeSwitchElfPostReadCallbackOnce();
     return MapAndFinalizeModule(std::move(layout), backing, std::move(tlsInitData), imports, error);
 }
 
@@ -2416,18 +2563,58 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
                 LookupAArch64ElfExport(layout, backingSpan, loadBias, "sm3dl_title_rust_aot_query");
             if (queryAddr >= loadBias) {
                 const uint64_t queryOff = static_cast<uint64_t>(queryAddr - loadBias);
-                if (!pendingPatches.empty()) {
-                    const size_t applied =
-                        ApplySwitchElfAotProloguePatches(backingSpan, loadBias, queryOff, pendingPatches);
-                    std::fprintf(stderr, "SM3DL_SWITCH_ELF applied %zu/%zu native AOT prologue patches\n",
-                                 applied, pendingPatches.size());
-                }
-                if (!pendingImm32Patches.empty()) {
-                    size_t sitesPatched = 0U;
-                    const size_t appliedImm = ApplySwitchElfAotImm32Patches(
-                        backingSpan, loadBias, queryOff, pendingImm32Patches, &sitesPatched);
-                    std::fprintf(stderr, "SM3DL_SWITCH_ELF applied %zu/%zu native AOT imm32 patches (sites=%zu)\n",
-                                 appliedImm, pendingImm32Patches.size(), sitesPatched);
+                ParsedRustAotDispatchTable table{};
+                if (ParseRustAotDispatchTable(backingSpan, loadBias, queryOff, table)) {
+                    std::unordered_set<uint32_t> patchEntryOwners;
+                    std::vector<uint64_t> queryFnOffs;
+                    uint32_t minPatchPc = std::numeric_limits<uint32_t>::max();
+                    uint32_t maxPatchPc = 0U;
+                    for (const SwitchElfAotProloguePatch& patch : pendingPatches) {
+                        if (!patch.PatchAtEntry || patch.GuestPc == 0U || patch.TargetHostAddress == 0U) {
+                            continue;
+                        }
+                        patchEntryOwners.insert(patch.GuestPc);
+                        if (patch.GuestPc < minPatchPc) minPatchPc = patch.GuestPc;
+                        if (patch.GuestPc > maxPatchPc) maxPatchPc = patch.GuestPc;
+                        uint32_t ownerEntry = 0U;
+                        uint32_t execOff = 0U;
+                        if (LookupRustAotDispatchEntry(backingSpan, table, patch.GuestPc, ownerEntry, execOff) &&
+                            ownerEntry == patch.GuestPc && (execOff & 3U) == 0U &&
+                            static_cast<uint64_t>(execOff) + 64U <= backingSpan.size()) {
+                            queryFnOffs.push_back(execOff);
+                        }
+                    }
+                    for (const SwitchElfAotImm32Patch& patch : pendingImm32Patches) {
+                        if (patch.OwnerGuestPc == 0U || patch.MaxMatches == 0U ||
+                            patch.OldImm32 == patch.NewImm32) {
+                            continue;
+                        }
+                        uint32_t ownerEntry = 0U;
+                        uint32_t execOff = 0U;
+                        if (LookupRustAotDispatchEntry(backingSpan, table, patch.OwnerGuestPc, ownerEntry, execOff) &&
+                            ownerEntry == patch.OwnerGuestPc && (execOff & 3U) == 0U &&
+                            static_cast<uint64_t>(execOff) + 4U <= backingSpan.size()) {
+                            queryFnOffs.push_back(execOff);
+                        }
+                    }
+                    std::unordered_set<uint32_t> ownersWithSubEntries;
+                    ownersWithSubEntries.reserve(patchEntryOwners.size());
+                    const DispatchScanBounds bounds = ComputeNextExecuteOffsets(
+                        backingSpan, table, std::move(queryFnOffs),
+                        &patchEntryOwners, minPatchPc, maxPatchPc, &ownersWithSubEntries);
+                    if (!pendingPatches.empty()) {
+                        const size_t applied = ApplySwitchElfAotProloguePatchesWithTable(
+                            backingSpan, table, pendingPatches, &bounds, &ownersWithSubEntries);
+                        std::fprintf(stderr, "SM3DL_SWITCH_ELF applied %zu/%zu native AOT prologue patches\n",
+                                     applied, pendingPatches.size());
+                    }
+                    if (!pendingImm32Patches.empty()) {
+                        size_t sitesPatched = 0U;
+                        const size_t appliedImm = ApplySwitchElfAotImm32PatchesWithTable(
+                            backingSpan, table, pendingImm32Patches, &sitesPatched, &bounds);
+                        std::fprintf(stderr, "SM3DL_SWITCH_ELF applied %zu/%zu native AOT imm32 patches (sites=%zu)\n",
+                                     appliedImm, pendingImm32Patches.size(), sitesPatched);
+                    }
                 }
             }
         }

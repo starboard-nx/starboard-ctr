@@ -181,9 +181,13 @@ target_include_directories(sm3dl_startup_config_safety_tests PRIVATE
     tools/sm3dl/native_game_runtime
     runtime/three_ds_recomp/include
 )
+if(NOT TARGET libzip::zip)
+    find_package(libzip REQUIRED)
+endif()
 target_link_libraries(sm3dl_startup_config_safety_tests PRIVATE
     sm3dl_native_control_config
     three_ds_recomp_runtime
+    libzip::zip
 )
 sm3dl_target_defaults(sm3dl_startup_config_safety_tests NO_WARNING_OVERRIDE FOLDER Tests)
 

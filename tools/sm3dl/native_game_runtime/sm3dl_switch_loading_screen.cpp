@@ -1659,20 +1659,15 @@ SwitchAppVersionCache& GetSwitchAppVersionCache() noexcept {
     return cache;
 }
 
-struct SharedSwitchConfigDirIndex {
+struct SharedSwitchRootDirIndex {
     std::mutex Mutex;
     std::unordered_set<std::string> Entries;
     bool Populated = false;
     bool Valid = false;
 };
 
-SharedSwitchConfigDirIndex& GetSharedSwitchConfigDirIndex() noexcept {
-    static SharedSwitchConfigDirIndex index;
-    return index;
-}
-
-SharedSwitchConfigDirIndex& GetSharedSwitchRootDirIndex() noexcept {
-    static SharedSwitchConfigDirIndex index;
+SharedSwitchRootDirIndex& GetSharedSwitchRootDirIndex() noexcept {
+    static SharedSwitchRootDirIndex index;
     return index;
 }
 #endif
@@ -1751,52 +1746,20 @@ std::string ReadCachedSwitchAppVersion(std::string_view fallbackVersion) {
 }
 
 bool SwitchBootConfigFilePresent(std::string_view name) {
-    if (name.empty()) {
-        return false;
-    }
-    auto& index = GetSharedSwitchConfigDirIndex();
-    std::lock_guard<std::mutex> lock(index.Mutex);
-    if (!index.Populated) {
-        index.Populated = true;
-        index.Valid = false;
-        const std::string dir = StarboardCtr::GetTitleIdentity().SwitchConfigDirNoSlash();
-        if (DIR* d = ::opendir(dir.c_str())) {
-            while (const dirent* ent = ::readdir(d)) {
-                const char* raw = ent->d_name;
-                if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
-                    continue;
-                }
-                index.Entries.emplace(raw);
-            }
-            ::closedir(d);
-            index.Valid = true;
-        } else if (errno == ENOENT) {
-            index.Valid = true;
-        }
-    }
-    return !index.Valid || index.Entries.contains(std::string(name));
+    return Fast::Deko3d::ConfigFilePresent(name);
+}
+
+std::optional<std::string> ReadSwitchBootConfigFirstLine(
+    std::string_view name, bool* outReadable) {
+    return Fast::Deko3d::ReadConfigFirstLineCached(name, outReadable);
 }
 
 void NoteSwitchBootConfigFileChange(std::string_view path, bool exists) {
-    auto& index = GetSharedSwitchConfigDirIndex();
-    std::lock_guard<std::mutex> lock(index.Mutex);
-    if (!index.Populated || !index.Valid) {
-        return;
-    }
-    const std::string name = std::filesystem::path(path).filename().string();
-    if (exists) {
-        index.Entries.insert(name);
-    } else {
-        index.Entries.erase(name);
-    }
+    Fast::Deko3d::NoteConfigFileChange(path, exists);
 }
 
 void InvalidateSwitchBootConfigDirIndex() {
-    auto& index = GetSharedSwitchConfigDirIndex();
-    std::lock_guard<std::mutex> lock(index.Mutex);
-    index.Populated = false;
-    index.Valid = false;
-    index.Entries.clear();
+    Fast::Deko3d::InvalidateConfigDirIndex();
 }
 
 void SeedSwitchBootRootEntries(std::unordered_set<std::string> entries, bool valid) {

@@ -9,9 +9,12 @@
 
 #include "fast/sm3dl/graphics_settings_persistence.h"
 #include "ship/config/Config.h"
+#include "ship/resource/archive/O2rArchive.h"
 
 #include <nlohmann/json.hpp>
+#include <zip.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -136,6 +139,59 @@ void TestShipConfigSafety() {
     std::filesystem::remove_all(root, ec);
 }
 
+void TestO2rArchiveReadOnlyAndLazyWrite() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("sm3dl_o2r_archive_test_" + std::to_string(std::rand()));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    const auto zipPath = root / "test.o2r";
+
+    // Seed a valid ZIP archive via libzip.
+    {
+        int err = 0;
+        zip_t* z = zip_open(zipPath.string().c_str(), ZIP_CREATE | ZIP_TRUNCATE, &err);
+        Require(z != nullptr, "libzip created temporary archive");
+        if (z != nullptr) {
+            const std::string seed = "hello_o2r";
+            zip_source_t* src = zip_source_buffer(z, seed.data(), seed.size(), 0);
+            Require(src != nullptr && zip_file_add(z, "seed.txt", src, ZIP_FL_ENC_UTF_8) >= 0,
+                    "libzip added seed.txt");
+            Require(zip_close(z) == 0, "libzip closed seed archive");
+        }
+    }
+
+    Ship::O2rArchive archive(zipPath.string());
+    Require(archive.Open(), "O2rArchive::Open succeeds with ZIP_RDONLY");
+
+    const auto seedFile = archive.LoadFile("seed.txt");
+    Require(seedFile != nullptr && seedFile->IsLoaded && seedFile->Buffer != nullptr &&
+                std::string(seedFile->Buffer->begin(), seedFile->Buffer->end()) == "hello_o2r",
+            "O2rArchive::LoadFile reads seed entry via pooled read-only handle");
+
+    const std::vector<uint8_t> addedPayload = {'n', 'e', 'w', '_', 'd', 'a', 't', 'a'};
+    Require(archive.WriteFile("added/entry.bin", addedPayload),
+            "O2rArchive::WriteFile lazily opens ZIP_CREATE and commits entry");
+
+    const auto addedFile = archive.LoadFile("added/entry.bin");
+    Require(addedFile != nullptr && addedFile->IsLoaded && addedFile->Buffer != nullptr &&
+                addedFile->Buffer->size() == addedPayload.size() &&
+                std::equal(addedPayload.begin(), addedPayload.end(),
+                           reinterpret_cast<const uint8_t*>(addedFile->Buffer->data())),
+            "O2rArchive::LoadFile reads newly written entry");
+
+    const auto seedAfterWrite = archive.LoadFile("seed.txt");
+    Require(seedAfterWrite != nullptr && seedAfterWrite->IsLoaded && seedAfterWrite->Buffer != nullptr &&
+                std::string(seedAfterWrite->Buffer->begin(), seedAfterWrite->Buffer->end()) == "hello_o2r",
+            "O2rArchive::LoadFile still reads original entry after WriteFile");
+
+    Require(archive.Close(), "O2rArchive::Close succeeds cleanly");
+    Require(!archive.WriteFile("after_close.bin", addedPayload),
+            "O2rArchive::WriteFile rejects writes after Close()");
+
+    std::filesystem::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -143,6 +199,7 @@ int main() {
     TestControlConfigSafety();
     TestGraphicsSettingsSafety();
     TestShipConfigSafety();
+    TestO2rArchiveReadOnlyAndLazyWrite();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d startup config safety test(s) failed\n", gFailures);
         return 1;

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iosfwd>
 #include <span>
 #include <string>
@@ -163,6 +164,15 @@ struct SwitchElfAotImm32Patch {
 // Registers load-time AOT immediate patches applied when the Switch title
 // plugin is materialized (must be called before the title plugin is loaded).
 void SetSwitchElfAotImm32Patches(std::span<const SwitchElfAotImm32Patch> patches);
+
+// Registers a one-shot callback invoked immediately after the ELF file
+// descriptor closes (microSD bus becomes idle) and before MapAndFinalizeModule
+// runs CPU relocations / AOT patching / code-memory mapping.
+void SetSwitchElfPostReadCallback(std::function<void()> callback);
+
+// Consumes and invokes any registered post-read callback at most once.
+// Returns true if a callback was present and invoked.
+bool InvokeSwitchElfPostReadCallbackOnce() noexcept;
 
 // Page-aligned contiguous [Offset, Offset + Size) span within a mapped ELF
 // image that stays inside a single PT_LOAD segment or inter-segment gap.

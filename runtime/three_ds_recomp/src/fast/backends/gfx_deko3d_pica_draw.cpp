@@ -101,18 +101,8 @@ constexpr uint64_t kScanoutDirectCopyMsaaFragmentKey = 0xDE0C3D5CA0000023ULL;
 
 std::atomic<uint64_t> gLeanSmaaPostPasses{0U};
 
-std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
-    if (!ConfigFilePresent(configName)) {
-        return std::nullopt;
-    }
-    std::string rel("config/");
-    rel.append(configName.data(), configName.size());
-    std::ifstream file(SwitchPath(rel));
-    std::string text;
-    if (!file || !std::getline(file, text)) {
-        return std::nullopt;
-    }
-    return text;
+std::optional<std::string> ReadConfigFirstLine(std::string_view configName, bool* outReadable = nullptr) {
+    return ReadConfigFirstLineCached(configName, outReadable);
 }
 
 // Same files and limits as the GL backend's ReadPicaGlResolutionScale.
@@ -252,14 +242,13 @@ void GfxRenderingAPIDeko3d::InitPica() {
         // need content; port/stage-switch.sh writes "1"). Support both
         // config/deko3d_early_submit_draws (preferred diagnostic override) and
         // config/deko3d_early_submit (legacy); default is 64U.
-        const bool drawsPresent = ConfigFilePresent("deko3d_early_submit_draws") &&
-                                  std::ifstream(SwitchPath("config/deko3d_early_submit_draws")).good();
-        const bool legacyPresent = !drawsPresent && ConfigFilePresent("deko3d_early_submit") &&
-                                   std::ifstream(SwitchPath("config/deko3d_early_submit")).good();
+        bool drawsPresent = false;
+        auto early = ReadConfigFirstLine("deko3d_early_submit_draws", &drawsPresent);
+        bool legacyPresent = false;
+        if (!drawsPresent) {
+            early = ReadConfigFirstLine("deko3d_early_submit", &legacyPresent);
+        }
         const bool present = drawsPresent || legacyPresent;
-        const auto early = drawsPresent
-                               ? ReadConfigFirstLine("deko3d_early_submit_draws")
-                               : (legacyPresent ? ReadConfigFirstLine("deko3d_early_submit") : std::nullopt);
         mEarlySubmitDraws =
             Deko3d::ResolveDeko3dEarlySubmitDraws(present, early.has_value() ? *early : std::string());
         // Second token: a number keeps the fixed cap ("64 1", "64 2"), "auto"
@@ -289,9 +278,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
         }
     }
     {
-        const bool tracePresent = ConfigFilePresent("trace_lighting_frames") &&
-                                  std::ifstream(SwitchPath("config/trace_lighting_frames")).good();
-        const auto traceLine = tracePresent ? ReadConfigFirstLine("trace_lighting_frames") : std::nullopt;
+        bool tracePresent = false;
+        const auto traceLine = ReadConfigFirstLine("trace_lighting_frames", &tracePresent);
         mTraceLightingFrames = Deko3d::ParseTraceLightingFramesConfig(
             tracePresent, traceLine.has_value() ? std::string_view(*traceLine) : std::string_view{});
         if (mTraceLightingFrames != 0U) {
@@ -385,9 +373,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
     Deko3d::Log("pica: remaster pass at HUD-less transfers %d", mPostNoHud ? 1 : 0);
     Deko3d::Log("pica: remaster pass re-armed by full-viewport copy repaints %d", mPostRepaint ? 1 : 0);
     {
-        const bool msaaConfigPresent = ConfigFilePresent("deko3d_msaa") &&
-                                       std::ifstream(SwitchPath("config/deko3d_msaa")).good();
-        const auto msaaLine = msaaConfigPresent ? ReadConfigFirstLine("deko3d_msaa") : std::nullopt;
+        bool msaaConfigPresent = false;
+        const auto msaaLine = ReadConfigFirstLine("deko3d_msaa", &msaaConfigPresent);
         mMsaaConfigMode = Deko3d::ParseDeko3dMsaaConfig(
             Deko3d::DefaultDeko3dMsaaMode(), msaaConfigPresent,
             msaaLine.has_value() ? std::string_view(*msaaLine) : std::string_view{});
@@ -487,9 +474,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
 #endif
 #endif
     {
-        const bool normquatGsPresent = ConfigFilePresent("deko3d_normquat_gs") &&
-                                       std::ifstream(SwitchPath("config/deko3d_normquat_gs")).good();
-        const auto normquatGsLine = normquatGsPresent ? ReadConfigFirstLine("deko3d_normquat_gs") : std::nullopt;
+        bool normquatGsPresent = false;
+        const auto normquatGsLine = ReadConfigFirstLine("deko3d_normquat_gs", &normquatGsPresent);
         mNormquatGsMode = Deko3d::ParseDeko3dNormquatGsConfig(
             normquatGsPresent,
             normquatGsLine.has_value() ? std::string_view(*normquatGsLine) : std::string_view{});
@@ -501,53 +487,45 @@ void GfxRenderingAPIDeko3d::InitPica() {
                 mPicaNormquatAlignGeometry != nullptr ? 1 : 0);
     {
         // An empty file opts in too (ReadConfigFirstLine gives nothing for it).
-        const bool cutoutPresent = ConfigFilePresent("deko3d_cutout_prepass") &&
-                                   std::ifstream(SwitchPath("config/deko3d_cutout_prepass")).good();
-        const auto cutoutLine = cutoutPresent ? ReadConfigFirstLine("deko3d_cutout_prepass") : std::nullopt;
+        bool cutoutPresent = false;
+        const auto cutoutLine = ReadConfigFirstLine("deko3d_cutout_prepass", &cutoutPresent);
         mCutoutPrepass = Deko3d::ResolveDeko3dCutoutPrepass(
             cutoutPresent, cutoutLine.has_value() ? std::string_view(*cutoutLine) : std::string_view{});
     }
     SetDeko3dCutoutPrepassActive(mCutoutPrepass);
     Deko3d::Log("pica: cutout_prepass=%s", mCutoutPrepass ? "on" : "off");
     {
-        const bool indexReusePresent = ConfigFilePresent("deko3d_index_base_reuse") &&
-                                       std::ifstream(SwitchPath("config/deko3d_index_base_reuse")).good();
-        const auto indexReuseLine =
-            indexReusePresent ? ReadConfigFirstLine("deko3d_index_base_reuse") : std::nullopt;
+        bool indexReusePresent = false;
+        const auto indexReuseLine = ReadConfigFirstLine("deko3d_index_base_reuse", &indexReusePresent);
         mIndexBaseReuse = Deko3d::ResolveDeko3dIndexBaseReuse(
             indexReusePresent,
             indexReuseLine.has_value() ? std::string_view(*indexReuseLine) : std::string_view{});
         Deko3d::Log("pica: index_base_reuse=%s", mIndexBaseReuse ? "on" : "off");
     }
     {
-        const bool foldPresent = ConfigFilePresent("deko3d_depth_bias_fold") &&
-                                 std::ifstream(SwitchPath("config/deko3d_depth_bias_fold")).good();
-        const auto foldLine = foldPresent ? ReadConfigFirstLine("deko3d_depth_bias_fold") : std::nullopt;
+        bool foldPresent = false;
+        const auto foldLine = ReadConfigFirstLine("deko3d_depth_bias_fold", &foldPresent);
         mDepthBiasFoldMode = Deko3d::ParseDeko3dDepthBiasFoldConfig(
             foldPresent, foldLine.has_value() ? std::string_view(*foldLine) : std::string_view{});
         Renderer3ds::SetPicaDepthBiasFoldMode(mDepthBiasFoldMode);
-        const bool scalePresent = ConfigFilePresent("deko3d_depth_bias_scale") &&
-                                  std::ifstream(SwitchPath("config/deko3d_depth_bias_scale")).good();
-        const auto scaleLine = scalePresent ? ReadConfigFirstLine("deko3d_depth_bias_scale") : std::nullopt;
+        bool scalePresent = false;
+        const auto scaleLine = ReadConfigFirstLine("deko3d_depth_bias_scale", &scalePresent);
         mDepthBiasScale = Deko3d::ParseDeko3dDepthBiasScaleConfig(
             scalePresent, scaleLine.has_value() ? std::string_view(*scaleLine) : std::string_view{});
         Deko3d::Log("pica: depth_bias_fold=%u scale=%.4f",
                     static_cast<unsigned>(mDepthBiasFoldMode), static_cast<double>(mDepthBiasScale));
     }
     {
-        const bool flipRoSkipPresent = ConfigFilePresent("deko3d_zcull_flip_ro_skip") &&
-                                       std::ifstream(SwitchPath("config/deko3d_zcull_flip_ro_skip")).good();
-        const auto flipRoSkipLine =
-            flipRoSkipPresent ? ReadConfigFirstLine("deko3d_zcull_flip_ro_skip") : std::nullopt;
+        bool flipRoSkipPresent = false;
+        const auto flipRoSkipLine = ReadConfigFirstLine("deko3d_zcull_flip_ro_skip", &flipRoSkipPresent);
         mZcullFlipRoSkip = Deko3d::ResolveDeko3dCutoutPrepass(
             flipRoSkipPresent,
             flipRoSkipLine.has_value() ? std::string_view(*flipRoSkipLine) : std::string_view{});
         Deko3d::Log("pica: zcull_flip_ro_skip=%s", mZcullFlipRoSkip ? "on" : "off");
     }
     {
-        const bool calibPresent = ConfigFilePresent("deko3d_depth_bias_calib") &&
-                                  std::ifstream(SwitchPath("config/deko3d_depth_bias_calib")).good();
-        const auto calibLine = calibPresent ? ReadConfigFirstLine("deko3d_depth_bias_calib") : std::nullopt;
+        bool calibPresent = false;
+        const auto calibLine = ReadConfigFirstLine("deko3d_depth_bias_calib", &calibPresent);
         if (Deko3d::ResolveDeko3dCutoutPrepass(
                 calibPresent, calibLine.has_value() ? std::string_view(*calibLine) : std::string_view{})) {
             RunDepthBiasCalibrationProbe();
@@ -555,10 +533,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
     }
 #ifdef __SWITCH__
     {
-        const bool zcullCalibPresent = ConfigFilePresent("deko3d_zcull_flip_calib") &&
-                                       std::ifstream(SwitchPath("config/deko3d_zcull_flip_calib")).good();
-        const auto zcullCalibLine =
-            zcullCalibPresent ? ReadConfigFirstLine("deko3d_zcull_flip_calib") : std::nullopt;
+        bool zcullCalibPresent = false;
+        const auto zcullCalibLine = ReadConfigFirstLine("deko3d_zcull_flip_calib", &zcullCalibPresent);
         if (Deko3d::ResolveDeko3dCutoutPrepass(
                 zcullCalibPresent,
                 zcullCalibLine.has_value() ? std::string_view(*zcullCalibLine) : std::string_view{})) {
@@ -567,10 +543,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
     }
 #endif
     {
-        const bool stripProbePresent = ConfigFilePresent("deko3d_strip_copy_probe") &&
-                                       std::ifstream(SwitchPath("config/deko3d_strip_copy_probe")).good();
-        const auto stripProbeLine =
-            stripProbePresent ? ReadConfigFirstLine("deko3d_strip_copy_probe") : std::nullopt;
+        bool stripProbePresent = false;
+        const auto stripProbeLine = ReadConfigFirstLine("deko3d_strip_copy_probe", &stripProbePresent);
         if (Deko3d::ResolveDeko3dCutoutPrepass(
                 stripProbePresent,
                 stripProbeLine.has_value() ? std::string_view(*stripProbeLine) : std::string_view{})) {

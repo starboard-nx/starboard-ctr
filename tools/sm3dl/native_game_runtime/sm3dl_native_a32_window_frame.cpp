@@ -4946,6 +4946,7 @@ bool NativeA32WindowSession::RunFrame() {
       syncFsPrepDoneCaptured.store(true, std::memory_order_relaxed);
 #if defined(__SWITCH__)
       Sm3dlNativeGame::EndSwitchBootFastLoad();
+      ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().NotifyBootPreparationDone();
       WriteSwitchBootStage("preparation_done");
 #endif
       std::fprintf(stderr,

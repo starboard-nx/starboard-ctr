@@ -32,6 +32,7 @@
 #include <emmintrin.h>
 #endif
 #if defined(__SWITCH__)
+#include "fast/backends/gfx_deko3d.h"
 #include <switch/arm/counter.h>
 #endif
 
@@ -274,6 +275,7 @@ int LeadConfiguredMode() {
             if (first == '2') return 2;
             if (first == '1' || first == EOF) {
                 std::remove(leadPath.c_str());
+                Fast::Deko3d::NoteConfigFileChange("fps60_lead", false);
             }
             return 1;
         }

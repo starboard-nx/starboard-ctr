@@ -76,7 +76,10 @@ public:
       mSettings.Anisotropy = anisotropy == 1;
       changed = true;
     }
-    if (changed) mError = mSettings.Save(mConfig);
+    if (changed) {
+      mError = mSettings.Save(mConfig);
+      Fast::Deko3d::InvalidateConfigDirIndex();
+    }
     if (!mError.empty())
       ImGui::TextWrapped("Could not write config/%s.", mError.c_str());
     else if (mSettings != mBoot)

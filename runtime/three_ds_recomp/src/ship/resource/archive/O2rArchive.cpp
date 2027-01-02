@@ -95,30 +95,37 @@ std::shared_ptr<File> O2rArchive::LoadFile(const std::string& filePath) {
 }
 
 bool O2rArchive::Open() {
-    mZipArchive = zip_open(GetPath().c_str(), ZIP_CREATE, nullptr);
-    if (mZipArchive == nullptr) {
+    zip_t* handle = zip_open(GetPath().c_str(), ZIP_RDONLY, nullptr);
+    if (handle == nullptr) {
         SPDLOG_ERROR("Failed to load zip file \"{}\"", GetPath());
         return false;
     }
 
-    auto zipNumEntries = zip_get_num_entries(mZipArchive, 0);
-    for (auto i = 0; i < zipNumEntries; i++) {
-        auto zipEntryName = zip_get_name(mZipArchive, i, 0);
+    const zip_int64_t zipNumEntries = zip_get_num_entries(handle, 0);
+    for (zip_int64_t i = 0; i < zipNumEntries; i++) {
+        const char* zipEntryName = zip_get_name(handle, i, 0);
+        if (zipEntryName == nullptr) {
+            continue;
+        }
 
         // It is possible for directories to have entries in a zip
         // file, we don't want those indexed as files in the archive
-        if (zipEntryName[strlen(zipEntryName) - 1] == '/') {
+        const size_t nameLen = strlen(zipEntryName);
+        if (nameLen == 0U || zipEntryName[nameLen - 1U] == '/') {
             continue;
         }
 
         IndexFile(zipEntryName);
     }
 
+    mIsOpen = true;
+    ReleaseZipHandle(handle);
     return true;
 }
 
 bool O2rArchive::Close() {
     bool success = true;
+    mIsOpen = false;
 
     if (mZipArchive != nullptr) {
         if (zip_close(mZipArchive) == -1) {
@@ -141,35 +148,13 @@ bool O2rArchive::Close() {
 }
 
 bool O2rArchive::WriteFile(const std::string& filePath, const std::vector<uint8_t>& data) {
-    if (!mZipArchive) {
+    if (!mIsOpen) {
         SPDLOG_ERROR("Cannot write to zip: Archive is not open.");
         return false;
     }
 
-    // Create a new zip source from the data buffer
-    zip_source_t* source = zip_source_buffer(mZipArchive, data.data(), data.size(), 0);
-    if (!source) {
-        SPDLOG_ERROR("Failed to create zip source for file \"{}\"", filePath);
-        return false;
-    }
-
-    // Add or replace the file in the zip archive
-    if (zip_file_add(mZipArchive, filePath.c_str(), source, ZIP_FL_ENC_UTF_8 | ZIP_FL_OVERWRITE) < 0) {
-        SPDLOG_ERROR("Failed to add file \"{}\" to ZIP", filePath);
-        zip_source_free(source);
-        return false;
-    }
-
-    // Save changes to disk
-    if (zip_close(mZipArchive) < 0) {
-        zip_error_t* error = zip_get_error(mZipArchive);
-        SPDLOG_ERROR("Failed to save changes to zip archive: {} ({})", zip_error_strerror(error),
-                     zip_error_code_zip(error));
-        zip_discard(mZipArchive); // Close zip and discard changes
-        return false;
-    }
-
-    // Clear the pool as the file on disk has likely changed
+    // Drain pooled read-only handles before modifying the zip on disk to avoid
+    // open-handle lock conflicts during zip_close() replace on FAT32/Windows.
     {
         std::lock_guard<std::mutex> lock(mPoolMutex);
         for (auto* handle : mZipArchivePool) {
@@ -178,15 +163,40 @@ bool O2rArchive::WriteFile(const std::string& filePath, const std::vector<uint8_
         mZipArchivePool.clear();
     }
 
-    SPDLOG_INFO("Successfully wrote file: {}", filePath);
-
-    // Reopen the zip file so that it may continued to be used by libultraship
-    mZipArchive = zip_open(GetPath().c_str(), ZIP_CREATE, nullptr);
-    if (mZipArchive == nullptr) {
-        SPDLOG_ERROR("Failed to reopen zip file after writing.");
+    zip_t* writeArchive = zip_open(GetPath().c_str(), ZIP_CREATE, nullptr);
+    if (writeArchive == nullptr) {
+        SPDLOG_ERROR("Failed to open zip file \"{}\" for writing.", GetPath());
         return false;
     }
 
+    // Create a new zip source from the data buffer
+    zip_source_t* source = zip_source_buffer(writeArchive, data.data(), data.size(), 0);
+    if (!source) {
+        SPDLOG_ERROR("Failed to create zip source for file \"{}\"", filePath);
+        zip_discard(writeArchive);
+        return false;
+    }
+
+    // Add or replace the file in the zip archive
+    if (zip_file_add(writeArchive, filePath.c_str(), source, ZIP_FL_ENC_UTF_8 | ZIP_FL_OVERWRITE) < 0) {
+        SPDLOG_ERROR("Failed to add file \"{}\" to ZIP", filePath);
+        zip_source_free(source);
+        zip_discard(writeArchive);
+        return false;
+    }
+
+    // Save changes to disk
+    if (zip_close(writeArchive) < 0) {
+        zip_error_t* error = zip_get_error(writeArchive);
+        SPDLOG_ERROR("Failed to save changes to zip archive: {} ({})", zip_error_strerror(error),
+                     zip_error_code_zip(error));
+        zip_discard(writeArchive); // Close zip and discard changes
+        return false;
+    }
+
+    SPDLOG_INFO("Successfully wrote file: {}", filePath);
+
+    mZipArchive = nullptr;
     IndexFile(filePath);
 
     // Success

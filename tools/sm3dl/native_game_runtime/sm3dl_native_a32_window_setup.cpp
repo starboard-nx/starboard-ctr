@@ -692,16 +692,14 @@ void NativeA32WindowSession::Setup() {
   // guest execution opens RomFS/ExeFS.
   Sm3dlNativeGame::CtrLayeredRomFsDiscoveryResult romFsModResult{};
   std::string romFsModError;
-  std::atomic<bool> romFsSetupDone{true};
   ScopedThreadJoin romFsSetupThread;
   if (pendingRomFsModOptions.has_value()) {
     pendingRomFsModOptions->RuntimeBaseRomFsFile =
         hostServices.SharedRomFsBackingFile(pendingRomFsModOptions->BaseRomFsPath);
-    romFsSetupDone.store(false, std::memory_order_release);
     auto modOptions = std::move(*pendingRomFsModOptions);
     romFsSetupThread.Thread =
         std::thread([modOptions = std::move(modOptions), &romFsModResult,
-                     &romFsModError, &romFsSetupDone]() mutable {
+                     &romFsModError]() mutable {
           try {
             romFsModResult = Sm3dlNativeGame::DiscoverAndBuildCtrMods(
                 modOptions, &romFsModError);
@@ -710,7 +708,6 @@ void NativeA32WindowSession::Setup() {
           } catch (...) {
             romFsModError = "unknown error during layered RomFS setup";
           }
-          romFsSetupDone.store(true, std::memory_order_release);
         });
   }
   // Overlap the session's verified save backup on a background thread with
@@ -2180,12 +2177,6 @@ void NativeA32WindowSession::Setup() {
   // Ensure background session save backup, layered RomFS setup, and Switch Mii
   // refresh finished before prewarming extdata/Mii caches, loading an initial
   // savestate, or dispatching guest code that accesses SaveJournal() / RomFS.
-  if (!hostArgs.ThroughputBenchmark && hostArgs.FixedDeltaSeconds <= 0.0) {
-    while (!romFsSetupDone.load(std::memory_order_acquire)) {
-      drawStartupLoadingFrame("audio_runtime_initialized");
-      std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    }
-  }
   romFsSetupThread.Join();
   if (!romFsModError.empty()) {
     std::fprintf(stderr, "SM3DL_LAYERED_FS warning: %s\n", romFsModError.c_str());

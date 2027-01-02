@@ -544,10 +544,9 @@ bool PicaResources::Init(Device& device) {
         bool enablePack = false;
         std::filesystem::path packDir;
         bool autoDetected = false;
-        if (ConfigFilePresent("texture_pack")) {
-            if (std::ifstream pack(SwitchPath("config/texture_pack")); pack) {
-                std::string folder;
-                std::getline(pack, folder);
+        if (const auto packSnap = ReadConfigFileSnapshot("texture_pack"); packSnap.Present()) {
+            if (packSnap.Readable()) {
+                const std::string folder = packSnap.FirstLine().value_or(std::string{});
                 const auto setting = ResolveTexturePackSettingLine(folder);
                 enablePack = setting.Enabled;
                 packDir = setting.Directory;
@@ -593,21 +592,14 @@ bool PicaResources::Init(Device& device) {
             mTexturePack = true;
             mTexturePackDir = std::move(packDir);
         }
-        if (ConfigFilePresent("hd_textures")) {
-            if (std::ifstream hdCfg(SwitchPath("config/hd_textures")); hdCfg) {
-                std::string line;
-                if (std::getline(hdCfg, line) && !line.empty() && line[0] == '0') {
-                    mTexturePackConfigured = false;
-                }
-            }
+        if (const auto line = ReadConfigFirstLineCached("hd_textures");
+            line.has_value() && !line->empty() && (*line)[0] == '0') {
+            mTexturePackConfigured = false;
         }
         uint8_t downscaleShift = 0U;
-        if (ConfigFilePresent("hd_texture_scale")) {
-            if (std::ifstream scaleCfg(SwitchPath("config/hd_texture_scale")); scaleCfg) {
-                std::string line;
-                if (std::getline(scaleCfg, line)) {
-                    downscaleShift = ParseTexturePackDownscaleShift(line);
-                }
+        if (const auto scaleSnap = ReadConfigFileSnapshot("hd_texture_scale"); scaleSnap.Present()) {
+            if (const auto line = scaleSnap.FirstLine()) {
+                downscaleShift = ParseTexturePackDownscaleShift(*line);
             }
         } else if (const char* scaleEnv = std::getenv("SM3DL_HD_TEXTURE_SCALE");
                    scaleEnv != nullptr && *scaleEnv != '\0') {
@@ -653,42 +645,41 @@ bool PicaResources::Init(Device& device) {
         mLastColorTransformRevision = ct.Active() ? ct.Revision() : 0U;
     }
     std::string deko3dBudgetText;
-    if (ConfigFilePresent("deko3d_tex_budget_mb")) {
-        if (std::ifstream budget(SwitchPath("config/deko3d_tex_budget_mb")); budget) {
-            deko3dBudgetText.assign((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
-        }
+    if (const auto snap = ReadConfigFileSnapshot("deko3d_tex_budget_mb"); snap.Readable()) {
+        deko3dBudgetText = snap.Content;
     }
     std::string glBudgetText;
-    if (ConfigFilePresent("gl_texture_budget_mb")) {
-        if (std::ifstream budget(SwitchPath("config/gl_texture_budget_mb")); budget) {
-            glBudgetText.assign((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
-        }
+    if (const auto snap = ReadConfigFileSnapshot("gl_texture_budget_mb"); snap.Readable()) {
+        glBudgetText = snap.Content;
     }
     const bool gpuScaleForceDefault = GpuScaleForceWorldTextures();
-    if (ConfigFilePresent("gpu_scaleforce")) {
-        if (std::ifstream sfCfg(SwitchPath("config/gpu_scaleforce")); sfCfg) {
-            std::string line;
-            std::getline(sfCfg, line);
+    {
+        bool sfPresent = false;
+        const auto sfLine = ReadConfigFirstLineCached("gpu_scaleforce", &sfPresent);
+        if (sfPresent) {
             mGpuScaleForceConfigPresent = true;
-            mGpuScaleForceConfigValue = ResolveGpuScaleForceWorldTextures(gpuScaleForceDefault, true, line);
+            mGpuScaleForceConfigValue = ResolveGpuScaleForceWorldTextures(
+                gpuScaleForceDefault, true, sfLine.has_value() ? std::string_view(*sfLine) : std::string_view{});
         }
     }
     const bool gpuScaleForceLarge2dDefault = GpuScaleForceLargeUnreplaced2d();
-    if (ConfigFilePresent("gpu_scaleforce_2d")) {
-        if (std::ifstream sf2dCfg(SwitchPath("config/gpu_scaleforce_2d")); sf2dCfg) {
-            std::string line;
-            std::getline(sf2dCfg, line);
+    {
+        bool sf2dPresent = false;
+        const auto sf2dLine = ReadConfigFirstLineCached("gpu_scaleforce_2d", &sf2dPresent);
+        if (sf2dPresent) {
             mGpuScaleForceLarge2dConfigPresent = true;
-            mGpuScaleForceLarge2dConfigValue =
-                ResolveGpuScaleForceLargeUnreplaced2d(gpuScaleForceLarge2dDefault, true, line);
+            mGpuScaleForceLarge2dConfigValue = ResolveGpuScaleForceLargeUnreplaced2d(
+                gpuScaleForceLarge2dDefault, true,
+                sf2dLine.has_value() ? std::string_view(*sf2dLine) : std::string_view{});
         }
     }
     mGpuScaleForceScaleOverride = 0U;
-    if (ConfigFilePresent("gpu_scaleforce_scale")) {
-        if (std::ifstream sfScaleCfg(SwitchPath("config/gpu_scaleforce_scale")); sfScaleCfg) {
-            std::string line;
-            std::getline(sfScaleCfg, line);
-            mGpuScaleForceScaleOverride = ParseGpuScaleForceScaleOverride(line);
+    {
+        bool sfScalePresent = false;
+        const auto sfScaleLine = ReadConfigFirstLineCached("gpu_scaleforce_scale", &sfScalePresent);
+        if (sfScalePresent) {
+            mGpuScaleForceScaleOverride = ParseGpuScaleForceScaleOverride(
+                sfScaleLine.has_value() ? std::string_view(*sfScaleLine) : std::string_view{});
         }
     }
     const bool gpuScaleForceEffective =
@@ -707,76 +698,37 @@ bool PicaResources::Init(Device& device) {
         .GlOverrideText = glBudgetText,
     });
     mBudgetBytes = budgetPlan.BudgetBytes;
-    if (ConfigFilePresent("gl_uniform_trim")) {
-        if (std::ifstream trim(SwitchPath("config/gl_uniform_trim")); trim) {
-            std::string line;
-            if (std::getline(trim, line) && !line.empty() && line[0] == '0') {
-                mUniformTrim = false;
-            }
-        }
+    if (const auto line = ReadConfigFirstLineCached("gl_uniform_trim");
+        line.has_value() && !line->empty() && (*line)[0] == '0') {
+        mUniformTrim = false;
     }
-    if (ConfigFilePresent("deko3d_aniso")) {
-        if (std::FILE* aniso = std::fopen(SwitchPath("config/deko3d_aniso").c_str(), "rb")) {
-            char anisoText[16] = {};
-            const size_t got = std::fread(anisoText, 1, sizeof(anisoText), aniso);
-            std::fclose(aniso);
-            mMaxAnisotropy = ParsePicaAnisotropyLevel(std::string_view(anisoText, got));
-        }
+    if (const auto snap = ReadConfigFileSnapshot("deko3d_aniso"); snap.Readable()) {
+        mMaxAnisotropy = ParsePicaAnisotropyLevel(snap.Content);
     }
-    if (ConfigFilePresent("deko3d_aniso_classes")) {
-        if (std::FILE* f = std::fopen(SwitchPath("config/deko3d_aniso_classes").c_str(), "rb")) {
-            char buf[64] = {};
-            const size_t got = std::fread(buf, 1, sizeof(buf), f);
-            std::fclose(f);
-            mSamplerPolicy.Handheld =
-                ParsePicaAnisoClassesConfig(std::string_view(buf, got), mSamplerPolicy.Handheld);
-        }
+    if (const auto snap = ReadConfigFileSnapshot("deko3d_aniso_classes"); snap.Readable()) {
+        mSamplerPolicy.Handheld = ParsePicaAnisoClassesConfig(snap.Content, mSamplerPolicy.Handheld);
     }
-    if (ConfigFilePresent("deko3d_aniso_classes_docked")) {
-        if (std::FILE* f = std::fopen(SwitchPath("config/deko3d_aniso_classes_docked").c_str(), "rb")) {
-            char buf[64] = {};
-            const size_t got = std::fread(buf, 1, sizeof(buf), f);
-            std::fclose(f);
-            mSamplerPolicy.Docked =
-                ParsePicaAnisoClassesConfig(std::string_view(buf, got), mSamplerPolicy.Docked);
-        }
+    if (const auto snap = ReadConfigFileSnapshot("deko3d_aniso_classes_docked"); snap.Readable()) {
+        mSamplerPolicy.Docked = ParsePicaAnisoClassesConfig(snap.Content, mSamplerPolicy.Docked);
     }
-    if (ConfigFilePresent("deko3d_world_lod_bias_quarters")) {
-        if (std::FILE* f = std::fopen(SwitchPath("config/deko3d_world_lod_bias_quarters").c_str(), "rb")) {
-            char buf[64] = {};
-            const size_t got = std::fread(buf, 1, sizeof(buf), f);
-            std::fclose(f);
-            const auto parsedBias = ParsePicaWorldLodBiasQuartersConfig(
-                std::string_view(buf, got),
-                {mSamplerPolicy.WorldLodBiasQuarters, mSamplerPolicy.MediumWorldLodBiasQuarters});
-            mSamplerPolicy.WorldLodBiasQuarters = parsedBias.first;
-            mSamplerPolicy.MediumWorldLodBiasQuarters = parsedBias.second;
-        }
+    if (const auto snap = ReadConfigFileSnapshot("deko3d_world_lod_bias_quarters"); snap.Readable()) {
+        const auto parsedBias = ParsePicaWorldLodBiasQuartersConfig(
+            snap.Content, {mSamplerPolicy.WorldLodBiasQuarters, mSamplerPolicy.MediumWorldLodBiasQuarters});
+        mSamplerPolicy.WorldLodBiasQuarters = parsedBias.first;
+        mSamplerPolicy.MediumWorldLodBiasQuarters = parsedBias.second;
     }
-    if (ConfigFilePresent("texture_pack_trace")) {
-        if (std::FILE* trace = std::fopen(SwitchPath("config/texture_pack_trace").c_str(), "rb")) {
-            const int first = std::fgetc(trace);
-            std::fclose(trace);
-            mTexturePackTrace = first != '0';
-        }
+    if (const auto snap = ReadConfigFileSnapshot("texture_pack_trace"); snap.Readable()) {
+        mTexturePackTrace = snap.Content.empty() || snap.Content[0] != '0';
     }
     if (mTexturePackTrace) {
         ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTraceCallback(
             [](const char* line) { Log("%s", line); });
     }
-    if (ConfigFilePresent("dump_textures")) {
-        if (std::FILE* dump = std::fopen(SwitchPath("config/dump_textures").c_str(), "rb")) {
-            const int first = std::fgetc(dump);
-            std::fclose(dump);
-            mDumpTextures = first != '0';
-        }
+    if (const auto snap = ReadConfigFileSnapshot("dump_textures"); snap.Readable()) {
+        mDumpTextures = snap.Content.empty() || snap.Content[0] != '0';
     }
-    if (ConfigFilePresent("texture_pack_legacy_fallback")) {
-        if (std::FILE* legacy = std::fopen(SwitchPath("config/texture_pack_legacy_fallback").c_str(), "rb")) {
-            const int first = std::fgetc(legacy);
-            std::fclose(legacy);
-            mTexturePackLegacyFallback = first != '0';
-        }
+    if (const auto snap = ReadConfigFileSnapshot("texture_pack_legacy_fallback"); snap.Readable()) {
+        mTexturePackLegacyFallback = snap.Content.empty() || snap.Content[0] != '0';
     }
     device.SetPreSubmitCallback(&PicaResources::PreSubmitFlushCallback, this);
     const uint8_t configuredAniso = static_cast<uint8_t>(std::clamp(mMaxAnisotropy, 0.0F, 16.0F));
@@ -1166,13 +1118,8 @@ bool PicaResources::TopUpOneWarmSlab() noexcept {
 }
 
 uint32_t ReadTexturePackWorldMaxDimConfig() {
-    if (ConfigFilePresent("hd_texture_max_dim")) {
-        if (std::ifstream cfg(SwitchPath("config/hd_texture_max_dim")); cfg) {
-            std::string line;
-            if (std::getline(cfg, line)) {
-                return ::Sm3dl::Renderer::ParseAzaharTextureMaxDimension(line);
-            }
-        }
+    if (const auto line = ReadConfigFirstLineCached("hd_texture_max_dim")) {
+        return ::Sm3dl::Renderer::ParseAzaharTextureMaxDimension(*line);
     }
     if (const char* env = std::getenv("SM3DL_HD_TEXTURE_MAX_DIM"); env != nullptr && *env != '\0') {
         return ::Sm3dl::Renderer::ParseAzaharTextureMaxDimension(env);
@@ -1181,13 +1128,8 @@ uint32_t ReadTexturePackWorldMaxDimConfig() {
 }
 
 bool ReadTextureCacheEnabledConfig() {
-    if (ConfigFilePresent("texcache")) {
-        if (std::ifstream cfg(SwitchPath("config/texcache")); cfg) {
-            std::string line;
-            if (std::getline(cfg, line)) {
-                return ::Sm3dl::Renderer::ParseTextureCacheEnabled(line);
-            }
-        }
+    if (const auto line = ReadConfigFirstLineCached("texcache")) {
+        return ::Sm3dl::Renderer::ParseTextureCacheEnabled(*line);
     }
     if (const char* env = std::getenv("SM3DL_TEXCACHE"); env != nullptr && *env != '\0') {
         return ::Sm3dl::Renderer::ParseTextureCacheEnabled(env);
@@ -1196,13 +1138,8 @@ bool ReadTextureCacheEnabledConfig() {
 }
 
 bool ReadTexturePackFontsEnabledConfig() {
-    if (ConfigFilePresent("hd_pack_fonts")) {
-        if (std::ifstream cfg(SwitchPath("config/hd_pack_fonts")); cfg) {
-            std::string line;
-            if (std::getline(cfg, line)) {
-                return ::Sm3dl::Renderer::ParseAzaharPackFontsEnabled(line);
-            }
-        }
+    if (const auto line = ReadConfigFirstLineCached("hd_pack_fonts")) {
+        return ::Sm3dl::Renderer::ParseAzaharPackFontsEnabled(*line);
     }
     if (const char* env = std::getenv("SM3DL_HD_PACK_FONTS"); env != nullptr && *env != '\0') {
         return ::Sm3dl::Renderer::ParseAzaharPackFontsEnabled(env);
@@ -1211,13 +1148,8 @@ bool ReadTexturePackFontsEnabledConfig() {
 }
 
 uint64_t ReadTextureCacheMaxBytesConfig() {
-    if (ConfigFilePresent("texcache_max_mb")) {
-        if (std::ifstream cfg(SwitchPath("config/texcache_max_mb")); cfg) {
-            std::string line;
-            if (std::getline(cfg, line)) {
-                return ::Sm3dl::Renderer::ParseTextureCacheMaxBytes(line);
-            }
-        }
+    if (const auto line = ReadConfigFirstLineCached("texcache_max_mb")) {
+        return ::Sm3dl::Renderer::ParseTextureCacheMaxBytes(*line);
     }
     if (const char* env = std::getenv("SM3DL_TEXCACHE_MAX_MB"); env != nullptr && *env != '\0') {
         return ::Sm3dl::Renderer::ParseTextureCacheMaxBytes(env);
@@ -1230,11 +1162,8 @@ void PicaResources::EnsureTexturePackConfigured() {
         return;
     }
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-    if (ConfigFilePresent("texture_packs")) {
-        if (std::ifstream prefsFile(SwitchPath("config/texture_packs")); prefsFile) {
-            const std::string text((std::istreambuf_iterator<char>(prefsFile)), std::istreambuf_iterator<char>());
-            packRuntime.SetPackPreferences(::Sm3dl::Renderer::ParseTexturePackPreferences(text));
-        }
+    if (const auto snap = ReadConfigFileSnapshot("texture_packs"); snap.Readable()) {
+        packRuntime.SetPackPreferences(::Sm3dl::Renderer::ParseTexturePackPreferences(snap.Content));
     }
     ::Sm3dl::Renderer::AzaharTexturePackConfiguration configuration;
     configuration.LoadCustomTextures = true;
@@ -1247,18 +1176,15 @@ void PicaResources::EnsureTexturePackConfigured() {
     configuration.TextureCacheEnabled = ReadTextureCacheEnabledConfig();
     configuration.TextureCacheDirectory = SwitchPath("texcache");
     configuration.TextureCacheMaxBytes = ReadTextureCacheMaxBytesConfig();
+    configuration.DeferTexCachePrecleanUntilBootDone = true;
     if (mTexturePackConfigured) {
         configuration.PrewarmCachePath = SwitchPath("shadercache/pack_boot_prewarm.txt");
     }
     // Init reaches here before it reads config/dump_textures further down;
     // read it now, or this Configure() would turn off the dumps the early
     // pack init (Deko3dBeginEarlyTexturePackInit) had turned on.
-    if (ConfigFilePresent("dump_textures")) {
-        if (std::FILE* dump = std::fopen(SwitchPath("config/dump_textures").c_str(), "rb")) {
-            const int first = std::fgetc(dump);
-            std::fclose(dump);
-            mDumpTextures = first != '0';
-        }
+    if (const auto snap = ReadConfigFileSnapshot("dump_textures"); snap.Readable()) {
+        mDumpTextures = snap.Content.empty() || snap.Content[0] != '0';
     }
     if (mDumpTextures) {
         configuration.DumpTextures = true;
@@ -1349,17 +1275,14 @@ void PicaResources::TraceTexturePackResolve(const Renderer3ds::PicaTextureView& 
 namespace {
 bool DetectEarlyTexturePackDir(std::filesystem::path& packDirOut) {
     packDirOut.clear();
-    if (ConfigFilePresent("texture_pack")) {
-        if (std::ifstream pack(SwitchPath("config/texture_pack")); pack) {
-            std::string folder;
-            std::getline(pack, folder);
-            const auto setting = ResolveTexturePackSettingLine(folder);
-            if (!setting.Enabled) {
-                return false;
-            }
-            packDirOut = setting.Directory;
-            return true;
+    if (const auto packSnap = ReadConfigFileSnapshot("texture_pack"); packSnap.Readable()) {
+        const std::string folder = packSnap.FirstLine().value_or(std::string{});
+        const auto setting = ResolveTexturePackSettingLine(folder);
+        if (!setting.Enabled) {
+            return false;
         }
+        packDirOut = setting.Directory;
+        return true;
     }
     const std::filesystem::path defaultDir(SwitchPath("textures"));
     std::error_code ec;
@@ -9406,21 +9329,14 @@ void Deko3dBeginEarlyTexturePackInit() noexcept {
             return;
         }
         bool hdTexturesEnabled = true;
-        if (Deko3d::ConfigFilePresent("hd_textures")) {
-            if (std::ifstream hdCfg(Deko3d::SwitchPath("config/hd_textures")); hdCfg) {
-                std::string line;
-                if (std::getline(hdCfg, line) && !line.empty() && line[0] == '0') {
-                    hdTexturesEnabled = false;
-                }
-            }
+        if (const auto line = Deko3d::ReadConfigFirstLineCached("hd_textures");
+            line.has_value() && !line->empty() && (*line)[0] == '0') {
+            hdTexturesEnabled = false;
         }
         uint8_t downscaleShift = 0U;
-        if (Deko3d::ConfigFilePresent("hd_texture_scale")) {
-            if (std::ifstream scaleCfg(Deko3d::SwitchPath("config/hd_texture_scale")); scaleCfg) {
-                std::string line;
-                if (std::getline(scaleCfg, line)) {
-                    downscaleShift = Deko3d::ParseTexturePackDownscaleShift(line);
-                }
+        if (const auto scaleSnap = Deko3d::ReadConfigFileSnapshot("hd_texture_scale"); scaleSnap.Present()) {
+            if (const auto line = scaleSnap.FirstLine()) {
+                downscaleShift = Deko3d::ParseTexturePackDownscaleShift(*line);
             }
         } else if (const char* scaleEnv = std::getenv("SM3DL_HD_TEXTURE_SCALE");
                    scaleEnv != nullptr && *scaleEnv != '\0') {
@@ -9428,11 +9344,8 @@ void Deko3dBeginEarlyTexturePackInit() noexcept {
         }
         Deko3d::SetTexturePackDownscaleShift(downscaleShift);
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-        if (Deko3d::ConfigFilePresent("texture_packs")) {
-            if (std::ifstream prefsFile(Deko3d::SwitchPath("config/texture_packs")); prefsFile) {
-                const std::string text((std::istreambuf_iterator<char>(prefsFile)), std::istreambuf_iterator<char>());
-                packRuntime.SetPackPreferences(::Sm3dl::Renderer::ParseTexturePackPreferences(text));
-            }
+        if (const auto snap = Deko3d::ReadConfigFileSnapshot("texture_packs"); snap.Readable()) {
+            packRuntime.SetPackPreferences(::Sm3dl::Renderer::ParseTexturePackPreferences(snap.Content));
         }
         ::Sm3dl::Renderer::AzaharTexturePackConfiguration configuration;
         configuration.LoadCustomTextures = true;
@@ -9445,17 +9358,14 @@ void Deko3dBeginEarlyTexturePackInit() noexcept {
         configuration.TextureCacheEnabled = Deko3d::ReadTextureCacheEnabledConfig();
         configuration.TextureCacheDirectory = Deko3d::SwitchPath("texcache");
         configuration.TextureCacheMaxBytes = Deko3d::ReadTextureCacheMaxBytesConfig();
+        configuration.DeferTexCachePrecleanUntilBootDone = true;
         if (hdTexturesEnabled) {
             configuration.PrewarmCachePath = Deko3d::SwitchPath("shadercache/pack_boot_prewarm.txt");
         }
-        if (Deko3d::ConfigFilePresent("dump_textures")) {
-            if (std::FILE* dump = std::fopen(Deko3d::SwitchPath("config/dump_textures").c_str(), "rb")) {
-                const int first = std::fgetc(dump);
-                std::fclose(dump);
-                if (first != '0') {
-                    configuration.DumpTextures = true;
-                    configuration.DumpDirectory = Deko3d::SwitchPath("dump/textures");
-                }
+        if (const auto snap = Deko3d::ReadConfigFileSnapshot("dump_textures"); snap.Readable()) {
+            if (snap.Content.empty() || snap.Content[0] != '0') {
+                configuration.DumpTextures = true;
+                configuration.DumpDirectory = Deko3d::SwitchPath("dump/textures");
             }
         }
         packRuntime.Configure(configuration);

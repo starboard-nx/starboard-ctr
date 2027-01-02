@@ -12,7 +12,9 @@
 #include <cerrno>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -20,6 +22,9 @@
 #include <vector>
 #if !defined(_WIN32)
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 struct ImDrawData;
@@ -28,6 +33,33 @@ namespace Fast {
 class GfxRenderingAPI;
 
 namespace Deko3d {
+inline constexpr size_t kConfigSnapshotMaxCacheBytes = 4096U;
+inline constexpr size_t kConfigSnapshotMaxReadBytes = 1U << 20;
+
+enum class ConfigFileState : uint8_t {
+    Absent = 0U,
+    Empty = 1U,
+    Text = 2U,
+    Unreadable = 3U,
+};
+
+struct ConfigFileSnapshot {
+    ConfigFileState State = ConfigFileState::Absent;
+    std::string Content;
+
+    [[nodiscard]] bool Present() const noexcept { return State != ConfigFileState::Absent; }
+    [[nodiscard]] bool Readable() const noexcept {
+        return State == ConfigFileState::Empty || State == ConfigFileState::Text;
+    }
+    [[nodiscard]] std::optional<std::string> FirstLine() const {
+        if (State != ConfigFileState::Text) {
+            return std::nullopt;
+        }
+        const size_t nl = Content.find('\n');
+        return nl == std::string::npos ? Content : Content.substr(0U, nl);
+    }
+};
+
 namespace detail {
 inline std::string& MutableSwitchRootDir() {
     static std::string root = "sdmc:/switch/sm3dl";
@@ -36,9 +68,11 @@ inline std::string& MutableSwitchRootDir() {
 struct ConfigDirIndexState {
     std::mutex Mutex;
     std::string RootDir;
+    uint64_t Generation = 0U;
     bool Populated = false;
     bool Valid = false;
     std::unordered_set<std::string> Entries;
+    std::unordered_map<std::string, ConfigFileSnapshot> FileCache;
 };
 inline ConfigDirIndexState& SharedConfigDirIndex() noexcept {
     static ConfigDirIndexState state;
@@ -734,29 +768,43 @@ inline void CopyDynamicAtlasSubTileReplacements(std::vector<DynamicAtlasSubTileR
 inline void InvalidateConfigDirIndex() noexcept {
     auto& state = detail::SharedConfigDirIndex();
     std::lock_guard<std::mutex> lock(state.Mutex);
+    ++state.Generation;
     state.Populated = false;
     state.Valid = false;
     state.RootDir.clear();
     state.Entries.clear();
+    state.FileCache.clear();
 }
 
-inline void NoteConfigFileChange(std::string_view pathOrName, bool exists) noexcept {
+inline void NoteConfigFileChange(std::string_view pathOrName, bool exists,
+                                 std::optional<std::string_view> updatedContent = std::nullopt) noexcept {
     try {
         auto& state = detail::SharedConfigDirIndex();
         std::lock_guard<std::mutex> lock(state.Mutex);
-        if (!state.Populated || !state.Valid) {
-            return;
-        }
         const size_t slash = pathOrName.find_last_of("/\\");
         const std::string_view base =
             (slash == std::string_view::npos) ? pathOrName : pathOrName.substr(slash + 1U);
         if (base.empty()) {
             return;
         }
-        if (exists) {
-            state.Entries.emplace(base.data(), base.size());
+        ++state.Generation;
+        const std::string key(base);
+        if (state.Populated && state.Valid) {
+            if (exists) {
+                state.Entries.emplace(key);
+            } else {
+                state.Entries.erase(key);
+            }
+        }
+        if (!exists) {
+            state.FileCache[key] = ConfigFileSnapshot{ConfigFileState::Absent, {}};
+        } else if (updatedContent.has_value() && updatedContent->size() <= kConfigSnapshotMaxCacheBytes) {
+            ConfigFileSnapshot snap{};
+            snap.State = updatedContent->empty() ? ConfigFileState::Empty : ConfigFileState::Text;
+            snap.Content.assign(updatedContent->data(), updatedContent->size());
+            state.FileCache[key] = std::move(snap);
         } else {
-            state.Entries.erase(std::string(base));
+            state.FileCache.erase(key);
         }
     } catch (...) {
     }
@@ -783,6 +831,48 @@ inline void SetSwitchRootDir(std::string_view rootDir) {
     return out;
 }
 
+namespace detail {
+inline void EnsureConfigDirIndexLocked(ConfigDirIndexState& state) {
+    const std::string_view root = SwitchRootDir();
+    if (state.Populated && state.RootDir == root) {
+        return;
+    }
+    state.Entries.clear();
+    state.FileCache.clear();
+    ++state.Generation;
+    state.RootDir.assign(root.data(), root.size());
+    state.Populated = true;
+    state.Valid = false;
+    const std::string configDir = SwitchPath("config");
+#if !defined(_WIN32)
+    DIR* dir = ::opendir(configDir.c_str());
+    if (dir != nullptr) {
+        while (const dirent* ent = ::readdir(dir)) {
+            const char* raw = ent->d_name;
+            if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                continue;
+            }
+            state.Entries.emplace(raw);
+        }
+        ::closedir(dir);
+        state.Valid = true;
+    } else if (errno == ENOENT) {
+        state.Valid = true;
+    }
+#else
+    std::error_code ec;
+    if (std::filesystem::is_directory(configDir, ec) && !ec) {
+        for (std::filesystem::directory_iterator it(configDir, ec), end; !ec && it != end; it.increment(ec)) {
+            state.Entries.insert(it->path().filename().string());
+        }
+        state.Valid = !ec;
+    } else if (!ec) {
+        state.Valid = true;
+    }
+#endif
+}
+} // namespace detail
+
 // Single-scan cached membership check for files under <SwitchRootDir>/config/.
 // Eliminates ~50 redundant microSD open-miss IPCs during Deko3D startup while
 // falling back conservatively to true if the directory could not be read.
@@ -796,44 +886,138 @@ inline void SetSwitchRootDir(std::string_view rootDir) {
     try {
         auto& state = detail::SharedConfigDirIndex();
         std::lock_guard<std::mutex> lock(state.Mutex);
-        const std::string_view root = SwitchRootDir();
-        if (!state.Populated || state.RootDir != root) {
-            state.Entries.clear();
-            state.RootDir.assign(root.data(), root.size());
-            state.Populated = true;
-            state.Valid = false;
-            const std::string configDir = SwitchPath("config");
-#if !defined(_WIN32)
-            DIR* dir = ::opendir(configDir.c_str());
-            if (dir != nullptr) {
-                while (const dirent* ent = ::readdir(dir)) {
-                    const char* raw = ent->d_name;
-                    if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
-                        continue;
-                    }
-                    state.Entries.emplace(raw);
-                }
-                ::closedir(dir);
-                state.Valid = true;
-            } else if (errno == ENOENT) {
-                state.Valid = true;
-            }
-#else
-            std::error_code ec;
-            if (std::filesystem::is_directory(configDir, ec) && !ec) {
-                for (std::filesystem::directory_iterator it(configDir, ec), end; !ec && it != end; it.increment(ec)) {
-                    state.Entries.insert(it->path().filename().string());
-                }
-                state.Valid = !ec;
-            } else if (!ec) {
-                state.Valid = true;
-            }
-#endif
-        }
+        detail::EnsureConfigDirIndexLocked(state);
         return !state.Valid || state.Entries.contains(std::string(name));
     } catch (...) {
         return true;
     }
+}
+
+// Single-read cached content snapshot for files under <SwitchRootDir>/config/.
+// Small files (<= kConfigSnapshotMaxCacheBytes) are cached in RAM so repeated
+// startup reads avoid duplicate microSD opens; larger files read directly
+// without caching, and directories or non-regular files return Unreadable.
+[[nodiscard]] inline ConfigFileSnapshot ReadConfigFileSnapshot(std::string_view name) noexcept {
+    if (name.starts_with("config/")) {
+        name.remove_prefix(7U);
+    }
+    if (name.empty()) {
+        return {};
+    }
+    try {
+        std::string filePath;
+        std::string rootDir;
+        uint64_t generation = 0U;
+        const std::string key(name);
+        {
+            auto& state = detail::SharedConfigDirIndex();
+            std::lock_guard<std::mutex> lock(state.Mutex);
+            detail::EnsureConfigDirIndexLocked(state);
+            if (state.Valid && !state.Entries.contains(key)) {
+                return {ConfigFileState::Absent, {}};
+            }
+            if (const auto it = state.FileCache.find(key); it != state.FileCache.end()) {
+                return it->second;
+            }
+            rootDir = state.RootDir;
+            generation = state.Generation;
+            filePath = SwitchPath("config/" + key);
+        }
+        // Disk I/O outside state.Mutex; generation guards cache insertion.
+        ConfigFileSnapshot snap{};
+        bool cacheable = true;
+#if !defined(_WIN32)
+        const int fd = ::open(filePath.c_str(), O_RDONLY);
+        if (fd < 0) {
+            snap.State = (errno == ENOENT) ? ConfigFileState::Absent : ConfigFileState::Unreadable;
+        } else {
+            struct stat st{};
+            if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+                snap.State = ConfigFileState::Unreadable;
+            } else if (st.st_size == 0) {
+                snap.State = ConfigFileState::Empty;
+            } else if (static_cast<uint64_t>(st.st_size) > kConfigSnapshotMaxReadBytes) {
+                snap.State = ConfigFileState::Unreadable;
+                cacheable = false;
+            } else {
+                const size_t bytes = static_cast<size_t>(st.st_size);
+                cacheable = bytes <= kConfigSnapshotMaxCacheBytes;
+                snap.Content.resize(bytes);
+                size_t offset = 0U;
+                bool readOk = true;
+                while (offset < bytes) {
+                    const ssize_t got = ::read(fd, snap.Content.data() + offset, bytes - offset);
+                    if (got > 0) {
+                        offset += static_cast<size_t>(got);
+                    } else if (got < 0 && errno == EINTR) {
+                        continue;
+                    } else {
+                        readOk = (got == 0 && offset > 0U);
+                        break;
+                    }
+                }
+                if (!readOk) {
+                    snap.Content.clear();
+                    snap.State = ConfigFileState::Unreadable;
+                } else {
+                    snap.Content.resize(offset);
+                    snap.State = offset == 0U ? ConfigFileState::Empty : ConfigFileState::Text;
+                }
+            }
+            ::close(fd);
+        }
+#else
+        std::error_code ec;
+        if (!std::filesystem::exists(filePath, ec) && !ec) {
+            snap.State = ConfigFileState::Absent;
+        } else if (!std::filesystem::is_regular_file(filePath, ec) || ec) {
+            snap.State = ConfigFileState::Unreadable;
+        } else {
+            std::ifstream file(filePath, std::ios::binary | std::ios::ate);
+            if (!file) {
+                snap.State = ConfigFileState::Unreadable;
+            } else {
+                const std::streamoff sz = file.tellg();
+                if (sz < 0 || static_cast<uint64_t>(sz) > kConfigSnapshotMaxReadBytes) {
+                    snap.State = ConfigFileState::Unreadable;
+                    cacheable = false;
+                } else if (sz == 0) {
+                    snap.State = ConfigFileState::Empty;
+                } else {
+                    const size_t bytes = static_cast<size_t>(sz);
+                    cacheable = bytes <= kConfigSnapshotMaxCacheBytes;
+                    file.seekg(0, std::ios::beg);
+                    snap.Content.resize(bytes);
+                    if (!file.read(snap.Content.data(), static_cast<std::streamsize>(bytes))) {
+                        snap.Content.clear();
+                        snap.State = ConfigFileState::Unreadable;
+                    } else {
+                        snap.State = ConfigFileState::Text;
+                    }
+                }
+            }
+        }
+#endif
+        if (cacheable) {
+            auto& state = detail::SharedConfigDirIndex();
+            std::lock_guard<std::mutex> lock(state.Mutex);
+            if (state.Populated && state.Generation == generation && state.RootDir == rootDir) {
+                state.FileCache.emplace(key, snap);
+            }
+        }
+        return snap;
+    } catch (...) {
+        return {ConfigFileState::Unreadable, {}};
+    }
+}
+
+[[nodiscard]] inline std::optional<std::string> ReadConfigFirstLineCached(
+    std::string_view name, bool* outReadable = nullptr) noexcept {
+    const ConfigFileSnapshot snap = ReadConfigFileSnapshot(name);
+    if (outReadable != nullptr) {
+        *outReadable = snap.Readable();
+    }
+    return snap.FirstLine();
 }
 
 struct DepthPrepassCensusSnapshot {

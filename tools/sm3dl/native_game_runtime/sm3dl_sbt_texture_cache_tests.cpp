@@ -1308,6 +1308,47 @@ void TestUiRgba8SbtFormatAndCache() {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void TestEnforceSbtCacheQuotaProtectsSessionHashes() {
+    using namespace Sm3dl::Renderer;
+    const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / ("sm3dl_sbt_quota_protect_" + std::to_string(suffix));
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    const uint64_t hashOldestProtected = 0x1111222233334444ULL;
+    const uint64_t hashMiddleEvict = 0x5555666677778888ULL;
+    const uint64_t hashNewestKeep = 0x9999aaaabbbbccccULL;
+    const std::filesystem::path pOldest = tmpDir / SbtCacheFilename(hashOldestProtected);
+    const std::filesystem::path pMiddle = tmpDir / SbtCacheFilename(hashMiddleEvict);
+    const std::filesystem::path pNewest = tmpDir / SbtCacheFilename(hashNewestKeep);
+
+    const std::vector<char> blob(4096U, 'x');
+    for (const auto& path : {pOldest, pMiddle, pNewest}) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+    }
+    const auto now = std::filesystem::file_time_type::clock::now();
+    std::filesystem::last_write_time(pOldest, now - std::chrono::seconds(300), ec);
+    std::filesystem::last_write_time(pMiddle, now - std::chrono::seconds(200), ec);
+    std::filesystem::last_write_time(pNewest, now - std::chrono::seconds(100), ec);
+
+    const std::unordered_set<uint64_t> protectedHashes{hashOldestProtected};
+    const uint64_t remaining = EnforceSbtCacheQuota(tmpDir, 8192U, &protectedHashes);
+    Require(remaining == 8192U, "quota enforcement leaves 8192 bytes across protected + newest");
+    Require(std::filesystem::exists(pOldest), "protected oldest session hash is never evicted");
+    Require(!std::filesystem::exists(pMiddle), "oldest unprotected hash is evicted first");
+    Require(std::filesystem::exists(pNewest), "newer unprotected hash stays within quota");
+
+    const uint64_t remainingTight = EnforceSbtCacheQuota(tmpDir, 2048U, &protectedHashes);
+    Require(remainingTight == 4096U, "tight quota evicts all unprotected entries while retaining protected");
+    Require(std::filesystem::exists(pOldest) && !std::filesystem::exists(pNewest),
+            "protected hash survives even when alone above maxBytes");
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 void Benchmark1024x1024() {
     using namespace Sm3dl::Renderer;
     constexpr uint32_t kDim = 1024U;
@@ -1353,6 +1394,7 @@ int main() {
     TestBc7AlphaOpaqueDetection();
     TestSbtFormatAndDiskCache();
     TestUiRgba8SbtFormatAndCache();
+    TestEnforceSbtCacheQuotaProtectsSessionHashes();
     Benchmark1024x1024();
     if (gFailures != 0) {
         std::fprintf(stderr, "sm3dl_sbt_texture_cache_tests: %d failure(s)\n", gFailures);

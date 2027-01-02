@@ -2,6 +2,7 @@
 #include "sm3dl_game_language.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <exception>
 #include <cstdio>
 #include <fstream>
@@ -876,16 +877,12 @@ int main(int argc, char** argv) {
         // config/apm_perf=0 migration -> 307 MHz / 1331 MHz.
         {
             const auto readBootCfgLine = [&](const char* name) -> std::optional<std::string> {
-                if (!Sm3dlNativeGame::SwitchBootConfigFilePresent(name)) {
+                bool readable = false;
+                auto line = Sm3dlNativeGame::ReadSwitchBootConfigFirstLine(name, &readable);
+                if (!readable) {
                     return std::nullopt;
                 }
-                std::ifstream file(titleId.SwitchConfigPath(name));
-                if (!file) {
-                    return std::nullopt;
-                }
-                std::string text;
-                std::getline(file, text);
-                return text;
+                return line.has_value() ? std::move(line) : std::optional<std::string>(std::in_place);
             };
             const auto gpuCfg = readBootCfgLine("handheld_gpu");
             const auto ramCfg = readBootCfgLine("handheld_ram");
@@ -1184,6 +1181,9 @@ int main(int argc, char** argv) {
         }
 #endif
 
+#if defined(__SWITCH__)
+        std::atomic<bool> postReadTexPackStarted{false};
+#endif
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
 #if defined(__SWITCH__)
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("loading_title_plugin");
@@ -1491,6 +1491,19 @@ int main(int argc, char** argv) {
         const double bootPatchMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bootPatchStart).count();
         const auto bootPluginStart = std::chrono::steady_clock::now();
+        std::atomic<bool> postReadCodeBinStarted{false};
+        struct ScopedClearPostReadCb {
+            ~ScopedClearPostReadCb() { Sm3dlNativeGame::SetSwitchElfPostReadCallback({}); }
+        } clearPostReadCbGuard;
+        Sm3dlNativeGame::SetSwitchElfPostReadCallback([&]() {
+            if (deferCodeBinPreload && !deferredCodeBinPath.empty() &&
+                !postReadCodeBinStarted.exchange(true, std::memory_order_acq_rel)) {
+                Sm3dlNativeGame::BeginAsyncPreloadCodeBin(deferredCodeBinPath);
+            }
+            if (!postReadTexPackStarted.exchange(true, std::memory_order_acq_rel)) {
+                Fast::Deko3dBeginEarlyTexturePackInit();
+            }
+        });
 #endif
 #endif
         if (!Sm3dlNativeGame::Sm3dlWholeAotPluginV2Available()) {
@@ -1504,12 +1517,14 @@ int main(int argc, char** argv) {
             throw std::runtime_error(message);
         }
 #if defined(__SWITCH__) && defined(__aarch64__) && defined(__ELF__)
+        Sm3dlNativeGame::SetSwitchElfPostReadCallback({});
         (void)Sm3dlNativeGame::RecordBootTimelineStage("plugin_loaded");
         const double bootPluginMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bootPluginStart).count();
         std::fprintf(stderr, "SM3DL_BOOT_MAIN patch_cache=%s patch_ms=%.1f plugin_ms=%.1f\n",
                      bootPatchCacheHit ? "hit" : "miss", bootPatchMs, bootPluginMs);
-        if (deferCodeBinPreload && !deferredCodeBinPath.empty()) {
+        if (deferCodeBinPreload && !deferredCodeBinPath.empty() &&
+            !postReadCodeBinStarted.load(std::memory_order_acquire)) {
             Sm3dlNativeGame::BeginAsyncPreloadCodeBin(deferredCodeBinPath);
         }
 #endif
@@ -1522,19 +1537,12 @@ int main(int argc, char** argv) {
         // indexing in parallel with RomFS/manifest mount, SDL/audio init, and
         // Deko3D device/swapchain creation.
         {
-            const bool foldPresent =
-                Sm3dlNativeGame::SwitchBootConfigFilePresent("deko3d_depth_bias_fold");
-            std::string foldLine;
             bool foldReadable = false;
-            if (foldPresent) {
-                if (std::ifstream foldFile(titleId.SwitchConfigPath("deko3d_depth_bias_fold"));
-                    foldFile) {
-                    foldReadable = true;
-                    std::getline(foldFile, foldLine);
-                }
-            }
+            const auto foldLine =
+                Sm3dlNativeGame::ReadSwitchBootConfigFirstLine("deko3d_depth_bias_fold", &foldReadable);
             Fast::Renderer3ds::SetPicaDepthBiasFoldMode(
-                Fast::Deko3d::ParseDeko3dDepthBiasFoldConfig(foldReadable, foldLine));
+                Fast::Deko3d::ParseDeko3dDepthBiasFoldConfig(
+                    foldReadable, foldLine.has_value() ? std::string_view(*foldLine) : std::string_view{}));
 
             const std::filesystem::path manifestDir =
                 launch.A32ProcessManifestPath.empty()
@@ -1558,7 +1566,9 @@ int main(int argc, char** argv) {
         }
         (void)Sm3dlNativeGame::RecordBootTimelineStage("shader_precompile_checked");
         Fast::Deko3dBeginPrefetchShaderPack();
-        Fast::Deko3dBeginEarlyTexturePackInit();
+        if (!postReadTexPackStarted.load(std::memory_order_acquire)) {
+            Fast::Deko3dBeginEarlyTexturePackInit();
+        }
         WriteSwitchBootStatus("launching");
 #endif
         ConfigurePicaAotShaders(launch);

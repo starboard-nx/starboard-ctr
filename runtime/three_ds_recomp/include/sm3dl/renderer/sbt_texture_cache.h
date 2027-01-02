@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace Sm3dl::Renderer {
@@ -273,6 +274,8 @@ void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
                                       uint64_t* outWrittenBytes = nullptr);
 void CleanupOrphanedSbtTempFiles(const std::filesystem::path& cacheDir) noexcept;
 [[nodiscard]] uint64_t ScanSbtCacheBytes(const std::filesystem::path& cacheDir) noexcept;
-[[nodiscard]] uint64_t EnforceSbtCacheQuota(const std::filesystem::path& cacheDir, uint64_t maxBytes) noexcept;
+[[nodiscard]] uint64_t EnforceSbtCacheQuota(
+    const std::filesystem::path& cacheDir, uint64_t maxBytes,
+    const std::unordered_set<uint64_t>* protectedSrcPathHashes = nullptr) noexcept;
 
 } // namespace Sm3dl::Renderer
