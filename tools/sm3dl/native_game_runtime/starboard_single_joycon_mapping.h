@@ -301,24 +301,34 @@ constexpr size_t ResetSingleJoyConSlot(SingleJoyConMapping& m, size_t slot) noex
 
 // The GamepadButton -> 3DS HID table of a single sideways Joy-Con (Start
 // included); equal to BuildButtonMappingTable(SingleJoyConControlConfig(..))
-// for every mask such a Joy-Con produces.
-[[nodiscard]] inline ButtonMappingTable BuildSingleJoyConButtonMappingTable(const SingleJoyConMapping& m) noexcept {
-    const auto hidOf = [](Sm3dlNativeGame::NativeControlAction action) noexcept -> uint32_t {
-        ThreeDsRecomp::Input::DigitalControl control{};
-        if (!Sm3dlNativeGame::MapNativeControlActionToThreeDsControl(action, &control)) return 0U;
-        const auto route = ThreeDsRecomp::Input::NativeRouteFor(control);
-        if (route.Channel == ThreeDsRecomp::Input::NativeChannelKind::StandardHidButton ||
-            route.Channel == ThreeDsRecomp::Input::NativeChannelKind::ExtraHidButton) {
-            return ThreeDsRecomp::Input::ButtonMask(route.ButtonValue);
-        }
-        return 0U;
-    };
+// for every mask such a Joy-Con produces. Header-only constexpr so standalone
+// title host test targets can query the active single Joy-Con table without
+// linking three_ds_input.cpp or sm3dl_native_control_config.cpp.
+[[nodiscard]] constexpr uint32_t SingleJoyConTargetCtrHidMask(
+    Sm3dlNativeGame::NativeControlAction action) noexcept {
+    switch (action) {
+        case Sm3dlNativeGame::NativeControlAction::A:      return uint32_t{1U} << 0U;
+        case Sm3dlNativeGame::NativeControlAction::B:      return uint32_t{1U} << 1U;
+        case Sm3dlNativeGame::NativeControlAction::Select: return uint32_t{1U} << 2U;
+        case Sm3dlNativeGame::NativeControlAction::Start:  return uint32_t{1U} << 3U;
+        case Sm3dlNativeGame::NativeControlAction::R:      return uint32_t{1U} << 8U;
+        case Sm3dlNativeGame::NativeControlAction::L:      return uint32_t{1U} << 9U;
+        case Sm3dlNativeGame::NativeControlAction::X:      return uint32_t{1U} << 10U;
+        case Sm3dlNativeGame::NativeControlAction::Y:      return uint32_t{1U} << 11U;
+        case Sm3dlNativeGame::NativeControlAction::Zl:     return uint32_t{1U} << 14U;
+        case Sm3dlNativeGame::NativeControlAction::Zr:     return uint32_t{1U} << 15U;
+        default:                                           return 0U;
+    }
+}
+
+[[nodiscard]] constexpr ButtonMappingTable BuildSingleJoyConButtonMappingTable(const SingleJoyConMapping& m) noexcept {
     ButtonMappingTable table;
     table.HidByGamepadBit[static_cast<unsigned>(Sm3dlNativeGame::NativeGamepadButton::Start)] =
-        hidOf(Sm3dlNativeGame::NativeControlAction::Start);
+        SingleJoyConTargetCtrHidMask(Sm3dlNativeGame::NativeControlAction::Start);
     for (size_t slot = 0U; slot < kSingleJoyConSlotCount; ++slot) {
         if (!IsSingleJoyConTarget(m.Targets[slot])) continue;
-        table.HidByGamepadBit[static_cast<unsigned>(kSingleJoyConSlots[slot].Button)] |= hidOf(m.Targets[slot]);
+        table.HidByGamepadBit[static_cast<unsigned>(kSingleJoyConSlots[slot].Button)] |=
+            SingleJoyConTargetCtrHidMask(m.Targets[slot]);
     }
     return table;
 }
