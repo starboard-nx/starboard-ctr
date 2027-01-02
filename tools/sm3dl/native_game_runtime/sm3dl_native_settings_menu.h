@@ -1286,6 +1286,16 @@ class Menu {
         }
         return false;
     }
+    // Sets Disabled on every row whose key starts with `prefix`; returns how many.
+    size_t SetRowsDisabledByKeyPrefix(std::string_view prefix, bool disabled) noexcept {
+        size_t count = 0U;
+        for (auto& row : mRows) {
+            if (prefix.empty() || !std::string_view(row.Key).starts_with(prefix)) continue;
+            row.Disabled = disabled;
+            ++count;
+        }
+        return count;
+    }
     bool SetRowHidden(const std::string& key, bool hidden) {
         for (size_t i = 0U; i < mRows.size(); ++i) {
             if (mRows[i].Key != key) continue;
@@ -2092,13 +2102,17 @@ template <typename ButtonT, size_t N>
     return row;
 }
 
-// Synchronises dependent HUD rows (HUD size) so they appear cleanly
+// Synchronises dependent HUD rows (HUD size, and a title's per-element
+// `hud_show_*` / `always_show_coins` rows) so they appear cleanly
 // dimmed/inactive whenever Show HUD (`hide_hud`, Current == 0) is Off.
 inline void SyncHudSubrowState(Menu& menu) noexcept {
     const Row* showHud = menu.Find("hide_hud");
     const bool hudHidden =
         (showHud != nullptr && !showHud->Hidden && showHud->Current == 0);
     (void)menu.SetRowDisabled("hud_scale", hudHidden);
+    // Title-provided Display > hud child rows (per-element toggles).
+    (void)menu.SetRowsDisabledByKeyPrefix("hud_show_", hudHidden);
+    (void)menu.SetRowDisabled("always_show_coins", hudHidden);
 }
 
 // Synchronises dependent right-stick camera rows (Invert camera) so they

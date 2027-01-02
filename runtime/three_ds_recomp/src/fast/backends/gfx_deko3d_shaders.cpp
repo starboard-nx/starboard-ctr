@@ -255,9 +255,14 @@ void LoadPack(const char* path, ShaderPackIndex& pack) {
     }
 }
 
-// Process-wide UAM lock: UAM is not reentrant. Only acquired by offline/background
-// UAM compile threads (boot precompile, ShaderStore::CompileWorker, and
-// BackgroundShaderPackUpgrader) -- NEVER by the Deko3D render or game threads.
+// Process-wide lock that serializes opportunistic background UAM compiles
+// (BackgroundShaderPackUpgrader via TryCompileGlslStageToDkshBackground) with
+// each other. uam_compile_dksh itself is thread-safe (uam-switch-perf.patch;
+// boot precompile already runs it on several cores without this lock), so the
+// demand compile in ShaderStore::CompileNow does not take it: it raises
+// LiveUamCompileDemand instead, which keeps new background compiles from
+// starting, and never waits for one already in flight. Never taken by the
+// Deko3D render or game threads.
 std::mutex& GlobalUamCompileMutex() noexcept {
     static std::mutex m;
     return m;
@@ -1478,7 +1483,9 @@ bool ShaderStore::CompileNow(ShaderStage stage, uint64_t key, std::string_view t
             DemandGuard() noexcept { LiveUamCompileDemand().fetch_add(1U, std::memory_order_acq_rel); }
             ~DemandGuard() { LiveUamCompileDemand().fetch_sub(1U, std::memory_order_acq_rel); }
         } demandGuard;
-        std::lock_guard lock(GlobalUamCompileMutex());
+        // No GlobalUamCompileMutex here: a background upgrade compile that
+        // already holds it would make this demand compile (and the render
+        // thread blocked in WaitCompiled on it) wait for that whole compile.
         mCompileActive.store(true, std::memory_order_relaxed);
         result = uam_compile_dksh(stage == ShaderStage::Vertex ? 0 : 4, nulTerminated.c_str(), &dksh, &size);
         mCompileActive.store(false, std::memory_order_relaxed);

@@ -51,6 +51,23 @@ inline constexpr float kCtrHudMaxScale = 1.35F;
 inline constexpr float kCtrHudSafeMarginX = 16.0F;
 inline constexpr float kCtrHudSafeMarginTop = 9.0F;
 
+// Course HUD elements a title may hide one by one
+// (TitleSettingsProvider::HiddenHudElementsMask).
+inline constexpr uint32_t kCtrHudElementLives = 1U << 0U;
+inline constexpr uint32_t kCtrHudElementCoins = 1U << 1U;
+inline constexpr uint32_t kCtrHudElementMedals = 1U << 2U;
+inline constexpr uint32_t kCtrHudElementTimer = 1U << 3U;
+inline constexpr uint32_t kCtrHudElementReserveItem = 1U << 4U;
+inline constexpr uint32_t kCtrHudElementAllMask = (1U << 5U) - 1U;
+
+// Whether a Course lower-screen region rule ("lives", "star_medals",
+// "reserve_item") is hidden by a kCtrHudElement* mask.
+[[nodiscard]] constexpr bool CtrCourseHudRuleHiddenByMask(std::string_view ruleName, uint32_t mask) noexcept {
+    return (ruleName == "lives" && (mask & kCtrHudElementLives) != 0U) ||
+           (ruleName == "star_medals" && (mask & kCtrHudElementMedals) != 0U) ||
+           (ruleName == "reserve_item" && (mask & kCtrHudElementReserveItem) != 0U);
+}
+
 [[nodiscard]] constexpr float ClampCtrHudScale(float scale) noexcept {
     const uint32_t bits = std::bit_cast<uint32_t>(scale);
     if ((bits & 0x7F800000U) == 0x7F800000U) {
@@ -533,6 +550,8 @@ struct CtrUpperScreenPlacement {
 // leaving menus, dialogs, pauses, and result tallies untouched.
 // vertexCount: draw's vertex count (0 when unknown), used on FileSelect/FileInfo
 // to distinguish multi-glyph COPY/DELETE header banners from the full logo.
+// hiddenHudElementsMask: kCtrHudElement* bits; on Course, kCtrHudElementCoins
+// hides the coin counter and its pickup shine, kCtrHudElementTimer the timer.
 struct CtrUpperPanelScaleConfig;
 
 [[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
@@ -550,7 +569,8 @@ struct CtrUpperPanelScaleConfig;
                                                                  bool upperCurtainActive = false,
                                                                  float upperCurtainCenterX = kCtrUpperScreenWidth * 0.5F,
                                                                  float titleLogoBlend = 1.0F,
-                                                                 bool titleLogoPiece = false) noexcept;
+                                                                 bool titleLogoPiece = false,
+                                                                 uint32_t hiddenHudElementsMask = 0U) noexcept;
 
 // Fullscreen binocular/cannon scope mask (GameTelescope PicFilterL/PicFilterR
 // and GameCannonScope PicFilter: textured 64x64 MyCannon.bclim stretched past

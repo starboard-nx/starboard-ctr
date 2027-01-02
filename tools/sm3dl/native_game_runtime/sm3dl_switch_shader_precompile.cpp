@@ -4597,10 +4597,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         return false;
     };
     const auto readFastMathV8Override = [&]() -> FastMathV8Override {
-        if (!SwitchBootConfigFilePresent("shader_fast_v8")) {
+        if (!SwitchBootConfigFilePresent(kLegacyShaderFastV8ConfigName)) {
             return FastMathV8Override::Auto;
         }
-        if (std::FILE* f = std::fopen((switchRootDir / "config" / "shader_fast_v8").c_str(), "rb")) {
+        if (std::FILE* f = std::fopen((switchRootDir / "config" / kLegacyShaderFastV8ConfigName).c_str(), "rb")) {
             const int ch = std::fgetc(f);
             std::fclose(f);
             if (ch == '0') return FastMathV8Override::ForceLegacyV7;
@@ -4632,7 +4632,29 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     };
 
     const bool fastMath = readSwitchFlagDefaultOn("shader_fast");
-    const FastMathV8Override v8Override = readFastMathV8Override();
+    // config/shader_fast_v8 = "1" left by an older build's Rebuild action no
+    // longer forces a boot rebuild: remove it silently. Only the one-shot
+    // config/shader_rebuild_once marker requests a rebuild (ForceV8).
+    const ShaderBootRebuildRequest rebuildRequest = ResolveShaderBootRebuildRequest(
+        readFastMathV8Override(), SwitchBootConfigFilePresent(kShaderRebuildOnceConfigName));
+    if (rebuildRequest.RemoveLegacyForceV8File) {
+        std::error_code legacyEc;
+        std::filesystem::remove(switchRootDir / "config" / kLegacyShaderFastV8ConfigName, legacyEc);
+        InvalidateSwitchBootConfigDirIndex();
+        std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE removed legacy config/%s=1\n",
+                     kLegacyShaderFastV8ConfigName);
+    }
+    const FastMathV8Override v8Override = rebuildRequest.Override;
+    const auto consumeRebuildOnceMarker = [&](uint32_t packRecipeVersion) {
+        if (!ShouldConsumeShaderRebuildOnceMarker(rebuildRequest, fastMath, packRecipeVersion)) return;
+        std::error_code markerEc;
+        std::filesystem::remove(switchRootDir / "config" / kShaderRebuildOnceConfigName, markerEc);
+        InvalidateSwitchBootConfigDirIndex();
+    };
+    if (rebuildRequest.RebuildOnce && (!fastMath || v8Override != FastMathV8Override::ForceV8)) {
+        // The marker cannot take effect this boot: consume it now.
+        consumeRebuildOnceMarker(0U);
+    }
     const auto& titleHooks = StarboardCtr::GetTitleHooks();
     SwitchOnConsolePrecompilePolicy precompilePolicy{};
     precompilePolicy.EnableFastVertexMul = titleHooks.EnableFastVertexMul;
@@ -4779,10 +4801,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             if (existingStampRecipe >= kSwitchShaderPrecompileRecipeVersion) {
                 if (sawV8BgPart) std::filesystem::remove(v8BgPartPath, rmEc);
                 if (sawV8BgStamp) std::filesystem::remove(v8BgStampPath, rmEc);
-                if (v8Override == FastMathV8Override::ForceV8) {
-                    std::filesystem::remove(switchRootDir / "config" / "shader_fast_v8", rmEc);
-                    InvalidateSwitchBootConfigDirIndex();
-                }
+                consumeRebuildOnceMarker(existingStampRecipe);
             } else if (ShouldStartBackgroundV8Upgrade(
                            true, true, bgUpgradeOptIn, fastMath,
                            hasValidExistingPack, existingStampRecipe, v8Override)) {
@@ -5349,10 +5368,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     if (targetRecipe >= kSwitchShaderPrecompileRecipeVersion) {
         std::filesystem::remove(v8BgPartPath, rmEc);
         std::filesystem::remove(v8BgStampPath, rmEc);
-        if (v8Override == FastMathV8Override::ForceV8) {
-            std::filesystem::remove(switchRootDir / "config" / "shader_fast_v8", rmEc);
-            InvalidateSwitchBootConfigDirIndex();
-        }
+        consumeRebuildOnceMarker(targetRecipe);
     }
 
     const double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - totalStart).count();

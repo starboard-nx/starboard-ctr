@@ -1,7 +1,9 @@
 #include "starboard_build_signature.h"
 #include "starboard_config_defaults.h"
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -551,6 +553,119 @@ void TestTitleCheatMemoryBridgeIntegration() {
             "const TitleCheatMemory restores unchanged guest word");
 }
 
+// TitleCheatMemory::ReadBytes: the Read32/Read8 fallback (whole words where
+// aligned), Read8-only and Read32-only bridges, the wired ReadBytesFn path
+// with ReadGuestBytesByPage never crossing a page, and unmapped-tail safety.
+struct ByteGuestMemory {
+    static constexpr uint32_t kBase = 0x00400000U;
+    std::array<uint8_t, 0x2000> Bytes{}; // two mapped pages; kBase + 0x2000 is unmapped
+    uint32_t Read8Calls = 0U;
+    uint32_t Read32Calls = 0U;
+    uint32_t Slices = 0U;
+    bool SliceCrossedPage = false;
+    [[nodiscard]] bool Mapped(uint32_t addr, size_t size) const noexcept {
+        return addr >= kBase && size <= Bytes.size() && addr - kBase <= Bytes.size() - size;
+    }
+};
+
+void TestTitleCheatMemoryReadBytes() {
+    ByteGuestMemory mem;
+    for (size_t i = 0U; i < mem.Bytes.size(); ++i) {
+        mem.Bytes[i] = static_cast<uint8_t>(i * 13U + 7U);
+    }
+    const auto read8 = [](void* ctx, uint32_t addr, uint8_t* out) noexcept {
+        auto* m = static_cast<ByteGuestMemory*>(ctx);
+        ++m->Read8Calls;
+        if (!m->Mapped(addr, 1U)) return false;
+        *out = m->Bytes[addr - ByteGuestMemory::kBase];
+        return true;
+    };
+    const auto read32 = [](void* ctx, uint32_t addr, uint32_t* out) noexcept {
+        auto* m = static_cast<ByteGuestMemory*>(ctx);
+        ++m->Read32Calls;
+        if (!m->Mapped(addr, 4U)) return false;
+        const size_t o = addr - ByteGuestMemory::kBase;
+        *out = static_cast<uint32_t>(m->Bytes[o]) | (static_cast<uint32_t>(m->Bytes[o + 1U]) << 8U) |
+               (static_cast<uint32_t>(m->Bytes[o + 2U]) << 16U) |
+               (static_cast<uint32_t>(m->Bytes[o + 3U]) << 24U);
+        return true;
+    };
+    const auto matches = [&](uint32_t addr, const uint8_t* got, size_t len) {
+        return std::equal(got, got + len, mem.Bytes.begin() + (addr - ByteGuestMemory::kBase));
+    };
+    std::array<uint8_t, 0x240> out{};
+
+    TitleCheatMemory both{};
+    both.Context = &mem;
+    both.Read8Fn = read8;
+    both.Read32Fn = read32;
+    mem.Read8Calls = mem.Read32Calls = 0U;
+    Require(both.ReadBytes(ByteGuestMemory::kBase + 0x100U, out.data(), 0x220U) &&
+                matches(ByteGuestMemory::kBase + 0x100U, out.data(), 0x220U) &&
+                mem.Read32Calls == 0x88U && mem.Read8Calls == 0U,
+            "ReadBytes fallback reads an aligned 0x220-byte struct as 136 words");
+    mem.Read8Calls = mem.Read32Calls = 0U;
+    Require(both.ReadBytes(ByteGuestMemory::kBase + 0x101U, out.data(), 11U) &&
+                matches(ByteGuestMemory::kBase + 0x101U, out.data(), 11U) &&
+                mem.Read8Calls == 3U && mem.Read32Calls == 2U,
+            "ReadBytes fallback: byte head to alignment, whole words, byte tail");
+    Require(both.ReadBytes(ByteGuestMemory::kBase + 0xFFDU, out.data(), 9U) &&
+                matches(ByteGuestMemory::kBase + 0xFFDU, out.data(), 9U),
+            "ReadBytes fallback crosses a page");
+    Require(!both.ReadBytes(ByteGuestMemory::kBase + 0x1FFCU, out.data(), 8U),
+            "ReadBytes fallback fails on an unmapped tail");
+
+    TitleCheatMemory bytesOnly{};
+    bytesOnly.Context = &mem;
+    bytesOnly.Read8Fn = read8;
+    Require(bytesOnly.ReadBytes(ByteGuestMemory::kBase + 0x3U, out.data(), 10U) &&
+                matches(ByteGuestMemory::kBase + 0x3U, out.data(), 10U),
+            "ReadBytes with a Read8-only bridge");
+    TitleCheatMemory wordsOnly{};
+    wordsOnly.Context = &mem;
+    wordsOnly.Read32Fn = read32;
+    Require(wordsOnly.ReadBytes(ByteGuestMemory::kBase + 0x3U, out.data(), 10U) &&
+                matches(ByteGuestMemory::kBase + 0x3U, out.data(), 10U),
+            "ReadBytes with a Read32-only bridge (unaligned head and tail)");
+    TitleCheatMemory none{};
+    none.Context = &mem;
+    Require(!none.ReadBytes(ByteGuestMemory::kBase, out.data(), 4U) && none.ReadBytes(0U, nullptr, 0U),
+            "ReadBytes without readers fails; zero bytes succeed");
+    Require(!both.ReadBytes(0xFFFFFFFEU, out.data(), 4U) && !both.ReadBytes(ByteGuestMemory::kBase, nullptr, 4U),
+            "ReadBytes rejects a wrapping range and a null destination");
+
+    TitleCheatMemory paged{};
+    paged.Context = &mem;
+    paged.Read32Fn = read32; // must not be used once ReadBytesFn is wired
+    paged.ReadBytesFn = [](void* ctx, uint32_t addr, void* dst, size_t len) noexcept {
+        auto* m = static_cast<ByteGuestMemory*>(ctx);
+        return ReadGuestBytesByPage(addr, dst, len, [m](uint32_t at, uint8_t* to, size_t count) noexcept {
+            ++m->Slices;
+            if ((at & ~(kGuestReadPageSize - 1U)) != ((at + static_cast<uint32_t>(count) - 1U) &
+                                                       ~(kGuestReadPageSize - 1U))) {
+                m->SliceCrossedPage = true;
+            }
+            if (!m->Mapped(at, count)) return false;
+            std::memcpy(to, m->Bytes.data() + (at - ByteGuestMemory::kBase), count);
+            return true;
+        });
+    };
+    mem.Read32Calls = mem.Slices = 0U;
+    Require(paged.ReadBytes(ByteGuestMemory::kBase + 0x100U, out.data(), 0x220U) &&
+                matches(ByteGuestMemory::kBase + 0x100U, out.data(), 0x220U) && mem.Slices == 1U &&
+                mem.Read32Calls == 0U,
+            "ReadBytesFn reads a struct inside one page in one slice");
+    mem.Slices = 0U;
+    Require(paged.ReadBytes(ByteGuestMemory::kBase + 0xFF3U, out.data(), 0x21U) &&
+                matches(ByteGuestMemory::kBase + 0xFF3U, out.data(), 0x21U) && mem.Slices == 2U &&
+                !mem.SliceCrossedPage,
+            "ReadGuestBytesByPage splits at the page boundary");
+    mem.Slices = 0U;
+    Require(!paged.ReadBytes(ByteGuestMemory::kBase + 0x1FF0U, out.data(), 0x20U) && mem.Slices == 2U &&
+                !mem.SliceCrossedPage,
+            "ReadGuestBytesByPage fails on the unmapped page without reading across it");
+}
+
 } // namespace
 
 int main() {
@@ -559,6 +674,7 @@ int main() {
     TestVtablePatcherAndScopedHelpers();
     TestConfigDefaultsSeeding();
     TestTitleCheatMemoryBridgeIntegration();
+    TestTitleCheatMemoryReadBytes();
     std::cout << "starboard_build_signature_tests: all passed\n";
     return 0;
 }

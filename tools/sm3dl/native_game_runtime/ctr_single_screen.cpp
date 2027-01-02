@@ -1944,7 +1944,7 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
                                                 state.VertexInput.VertexCount, &mUpperPanelScale,
                                                 titleLogoDrawActive, mUpperCurtain.Active,
                                                 mUpperCurtain.RawCenterX, mTitleLogoBlendThisFrame,
-                                                isTitleLogoPieceThisDraw);
+                                                isTitleLogoPieceThisDraw, CourseHiddenHudElementsMask());
     if (isLayoutRow && SamplesRawCopy(state)) {
         mUpperRawCopySeenThisFrame = true;
     }
@@ -2565,7 +2565,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
         auto placement = PlaceCtrUpperScreenElement(
             effectiveUpperScene, upper, state.Textures[0].Width, state.Textures[0].Height, coveredByWindow,
             effectiveScopeActive, mResultTransitionFromCourse, hudScale, hideUpperHud, placed.VertexCount,
-            nullptr, false, mUpperCurtain.Active, mUpperCurtain.RawCenterX);
+            nullptr, false, mUpperCurtain.Active, mUpperCurtain.RawCenterX, 1.0F, false,
+            CourseHiddenHudElementsMask());
         RefineUpperPlacement(state, upper, hideUpperHud, hudScale, placed.Placement.Stretch, placement);
         if (placement.Hidden) {
             mDropUpperDraw = true;
@@ -2713,7 +2714,11 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         const bool isLivesValue = IsCtrCourseLivesValueElement(element, livesIconLeft);
         if (livesShift > 0.0F && isLivesValue) {
             placement.TargetX += livesShift * ClampCtrHudScale(hudScale);
-        } else if (!isLivesValue && element.Bounds.Width() >= 10.0F && element.Bounds.Height() >= 10.0F) {
+        } else if (!isLivesValue && element.Bounds.Width() >= 10.0F && element.Bounds.Height() >= 10.0F &&
+                   !(mScene == CtrSingleScreenScene::Course &&
+                     (HideHud() || (HiddenHudElementsMask() & kCtrHudElementLives) != 0U))) {
+            // A hidden Course lives counter publishes no icon slot (nothing
+            // may be drawn next to an icon that is not on the picture).
             const float wf = std::max(mWideFactor, 1.0F);
             const auto placedBounds = CtrLowerToUpper(CtrSingleScreenViewportFor(placement), element.Bounds);
             mLivesIconThisFrame = {
@@ -2862,6 +2867,12 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         (!mMapTabsVisibleLastFrame || (mMapUpperHudEverSeen && !mMapUpperHudSeenThisFrame));
     if (mapHudWaiting) placement.Hidden = true;
     if (HideHud() && (mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Map)) {
+        placement.Hidden = true;
+    }
+    // Per-element Course HUD hiding: the element was already recorded above
+    // (mElements), so scene classification and the reserve item shortcut stay.
+    if (mScene == CtrSingleScreenScene::Course && rule != nullptr &&
+        CtrCourseHudRuleHiddenByMask(rule->Name, HiddenHudElementsMask())) {
         placement.Hidden = true;
     }
     // Record SM3DL's real native FileSelect highlighted slot BEFORE hiding the
@@ -3304,6 +3315,7 @@ bool CtrSingleScreenComposer::HandleUpperSizedLowerDraw(const DrawView& draw, Su
     std::optional<CtrSingleScreenPlacement> placement = PlaceCtrReserveItem(mScene, HudScale());
     const float scopeProgress = EffectiveScopeHudHideProgress();
     if ((scopeProgress >= 0.99F || HideHud() ||
+         (HiddenHudElementsMask() & kCtrHudElementReserveItem) != 0U ||
          (mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene))) &&
         mScene == CtrSingleScreenScene::Course) {
         ++mStats.HiddenDraws;

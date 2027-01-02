@@ -3306,7 +3306,11 @@ void Apply(State& state, const Change& change) {
     }
     if (row.Key == "rebuild_shader_cache") {
         if (!state.ConfigDirectory.empty()) {
-            WriteSettingFile(state.ConfigDirectory + "shader_fast_v8", std::string("1"));
+            // One-shot marker consumed by the next boot's precompile (removed once
+            // the rebuilt pack is on the latest recipe). Older builds wrote
+            // config/shader_fast_v8 = "1" here and left it behind, which forced a
+            // blocking rebuild on every later update; the boot now cleans that up.
+            WriteSettingFile(state.ConfigDirectory + "shader_rebuild_once", std::string("1\n"));
         }
         const uint32_t activeRecipe = ActiveShaderPackRecipeVersion();
         // When upgrading an older pack (v2..v9 -> v10), keep both deko3d-fast.pack

@@ -170,6 +170,8 @@ void CtrWidescreenFilter::Reset() noexcept {
     mLastLowerRegionLeft.fill(0.0F);
     mCurrentLowerRegionLeftValid = 0U;
     mLastLowerRegionLeftValid = 0U;
+    mCurrentLowerCompanionCount = 0U;
+    mLastLowerCompanionCount = 0U;
     mCurrentLowerProbeQuadCount = 0U;
     mLastLowerProbeQuadCount.store(0U, std::memory_order_relaxed);
     mCurrentLowerHudPresenceMask = 0U;
@@ -225,13 +227,15 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     const uint32_t prevUpperTransfersPerFrame = mUpperTransfersPerFrame;
     const bool prevSameTarget = mSawLowerPassToSameTarget;
     const uint32_t prevLowerDraws = mLastLowerTexturedDraws.load(std::memory_order_relaxed);
-    const uint8_t prevMatchedHud = mLastMatchedLowerHudMask.load(std::memory_order_relaxed);
-    const uint16_t prevPresenceHud = mLastLowerHudPresenceMask.load(std::memory_order_relaxed);
+    const uint16_t prevMatchedHud = mLastMatchedLowerHudMask.load(std::memory_order_relaxed);
+    const uint32_t prevPresenceHud = mLastLowerHudPresenceMask.load(std::memory_order_relaxed);
     const bool prevLowerHudComposed = mLastLowerHudComposedActive.load(std::memory_order_relaxed);
     const uint8_t prevAbsentFrames = mLowerHudAbsentFrames.load(std::memory_order_relaxed);
     const uint8_t prevUpperProbeMask = mLastUpperProbeMask;
     const auto prevLowerRegionLeft = mLastLowerRegionLeft;
-    const uint8_t prevLowerRegionLeftValid = mLastLowerRegionLeftValid;
+    const uint16_t prevLowerRegionLeftValid = mLastLowerRegionLeftValid;
+    const auto prevLowerCompanionRects = mLastLowerCompanionRects;
+    const uint8_t prevLowerCompanionCount = mLastLowerCompanionCount;
     const float prevLastUpperXScale = mLastUpperXScale;
     const uint16_t prevLastUpperFbH = mLastUpperFramebufferHeight;
     Reset();
@@ -246,6 +250,8 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     mPublishedUpperProbeMask.store(prevUpperProbeMask, std::memory_order_relaxed);
     mLastLowerRegionLeft = prevLowerRegionLeft;
     mLastLowerRegionLeftValid = prevLowerRegionLeftValid;
+    mLastLowerCompanionRects = prevLowerCompanionRects;
+    mLastLowerCompanionCount = prevLowerCompanionCount;
     mLastUpperXScale = prevLastUpperXScale;
     mLastUpperFramebufferHeight = prevLastUpperFbH;
 }
@@ -728,7 +734,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mCurrentUpper3dProjectionCount = 0U;
             mComposedUpperUiOverlapMask = mCurrentUpperUiOverlapMask;
             mComposedUpperUiSustainedMask =
-                static_cast<uint8_t>(mCurrentUpperUiOverlapMask & mPrevUpperUiOverlapMask);
+                static_cast<uint16_t>(mCurrentUpperUiOverlapMask & mPrevUpperUiOverlapMask);
             mPrevUpperUiOverlapMask = mCurrentUpperUiOverlapMask;
             mCurrentUpperUiOverlapMask = 0U;
             const bool holdDialogGraceForPostDialogModal =
@@ -993,8 +999,8 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mOffscreenRttAddrCount = 0U;
         const uint32_t draws = mCurrentLowerTexturedDraws;
         const uint32_t nonBackdropDraws = mCurrentLowerNonBackdropDraws;
-        const uint8_t matchedHudMask = mCurrentLowerMatchedHudMask;
-        const uint16_t presenceHudMask = mCurrentLowerHudPresenceMask;
+        const uint16_t matchedHudMask = mCurrentLowerMatchedHudMask;
+        const uint32_t presenceHudMask = mCurrentLowerHudPresenceMask;
         const uint8_t autoProbeHits = mCurrentAutoModeProbeHits;
         const uint8_t quickTapProbeHits = mCurrentQuickTapProbeHits;
         FinalizeAlignedSubtitleDraws();
@@ -1003,7 +1009,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         const auto subtitleRawMinTop = mCurrentSubtitleRawMinTop;
         const auto subtitleRawMaxBottom = mCurrentSubtitleRawMaxBottom;
         if (mDebugLog && mDebugDumpThisPass) {
-            std::fprintf(stderr, "SM3DL_LOWER_HUD_DEBUG transfer frame=%llu draws=%u non_bg=%u hud_mask=0x%02x composed=%d lifted=%llu dropped=%llu color_phys=0x%08x upper_phys=0x%08x\n",
+            std::fprintf(stderr, "SM3DL_LOWER_HUD_DEBUG transfer frame=%llu draws=%u non_bg=%u hud_mask=0x%04x composed=%d lifted=%llu dropped=%llu color_phys=0x%08x upper_phys=0x%08x\n",
                          static_cast<unsigned long long>(mLowerTransferCount),
                          draws, nonBackdropDraws, static_cast<unsigned>(matchedHudMask),
                          mWithheldUpperTransfer.has_value() ? 1 : 0,
@@ -1033,6 +1039,10 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mLastLowerRegionLeftValid = mCurrentLowerRegionLeftValid;
         mCurrentLowerRegionLeft.fill(0.0F);
         mCurrentLowerRegionLeftValid = 0U;
+        std::copy_n(mCurrentLowerCompanionRects.begin(), mCurrentLowerCompanionCount,
+                    mLastLowerCompanionRects.begin());
+        mLastLowerCompanionCount = mCurrentLowerCompanionCount;
+        mCurrentLowerCompanionCount = 0U;
         mLastLowerDimOverlaySeen = mCurrentLowerDimOverlaySeen;
         mCurrentLowerDimOverlaySeen = false;
         if (presenceHudMask != 0U) {
@@ -1961,6 +1971,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 mCurrentLowerDimOverlaySeen = true;
             }
             const CtrTitleProfile::LowerHudRegion* matched = nullptr;
+            int8_t rectMatchedRegion = -1;
             float lowerNudgeX = 0.0F;
             float lowerNudgeY = 0.0F;
             if (!mLowerHudSuppressed.load(std::memory_order_relaxed) &&
@@ -2009,8 +2020,13 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         (r.MinRight <= 0.0F || right >= r.MinRight) &&
                         drawW <= r.MaxDrawWidth && drawH <= r.MaxDrawHeight &&
                         drawW >= r.MinDrawWidth && drawH >= r.MinDrawHeight) {
+                        if (r.RequireCompanionDraw &&
+                            !HasLowerCompanionDraw(r, left, top, right, bottom)) {
+                            continue;
+                        }
+                        rectMatchedRegion = static_cast<int8_t>(ri);
                         if (textured) {
-                            const uint8_t bit = static_cast<uint8_t>(1U << ri);
+                            const uint16_t bit = static_cast<uint16_t>(1U << ri);
                             mCurrentLowerMatchedHudMask |= bit;
                             if (!r.FilterQuadsByBounds) {
                                 if ((mCurrentLowerRegionLeftValid & bit) != 0U) {
@@ -2027,7 +2043,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         if ((r.YieldToUpperUi || r.YieldGroup != 0U) &&
                             (((r.YieldDebouncePasses > 0U ? mComposedUpperUiSustainedMask
                                                           : mComposedUpperUiOverlapMask) &
-                              static_cast<uint8_t>(1U << ri)) != 0U)) {
+                              static_cast<uint16_t>(1U << ri)) != 0U)) {
                             break;
                         }
                         if (!EvaluateDialogReaction(r.DialogReaction, r.DialogNudgeX, r.DialogNudgeY,
@@ -2038,6 +2054,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         break;
                     }
                 }
+            }
+            if (mCompanionGateRegionMask != 0U && textured && measured && drawW > 0.0F && drawH > 0.0F) {
+                NoteLowerCompanionCandidate(left, top, right, bottom, rectMatchedRegion);
             }
 
             const LowerMenuLiftSpec* matchedMenuLift = nullptr;
@@ -2076,7 +2095,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         drawW <= lift.MaxDrawWidth && drawH <= lift.MaxDrawHeight &&
                         drawW >= lift.MinDrawWidth && drawH >= lift.MinDrawHeight) {
                         if (lift.CountsForHudPresence) {
-                            mCurrentLowerHudPresenceMask |= static_cast<uint16_t>(1U << (8U + li));
+                            mCurrentLowerHudPresenceMask |= static_cast<uint32_t>(1U << (16U + li));
                         }
                         matchedMenuLift = &lift;
                         matchedMenuLiftIdx = static_cast<int32_t>(li);
@@ -2438,7 +2457,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     }
                     if (textured) {
                         const uint8_t mIdx = static_cast<uint8_t>(matched - mLowerHudRegions.data());
-                        const uint8_t mBit = static_cast<uint8_t>(1U << mIdx);
+                        const uint16_t mBit = static_cast<uint16_t>(1U << mIdx);
                         if ((mCurrentLowerRegionLeftValid & mBit) != 0U) {
                             mCurrentLowerRegionLeft[mIdx] = std::min(mCurrentLowerRegionLeft[mIdx], dumpLeft);
                         } else {
@@ -4304,6 +4323,69 @@ bool CtrWidescreenFilter::TryApplyUpperDimModalTransform(const std::array<uint32
     return true;
 }
 
+bool CtrWidescreenFilter::HasLowerCompanionDraw(const CtrTitleProfile::LowerHudRegion& r, float left,
+                                                float top, float right, float bottom) const noexcept {
+    constexpr float kSameSizeTol = 0.5F;
+    const float pad = std::max(r.CompanionRectPad, 0.0F);
+    const float boxL = left - pad;
+    const float boxT = top - pad;
+    const float boxR = right + pad;
+    const float boxB = bottom + pad;
+    const float w = right - left;
+    const float h = bottom - top;
+    const float area = w * h;
+    const auto qualifies = [&](const LowerCompanionRect& c) noexcept {
+        const float cx = (c.Left + c.Right) * 0.5F;
+        const float cy = (c.Top + c.Bottom) * 0.5F;
+        if (cx < boxL || cx > boxR || cy < boxT || cy > boxB) {
+            return false;
+        }
+        const float cw = c.Right - c.Left;
+        const float ch = c.Bottom - c.Top;
+        if (std::fabs(cw - w) <= kSameSizeTol && std::fabs(ch - h) <= kSameSizeTol) {
+            return false; // the same frame (this slot's backing, or its copy last pass)
+        }
+        if (r.CompanionRegionIndex >= 0) {
+            return c.Region == r.CompanionRegionIndex;
+        }
+        return cw * ch < area;
+    };
+    for (uint8_t i = 0U; i < mCurrentLowerCompanionCount; ++i) {
+        if (qualifies(mCurrentLowerCompanionRects[i])) {
+            return true;
+        }
+    }
+    for (uint8_t i = 0U; i < mLastLowerCompanionCount; ++i) {
+        if (qualifies(mLastLowerCompanionRects[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void CtrWidescreenFilter::NoteLowerCompanionCandidate(float left, float top, float right, float bottom,
+                                                      int8_t matchedRegion) noexcept {
+    if (mCompanionGateRegionMask == 0U || mCurrentLowerCompanionCount >= kMaxLowerCompanionRects) {
+        return;
+    }
+    constexpr float kTol = 2.5F;
+    const float cx = (left + right) * 0.5F;
+    const float cy = (top + bottom) * 0.5F;
+    for (uint8_t ri = 0U; ri < mLowerHudRegionCount; ++ri) {
+        if ((mCompanionGateRegionMask & static_cast<uint16_t>(1U << ri)) == 0U) {
+            continue;
+        }
+        const auto& r = mLowerHudRegions[ri];
+        const float pad = kTol + std::max(r.CompanionRectPad, 0.0F);
+        if (cx >= r.SrcLeft - pad && cx <= r.SrcRight + pad && cy >= r.SrcTop - pad &&
+            cy <= r.SrcBottom + pad) {
+            mCurrentLowerCompanionRects[mCurrentLowerCompanionCount++] =
+                LowerCompanionRect{left, top, right, bottom, matchedRegion};
+            return;
+        }
+    }
+}
+
 void CtrWidescreenFilter::NoteUpperUiBounds(float left, float right, float top, float bottom,
                            float upperWideSide) noexcept {
     if (mLowerHudRegionCount == 0U || right <= left || bottom <= top) {
@@ -4341,11 +4423,11 @@ void CtrWidescreenFilter::NoteUpperUiBounds(float left, float right, float top, 
         const float dstBottom = target.Y + (r.SrcBottom - r.AnchorY) * scale;
         if (uRight > dstLeft - kOverlapMargin && uLeft < dstRight + kOverlapMargin &&
             bottom > dstTop - kOverlapMargin && top < dstBottom + kOverlapMargin) {
-            mCurrentUpperUiOverlapMask |= static_cast<uint8_t>(1U << ri);
+            mCurrentUpperUiOverlapMask |= static_cast<uint16_t>(1U << ri);
             if (r.YieldGroup != 0U) {
                 for (uint8_t rj = 0U; rj < mLowerHudRegionCount; ++rj) {
                     if (mLowerHudRegions[rj].YieldGroup == r.YieldGroup) {
-                        mCurrentUpperUiOverlapMask |= static_cast<uint8_t>(1U << rj);
+                        mCurrentUpperUiOverlapMask |= static_cast<uint16_t>(1U << rj);
                     }
                 }
             }
@@ -4353,7 +4435,7 @@ void CtrWidescreenFilter::NoteUpperUiBounds(float left, float right, float top, 
     }
 }
 
-void CtrWidescreenFilter::UpdateLowerClassifiers(uint32_t draws, uint16_t matchedHudMask,
+void CtrWidescreenFilter::UpdateLowerClassifiers(uint32_t draws, uint32_t matchedHudMask,
                                 uint8_t autoProbeHits, uint8_t quickTapProbeHits) noexcept {
     if (mLowerAutoModeRuleCount > 0U) {
         int rawWinner = -1;

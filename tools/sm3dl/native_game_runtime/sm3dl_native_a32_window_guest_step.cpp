@@ -415,6 +415,9 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
     singleScreenComposerStorage->SetCourseTimerHidden(
         cheats.IsCourseTimerHidden != nullptr && cheats.IsCourseTimerHidden());
+    const auto &titleSettings = StarboardCtr::GetTitleHooks().Settings;
+    singleScreenComposerStorage->SetHiddenHudElementsMask(
+        titleSettings.HiddenHudElementsMask != nullptr ? titleSettings.HiddenHudElementsMask() : 0U);
   }
   // A jump pressed together with a fresh crouch reaches the game one step
   // later (ctr_title_profile.h, CrouchJumpBuffer). Switch:

@@ -19,6 +19,7 @@
 #include "sm3dl_native_a32_memory.h"
 #include "sm3dl_native_pica_visual_frame.h"
 #include "pica_vertex_program_test_assembler.h"
+#include "starboard_guest_read.h"
 #include "starboard_title_hooks.h"
 
 #include <array>
@@ -7062,6 +7063,174 @@ void TestCtrWidescreenFilter() {
             Require(m5 == m4, "sibling layout without the masked region must never lift the backdrop");
         }
 
+        // Companion-draw gate (LowerHudRegion::RequireCompanionDraw): a slot
+        // column's dark backing frame lifts only while an inner glyph is drawn
+        // inside it (earlier this lower pass or in the previous one); empty or
+        // locked slots keep their identical frame down (no black squares).
+        {
+            const auto makeSlotRegions = [](bool gated) {
+                std::array<CtrTitleProfile::LowerHudRegion, 2> regs{};
+                // Region 0: 40x40 backing frames of a right-hand slot column.
+                regs[0].SrcLeft = 270.0F; regs[0].SrcTop = 40.0F;
+                regs[0].SrcRight = 320.0F; regs[0].SrcBottom = 200.0F;
+                regs[0].MinDrawWidth = 36.0F; regs[0].MinDrawHeight = 36.0F;
+                regs[0].MaxDrawWidth = 44.0F; regs[0].MaxDrawHeight = 44.0F;
+                regs[0].AnchorX = 320.0F; regs[0].AnchorY = 40.0F;
+                regs[0].TargetX = 396.0F; regs[0].TargetY = 30.0F;
+                regs[0].Scale = 0.5F; regs[0].WideSide = 1.0F;
+                regs[0].CountsForHudPresence = true;
+                regs[0].RequireCompanionDraw = gated;
+                // Region 1: the slot glyphs (8..34 px) in the same column, never gated.
+                regs[1] = regs[0];
+                regs[1].MinDrawWidth = 8.0F; regs[1].MinDrawHeight = 8.0F;
+                regs[1].MaxDrawWidth = 34.0F; regs[1].MaxDrawHeight = 34.0F;
+                regs[1].RequireCompanionDraw = false;
+                return regs;
+            };
+            struct SlotPass {
+                bool Glyph0 = false;      // owned slot 0: 32x32 glyph inside its frame
+                bool Dot1 = false;        // 6x6 sparkle inside slot 1 (matches no region)
+                bool GlyphFirst = false;  // glyph submitted before its frame
+            };
+            const auto runSlots = [&](CtrWidescreenFilter& f, SlotPass p, const char* label) {
+                const uint64_t before = f.Stats().LiftedLowerHudDraws;
+                Require(f.SubmitDisplayTransfer(upperXfer, &deferred), label);
+                if (p.Glyph0 && p.GlyphFirst) {
+                    Require(f.SubmitDrawPacket(makeLowerRect(284.0F, 54.0F, 316.0F, 86.0F)), label);
+                }
+                Require(f.SubmitDrawPacket(makeLowerRect(280.0F, 50.0F, 320.0F, 90.0F)), label);
+                Require(f.SubmitDrawPacket(makeLowerRect(280.0F, 100.0F, 320.0F, 140.0F)), label);
+                if (p.Glyph0 && !p.GlyphFirst) {
+                    Require(f.SubmitDrawPacket(makeLowerRect(284.0F, 54.0F, 316.0F, 86.0F)), label);
+                }
+                if (p.Dot1) {
+                    Require(f.SubmitDrawPacket(makeLowerRect(297.0F, 117.0F, 303.0F, 123.0F)), label);
+                }
+                Require(f.SubmitDisplayTransfer(lowerXfer, &deferred), label);
+                (void)queue.TakePendingBatch();
+                return f.Stats().LiftedLowerHudDraws - before;
+            };
+
+            // Glyph drawn after its frame (the usual order).
+            {
+                CtrWidescreenFilter f(queue, mem, kWide);
+                const auto regs = makeSlotRegions(true);
+                f.SetLowerHudRegions(regs.data(), regs.size(), 0U);
+                f.SetLowerHudComposeEnabled(true);
+                (void)runSlots(f, {false, false, false}, "warm-up (a fresh filter lifts nothing)");
+                Require(runSlots(f, {true, false, false}, "companion first pass") == 1U,
+                        "companion gate: first pass lifts only the glyph (no evidence for the frame yet)");
+                Require(runSlots(f, {true, false, false}, "companion steady") == 2U,
+                        "companion gate: backing WITH inner glyph lifts; empty slot's backing stays down");
+                Require(f.LastMatchedLowerHudMask() == 0x03U,
+                        "companion gate: owned frame and glyph count as region matches");
+                Require(runSlots(f, {false, false, false}, "companion slot empties") == 1U,
+                        "companion gate: an emptied slot keeps its frame for exactly one more pass");
+                Require(runSlots(f, {false, false, false}, "companion empty steady") == 0U,
+                        "companion gate: backing WITHOUT inner glyph stays down (no black squares)");
+                Require(f.LastMatchedLowerHudMask() == 0x00U,
+                        "companion gate: a frame that fails the gate is not a region match");
+            }
+            // Glyph drawn before its frame: the frame lifts in the same pass.
+            {
+                CtrWidescreenFilter f(queue, mem, kWide);
+                const auto regs = makeSlotRegions(true);
+                f.SetLowerHudRegions(regs.data(), regs.size(), 0U);
+                f.SetLowerHudComposeEnabled(true);
+                (void)runSlots(f, {false, false, false}, "warm-up (a fresh filter lifts nothing)");
+                Require(runSlots(f, {true, false, true}, "companion glyph first") == 2U,
+                        "companion gate: a glyph drawn earlier in the pass lifts its frame at once");
+            }
+            // Without the gate every frame lifts, as before.
+            {
+                CtrWidescreenFilter f(queue, mem, kWide);
+                const auto regs = makeSlotRegions(false);
+                f.SetLowerHudRegions(regs.data(), regs.size(), 0U);
+                f.SetLowerHudComposeEnabled(true);
+                (void)runSlots(f, {false, false, false}, "warm-up (a fresh filter lifts nothing)");
+                Require(runSlots(f, {true, false, false}, "ungated first") == 3U &&
+                            runSlots(f, {false, false, false}, "ungated empty") == 2U,
+                        "regions without companion gating lift every frame unchanged");
+            }
+            // Area rule: any smaller draw inside counts; CompanionRegionIndex
+            // narrows it to draws matched to the named region.
+            {
+                CtrWidescreenFilter f(queue, mem, kWide);
+                const auto regs = makeSlotRegions(true);
+                f.SetLowerHudRegions(regs.data(), regs.size(), 0U);
+                f.SetLowerHudComposeEnabled(true);
+                (void)runSlots(f, {false, false, false}, "warm-up (a fresh filter lifts nothing)");
+                (void)runSlots(f, {true, true, false}, "area rule warm-up");
+                Require(runSlots(f, {true, true, false}, "area rule steady") == 3U,
+                        "companion gate: a smaller unmatched draw inside counts without CompanionRegionIndex");
+            }
+            {
+                CtrWidescreenFilter f(queue, mem, kWide);
+                auto regs = makeSlotRegions(true);
+                regs[0].CompanionRegionIndex = 1;
+                f.SetLowerHudRegions(regs.data(), regs.size(), 0U);
+                f.SetLowerHudComposeEnabled(true);
+                (void)runSlots(f, {false, false, false}, "warm-up (a fresh filter lifts nothing)");
+                (void)runSlots(f, {true, true, false}, "index rule warm-up");
+                Require(runSlots(f, {true, true, false}, "index rule steady") == 2U,
+                        "CompanionRegionIndex: only a glyph matched to region 1 lifts a frame");
+            }
+            // A glyph that also fits the gated region fails its gate and
+            // falls through to the glyph region after it.
+            {
+                CtrWidescreenFilter f(queue, mem, kWide);
+                auto regs = makeSlotRegions(true);
+                regs[0].MinDrawWidth = 8.0F; regs[0].MinDrawHeight = 8.0F;
+                f.SetLowerHudRegions(regs.data(), regs.size(), 0U);
+                f.SetLowerHudComposeEnabled(true);
+                (void)runSlots(f, {false, false, false}, "warm-up (a fresh filter lifts nothing)");
+                Require(runSlots(f, {true, false, false}, "fall-through first") == 1U &&
+                            runSlots(f, {true, false, false}, "fall-through steady") == 2U &&
+                            (f.LastMatchedLowerHudMask() & 0x02U) != 0U,
+                        "companion gate: a failed gate lets a later region match the draw");
+            }
+        }
+
+        // Sixteen lower HUD regions: all are kept and region 15's bit reaches
+        // the published match mask.
+        {
+            CtrTitleProfile prof16{};
+            CtrTitleProfile::LowerHudRegion far{};
+            far.SrcLeft = 0.0F; far.SrcTop = 0.0F; far.SrcRight = 4.0F; far.SrcBottom = 4.0F;
+            far.MaxDrawWidth = 2.0F; far.MaxDrawHeight = 2.0F;
+            far.AnchorX = 0.0F; far.AnchorY = 0.0F; far.TargetX = 8.0F; far.TargetY = 8.0F;
+            far.Scale = 0.5F; far.WideSide = -1.0F;
+            for (size_t i = 0U; i < 15U; ++i) {
+                prof16.AddLowerHudRegion(far);
+            }
+            CtrTitleProfile::LowerHudRegion last{};
+            last.SrcLeft = 20.0F; last.SrcTop = 160.0F; last.SrcRight = 170.0F; last.SrcBottom = 200.0F;
+            last.MaxDrawWidth = 160.0F; last.MaxDrawHeight = 40.0F;
+            last.AnchorX = 20.0F; last.AnchorY = 160.0F; last.TargetX = 8.0F; last.TargetY = 23.0F;
+            last.Scale = 0.40F; last.WideSide = -1.0F;
+            last.CountsForHudPresence = true;
+            prof16.AddLowerHudRegion(last);
+            prof16.AddLowerHudRegion(last); // a 17th is ignored
+            Require(CtrTitleProfile::kMaxLowerHudRegions == 16U && prof16.LowerHudRegionCount == 16U,
+                    "title profile keeps 16 lower HUD regions");
+            CtrWidescreenFilter f(queue, mem, kWide);
+            f.SetLowerHudRegions(prof16.LowerHudRegions.data(), prof16.LowerHudRegionCount, 0U);
+            f.SetLowerHudComposeEnabled(true);
+            for (int warm = 0; warm < 2; ++warm) {
+                Require(f.SubmitDisplayTransfer(upperXfer, &deferred), "16 regions warm-up");
+                Require(f.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "16 regions warm-up");
+                Require(f.SubmitDisplayTransfer(lowerXfer, &deferred), "16 regions warm-up");
+                (void)queue.TakePendingBatch();
+            }
+            const uint64_t before = f.Stats().LiftedLowerHudDraws;
+            Require(f.SubmitDisplayTransfer(upperXfer, &deferred), "16 regions upper");
+            Require(f.SubmitDrawPacket(makeLowerRect(31.0F, 169.0F, 165.0F, 197.0F)), "16 regions draw");
+            Require(f.SubmitDisplayTransfer(lowerXfer, &deferred), "16 regions lower");
+            (void)queue.TakePendingBatch();
+            Require(f.Stats().LiftedLowerHudDraws == before + 1U && f.LastMatchedLowerHudMask() == 0x8000U,
+                    "region 15 lifts and sets bit 15 of the match mask");
+        }
+
         // 0. A rule with RequireUpperOverlay (a prompt that belongs to the
         //    title logo) is active only while the wide upper overlay is up.
         {
@@ -10653,6 +10822,59 @@ void TestStarMedalPulseAndSlots() {
     }
 }
 
+// TitleCheatMemory::ReadBytes over a real NativeA32Memory: one bounds-checked
+// copy inside a region, page-by-page across adjacent regions, false on an
+// unmapped byte, and the same bytes as the Read32/Read8 fallback.
+void TestGuestBulkRead() {
+    constexpr uint32_t kBaseA = 0x10000000U; // 0x2000 bytes
+    constexpr uint32_t kBaseB = 0x10002000U; // 0x1000 bytes, adjacent; 0x10003000 unmapped
+    NativeA32Memory memory;
+    std::string error;
+    Require(memory.MapRegion({"bulk_a", kBaseA, 0x2000U, true, false, {}}, &error), error);
+    Require(memory.MapRegion({"bulk_b", kBaseB, 0x1000U, true, false, {}}, &error), error);
+    std::vector<uint8_t> pattern(0x3000U);
+    for (size_t i = 0U; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<uint8_t>((i * 37U + 11U) ^ (i >> 8U));
+    }
+    Require(memory.WriteBytes(kBaseA, std::span<const uint8_t>(pattern.data(), 0x2000U)), "bulk fill a");
+    Require(memory.WriteBytes(kBaseB, std::span<const uint8_t>(pattern.data() + 0x2000U, 0x1000U)),
+            "bulk fill b");
+
+    StarboardCtr::TitleCheatMemory fast{};
+    fast.Context = &memory;
+    fast.ReadBytesFn = [](void* ctx, uint32_t addr, void* dst, size_t len) noexcept {
+        return StarboardCtr::ReadNativeGuestBytes(*static_cast<const NativeA32Memory*>(ctx), addr, dst, len);
+    };
+    StarboardCtr::TitleCheatMemory slow{};
+    slow.Context = &memory;
+    slow.Read8Fn = [](void* ctx, uint32_t addr, uint8_t* out) noexcept {
+        return static_cast<NativeA32Memory*>(ctx)->Read8(addr, out);
+    };
+    slow.Read32Fn = [](void* ctx, uint32_t addr, uint32_t* out) noexcept {
+        return static_cast<NativeA32Memory*>(ctx)->Read32(addr, out);
+    };
+    const auto check = [&](uint32_t addr, size_t len, const char* label) {
+        std::vector<uint8_t> a(len, 0xCDU);
+        std::vector<uint8_t> b(len, 0xEFU);
+        Require(fast.ReadBytes(addr, a.data(), len), label);
+        Require(slow.ReadBytes(addr, b.data(), len), label);
+        Require(std::memcmp(a.data(), pattern.data() + (addr - kBaseA), len) == 0, label);
+        Require(a == b, label);
+    };
+    check(kBaseA + 0x100U, 0x220U, "bulk read: aligned 0x220-byte struct");
+    check(kBaseA + 0x103U, 37U, "bulk read: unaligned start and tail");
+    check(kBaseA + 0xFF6U, 0x40U, "bulk read: crosses a page inside one region");
+    check(kBaseA + 0x1FF3U, 0x41U, "bulk read: crosses into the adjacent region");
+    check(kBaseA, 0x3000U, "bulk read: both regions whole");
+    std::array<uint8_t, 0x20> tail{};
+    Require(!fast.ReadBytes(kBaseB + 0xFF0U, tail.data(), tail.size()) &&
+                !slow.ReadBytes(kBaseB + 0xFF0U, tail.data(), tail.size()),
+            "bulk read: an unmapped tail fails on both paths");
+    Require(!fast.ReadBytes(0x20000000U, tail.data(), 4U), "bulk read: unmapped start fails");
+    Require(!fast.ReadBytes(0xFFFFFFF0U, tail.data(), tail.size()), "bulk read: a wrapping range fails");
+    Require(fast.ReadBytes(0x20000000U, tail.data(), 0U), "bulk read: zero bytes succeed");
+}
+
 } // namespace
 
 void TestLowerDrawProbeHelpers() {
@@ -11553,6 +11775,7 @@ void TestCoinShineVsWorldAuraDiscriminator() {
 }
 
 int main() {
+    TestGuestBulkRead();
     TestLowerDrawProbeHelpers();
     TestLowerPopupTouchPivotAndYieldDebounce();
     // The withheld raw copy is opt-in (ctr_single_screen.cpp); its tests run
@@ -13138,6 +13361,47 @@ int main() {
                     const auto f3d = q.TakePendingDraws();
                     Require(f3d.size() == 2U && liftWf.LowerHudPresent(),
                             "CountsForHudPresence LowerMenuLift on 3D upper scene must lift draw and latch LowerHudPresent");
+
+                    // A CountsForHudPresence lift's presence bit (16 + lift index,
+                    // above the 16 LowerHudRegion bits) reaches the auto-mode
+                    // classifier whole: a lift-only frame satisfies
+                    // RequireLowerHudMatch, and a frame without it does not.
+                    {
+                        CtrWidescreenFilter presenceWf(q, view, 16.0F / 15.0F);
+                        presenceWf.SetLowerMenuLifts(&hudLift, 1U);
+                        CtrTitleProfile::LowerScreenAutoModeRule needsHud{};
+                        needsHud.Action = LowerScreenAutoAction::SuppressOverlay;
+                        needsHud.RequireNoLowerHudMatch = false;
+                        needsHud.RequireLowerHudMatch = true;
+                        needsHud.MinTexturedDraws = 1U;
+                        needsHud.EnterStreak = 1U;
+                        needsHud.ExitStreak = 1U;
+                        presenceWf.SetLowerAutoModeRules(&needsHud, 1U);
+                        const auto runPresenceFrame = [&](bool withLabel) {
+                            (void)q.TakePendingDraws();
+                            (void)q.TakePendingDisplayTransfers();
+                            Require(presenceWf.SubmitDrawPacket(upperDraw, &err), err);
+                            Require(presenceWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                            Require(presenceWf.SubmitDrawPacket(lowerFullBg, &err), err);
+                            if (withLabel) {
+                                Require(presenceWf.SubmitDrawPacket(courseLabel, &err), err);
+                            }
+                            Require(presenceWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                        };
+                        bool enteredOnLift = false;
+                        for (int f = 0; f < 3 && !enteredOnLift; ++f) {
+                            runPresenceFrame(true);
+                            enteredOnLift = presenceWf.LastMatchedLowerHudMask() == 0U &&
+                                            presenceWf.ActiveAutoModeIndex() == 0;
+                        }
+                        Require(enteredOnLift,
+                                "lift-only HUD presence (bit 16) must satisfy a RequireLowerHudMatch auto-mode rule");
+                        runPresenceFrame(false);
+                        Require(presenceWf.ActiveAutoModeIndex() == -1,
+                                "RequireLowerHudMatch auto-mode rule must exit once the lifted HUD draw is gone");
+                        (void)q.TakePendingDraws();
+                        (void)q.TakePendingDisplayTransfers();
+                    }
 
                     // Clearing LowerMenuLifts drops LowerHudPresent on next frame.
                     liftWf.SetLowerMenuLifts(nullptr, 0U);

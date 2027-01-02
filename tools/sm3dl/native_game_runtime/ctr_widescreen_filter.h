@@ -123,9 +123,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                             uint32_t minLowerDraws = 0U) noexcept {
         mLowerHudRegionCount = 0U;
         mHasIgnoreLowerDimOverlayRegion = false;
+        mCompanionGateRegionMask = 0U;
+        mCurrentLowerCompanionCount = 0U;
+        mLastLowerCompanionCount = 0U;
         if (regions != nullptr) {
             for (size_t i = 0U; i < count && mLowerHudRegionCount < CtrTitleProfile::kMaxLowerHudRegions; ++i) {
                 if (regions[i].Valid()) {
+                    if (regions[i].RequireCompanionDraw) {
+                        mCompanionGateRegionMask |= static_cast<uint16_t>(1U << mLowerHudRegionCount);
+                    }
                     mLowerHudRegions[mLowerHudRegionCount++] = regions[i];
                     if (regions[i].IgnoreLowerDimOverlay) {
                         mHasIgnoreLowerDimOverlayRegion = true;
@@ -548,7 +554,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return mLastLowerNonBackdropDraws.load(std::memory_order_relaxed);
     }
 
-    [[nodiscard]] uint8_t LastMatchedLowerHudMask() const noexcept {
+    [[nodiscard]] uint16_t LastMatchedLowerHudMask() const noexcept {
         return mLastMatchedLowerHudMask.load(std::memory_order_relaxed);
     }
 
@@ -1344,7 +1350,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             const uint8_t fi = static_cast<uint8_t>(r.FollowRegionLeftIndex);
             const auto& followed = mLowerHudRegions[fi];
             if (&followed != &r && followed.FollowRegionLeftIndex < 0) {
-                const uint8_t fbit = static_cast<uint8_t>(1U << fi);
+                const uint16_t fbit = static_cast<uint16_t>(1U << fi);
                 float srcLeft = 0.0F;
                 bool hasLeft = false;
                 if ((mCurrentLowerRegionLeftValid & fbit) != 0U) {
@@ -1374,9 +1380,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (r.AlignXWhenRegionMask == 0U) {
             return r.TargetX;
         }
-        const uint8_t activeMask =
-            static_cast<uint8_t>(mCurrentLowerMatchedHudMask |
-                                 mLastMatchedLowerHudMask.load(std::memory_order_relaxed));
+        const uint16_t activeMask =
+            static_cast<uint16_t>(mCurrentLowerMatchedHudMask |
+                                  mLastMatchedLowerHudMask.load(std::memory_order_relaxed));
         return (activeMask & r.AlignXWhenRegionMask) == 0U ? r.AbsentTargetX : r.TargetX;
     }
 
@@ -1384,18 +1390,18 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (r.AlignWhenGroupAbsent == 0U) {
             return r.TargetY;
         }
-        uint8_t groupMask = 0U;
+        uint16_t groupMask = 0U;
         for (uint8_t i = 0U; i < mLowerHudRegionCount; ++i) {
             if (mLowerHudRegions[i].YieldGroup == r.AlignWhenGroupAbsent) {
-                groupMask |= static_cast<uint8_t>(1U << i);
+                groupMask |= static_cast<uint16_t>(1U << i);
             }
         }
         if (groupMask == 0U) {
             return r.TargetY;
         }
-        const uint8_t activeMask =
-            static_cast<uint8_t>(mCurrentLowerMatchedHudMask |
-                                 mLastMatchedLowerHudMask.load(std::memory_order_relaxed));
+        const uint16_t activeMask =
+            static_cast<uint16_t>(mCurrentLowerMatchedHudMask |
+                                  mLastMatchedLowerHudMask.load(std::memory_order_relaxed));
         return (activeMask & groupMask) == 0U ? r.AbsentTargetY : r.TargetY;
     }
 
@@ -1404,6 +1410,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     // non-zero YieldGroup peers atomically).
     void NoteUpperUiBounds(float left, float right, float top, float bottom,
                            float upperWideSide = 0.0F) noexcept;
+
+    // Companion-draw gate: true when a recorded textured lower draw of this
+    // or the previous lower pass qualifies as the inner companion of a draw
+    // with bounds [left..right, top..bottom] matched to region r.
+    [[nodiscard]] bool HasLowerCompanionDraw(const CtrTitleProfile::LowerHudRegion& r, float left,
+                                             float top, float right, float bottom) const noexcept;
+    // Records a textured lower draw as companion evidence when its centre
+    // lies inside a gated region (no-op without gated regions).
+    void NoteLowerCompanionCandidate(float left, float top, float right, float bottom,
+                                     int8_t matchedRegion) noexcept;
 
     [[nodiscard]] bool HasEligibleLatchedLowerMenuLift() const noexcept {
         if (mLatchedLowerMenuLiftCount == 0U ||
@@ -1429,7 +1445,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return false;
     }
 
-    void UpdateLowerClassifiers(uint32_t draws, uint16_t matchedHudMask,
+    void UpdateLowerClassifiers(uint32_t draws, uint32_t matchedHudMask,
                                 uint8_t autoProbeHits, uint8_t quickTapProbeHits) noexcept;
 
     void StageHudViewportLinear(const Sm3dlPicaViewportState& expectedViewport,
@@ -2197,19 +2213,36 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint8_t mCurrentUpper3dProjectionCount = 0U;
     std::array<Upper3dSceneProjection, 8> mPrevUpper3dProjections{};
     uint8_t mPrevUpper3dProjectionCount = 0U;
-    uint8_t mCurrentUpperUiOverlapMask = 0U;
-    uint8_t mPrevUpperUiOverlapMask = 0U;
-    uint8_t mComposedUpperUiOverlapMask = 0U;
-    uint8_t mComposedUpperUiSustainedMask = 0U;
+    uint16_t mCurrentUpperUiOverlapMask = 0U;
+    uint16_t mPrevUpperUiOverlapMask = 0U;
+    uint16_t mComposedUpperUiOverlapMask = 0U;
+    uint16_t mComposedUpperUiSustainedMask = 0U;
     std::atomic<uint64_t> mLastLowerTouchPacked{0U};
     uint32_t mCurrentLowerTexturedDraws = 0U;
     uint32_t mCurrentLowerNonBackdropDraws = 0U;
-    uint8_t mCurrentLowerMatchedHudMask = 0U;
-    uint16_t mCurrentLowerHudPresenceMask = 0U;
+    uint16_t mCurrentLowerMatchedHudMask = 0U;
+    // Bits 0..15: LowerHudRegions; bits 16..: latched lower menu lifts.
+    uint32_t mCurrentLowerHudPresenceMask = 0U;
     std::array<float, CtrTitleProfile::kMaxLowerHudRegions> mCurrentLowerRegionLeft{};
     std::array<float, CtrTitleProfile::kMaxLowerHudRegions> mLastLowerRegionLeft{};
-    uint8_t mCurrentLowerRegionLeftValid = 0U;
-    uint8_t mLastLowerRegionLeftValid = 0U;
+    uint16_t mCurrentLowerRegionLeftValid = 0U;
+    uint16_t mLastLowerRegionLeftValid = 0U;
+    // Companion-draw gate evidence (LowerHudRegion::RequireCompanionDraw):
+    // textured lower draws whose centre lies in a gated region, this lower
+    // pass so far and the whole previous one. Fixed size, no allocation.
+    struct LowerCompanionRect {
+        float Left = 0.0F;
+        float Top = 0.0F;
+        float Right = 0.0F;
+        float Bottom = 0.0F;
+        int8_t Region = -1; // LowerHudRegion the draw matched, -1 = none
+    };
+    static constexpr size_t kMaxLowerCompanionRects = 32U;
+    std::array<LowerCompanionRect, kMaxLowerCompanionRects> mCurrentLowerCompanionRects{};
+    std::array<LowerCompanionRect, kMaxLowerCompanionRects> mLastLowerCompanionRects{};
+    uint8_t mCurrentLowerCompanionCount = 0U;
+    uint8_t mLastLowerCompanionCount = 0U;
+    uint16_t mCompanionGateRegionMask = 0U;
     uint8_t mCurrentAutoModeProbeHits = 0U;
     uint8_t mCurrentQuickTapProbeHits = 0U;
     uint8_t mCurrentSubtitleContentMask = 0U;
@@ -2222,8 +2255,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mLowerSubtitleStripPending{false};
     std::atomic<uint32_t> mLastLowerTexturedDraws{0U};
     std::atomic<uint32_t> mLastLowerNonBackdropDraws{0U};
-    std::atomic<uint8_t> mLastMatchedLowerHudMask{0U};
-    std::atomic<uint16_t> mLastLowerHudPresenceMask{0U};
+    std::atomic<uint16_t> mLastMatchedLowerHudMask{0U};
+    std::atomic<uint32_t> mLastLowerHudPresenceMask{0U};
     std::atomic<bool> mLastLowerHudComposedActive{false};
     bool mHasIgnoreLowerDimOverlayRegion = false;
     std::array<uint8_t, CtrTitleProfile::kMaxLowerAutoModeRules> mAutoModeEnterStreaks{};

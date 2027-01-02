@@ -1465,7 +1465,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    bool upperCurtainActive,
                                                    float upperCurtainCenterX,
                                                    float titleLogoBlend,
-                                                   bool titleLogoPiece) noexcept {
+                                                   bool titleLogoPiece,
+                                                   uint32_t hiddenHudElementsMask) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
     const float titleLogoScale =
@@ -1536,7 +1537,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                  upperBounds.Height() >= 25.5F && upperBounds.Height() <= 33.0F) ||
                 (textureKnown && !hudFontTexture && coinEffectTexture &&
                  kCourseCoinsShineUpperRegion.Contains(upperBounds, 0.0F)))) {
-        if (hideUpperHud && scene == CtrSingleScreenScene::Course) {
+        if (scene == CtrSingleScreenScene::Course &&
+            (hideUpperHud || (hiddenHudElementsMask & kCtrHudElementCoins) != 0U)) {
             placement.Hidden = true;
         } else {
             placement.Moves = true;
@@ -1550,7 +1552,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
                kCourseTimerUpperRegion.Contains(upperBounds, 0.0F) &&
                (!textureKnown || hudFontTexture)) {
-        if (hideUpperHud && scene == CtrSingleScreenScene::Course) {
+        if (scene == CtrSingleScreenScene::Course &&
+            (hideUpperHud || (hiddenHudElementsMask & kCtrHudElementTimer) != 0U)) {
             placement.Hidden = true;
         } else {
             placement.Moves = true;

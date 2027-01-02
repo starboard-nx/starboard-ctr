@@ -130,7 +130,7 @@ struct TitleOverlayInput {
     uint8_t UpperProbeMask = 0U;
     // Bitmask of configured LowerHudRegions matched during the most recent
     // lower-screen pass (bit i corresponds to LowerHudRegions[i]).
-    uint8_t LowerHudMatchedMask = 0U;
+    uint16_t LowerHudMatchedMask = 0U;
     // True when the most recent lower-screen pass actively composed matched
     // LowerHudRegions onto the upper screen (false on uncomposed/suppressed
     // passes even when lower-screen regions were observed).

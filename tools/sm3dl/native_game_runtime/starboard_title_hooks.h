@@ -83,6 +83,34 @@ struct SettingsMenuTheme {
     bool TitleDropShadow = false;
 };
 
+// Splits [addr, addr + len) at 4 KiB guest page boundaries and calls
+// readSlice(sliceAddr, sliceDst, sliceLen) for each slice in order, so no
+// single read crosses a page. False on the first failed slice (an unmapped
+// byte), a null dst, or a range that wraps past 0xFFFFFFFF.
+inline constexpr uint32_t kGuestReadPageSize = 0x1000U;
+template <typename SliceReader>
+[[nodiscard]] inline bool ReadGuestBytesByPage(uint32_t addr, void* dst, size_t len,
+                                               SliceReader&& readSlice) noexcept {
+    if (len == 0U) {
+        return true;
+    }
+    if (dst == nullptr || len - 1U > static_cast<size_t>(UINT32_MAX - addr)) {
+        return false;
+    }
+    auto* out = static_cast<uint8_t*>(dst);
+    size_t done = 0U;
+    while (done < len) {
+        const uint32_t at = addr + static_cast<uint32_t>(done);
+        const size_t pageLeft = kGuestReadPageSize - (at & (kGuestReadPageSize - 1U));
+        const size_t slice = len - done < pageLeft ? len - done : pageLeft;
+        if (!readSlice(at, out + done, slice)) {
+            return false;
+        }
+        done += slice;
+    }
+    return true;
+}
+
 // Generic guest-memory bridge passed to optional per-title cheat hooks so
 // game-specific cheat implementations live in their own game repositories
 // without depending on starboard-ctr's internal memory classes.
@@ -96,6 +124,70 @@ struct TitleCheatMemory {
     bool (*Write16Fn)(void* ctx, uint32_t addr, uint16_t value) noexcept = nullptr;
     bool (*Write32Fn)(void* ctx, uint32_t addr, uint32_t value) noexcept = nullptr;
     bool (*WriteHostBytesFn)(void* ctx, uint32_t addr, std::span<const uint8_t> bytes) noexcept = nullptr;
+    // Optional bulk read of [addr, addr + len) into dst (any alignment, may
+    // cross pages). Returns false when any byte is unmapped; dst is then
+    // unspecified. Null: ReadBytes falls back to Read32/Read8.
+    bool (*ReadBytesFn)(void* ctx, uint32_t addr, void* dst, size_t len) noexcept = nullptr;
+
+    // Reads a guest struct in one call instead of one Read32 per word. Uses
+    // ReadBytesFn when wired; otherwise Read8 up to 4-byte alignment, Read32
+    // for whole words (little-endian guest), and Read8 for the tail. False on
+    // an unmapped byte, a range that wraps past 0xFFFFFFFF, or no reader.
+    [[nodiscard]] bool ReadBytes(uint32_t addr, void* dst, size_t len) const noexcept {
+        if (len == 0U) {
+            return true;
+        }
+        if (dst == nullptr || len - 1U > static_cast<size_t>(UINT32_MAX - addr)) {
+            return false;
+        }
+        if (ReadBytesFn != nullptr) {
+            return ReadBytesFn(Context, addr, dst, len);
+        }
+        if (Read8Fn == nullptr && Read32Fn == nullptr) {
+            return false;
+        }
+        auto* out = static_cast<uint8_t*>(dst);
+        size_t done = 0U;
+        const auto readByte = [&](size_t index) noexcept {
+            if (Read8Fn != nullptr) {
+                return Read8Fn(Context, addr + static_cast<uint32_t>(index), out + index);
+            }
+            // Read32-only bridge: read the aligned word holding the byte.
+            const uint32_t at = addr + static_cast<uint32_t>(index);
+            uint32_t word = 0U;
+            if (!Read32Fn(Context, at & ~3U, &word)) {
+                return false;
+            }
+            out[index] = static_cast<uint8_t>(word >> ((at & 3U) * 8U));
+            return true;
+        };
+        while (done < len && ((addr + static_cast<uint32_t>(done)) & 3U) != 0U) {
+            if (!readByte(done)) {
+                return false;
+            }
+            ++done;
+        }
+        if (Read32Fn != nullptr) {
+            while (len - done >= 4U) {
+                uint32_t word = 0U;
+                if (!Read32Fn(Context, addr + static_cast<uint32_t>(done), &word)) {
+                    return false;
+                }
+                out[done + 0U] = static_cast<uint8_t>(word);
+                out[done + 1U] = static_cast<uint8_t>(word >> 8U);
+                out[done + 2U] = static_cast<uint8_t>(word >> 16U);
+                out[done + 3U] = static_cast<uint8_t>(word >> 24U);
+                done += 4U;
+            }
+        }
+        while (done < len) {
+            if (!readByte(done)) {
+                return false;
+            }
+            ++done;
+        }
+        return true;
+    }
 
     [[nodiscard]] bool IsMapped(uint32_t addr, size_t size) const noexcept {
         return IsMappedFn != nullptr && IsMappedFn(Context, addr, size);
@@ -192,6 +284,9 @@ struct TitleSettingsProvider {
     // boot; return nullptr or "" to omit.
     const char* (*CodePatchVariantLabel)(std::string_view patchJsonVariant,
                                          bool activeAtBoot) noexcept = nullptr;
+    // Optional bitmask of course HUD elements to hide without affecting scene
+    // classification or shortcuts: bit 0=Lives, 1=Coins, 2=Medals, 3=Timer, 4=ReserveItem.
+    uint32_t (*HiddenHudElementsMask)() noexcept = nullptr;
 };
 
 [[nodiscard]] constexpr const TitleSettingCategoryStyle* FindTitleSettingCategoryStyle(

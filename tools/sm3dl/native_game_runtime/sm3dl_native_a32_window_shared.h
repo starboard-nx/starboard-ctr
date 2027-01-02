@@ -11,6 +11,7 @@
 #include "sm3dl_native_control_config.h"
 #include "sm3dl_native_frame_rate.h"
 #include "sm3dl_native_mass_aot.h"
+#include "starboard_guest_read.h"
 #include "starboard_title_hooks.h"
 #include "three_ds_sdl_controller.h"
 #include "fast/sm3dl/perspective_fov_policy.h"
@@ -309,6 +310,10 @@ MakeTitleCheatMemory(Sm3dlNativeGame::NativeA32Memory &memory) noexcept {
   };
   bridge.WriteHostBytesFn = [](void *ctx, uint32_t addr, std::span<const uint8_t> bytes) noexcept -> bool {
     return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->WriteHostBytes(addr, bytes);
+  };
+  bridge.ReadBytesFn = [](void *ctx, uint32_t addr, void *dst, size_t len) noexcept -> bool {
+    return StarboardCtr::ReadNativeGuestBytes(
+        *static_cast<const Sm3dlNativeGame::NativeA32Memory *>(ctx), addr, dst, len);
   };
   return bridge;
 }

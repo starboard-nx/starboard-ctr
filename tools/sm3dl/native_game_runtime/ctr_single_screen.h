@@ -258,6 +258,20 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     void SetCourseTimerHidden(bool hidden) noexcept {
         mCourseTimerHidden.store(hidden, std::memory_order_relaxed);
     }
+    // Course HUD elements hidden one by one (kCtrHudElement* bits) while the
+    // elements are still recorded, so scene classification and the reserve
+    // item shortcut keep working.
+    void SetHiddenHudElementsMask(uint32_t mask) noexcept {
+        mHiddenHudElementsMask.store(mask & kCtrHudElementAllMask, std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint32_t HiddenHudElementsMask() const noexcept {
+        return mHiddenHudElementsMask.load(std::memory_order_relaxed);
+    }
+    // The mask when the lower scene is Course, 0 otherwise (pause, windows,
+    // dialogs and the map keep every element).
+    [[nodiscard]] uint32_t CourseHiddenHudElementsMask() const noexcept {
+        return mScene == CtrSingleScreenScene::Course ? HiddenHudElementsMask() : 0U;
+    }
     void SetHudScale(float scale) noexcept {
         mHudScale.store(ClampCtrHudScale(scale), std::memory_order_relaxed);
     }
@@ -897,6 +911,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::atomic<float> mCourseCameraZoom{1.0F};
     std::atomic<float> mCourseCameraPitch{0.0F};
     std::atomic<bool> mCourseTimerHidden{false};
+    std::atomic<uint32_t> mHiddenHudElementsMask{0U};
     std::atomic<float> mHudScale{1.0F};
     std::atomic<bool> mHideHud{false};
     std::atomic<bool> mSuppressFileSelectCursor{false};

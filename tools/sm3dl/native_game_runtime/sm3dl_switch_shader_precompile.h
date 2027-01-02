@@ -40,9 +40,17 @@ inline constexpr size_t kMinUpdateHotFragmentCompiles = 0U;
 
 enum class FastMathV8Override : uint8_t {
     Auto = 0,
-    ForceLegacyV7 = 1, // config/shader_fast_v8 = 0
-    ForceV8 = 2,       // config/shader_fast_v8 = 1
+    ForceLegacyV7 = 1, // config/shader_fast_v8 = 0 (legacy opt-out, kept)
+    ForceV8 = 2,       // one-shot config/shader_rebuild_once (in memory only)
 };
+
+// One-shot marker written by Settings -> Rebuild shader cache. Its presence
+// at boot requests exactly one full rebuild; it is removed once the rebuild
+// completes (or the existing pack is already on the latest recipe).
+inline constexpr const char* kShaderRebuildOnceConfigName = "shader_rebuild_once";
+// Legacy per-dialect override file. "0" keeps the legacy v7 dialect; "1" was
+// written by older builds' Rebuild action and is now ignored and cleaned up.
+inline constexpr const char* kLegacyShaderFastV8ConfigName = "shader_fast_v8";
 
 struct PrecompileBootBudget {
     bool IsUpdate = false;
@@ -51,15 +59,60 @@ struct PrecompileBootBudget {
 };
 
 // Seamless update policy: existing recipe 2..11 packs continue booting with 0s
-// wait and zero background churn on Auto. A full v12 rebuild on boot runs ONLY
-// when explicitly triggered via config/shader_fast_v8=1 (ForceV8, e.g. from
-// Settings -> Display -> Graphics -> Rebuild Shader Cache).
+// wait and zero background churn on Auto. A full rebuild on boot runs ONLY
+// when explicitly triggered via the one-shot config/shader_rebuild_once marker
+// (ForceV8 for that boot, from Settings -> Display -> Graphics -> Rebuild
+// Shader Cache); a leftover legacy config/shader_fast_v8 = "1" never does.
 [[nodiscard]] constexpr bool ShouldForceBootShaderUpgrade(
     bool fastMath,
     FastMathV8Override overrideMode,
     bool backgroundUpgradeOptIn = false) noexcept {
     (void)backgroundUpgradeOptIn;
     return fastMath && overrideMode == FastMathV8Override::ForceV8;
+}
+
+// Boot-time resolution of config/shader_fast_v8 and config/shader_rebuild_once.
+//   legacyFileMode: what config/shader_fast_v8 holds (Auto when absent or
+//                   unreadable, ForceLegacyV7 for "0", ForceV8 for "1").
+//   rebuildOnceMarkerPresent: config/shader_rebuild_once exists.
+// A leftover "1" from an older build's Rebuild action never forces a boot
+// rebuild (an existing compatible pack boots instantly); it is only flagged
+// for removal. The explicit one-shot marker selects ForceV8 for this boot
+// unless the legacy "0" opt-out is present, which is honoured.
+struct ShaderBootRebuildRequest {
+    FastMathV8Override Override = FastMathV8Override::Auto;
+    bool RebuildOnce = false;             // explicit one-shot rebuild requested
+    bool RemoveLegacyForceV8File = false; // stale config/shader_fast_v8 = "1"
+};
+
+[[nodiscard]] constexpr ShaderBootRebuildRequest ResolveShaderBootRebuildRequest(
+    FastMathV8Override legacyFileMode,
+    bool rebuildOnceMarkerPresent) noexcept {
+    ShaderBootRebuildRequest request{};
+    if (legacyFileMode == FastMathV8Override::ForceLegacyV7) {
+        request.Override = FastMathV8Override::ForceLegacyV7;
+    } else if (legacyFileMode == FastMathV8Override::ForceV8) {
+        request.RemoveLegacyForceV8File = true;
+    }
+    if (rebuildOnceMarkerPresent) {
+        request.RebuildOnce = true;
+        if (request.Override == FastMathV8Override::Auto) {
+            request.Override = FastMathV8Override::ForceV8;
+        }
+    }
+    return request;
+}
+
+// Whether the one-shot marker may be removed at this point of the boot: the
+// pack on SD (reused or freshly written) is on the latest recipe, or the
+// marker cannot take effect (fast math off, or the legacy "0" opt-out).
+[[nodiscard]] constexpr bool ShouldConsumeShaderRebuildOnceMarker(
+    const ShaderBootRebuildRequest& request,
+    bool fastMath,
+    uint32_t packRecipeVersion) noexcept {
+    if (!request.RebuildOnce) return false;
+    if (!fastMath || request.Override != FastMathV8Override::ForceV8) return true;
+    return packRecipeVersion >= kSwitchShaderPrecompileRecipeVersion;
 }
 
 [[nodiscard]] constexpr uint32_t EffectiveMinCompatibleShaderRecipeVersion(

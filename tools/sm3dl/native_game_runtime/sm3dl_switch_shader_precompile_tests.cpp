@@ -1101,6 +1101,60 @@ void RunSyntheticTests() {
                         freshR10Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
                         Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true)),
                 "existing recipe=10 pack must stay compatible on boot yet upgrade on explicit ForceV8 rebuild");
+        // Wave H5B-2: a leftover legacy config/shader_fast_v8 = "1" from an older
+        // build's Rebuild action must not force a boot rebuild of a recipe=12 pack.
+        {
+            namespace G = Sm3dlNativeGame;
+            const std::string r12Fast =
+                G::BuildShaderPrecompileStamp("e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL, 12U);
+            const auto leftover = G::ResolveShaderBootRebuildRequest(G::FastMathV8Override::ForceV8, false);
+            const bool leftoverForces = G::ShouldForceBootShaderUpgrade(true, leftover.Override, false);
+            Require(leftover.Override == G::FastMathV8Override::Auto && !leftover.RebuildOnce &&
+                        leftover.RemoveLegacyForceV8File && !leftoverForces &&
+                        G::ShaderPrecompileStampIsCompatible(
+                            r12Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
+                            G::EffectiveMinCompatibleShaderRecipeVersion(2U, true, leftoverForces)) &&
+                        !G::ShouldConsumeShaderRebuildOnceMarker(leftover, true, 12U),
+                    "legacy shader_fast_v8=1 + recipe=12 pack: no forced rebuild, instant boot, legacy file removed");
+            // Same leftover on its own never turns on the newest dialect for an old pack.
+            Require(!G::ResolveFastMathV8Mode(true, true, 7U, leftover.Override) &&
+                        !G::ResolveFastMathV11Mode(true, true, 12U, leftover.Override),
+                    "legacy shader_fast_v8=1 leaves an old pack on its own dialect (Auto)");
+            // Explicit one-shot marker: forced rebuild of the recipe=12 pack, consumed on completion.
+            const auto once = G::ResolveShaderBootRebuildRequest(G::FastMathV8Override::Auto, true);
+            const bool onceForces = G::ShouldForceBootShaderUpgrade(true, once.Override, false);
+            Require(once.Override == G::FastMathV8Override::ForceV8 && once.RebuildOnce &&
+                        !once.RemoveLegacyForceV8File && onceForces &&
+                        !G::ShaderPrecompileStampIsCompatible(
+                            r12Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
+                            G::EffectiveMinCompatibleShaderRecipeVersion(2U, true, onceForces)) &&
+                        !G::ShouldConsumeShaderRebuildOnceMarker(once, true, 12U) &&
+                        G::ShouldConsumeShaderRebuildOnceMarker(
+                            once, true, G::kSwitchShaderPrecompileRecipeVersion),
+                    "shader_rebuild_once: one-shot forced rebuild, marker kept until the latest recipe is written");
+            // Marker plus leftover "1": one rebuild, and the stale file is still cleaned up.
+            const auto both = G::ResolveShaderBootRebuildRequest(G::FastMathV8Override::ForceV8, true);
+            Require(both.Override == G::FastMathV8Override::ForceV8 && both.RebuildOnce &&
+                        both.RemoveLegacyForceV8File,
+                    "shader_rebuild_once + legacy shader_fast_v8=1: rebuild once and remove the legacy file");
+            // Legacy "0" opt-out stays intact (kept on disk, honoured) even with the marker.
+            const auto optOut = G::ResolveShaderBootRebuildRequest(G::FastMathV8Override::ForceLegacyV7, true);
+            Require(optOut.Override == G::FastMathV8Override::ForceLegacyV7 && optOut.RebuildOnce &&
+                        !optOut.RemoveLegacyForceV8File &&
+                        !G::ShouldForceBootShaderUpgrade(true, optOut.Override, false) &&
+                        G::ShouldConsumeShaderRebuildOnceMarker(optOut, true, 7U) &&
+                        G::ResolveShaderBootRebuildRequest(G::FastMathV8Override::ForceLegacyV7, false).Override ==
+                            G::FastMathV8Override::ForceLegacyV7,
+                    "legacy shader_fast_v8=0 opt-out is kept and honoured; the marker is consumed");
+            // No files: Auto, nothing to do; fast math off consumes a marker at once.
+            const auto none = G::ResolveShaderBootRebuildRequest(G::FastMathV8Override::Auto, false);
+            Require(none.Override == G::FastMathV8Override::Auto && !none.RebuildOnce &&
+                        !none.RemoveLegacyForceV8File && !G::ShouldConsumeShaderRebuildOnceMarker(none, true, 13U) &&
+                        G::ShouldConsumeShaderRebuildOnceMarker(once, false, 0U) &&
+                        std::string_view(G::kShaderRebuildOnceConfigName) == "shader_rebuild_once" &&
+                        std::string_view(G::kLegacyShaderFastV8ConfigName) == "shader_fast_v8",
+                    "no override files: Auto boot; fast math off consumes the one-shot marker");
+        }
         Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
                     titleR6Fast, "e876af5a8ae43fb2", true, 650000000ULL, 4000000ULL,
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true)),

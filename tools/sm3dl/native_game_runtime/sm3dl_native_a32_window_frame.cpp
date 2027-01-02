@@ -1023,10 +1023,17 @@ bool NativeA32WindowSession::RunFrame() {
           }
         }
       }
+      // The reserve item hidden by the title's HUD mask takes its D-pad Up
+      // hint with it (the shortcut itself still works).
+      const bool reserveItemHidden =
+          composer.Scene() == Sm3dlNativeGame::CtrSingleScreenScene::Course &&
+          (composer.HiddenHudElementsMask() & Sm3dlNativeGame::kCtrHudElementReserveItem) != 0U;
       out.Hints.erase(
           std::remove_if(out.Hints.begin(), out.Hints.end(),
                          [&](const Sm3dlNativeGame::CtrButtonHint &hint) {
-                           return composer.UpperCurtainCovers(hint.Center.X) ||
+                           return (reserveItemHidden &&
+                                   hint.Kind == Sm3dlNativeGame::CtrButtonHintKind::DpadUp) ||
+                                  composer.UpperCurtainCovers(hint.Center.X) ||
                                   composer.UpperIrisCoversButtonHint(
                                       hint, hudScaleVal, scopeReserveSlideY);
                          }),

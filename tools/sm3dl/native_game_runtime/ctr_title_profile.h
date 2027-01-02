@@ -529,7 +529,7 @@ struct CtrTitleProfile {
         // Optional alternate TargetX used whenever none of the LowerHudRegions in
         // AlignXWhenRegionMask matched on the lower screen (e.g. a single slot
         // sitting flush to a corner before a neighbouring slot unlocks).
-        uint8_t AlignXWhenRegionMask = 0U;
+        uint16_t AlignXWhenRegionMask = 0U;
         float AbsentTargetX = 0.0F;
         // When true (default), matching this region counts toward lower-screen
         // gameplay HUD presence (used for RequireNoLowerHudMatch auto-mode exits
@@ -543,7 +543,7 @@ struct CtrTitleProfile {
         // draw on the current or previous pass. Lets a full-screen backdrop clip
         // lift only while a layout-specific element (e.g. 1P Score digits) is on
         // screen, so sibling layouts sharing the same backdrop size stay clear.
-        uint8_t RequireMatchedRegionMask = 0U;
+        uint16_t RequireMatchedRegionMask = 0U;
         // Extra margin outside SrcLeft/Top/Right/Bottom permitted when a draw
         // is sliding partly off the 320x240 lower screen edge.
         float OffscreenSlideMargin = 0.0F;
@@ -570,7 +570,7 @@ struct CtrTitleProfile {
         float QuadKeepBottom = 240.0F;
         float QuadKeepMaxWidth = 320.0F;
         float QuadKeepMaxHeight = 240.0F;
-        // Optional LowerHudRegion index (0..7, -1 = disabled) whose measured left
+        // Optional LowerHudRegion index (0..15, -1 = disabled) whose measured left
         // edge dynamically anchors this region's TargetX (to the left of that
         // region's lifted left edge by FollowRegionGap upper-screen pixels).
         int8_t FollowRegionLeftIndex = -1;
@@ -595,6 +595,24 @@ struct CtrTitleProfile {
         // while LowerHudSuppressOnLowerDimOverlay observes a full-screen
         // alpha-blended dim overlay on the lower screen.
         bool IgnoreLowerDimOverlay = false;
+        // Companion-draw gate (off by default). A slot column whose empty or
+        // locked slots draw the same dark backing frame as owned ones, minus
+        // the inner glyph: with the gate on, a draw that fits this region
+        // counts as a match (and is lifted) only when a companion draw sits
+        // inside its bounds grown by CompanionRectPad lower-screen pixels: a
+        // textured lower-screen draw whose centre is inside those bounds and
+        // whose size differs from the matched draw's by more than 0.5 pixel,
+        // smaller in area (CompanionRegionIndex < 0) or matched to
+        // LowerHudRegion CompanionRegionIndex (0..15). Companions are taken
+        // from draws earlier in the same lower pass and from the whole
+        // previous lower pass, so a glyph drawn after its frame still counts
+        // (a slot that empties keeps its frame for one more lower pass). A
+        // draw that fails the gate is not a match of this region and may
+        // still match a later region (put the glyph's own region after this
+        // one, or give this region a MinDrawWidth/Height only frames reach).
+        bool RequireCompanionDraw = false;
+        float CompanionRectPad = 0.0F;
+        int8_t CompanionRegionIndex = -1;
         [[nodiscard]] constexpr bool HasClipRect() const noexcept {
             return ClipRight > ClipLeft && ClipBottom > ClipTop;
         }
@@ -602,7 +620,7 @@ struct CtrTitleProfile {
             return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }
     };
-    static constexpr size_t kMaxLowerHudRegions = 8U;
+    static constexpr size_t kMaxLowerHudRegions = 16U;
     std::array<LowerHudRegion, kMaxLowerHudRegions> LowerHudRegions{};
     uint8_t LowerHudRegionCount = 0U;
     // Minimum textured lower-screen draws required on a frame before lifting
