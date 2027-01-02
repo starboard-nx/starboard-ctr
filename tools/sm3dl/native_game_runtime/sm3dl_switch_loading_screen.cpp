@@ -1363,6 +1363,9 @@ bool SwitchLoadingScreen::Start() {
 
 #if defined(__SWITCH__)
 void SwitchLoadingScreen::RenderThreadMain() {
+    // Run above shader precompile workers (0x2D) so the 60 Hz loading spinner
+    // and progress bar never freeze while all 3 cores compile shaders.
+    (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C);
     constexpr uint32_t kWidth = 1280U;
     constexpr uint32_t kHeight = 720U;
     mRenderer.LoadPlatformFont();

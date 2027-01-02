@@ -176,12 +176,26 @@ if [ "${USE_NATIVE_DEVKITPRO:-1}" != "0" ] && [ -n "$NATIVE_DKP" ] && \
   export DEVKITPRO="$NATIVE_DKP"
   export PATH="$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$DEVKITPRO/portlibs/switch/bin:$PATH"
   echo "[+$(elapsed)] Using native DEVKITPRO=$DEVKITPRO ($JOBS jobs)..."
+  if command -v sha256sum >/dev/null 2>&1; then
+    UAM_STAMP=$(cat "$REPO/tools/sm3dl/uam/fetch-uam.sh" \
+                    "$REPO/tools/sm3dl/uam/uam-switch-library.patch" \
+                    "$REPO/tools/sm3dl/uam/uam-switch-perf.patch" \
+                    "$REPO/tools/sm3dl/uam/switch-cross.ini" \
+                    "$REPO/tools/sm3dl/uam/build-uam-inside.sh" | sha256sum | awk '{print $1}')
+  else
+    UAM_STAMP=$(cat "$REPO/tools/sm3dl/uam/fetch-uam.sh" \
+                    "$REPO/tools/sm3dl/uam/uam-switch-library.patch" \
+                    "$REPO/tools/sm3dl/uam/uam-switch-perf.patch" \
+                    "$REPO/tools/sm3dl/uam/switch-cross.ini" \
+                    "$REPO/tools/sm3dl/uam/build-uam-inside.sh" | shasum -a 256 | awk '{print $1}')
+  fi
+  if [ ! -s "$OUT_DIR/uam/lib/libuam.a" ] || [ "$(cat "$OUT_DIR/uam/.uam-stamp" 2>/dev/null || true)" != "$UAM_STAMP" ]; then
+    bash "$REPO/tools/sm3dl/uam/fetch-uam.sh" "$OUT_DIR/uam-src"
+    bash "$REPO/tools/sm3dl/uam/build-uam-inside.sh" "$OUT_DIR/uam-src" "$OUT_DIR/uam-build" "$OUT_DIR/uam"
+    printf '%s\n' "$UAM_STAMP" > "$OUT_DIR/uam/.uam-stamp"
+  fi
   CMAKE_CFG_STAMP="${HEAP_MB}:${SHARDS}"
   if [ ! -f "$BUILD_DIR/build.ninja" ] || [ "$(cat "$BUILD_DIR/.cfg-stamp" 2>/dev/null || true)" != "$CMAKE_CFG_STAMP" ]; then
-    [ -s "$OUT_DIR/uam/lib/libuam.a" ] || {
-      bash "$REPO/tools/sm3dl/uam/fetch-uam.sh" "$OUT_DIR/uam-src"
-      bash "$REPO/tools/sm3dl/uam/build-uam-inside.sh" "$OUT_DIR/uam-src" "$OUT_DIR/uam-build" "$OUT_DIR/uam"
-    }
     KT_CMAKE_ARGS=()
     [ -x "$KIT_TOOLS_BIN" ] && KT_CMAKE_ARGS=(-DSM3DL_KIT_TOOLS_BIN="$KIT_TOOLS_BIN")
     if [ "${STARBOARD_NO_CCACHE:-0}" != "1" ] && command -v ccache >/dev/null 2>&1; then
@@ -268,9 +282,15 @@ else
 set -euo pipefail
 mkdir -p /out/.home /out/build/sem_registro_a32
 DEPS=${SM3DL_DEPS_DIR:-/opt/sm3dl-deps}
-if [ ! -s /out/uam/lib/libuam.a ]; then
+UAM_STAMP=$(cat /repo/tools/sm3dl/uam/fetch-uam.sh \
+                /repo/tools/sm3dl/uam/uam-switch-library.patch \
+                /repo/tools/sm3dl/uam/uam-switch-perf.patch \
+                /repo/tools/sm3dl/uam/switch-cross.ini \
+                /repo/tools/sm3dl/uam/build-uam-inside.sh | sha256sum | awk "{print \$1}")
+if [ ! -s /out/uam/lib/libuam.a ] || [ "$(cat /out/uam/.uam-stamp 2>/dev/null || true)" != "$UAM_STAMP" ]; then
   UAM_SOURCE_DIR="$DEPS/uam" bash /repo/tools/sm3dl/uam/fetch-uam.sh /out/uam-src
   bash /repo/tools/sm3dl/uam/build-uam-inside.sh /out/uam-src /out/uam-build /out/uam
+  printf "%s\n" "$UAM_STAMP" > /out/uam/.uam-stamp
 fi
 CMAKE_CFG_STAMP="${HEAP_MB}:${SHARDS}"
 if [ ! -f /out/build/build.ninja ] || [ "$(cat /out/build/.cfg-stamp 2>/dev/null || true)" != "$CMAKE_CFG_STAMP" ]; then

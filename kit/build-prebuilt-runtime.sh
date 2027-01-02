@@ -2,7 +2,7 @@
 # Build and package the dump-free prebuilt Switch runtime archive inside the
 # kit container (sm3dl-kit:2). Contains only the port's own Switch static
 # libraries, third-party dependencies, UAM, patched libgcc unwind-dw2.o, and
-# required headers — zero game data or game-derived code.
+# required headers -- zero game data or game-derived code.
 #
 # Usage:
 #   kit/build-prebuilt-runtime.sh OUT_DIR [TAG]
@@ -28,9 +28,15 @@ T0=$(date +%s)
 step() { printf '\n[%s, +%ds] %s\n' "$(date +%H:%M:%S)" $(( $(date +%s) - T0 )) "$*"; }
 
 step "1/4 Building UAM for Switch"
-if [ ! -s "$W/uam/lib/libuam.a" ]; then
+UAM_STAMP=$(cat "$REPO/tools/sm3dl/uam/fetch-uam.sh" \
+                "$REPO/tools/sm3dl/uam/uam-switch-library.patch" \
+                "$REPO/tools/sm3dl/uam/uam-switch-perf.patch" \
+                "$REPO/tools/sm3dl/uam/switch-cross.ini" \
+                "$REPO/tools/sm3dl/uam/build-uam-inside.sh" | sha256sum | awk '{print $1}')
+if [ ! -s "$W/uam/lib/libuam.a" ] || [ "$(cat "$W/uam/.uam-stamp" 2>/dev/null || true)" != "$UAM_STAMP" ]; then
   UAM_SOURCE_DIR="${DEPS}/uam" bash "$REPO/tools/sm3dl/uam/fetch-uam.sh" "$W/uam-src"
   bash "$REPO/tools/sm3dl/uam/build-uam-inside.sh" "$W/uam-src" "$W/uam-build" "$W/uam"
+  printf '%s\n' "$UAM_STAMP" > "$W/uam/.uam-stamp"
 fi
 
 step "2/4 Configuring Switch runtime build (dump-free)"

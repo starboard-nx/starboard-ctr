@@ -2957,6 +2957,347 @@ void RunSyntheticTests() {
         }
     }
 
+    // Wave H6B-1: Shader rebuild speedup guardrails, P1 ExtraEmitExplicitDepth,
+    // lyt/mii e0=5 fog drop, buffered WriteDeko3dShaderPack, and coalesced AppendPartialPrecompileLog.
+    {
+        // 1. Recipe version must stay pinned at 13U (zero forced shader rebuilds).
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 13U,
+                "Wave H6B-1: kSwitchShaderPrecompileRecipeVersion must remain 13U");
+
+        // 2. Static lyt and mii buckets must NOT emit e0=5 3D fog variants.
+        {
+            const std::filesystem::path emptyRomDir = tmpDir / "h6b1_empty_romfs";
+            std::filesystem::create_directories(emptyRomDir, ec);
+            const std::filesystem::path stubCodePath = tmpDir / "h6b1_stub_code.bin";
+            {
+                std::ofstream cf(stubCodePath, std::ios::binary | std::ios::trunc);
+                const uint8_t zeros[16]{};
+                cf.write(reinterpret_cast<const char*>(zeros), sizeof(zeros));
+            }
+            std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> staticJobs;
+            Sm3dlNativeGame::StaticPrecompileExtractOptions staticOpts{};
+            staticOpts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11;
+            staticOpts.SingleThreaded = true;
+            std::string staticErr;
+            Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                        emptyRomDir, stubCodePath, staticJobs, staticOpts, nullptr, &staticErr),
+                    ("Wave H6B-1 empty static extract failed: " + staticErr).c_str());
+            size_t specializedFrags = 0U;
+            for (const auto& j : staticJobs) {
+                if (j.Stage != Fast::Deko3d::ShaderStage::Fragment || j.PriorityWeight >= 1000000U) {
+                    continue;
+                }
+                ++specializedFrags;
+                Require(j.Glsl.find("float fog_factor") == std::string::npos,
+                        "Wave H6B-1: static lyt/mii buckets must not emit e0=5 3D fog variants");
+                Require(j.Glsl.find("gl_FragDepth =") == std::string::npos,
+                        "Wave H6B-1: pure static extraction without BCH/FLYT/CMB or extra states must not emit gl_FragDepth");
+            }
+            Require(specializedFrags > 0U, "Wave H6B-1: expected non-zero static lyt/mii fragment jobs");
+        }
+
+        // 3. P1 ExtraEmitExplicitDepth policy on pure CGFX + extra_fragment_states.txt:
+        //    - Ordinary CGFX RomFS material buckets emit NO explicit gl_FragDepth.
+        //    - An extra_fragment_states.txt entry with explicit_depth=0 colliding with a RomFS
+        //      CGFX bucket (which defaults EmitExplicitDepth=true) must NOT emit gl_FragDepth.
+        //    - Extra-seeded entries with omitted explicit_depth= (default true) or explicit_depth=1
+        //      MUST emit explicit gl_FragDepth, while explicit_depth=0 must NOT.
+        {
+            auto writeU16At = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+                std::memcpy(buf.data() + off, &v, sizeof(v));
+            };
+            auto writeU32At = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+                std::memcpy(buf.data() + off, &v, sizeof(v));
+            };
+            auto writeRelPtr = [&](std::vector<uint8_t>& buf, size_t fieldOff, size_t targetOff) {
+                const int32_t rel = static_cast<int32_t>(targetOff) - static_cast<int32_t>(fieldOff);
+                std::memcpy(buf.data() + fieldOff, &rel, sizeof(rel));
+            };
+
+            const size_t dataOff = 0x14U;
+            const size_t modelsDictOff = 0x40U;
+            const size_t cmdlOff = 0x70U;
+            const size_t matDictOff = 0x140U;
+            const size_t mtobOff = 0x170U;
+            const size_t fsOff = 0x400U;
+            const size_t totalSize = fsOff + 0x100U;
+            std::vector<uint8_t> cgfx(totalSize, 0U);
+
+            std::memcpy(cgfx.data(), "CGFX", 4U);
+            writeU16At(cgfx, 6U, static_cast<uint16_t>(dataOff));
+            std::memcpy(cgfx.data() + dataOff, "DATA", 4U);
+            writeU32At(cgfx, dataOff + 8U, 1U); // 1 model
+            writeRelPtr(cgfx, dataOff + 0x0CU, modelsDictOff);
+
+            std::memcpy(cgfx.data() + modelsDictOff, "DICT", 4U);
+            writeU32At(cgfx, modelsDictOff + 8U, 1U);
+            writeRelPtr(cgfx, modelsDictOff + 0x0CU + 0x10U + 0x0CU, cmdlOff);
+
+            std::memcpy(cgfx.data() + cmdlOff + 4U, "CMDL", 4U);
+            writeU32At(cgfx, cmdlOff + 0xBCU, 1U);
+            writeRelPtr(cgfx, cmdlOff + 0xC0U, matDictOff);
+
+            std::memcpy(cgfx.data() + matDictOff, "DICT", 4U);
+            writeU32At(cgfx, matDictOff + 8U, 1U);
+            writeRelPtr(cgfx, matDictOff + 0x0CU + 0x10U + 0x0CU, mtobOff);
+
+            std::memcpy(cgfx.data() + mtobOff + 4U, "MTOB", 4U);
+            writeU32At(cgfx, mtobOff + 0x274U, 1U); // tex0 mapper enabled
+            writeRelPtr(cgfx, mtobOff + 0x288U, fsOff);
+
+            const uint32_t stageBases[6] = {0x0C0U, 0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+            for (size_t s = 0U; s < 6U; ++s) {
+                const size_t at = fsOff + 0x2CU + s * 0x1CU;
+                writeU32At(cgfx, at + 4U, s == 0U ? 0x00000030U : 0x0FFF0FFFU);
+                writeU32At(cgfx, at + 8U, 0x804F0000U | stageBases[s]);
+                writeU32At(cgfx, at + 12U, 0U);
+                writeU32At(cgfx, at + 16U, s == 0U ? 0x00010001U : 0U);
+                writeU32At(cgfx, at + 24U, 0U);
+            }
+            const size_t tail = fsOff + 0xD4U;
+            writeU32At(cgfx, tail + 4U, 0x000F0104U);
+            writeU32At(cgfx, tail + 12U, 0x000F00FDU);
+            writeU32At(cgfx, tail + 20U, 0x000200E0U);
+            writeU32At(cgfx, tail + 28U, 0x000201C3U);
+
+            const std::filesystem::path cgfxRomDir = tmpDir / "h6b1_pure_cgfx_romfs";
+            std::filesystem::create_directories(cgfxRomDir, ec);
+            {
+                std::ofstream out(cgfxRomDir / "stage.bcmdl", std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(cgfx.data()),
+                          static_cast<std::streamsize>(cgfx.size()));
+            }
+            const std::filesystem::path cgfxExtraPath = tmpDir / "h6b1_cgfx_extra.txt";
+            {
+                // Line 1 collides with the RomFS CGFX material (080=1 0e0=0 0c0=30 0c2=10001) with explicit_depth=0.
+                // Line 2 omits explicit_depth= (defaults to true) -> must emit explicit depth.
+                // Line 3 explicitly sets explicit_depth=1 -> must emit explicit depth.
+                // Line 4 explicitly sets explicit_depth=0 -> must NOT emit explicit depth.
+                std::ofstream ef(cgfxExtraPath, std::ios::binary | std::ios::trunc);
+                ef << "collide_no_depth 080=1 0e0=0 0c0=30 0c2=10001 explicit_depth=0\n"
+                   << "default_explicit 080=1 0e0=0 0c0=3e 0c2=10001\n"
+                   << "opt_in_explicit 080=3 0e0=0 0c0=43 0c2=10001 explicit_depth=1\n"
+                   << "opt_out_explicit 080=3 0e0=0 0c0=4e 0c2=10001 explicit_depth=0\n";
+            }
+
+            Sm3dlNativeGame::StaticPrecompileExtractOptions cgfxOpts{};
+            cgfxOpts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11;
+            cgfxOpts.ExtraFragmentStatesPath = cgfxExtraPath;
+            cgfxOpts.SingleThreaded = true;
+            std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> cgfxJobs;
+            Sm3dlNativeGame::StaticPrecompileExtractionStats cgfxStats{};
+            std::string cgfxErr;
+            Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                        cgfxRomDir, tmpDir / "h6b1_stub_code.bin", cgfxJobs, cgfxOpts, &cgfxStats, &cgfxErr),
+                    ("Wave H6B-1 pure CGFX extract failed: " + cgfxErr).c_str());
+            Require(cgfxStats.CgfxFilesScanned == 1U && cgfxStats.MaterialsScanned == 1U &&
+                        cgfxStats.ExtraFragmentStatesSeeded == 4U,
+                    "Wave H6B-1: expected 1 CGFX material and 4 seeded extra fragment states");
+
+            auto makeExpectedExplicitKey = [&](uint32_t reg080, uint32_t reg0c0) -> uint64_t {
+                auto pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+                pkt->Registers[0x080U] = reg080;
+                pkt->Registers[0x0E0U] = 0U;
+                pkt->Registers[0x0C0U] = reg0c0;
+                pkt->Registers[0x0C2U] = 0x00010001U;
+                for (uint16_t base : {uint16_t{0x0C8U}, uint16_t{0x0D0U}, uint16_t{0x0D8U},
+                                      uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+                    pkt->Registers[base] = 0x0FFF0FFFU;
+                }
+                Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+                st.VertexInput.VertexCount = 3U;
+                st.Framebuffer.Width = 240U;
+                st.Framebuffer.Height = 400U;
+                st.OutputMerger.ColorWriteMask = 0x0FU;
+                st.OutputMerger.Depth.WriteEnabled = true;
+                st.Viewport.ZBuffering = true;
+                st.Viewport.DepthRange = -1.0F;
+                st.Viewport.NearPlane = 1.0F;
+                for (unsigned u = 0U; u < 3U; ++u) {
+                    st.Textures[u].Enabled = ((reg080 >> u) & 1U) != 0U;
+                }
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader gen;
+                std::string gErr;
+                std::string gl43;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                            *pkt, st, gen, &gErr,
+                            Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                            Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                            Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11),
+                        ("Wave H6B-1 explicit shader gen failed: " + gErr).c_str());
+                Require(Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(gen.Source, gl43, &gErr),
+                        "Wave H6B-1 TranslatePicaShaderToOpenGl43 failed");
+                return Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, gl43);
+            };
+
+            const uint64_t keyCollideExplicit = makeExpectedExplicitKey(0x1U, 0x30U);
+            const uint64_t keyDefaultExplicit = makeExpectedExplicitKey(0x1U, 0x3EU);
+            const uint64_t keyOptInExplicit = makeExpectedExplicitKey(0x3U, 0x43U);
+            const uint64_t keyOptOutExplicit = makeExpectedExplicitKey(0x3U, 0x4EU);
+
+            std::unordered_set<uint64_t> explicitKeys;
+            for (const auto& j : cgfxJobs) {
+                if (j.Stage != Fast::Deko3d::ShaderStage::Fragment || j.PriorityWeight >= 1000000U) {
+                    continue;
+                }
+                if (j.Glsl.find("gl_FragDepth =") != std::string::npos) {
+                    explicitKeys.insert(j.Key);
+                    Require(j.HotSeeded,
+                            "Wave H6B-1: on pure CGFX titles, only extra-seeded buckets may emit explicit gl_FragDepth");
+                }
+            }
+            Require(explicitKeys.count(keyDefaultExplicit) == 1U,
+                    "Wave H6B-1: omitted explicit_depth= extra state must emit explicit gl_FragDepth");
+            Require(explicitKeys.count(keyOptInExplicit) == 1U,
+                    "Wave H6B-1: explicit_depth=1 extra state must emit explicit gl_FragDepth");
+            Require(explicitKeys.count(keyCollideExplicit) == 0U,
+                    "Wave H6B-1: colliding explicit_depth=0 extra state must NOT spuriously emit explicit gl_FragDepth");
+            Require(explicitKeys.count(keyOptOutExplicit) == 0U,
+                    "Wave H6B-1: explicit_depth=0 extra state must NOT emit explicit gl_FragDepth");
+        }
+
+        // 4. Buffered WriteDeko3dShaderPack + coalesced AppendPartialPrecompileLog:
+        //    small (<256 KiB) and multi-MiB (>3 MiB) byte-identical round-trip + yield/cancel callbacks.
+        {
+            auto makeSizedDksh = [](size_t totalBytes, uint8_t tag) {
+                std::vector<uint8_t> dksh(totalBytes, tag);
+                const uint32_t codeSz = static_cast<uint32_t>(totalBytes - 64U);
+                const uint32_t header[6] = {
+                    Fast::Deko3d::kDkshMagic,
+                    24U,
+                    64U,
+                    codeSz,
+                    24U,
+                    1U,
+                };
+                std::memcpy(dksh.data(), header, sizeof(header));
+                const uint32_t scratch = 256U;
+                std::memcpy(dksh.data() + 24U + 20U, &scratch, sizeof(scratch));
+                for (size_t i = 64U; i < totalBytes; i += 97U) {
+                    dksh[i] = static_cast<uint8_t>((tag + i) & 0xFFU);
+                }
+                return dksh;
+            };
+
+            // (a) Multi-MiB (>3.5 MiB) pack written without yield (2 MiB chunk path)
+            //     AND with yield (256 KiB chunk path): both must be byte-identical!
+            std::vector<Sm3dlNativeGame::CompiledShaderBlob> bigEntries;
+            bigEntries.reserve(60U);
+            for (size_t i = 0U; i < 60U; ++i) {
+                const size_t blobSz = (i == 59U) ? (300U << 10) : (60U << 10); // includes >=256 KiB single blob
+                bigEntries.push_back({
+                    (i % 5U == 0U) ? Fast::Deko3d::ShaderStage::Vertex : Fast::Deko3d::ShaderStage::Fragment,
+                    0xB1600000ULL + i,
+                    makeSizedDksh(blobSz, static_cast<uint8_t>(0x20U + (i & 0x7FU))),
+                });
+            }
+            const std::filesystem::path fastPackPath = tmpDir / "h6b1_big_fast.pack";
+            const std::filesystem::path yieldPackPath = tmpDir / "h6b1_big_yield.pack";
+            size_t fastWritten = 0U;
+            size_t yieldWritten = 0U;
+            std::string packErr;
+            Require(Sm3dlNativeGame::WriteDeko3dShaderPack(fastPackPath, bigEntries, &fastWritten, &packErr),
+                    ("Wave H6B-1 fast multi-MiB WriteDeko3dShaderPack failed: " + packErr).c_str());
+            Require(fastWritten == bigEntries.size(), "Wave H6B-1 fast multi-MiB written count mismatch");
+
+            size_t yieldCalls = 0U;
+            Require(Sm3dlNativeGame::WriteDeko3dShaderPack(
+                        yieldPackPath, bigEntries, &yieldWritten, &packErr,
+                        [&]() -> bool {
+                            ++yieldCalls;
+                            return true;
+                        }),
+                    ("Wave H6B-1 yielded multi-MiB WriteDeko3dShaderPack failed: " + packErr).c_str());
+            Require(yieldWritten == bigEntries.size() && yieldCalls >= 10U,
+                    "Wave H6B-1 yielded multi-MiB pack must invoke yield callback across 256 KiB chunks");
+
+            auto readAllBytes = [](const std::filesystem::path& p) {
+                std::ifstream f(p, std::ios::binary | std::ios::ate);
+                Require(static_cast<bool>(f), "Wave H6B-1 failed to open pack for verification");
+                std::vector<uint8_t> out(static_cast<size_t>(f.tellg()));
+                f.seekg(0);
+                f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+                return out;
+            };
+            const std::vector<uint8_t> fastBytes = readAllBytes(fastPackPath);
+            const std::vector<uint8_t> yieldBytes = readAllBytes(yieldPackPath);
+            Require(fastBytes.size() > (3U << 20), "Wave H6B-1 multi-MiB pack fixture must exceed 3 MiB");
+            Require(fastBytes == yieldBytes,
+                    "Wave H6B-1 2 MiB buffered pack and 256 KiB yielded pack must be byte-identical");
+
+            Fast::Deko3d::ShaderPackIndex bigIdx;
+            Require(bigIdx.Parse(fastBytes, &packErr) && bigIdx.Count() == bigEntries.size(),
+                    "Wave H6B-1 multi-MiB pack failed ShaderPackIndex::Parse");
+            for (const auto& entry : bigEntries) {
+                Fast::Deko3d::ShaderStage st = Fast::Deko3d::ShaderStage::Vertex;
+                const auto found = bigIdx.Find(entry.Key, &st);
+                Require(st == entry.Stage && found.size() == entry.Dksh.size() &&
+                            std::memcmp(found.data(), entry.Dksh.data(), entry.Dksh.size()) == 0,
+                        "Wave H6B-1 multi-MiB pack entry payload mismatch");
+            }
+
+            // (b) Cancel during yield callback must return false, set "cancelled", and delete .tmp.
+            const std::filesystem::path cancelPackPath = tmpDir / "h6b1_cancel.pack";
+            size_t cancelCalls = 0U;
+            std::string cancelErr = "stale_error";
+            Require(!Sm3dlNativeGame::WriteDeko3dShaderPack(
+                        cancelPackPath, bigEntries, &yieldWritten, &cancelErr,
+                        [&]() -> bool {
+                            ++cancelCalls;
+                            return cancelCalls < 3U;
+                        }),
+                    "Wave H6B-1 cancelled WriteDeko3dShaderPack must return false");
+            Require(cancelErr == "cancelled" &&
+                        !std::filesystem::exists(cancelPackPath, ec) &&
+                        !std::filesystem::exists(cancelPackPath.string() + ".tmp", ec),
+                    "Wave H6B-1 cancelled WriteDeko3dShaderPack must set error='cancelled' and clean up .tmp");
+
+            // (c) Small (<256 KiB) pack with yield callback returning true and returning false.
+            std::vector<Sm3dlNativeGame::CompiledShaderBlob> smallEntries = {
+                {Fast::Deko3d::ShaderStage::Vertex, 0x51100001ULL, makeSizedDksh(512U, 0x41U)},
+                {Fast::Deko3d::ShaderStage::Fragment, 0x51100002ULL, makeSizedDksh(1024U, 0x42U)},
+            };
+            const std::filesystem::path smallPackPath = tmpDir / "h6b1_small.pack";
+            size_t smallYieldCalls = 0U;
+            Require(Sm3dlNativeGame::WriteDeko3dShaderPack(
+                        smallPackPath, smallEntries, &yieldWritten, &packErr,
+                        [&]() -> bool {
+                            ++smallYieldCalls;
+                            return true;
+                        }),
+                    "Wave H6B-1 small yielded WriteDeko3dShaderPack failed");
+            Require(yieldWritten == 2U && smallYieldCalls == 1U,
+                    "Wave H6B-1 small pack must flush once");
+            Fast::Deko3d::ShaderPackIndex smallIdx;
+            Require(smallIdx.Parse(readAllBytes(smallPackPath), &packErr) && smallIdx.Count() == 2U,
+                    "Wave H6B-1 small pack parse mismatch");
+
+            // (d) Coalesced AppendPartialPrecompileLog: small batch + multi-MiB second batch round-trip.
+            const std::filesystem::path coalescedPart = tmpDir / "h6b1_coalesced.part";
+            Require(Sm3dlNativeGame::AppendPartialPrecompileLog(coalescedPart, smallEntries),
+                    "Wave H6B-1 small coalesced AppendPartialPrecompileLog failed");
+            Require(Sm3dlNativeGame::AppendPartialPrecompileLog(coalescedPart, bigEntries),
+                    "Wave H6B-1 multi-MiB coalesced AppendPartialPrecompileLog failed");
+            std::vector<Sm3dlNativeGame::CompiledShaderBlob> loadedPart;
+            const size_t partCount = Sm3dlNativeGame::LoadPartialPrecompileLog(coalescedPart, loadedPart);
+            Require(partCount == smallEntries.size() + bigEntries.size() && loadedPart.size() == partCount,
+                    "Wave H6B-1 coalesced partial log round-trip count mismatch");
+            for (size_t i = 0U; i < smallEntries.size(); ++i) {
+                Require(loadedPart[i].Key == smallEntries[i].Key &&
+                            loadedPart[i].Stage == smallEntries[i].Stage &&
+                            loadedPart[i].Dksh == smallEntries[i].Dksh,
+                        "Wave H6B-1 coalesced partial log small entry payload mismatch");
+            }
+            for (size_t i = 0U; i < bigEntries.size(); ++i) {
+                const auto& got = loadedPart[smallEntries.size() + i];
+                Require(got.Key == bigEntries[i].Key &&
+                            got.Stage == bigEntries[i].Stage &&
+                            got.Dksh == bigEntries[i].Dksh,
+                        "Wave H6B-1 coalesced partial log big entry payload mismatch");
+            }
+        }
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 

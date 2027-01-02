@@ -387,10 +387,16 @@ else
   fi
 
   if [ -z "$PREBUILT" ]; then
-    if [ ! -s "$W/uam/lib/libuam.a" ]; then
+    UAM_STAMP=$(cat "$REPO/tools/sm3dl/uam/fetch-uam.sh" \
+                    "$REPO/tools/sm3dl/uam/uam-switch-library.patch" \
+                    "$REPO/tools/sm3dl/uam/uam-switch-perf.patch" \
+                    "$REPO/tools/sm3dl/uam/switch-cross.ini" \
+                    "$REPO/tools/sm3dl/uam/build-uam-inside.sh" | sha256sum | awk '{print $1}')
+    if [ ! -s "$W/uam/lib/libuam.a" ] || [ "$(cat "$W/uam/.uam-stamp" 2>/dev/null || true)" != "$UAM_STAMP" ]; then
       echo "  Building the console's shader compiler (UAM)..."
       UAM_SOURCE_DIR="${DEPS}/uam" bash "$REPO/tools/sm3dl/uam/fetch-uam.sh" "$W/uam-src"
       bash "$REPO/tools/sm3dl/uam/build-uam-inside.sh" "$W/uam-src" "$W/uam-build" "$W/uam"
+      printf '%s\n' "$UAM_STAMP" > "$W/uam/.uam-stamp"
     fi
   fi
 

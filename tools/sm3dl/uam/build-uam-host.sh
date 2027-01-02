@@ -123,7 +123,7 @@ fi
 # from fetch-uam.sh + uam-switch-library.patch) stays unchanged and $SRC stays clean.
 cp -a "$SRC" "$WORK/src"
 if [ -f "$HERE/uam-switch-perf.patch" ]; then
-  if ! patch -d "$WORK/src" -p1 -R --dry-run -s < "$HERE/uam-switch-perf.patch" >/dev/null 2>&1; then
+  if ! patch -d "$WORK/src" -p1 -R --dry-run -s -f < "$HERE/uam-switch-perf.patch" >/dev/null 2>&1; then
     patch -d "$WORK/src" -p1 --forward < "$HERE/uam-switch-perf.patch" > "$WORK/patch.log" 2>&1 \
       || { cat "$WORK/patch.log" >&2; exit 1; }
   fi

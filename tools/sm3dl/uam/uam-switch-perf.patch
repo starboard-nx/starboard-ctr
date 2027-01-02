@@ -1,4 +1,5 @@
 diff --git a/mesa-imported/c11/threads.h b/mesa-imported/c11/threads.h
+index 5a19d76..3270dd0 100644
 --- a/mesa-imported/c11/threads.h
 +++ b/mesa-imported/c11/threads.h
 @@ -1,12 +1,36 @@
@@ -47,10 +48,767 @@ diff --git a/mesa-imported/c11/threads.h b/mesa-imported/c11/threads.h
 +#define mtx_unlock(_m) pthread_mutex_unlock((_m))
 +#define _MTX_INITIALIZER_NP PTHREAD_MUTEX_INITIALIZER
 +#endif
+diff --git a/mesa-imported/codegen/nv50_ir_graph.h b/mesa-imported/codegen/nv50_ir_graph.h
+index fc85e78..1a54b1a 100644
+--- a/mesa-imported/codegen/nv50_ir_graph.h
++++ b/mesa-imported/codegen/nv50_ir_graph.h
+@@ -52,6 +52,9 @@ public:
+       Edge(Node *dst, Node *src, Type kind);
+       ~Edge() { unlink(); }
+ 
++      static void *operator new(size_t size) { return uam_nv50_edge_alloc(size); }
++      static void operator delete(void *ptr) { uam_nv50_edge_free(ptr); }
++
+       inline Node *getOrigin() const { return origin; }
+       inline Node *getTarget() const { return target; }
+ 
+diff --git a/mesa-imported/codegen/nv50_ir_peephole.cpp b/mesa-imported/codegen/nv50_ir_peephole.cpp
+index f12f68f..75133ac 100644
+--- a/mesa-imported/codegen/nv50_ir_peephole.cpp
++++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
+@@ -23,6 +23,7 @@
+ #include "codegen/nv50_ir.h"
+ #include "codegen/nv50_ir_target.h"
+ #include "codegen/nv50_ir_build_util.h"
++#include <vector>
+ 
+ extern "C" {
+ #include "util/u_math.h"
+@@ -3606,15 +3607,37 @@ PostRaLoadPropagation::visit(Instruction *i)
+ 
+ // =============================================================================
+ 
+-// Common subexpression elimination. Stupid O^2 implementation.
++// Common subexpression elimination with O(1) open-addressed bucket lookup.
+ class LocalCSE : public Pass
+ {
+ private:
++   struct Entry {
++      uint32_t hash;
++      Instruction *insn;
++   };
++
++   struct Slot {
++      uint32_t gen;
++      uint32_t hash;
++      Instruction *insn;
++   };
++
+    virtual bool visit(BasicBlock *);
+ 
+    inline bool tryReplace(Instruction **, Instruction *);
++   static uint32_t hashNoLValueInsn(const Instruction *);
++   static bool isTableCandidate(const Instruction *);
++   void resetTable();
++   void rehashTable(size_t newCap);
++   void insertTable(uint32_t hash, Instruction *ir);
++   bool findAndReplaceInTable(uint32_t hash, Instruction **ptr);
+ 
+-   DLList ops[OP_LAST + 1];
++   std::vector<Entry> entries;
++   std::vector<Slot> table;
++   uint32_t curGen;
++
++public:
++   LocalCSE() : curGen(0u) {}
+ };
+ 
+ class GlobalCSE : public Pass
+@@ -3780,6 +3803,138 @@ LocalCSE::tryReplace(Instruction **ptr, Instruction *i)
+    return true;
+ }
+ 
++static inline uint32_t
++cseHashMix(uint32_t h, uint32_t v)
++{
++   h ^= v;
++   h *= 16777619u;
++   return h;
++}
++
++uint32_t
++LocalCSE::hashNoLValueInsn(const Instruction *ir)
++{
++   uint32_t h = 2166136261u;
++   h = cseHashMix(h, static_cast<uint32_t>(ir->op));
++   h = cseHashMix(h, static_cast<uint32_t>(ir->dType));
++   h = cseHashMix(h, static_cast<uint32_t>(ir->sType));
++   h = cseHashMix(h, static_cast<uint32_t>(ir->subOp));
++   h = cseHashMix(h, static_cast<uint32_t>(ir->mask));
++   h = cseHashMix(h, static_cast<uint32_t>(ir->cc));
++
++   unsigned int s;
++   for (s = 0; ir->srcExists(s); ++s) {
++      const Modifier mod = ir->src(s).mod;
++      const uint32_t modBits =
++         (mod.abs() ? 1u : 0u) |
++         (mod.neg() ? 2u : 0u) |
++         (static_cast<bool>(mod & Modifier(NV50_IR_MOD_SAT)) ? 4u : 0u) |
++         (static_cast<bool>(mod & Modifier(NV50_IR_MOD_NOT)) ? 8u : 0u);
++      h = cseHashMix(h, modBits);
++
++      const Value *v = ir->getSrc(s);
++      if (const ImmediateValue *imm = v->asImm()) {
++         h = cseHashMix(h, 1u);
++         h = cseHashMix(h, static_cast<uint32_t>(imm->reg.data.u64));
++         h = cseHashMix(h, static_cast<uint32_t>(imm->reg.data.u64 >> 32));
++      } else if (const Symbol *sym = v->asSym()) {
++         h = cseHashMix(h, 2u);
++         h = cseHashMix(h, (static_cast<uint32_t>(sym->reg.file) << 8) |
++                           static_cast<uint32_t>(sym->reg.fileIndex));
++         const uintptr_t basePtr = reinterpret_cast<uintptr_t>(sym->getBase());
++         h = cseHashMix(h, static_cast<uint32_t>(basePtr));
++         h = cseHashMix(h, static_cast<uint32_t>(basePtr >> 32));
++         if (sym->reg.file == FILE_SYSTEM_VALUE) {
++            h = cseHashMix(h, static_cast<uint32_t>(sym->reg.data.sv.sv));
++            h = cseHashMix(h, static_cast<uint32_t>(sym->reg.data.sv.index));
++         } else {
++            h = cseHashMix(h, static_cast<uint32_t>(sym->reg.data.offset));
++         }
++      } else {
++         const uintptr_t vp = reinterpret_cast<uintptr_t>(v);
++         h = cseHashMix(h, 3u);
++         h = cseHashMix(h, static_cast<uint32_t>(vp));
++         h = cseHashMix(h, static_cast<uint32_t>(vp >> 32));
++      }
++   }
++   h = cseHashMix(h, s);
++   return h;
++}
++
++bool
++LocalCSE::isTableCandidate(const Instruction *ir)
++{
++   if (ir->isPredicated())
++      return false;
++   if (!ir->defExists(0) && ir->op != OP_DISCARD)
++      return false;
++   if (ir->asFlow())
++      return false;
++   return true;
++}
++
++void
++LocalCSE::resetTable()
++{
++   entries.clear();
++   if (table.empty()) {
++      table.assign(64u, Slot{0u, 0u, NULL});
++      curGen = 1u;
++      return;
++   }
++   ++curGen;
++   if (curGen == 0u) {
++      for (size_t i = 0; i < table.size(); ++i)
++         table[i].gen = 0u;
++      curGen = 1u;
++   }
++}
++
++void
++LocalCSE::rehashTable(size_t newCap)
++{
++   table.assign(newCap, Slot{0u, 0u, NULL});
++   curGen = 1u;
++   const size_t mask = newCap - 1u;
++   for (size_t i = 0; i < entries.size(); ++i) {
++      size_t idx = entries[i].hash & mask;
++      while (table[idx].gen == curGen)
++         idx = (idx + 1u) & mask;
++      table[idx].gen = curGen;
++      table[idx].hash = entries[i].hash;
++      table[idx].insn = entries[i].insn;
++   }
++}
++
++void
++LocalCSE::insertTable(uint32_t hash, Instruction *ir)
++{
++   if ((entries.size() + 1u) * 4u >= table.size() * 3u)
++      rehashTable(table.size() * 2u);
++
++   entries.push_back(Entry{hash, ir});
++   const size_t mask = table.size() - 1u;
++   size_t idx = hash & mask;
++   while (table[idx].gen == curGen)
++      idx = (idx + 1u) & mask;
++   table[idx].gen = curGen;
++   table[idx].hash = hash;
++   table[idx].insn = ir;
++}
++
++bool
++LocalCSE::findAndReplaceInTable(uint32_t hash, Instruction **ptr)
++{
++   const size_t mask = table.size() - 1u;
++   size_t idx = hash & mask;
++   while (table[idx].gen == curGen) {
++      if (table[idx].hash == hash && tryReplace(ptr, table[idx].insn))
++         return true;
++      idx = (idx + 1u) & mask;
++   }
++   return false;
++}
++
+ bool
+ LocalCSE::visit(BasicBlock *bb)
+ {
+@@ -3789,6 +3944,7 @@ LocalCSE::visit(BasicBlock *bb)
+       Instruction *ir, *next;
+ 
+       replaced = 0;
++      resetTable();
+ 
+       // will need to know the order of instructions
+       int serial = 0;
+@@ -3802,7 +3958,17 @@ LocalCSE::visit(BasicBlock *bb)
+          next = ir->next;
+ 
+          if (ir->fixed) {
+-            ops[ir->op].insert(ir);
++            if (isTableCandidate(ir)) {
++               bool hasLValue = false;
++               for (s = 0; ir->srcExists(s); ++s) {
++                  if (ir->getSrc(s)->asLValue()) {
++                     hasLValue = true;
++                     break;
++                  }
++               }
++               if (!hasLValue)
++                  insertTable(hashNoLValueInsn(ir), ir);
++            }
+             continue;
+          }
+ 
+@@ -3819,22 +3985,17 @@ LocalCSE::visit(BasicBlock *bb)
+                   if (tryReplace(&ir, ik))
+                      break;
+             }
+-         } else {
+-            DLLIST_FOR_EACH(&ops[ir->op], iter)
+-            {
+-               Instruction *ik = reinterpret_cast<Instruction *>(iter.get());
+-               if (tryReplace(&ir, ik))
+-                  break;
++         } else if (ir->defExists(0) || ir->op == OP_DISCARD) {
++            const uint32_t h = hashNoLValueInsn(ir);
++            if (!findAndReplaceInTable(h, &ir)) {
++               if (isTableCandidate(ir))
++                  insertTable(h, ir);
+             }
+          }
+ 
+-         if (ir)
+-            ops[ir->op].insert(ir);
+-         else
++         if (!ir)
+             ++replaced;
+       }
+-      for (unsigned int i = 0; i <= OP_LAST; ++i)
+-         ops[i].clear();
+ 
+    } while (replaced);
+ 
+@@ -4028,7 +4189,8 @@ PostRADualIssue::visit(BasicBlock *bb)
+    for (i = bb->getEntry(); i; i = next) {
+       next = i->next;
+ 
+-      if (!next || next->fixed || next->join || next->asFlow() || target->canDualIssue(i, next))
++      if (!next || next->fixed || next->join || next->asFlow() ||
++          !target->canDualIssueFirst(i) || target->canDualIssue(i, next))
+          continue;
+ 
+       for (check = next->next; check; check = check->next) {
+@@ -4036,7 +4198,7 @@ PostRADualIssue::visit(BasicBlock *bb)
+          if (!check || check->fixed || check->join || check->asFlow())
+             break;
+ 
+-         if (isChainedCommutationLegal(i, check) && target->canDualIssue(i, check)) {
++         if (target->canDualIssue(i, check) && isChainedCommutationLegal(i, check)) {
+             while (check->prev != i)
+                bb->permuteAdjacent(check->prev, check);
+             next = check;
+diff --git a/mesa-imported/codegen/nv50_ir_target.h b/mesa-imported/codegen/nv50_ir_target.h
+index afeca14..b2aafe0 100644
+--- a/mesa-imported/codegen/nv50_ir_target.h
++++ b/mesa-imported/codegen/nv50_ir_target.h
+@@ -232,6 +232,7 @@ public:
+    // whether @insn can be issued together with @next (order matters)
+    virtual bool canDualIssue(const Instruction *insn,
+                              const Instruction *next) const { return false; }
++   virtual bool canDualIssueFirst(const Instruction *insn) const { return true; }
+    virtual int getLatency(const Instruction *) const { return 1; }
+    virtual int getThroughput(const Instruction *) const { return 1; }
+ 
+diff --git a/mesa-imported/codegen/nv50_ir_target_gm107.cpp b/mesa-imported/codegen/nv50_ir_target_gm107.cpp
+index 50d0e80..9cb2f13 100644
+--- a/mesa-imported/codegen/nv50_ir_target_gm107.cpp
++++ b/mesa-imported/codegen/nv50_ir_target_gm107.cpp
+@@ -288,17 +288,23 @@ getDualIssueClass(const Instruction *insn)
+    }
+ }
+ 
++bool
++TargetGM107::canDualIssueFirst(const Instruction *a) const
++{
++   return getDualIssueClass(a) == ALU;
++}
++
+ bool
+ TargetGM107::canDualIssue(const Instruction *a, const Instruction *b) const
+ {
++   // Dual issue is allowed if the first instruction is ALU, and the second is not
++   if (getDualIssueClass(a) != ALU || getDualIssueClass(b) == ALU)
++      return false;
++
+    if (!a->canCommuteDefDef(b) || !a->canCommuteDefSrc(b))
+       return false;
+ 
+-   DualIssueClass ac = getDualIssueClass(a);
+-   DualIssueClass bc = getDualIssueClass(b);
+-
+-   // Dual issue is allowed if the first instruction is ALU, and the second is not
+-   return ac == ALU && bc != ALU;
++   return true;
+ }
+ 
+ // Return the number of stall counts needed to complete a single instruction.
+diff --git a/mesa-imported/codegen/nv50_ir_target_gm107.h b/mesa-imported/codegen/nv50_ir_target_gm107.h
+index 10f06d2..8d1e8a2 100644
+--- a/mesa-imported/codegen/nv50_ir_target_gm107.h
++++ b/mesa-imported/codegen/nv50_ir_target_gm107.h
+@@ -21,6 +21,7 @@ public:
+    virtual bool isBarrierRequired(const Instruction *) const;
+ 
+    virtual bool canDualIssue(const Instruction *, const Instruction *) const;
++   virtual bool canDualIssueFirst(const Instruction *) const;
+    virtual int getLatency(const Instruction *) const;
+    virtual int getReadLatency(const Instruction *) const;
+ 
+diff --git a/mesa-imported/codegen/nv50_ir_util.cpp b/mesa-imported/codegen/nv50_ir_util.cpp
+index dc4ebd5..21572b0 100644
+--- a/mesa-imported/codegen/nv50_ir_util.cpp
++++ b/mesa-imported/codegen/nv50_ir_util.cpp
+@@ -21,9 +21,219 @@
+  */
+ 
+ #include "codegen/nv50_ir_util.h"
++#include "codegen/nv50_ir_graph.h"
++
++#include <cstdlib>
+ 
+ namespace nv50_ir {
+ 
++namespace {
++
++template <size_t ObjSize, size_t ChunkItems, unsigned MaxRetainedChunks>
++class TlsSlabPool
++{
++   struct Chunk {
++      Chunk *next;
++      size_t used;
++      alignas(void *) uint8_t storage[ObjSize * ChunkItems];
++   };
++
++   Chunk *active;
++   Chunk *recycled;
++   void *freeList;
++   size_t liveCount;
++   unsigned activeDepth;
++   unsigned retainedCount;
++   bool fallbackUsed;
++
++   bool ownsPointer(void *ptr) const
++   {
++      const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
++      for (Chunk *c = active; c != NULL; c = c->next) {
++         const uintptr_t lo = reinterpret_cast<uintptr_t>(c->storage);
++         const uintptr_t hi = lo + sizeof(c->storage);
++         if (addr >= lo && addr < hi)
++            return true;
++      }
++      return false;
++   }
++
++public:
++   void enter() { ++activeDepth; }
++
++   void leave()
++   {
++      if (activeDepth == 0u)
++         return;
++      if (--activeDepth > 0u)
++         return;
++      if (liveCount != 0u)
++         return;
++
++      freeList = NULL;
++      fallbackUsed = false;
++      Chunk *c = active;
++      active = NULL;
++      while (c != NULL) {
++         Chunk *next = c->next;
++         if (retainedCount < MaxRetainedChunks) {
++            c->used = 0;
++            c->next = recycled;
++            recycled = c;
++            ++retainedCount;
++         } else {
++            std::free(c);
++         }
++         c = next;
++      }
++   }
++
++   void destroyAll()
++   {
++      if (liveCount != 0u)
++         return;
++      freeList = NULL;
++      fallbackUsed = false;
++      Chunk *c = active;
++      active = NULL;
++      while (c != NULL) {
++         Chunk *next = c->next;
++         std::free(c);
++         c = next;
++      }
++      c = recycled;
++      recycled = NULL;
++      retainedCount = 0u;
++      while (c != NULL) {
++         Chunk *next = c->next;
++         std::free(c);
++         c = next;
++      }
++      activeDepth = 0u;
++      fallbackUsed = false;
++   }
++
++   void *alloc(size_t size)
++   {
++      if (activeDepth == 0u || size != ObjSize) {
++         if (activeDepth > 0u)
++            fallbackUsed = true;
++         return ::operator new(size);
++      }
++
++      if (freeList != NULL) {
++         void *ptr = freeList;
++         freeList = *reinterpret_cast<void **>(ptr);
++         ++liveCount;
++         return ptr;
++      }
++
++      Chunk *c = active;
++      if (c != NULL && c->used < ChunkItems) {
++         void *ptr = c->storage + c->used * ObjSize;
++         ++c->used;
++         ++liveCount;
++         return ptr;
++      }
++
++      if (recycled != NULL) {
++         c = recycled;
++         recycled = c->next;
++         --retainedCount;
++      } else {
++         c = static_cast<Chunk *>(std::malloc(sizeof(Chunk)));
++         if (!c) {
++            fallbackUsed = true;
++            return ::operator new(size);
++         }
++      }
++
++      c->used = 1;
++      c->next = active;
++      active = c;
++      ++liveCount;
++      return c->storage;
++   }
++
++   void dealloc(void *ptr)
++   {
++      if (ptr == NULL)
++         return;
++      if (liveCount == 0u) {
++         ::operator delete(ptr);
++         return;
++      }
++      if ((!fallbackUsed && activeDepth > 0u) || ownsPointer(ptr)) {
++         *reinterpret_cast<void **>(ptr) = freeList;
++         freeList = ptr;
++         --liveCount;
++         return;
++      }
++      ::operator delete(ptr);
++   }
++};
++
++} // namespace
++
++struct Nv50TlsPools {
++   TlsSlabPool<sizeof(DLList::Item), 1024, 2> dllistPool;
++   TlsSlabPool<sizeof(Interval::Range), 1024, 2> rangePool;
++   TlsSlabPool<sizeof(Graph::Edge), 1024, 4> edgePool;
++};
++
++static thread_local Nv50TlsPools s_nv50Pools;
++
++void uam_nv50_pools_enter()
++{
++   s_nv50Pools.dllistPool.enter();
++   s_nv50Pools.rangePool.enter();
++   s_nv50Pools.edgePool.enter();
++}
++
++void uam_nv50_pools_leave()
++{
++   s_nv50Pools.dllistPool.leave();
++   s_nv50Pools.rangePool.leave();
++   s_nv50Pools.edgePool.leave();
++}
++
++void uam_nv50_pools_thread_destroy()
++{
++   s_nv50Pools.dllistPool.destroyAll();
++   s_nv50Pools.rangePool.destroyAll();
++   s_nv50Pools.edgePool.destroyAll();
++}
++
++void *DLList::Item::operator new(size_t size)
++{
++   return s_nv50Pools.dllistPool.alloc(size);
++}
++
++void DLList::Item::operator delete(void *ptr)
++{
++   s_nv50Pools.dllistPool.dealloc(ptr);
++}
++
++void *Interval::Range::operator new(size_t size)
++{
++   return s_nv50Pools.rangePool.alloc(size);
++}
++
++void Interval::Range::operator delete(void *ptr)
++{
++   s_nv50Pools.rangePool.dealloc(ptr);
++}
++
++void *uam_nv50_edge_alloc(size_t size)
++{
++   return s_nv50Pools.edgePool.alloc(size);
++}
++
++void uam_nv50_edge_free(void *ptr)
++{
++   s_nv50Pools.edgePool.dealloc(ptr);
++}
++
+ void DLList::clear()
+ {
+    for (Item *next, *item = head.next; item != &head; item = next) {
+diff --git a/mesa-imported/codegen/nv50_ir_util.h b/mesa-imported/codegen/nv50_ir_util.h
+index d6d5da7..41c27b7 100644
+--- a/mesa-imported/codegen/nv50_ir_util.h
++++ b/mesa-imported/codegen/nv50_ir_util.h
+@@ -84,6 +84,12 @@
+ 
+ namespace nv50_ir {
+ 
++void uam_nv50_pools_enter();
++void uam_nv50_pools_leave();
++void uam_nv50_pools_thread_destroy();
++void *uam_nv50_edge_alloc(size_t size);
++void uam_nv50_edge_free(void *ptr);
++
+ class Iterator
+ {
+ public:
+@@ -155,6 +161,9 @@ public:
+    public:
+       Item(void *priv) : next(this), prev(this), data(priv) { }
+ 
++      static void *operator new(size_t size);
++      static void operator delete(void *ptr);
++
+    public:
+       Item *next;
+       Item *prev;
+@@ -450,6 +459,9 @@ private:
+    public:
+       Range(int a, int b) : next(0), bgn(a), end(b) { }
+ 
++      static void *operator new(size_t size);
++      static void operator delete(void *ptr);
++
+       Range *next;
+       int bgn;
+       int end;
+@@ -472,6 +484,8 @@ private:
+ 
+    Range *head;
+    Range *tail;
++
++   friend struct Nv50TlsPools;
+ };
+ 
+ class BitSet
+diff --git a/mesa-imported/compiler/glsl_types.cpp b/mesa-imported/compiler/glsl_types.cpp
+index dcdb06a..8ef77fd 100644
+--- a/mesa-imported/compiler/glsl_types.cpp
++++ b/mesa-imported/compiler/glsl_types.cpp
+@@ -26,8 +26,16 @@
+ #include "glsl/glsl_parser_extras.h" // fincs-edit
+ #include "glsl_types.h"
+ #include "util/hash_table.h"
++#include "util/ralloc.h"
+ #include "util/u_string.h"
+ 
++namespace {
++struct uam_ralloc_arena_suspend_guard {
++   uam_ralloc_arena_suspend_guard() { uam_ralloc_arena_suspend(); }
++   ~uam_ralloc_arena_suspend_guard() { uam_ralloc_arena_resume(); }
++};
++}
++
+ 
+ mtx_t glsl_type::hash_mutex = _MTX_INITIALIZER_NP;
+ hash_table *glsl_type::explicit_matrix_types = NULL;
+@@ -617,6 +625,7 @@ glsl_type::get_instance(unsigned base_type, unsigned rows, unsigned columns,
+                     explicit_stride, row_major ? "RM" : "");
+ 
+       mtx_lock(&glsl_type::hash_mutex);
++      uam_ralloc_arena_suspend_guard arena_suspend;
+ 
+       if (explicit_matrix_types == NULL) {
+          explicit_matrix_types =
+@@ -982,6 +991,7 @@ glsl_type::get_array_instance(const glsl_type *base,
+                  explicit_stride);
+ 
+    mtx_lock(&glsl_type::hash_mutex);
++   uam_ralloc_arena_suspend_guard arena_suspend;
+ 
+    if (array_types == NULL) {
+       array_types = _mesa_hash_table_create(NULL, _mesa_key_hash_string,
+@@ -1134,6 +1144,7 @@ glsl_type::get_record_instance(const glsl_struct_field *fields,
+    const glsl_type key(fields, num_fields, name);
+ 
+    mtx_lock(&glsl_type::hash_mutex);
++   uam_ralloc_arena_suspend_guard arena_suspend;
+ 
+    if (record_types == NULL) {
+       record_types = _mesa_hash_table_create(NULL, record_key_hash,
+@@ -1168,6 +1179,7 @@ glsl_type::get_interface_instance(const glsl_struct_field *fields,
+    const glsl_type key(fields, num_fields, packing, row_major, block_name);
+ 
+    mtx_lock(&glsl_type::hash_mutex);
++   uam_ralloc_arena_suspend_guard arena_suspend;
+ 
+    if (interface_types == NULL) {
+       interface_types = _mesa_hash_table_create(NULL, record_key_hash,
+@@ -1198,6 +1210,7 @@ glsl_type::get_subroutine_instance(const char *subroutine_name)
+    const glsl_type key(subroutine_name);
+ 
+    mtx_lock(&glsl_type::hash_mutex);
++   uam_ralloc_arena_suspend_guard arena_suspend;
+ 
+    if (subroutine_types == NULL) {
+       subroutine_types = _mesa_hash_table_create(NULL, record_key_hash,
+@@ -1251,6 +1264,7 @@ glsl_type::get_function_instance(const glsl_type *return_type,
+    const glsl_type key(return_type, params, num_params);
+ 
+    mtx_lock(&glsl_type::hash_mutex);
++   uam_ralloc_arena_suspend_guard arena_suspend;
+ 
+    if (function_types == NULL) {
+       function_types = _mesa_hash_table_create(NULL, function_key_hash,
+diff --git a/mesa-imported/glsl/glsl_parser_extras.cpp b/mesa-imported/glsl/glsl_parser_extras.cpp
+index 575e896..ec061ea 100644
+--- a/mesa-imported/glsl/glsl_parser_extras.cpp
++++ b/mesa-imported/glsl/glsl_parser_extras.cpp
+@@ -2008,19 +2008,11 @@ opt_shader_and_create_symbol_table(struct gl_context *ctx,
+    struct gl_shader_compiler_options *options =
+       &ctx->Const.ShaderCompilerOptions[shader->Stage];
+ 
+-   /* Do some optimization at compile time to reduce shader IR size
+-    * and reduce later work if the same shader is linked multiple times
++   /* Single-stage UAM links immediately after compile and runs the full
++    * do_common_optimization fixpoint loops in linker.cpp and st_glsl_to_tgsi.cpp,
++    * so repeating the unlinked fixpoint loop here is redundant work.
+     */
+-   if (ctx->Const.GLSLOptimizeConservatively) {
+-      /* Run it just once. */
+-      do_common_optimization(shader->ir, false, false, options,
+-                             ctx->Const.NativeIntegers);
+-   } else {
+-      /* Repeat it until it stops making changes. */
+-      while (do_common_optimization(shader->ir, false, false, options,
+-                                    ctx->Const.NativeIntegers))
+-         ;
+-   }
++   (void)options;
+ 
+    validate_ir_tree(shader->ir);
+ 
+@@ -2193,6 +2185,42 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
+  *                                    natively (as opposed to supporting
+  *                                    integers in floating point registers).
+  */
++static bool
++ir_list_has_loop(const exec_list *instructions)
++{
++   foreach_in_list(const ir_instruction, ir, instructions) {
++      switch (ir->ir_type) {
++      case ir_type_loop:
++         return true;
++      case ir_type_if: {
++         const ir_if *if_stmt = static_cast<const ir_if *>(ir);
++         if (ir_list_has_loop(&if_stmt->then_instructions) ||
++             ir_list_has_loop(&if_stmt->else_instructions))
++            return true;
++         break;
++      }
++      case ir_type_function: {
++         const ir_function *fn = static_cast<const ir_function *>(ir);
++         foreach_in_list(const ir_function_signature, sig, &fn->signatures) {
++            if (ir_list_has_loop(&sig->body))
++               return true;
++         }
++         break;
++      }
++      case ir_type_function_signature: {
++         const ir_function_signature *sig =
++            static_cast<const ir_function_signature *>(ir);
++         if (ir_list_has_loop(&sig->body))
++            return true;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return false;
++}
++
+ bool
+ do_common_optimization(exec_list *ir, bool linked,
+ 		       bool uniform_locations_assigned,
+@@ -2260,7 +2288,7 @@ do_common_optimization(exec_list *ir, bool linked,
+    OPT(optimize_split_arrays, ir, linked);
+    OPT(optimize_redundant_jumps, ir);
+ 
+-   if (options->MaxUnrollIterations) {
++   if (options->MaxUnrollIterations && ir_list_has_loop(ir)) {
+       loop_state *ls = analyze_loop_variables(ir);
+       if (ls->loop_found) {
+          bool loop_progress = unroll_loops(ir, ls, options);
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
+index 8ee1094..dfc04f6 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 +++ b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
-@@ -327,6 +327,7 @@
+@@ -327,6 +327,7 @@ public:
     unsigned num_atomics;
     unsigned num_atomic_arrays;
     int num_address_regs;
@@ -58,7 +816,7 @@ diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/sta
     uint32_t samplers_used;
     glsl_base_type sampler_types[PIPE_MAX_SAMPLERS];
     enum tgsi_texture_type sampler_targets[PIPE_MAX_SAMPLERS];
-@@ -3268,8 +3269,7 @@
+@@ -3268,8 +3269,7 @@ glsl_to_tgsi_visitor::visit(ir_constant *ir)
     gl_constant_value *values = (gl_constant_value *) stack_vals;
     GLenum gl_type = GL_NONE;
     unsigned int i, elements;
@@ -68,7 +826,7 @@ diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/sta
  
     /* Unfortunately, 4 floats is all we can get into
      * _mesa_add_typed_unnamed_constant.  So, make a temp to store an
-@@ -3306,7 +3306,7 @@
+@@ -3306,7 +3306,7 @@ glsl_to_tgsi_visitor::visit(ir_constant *ir)
        int size = type_size(ir->type->fields.array);
  
        assert(size > 0);
@@ -77,7 +835,7 @@ diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/sta
  
        for (i = 0; i < ir->type->length; i++) {
           ir->const_elements[i]->accept(this);
-@@ -3319,7 +3319,7 @@
+@@ -3319,7 +3319,7 @@ glsl_to_tgsi_visitor::visit(ir_constant *ir)
           }
        }
        this->result = temp_base;
@@ -86,7 +844,7 @@ diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/sta
        return;
     }
  
-@@ -4746,6 +4746,7 @@
+@@ -4746,6 +4746,7 @@ glsl_to_tgsi_visitor::glsl_to_tgsi_visitor()
     num_atomic_arrays = 0;
     num_immediates = 0;
     num_address_regs = 0;
@@ -94,10 +852,190 @@ diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/sta
     samplers_used = 0;
     images_used = 0;
     indirect_addr_consts = false;
+@@ -5141,12 +5142,51 @@ glsl_to_tgsi_visitor::get_last_temp_write(int *last_writes)
+ void
+ glsl_to_tgsi_visitor::copy_propagate(void)
+ {
++   const int num_slots = this->next_temp * 4;
+    glsl_to_tgsi_instruction **acp = rzalloc_array(mem_ctx,
+                                                   glsl_to_tgsi_instruction *,
+-                                                  this->next_temp * 4);
+-   int *acp_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
++                                                  num_slots);
++   int *acp_level = rzalloc_array(mem_ctx, int, num_slots);
++   int *acp_active = ralloc_array(mem_ctx, int, num_slots);
++   int *acp_pos = ralloc_array(mem_ctx, int, num_slots);
++   int *src_temp_refs = rzalloc_array(mem_ctx, int, this->next_temp);
++   int num_active = 0;
++   int src_out_refs = 0;
+    int level = 0;
+ 
++   auto clear_slot = [&](int slot) {
++      glsl_to_tgsi_instruction *old = acp[slot];
++      if (!old)
++         return;
++      if (old->src[0].file == PROGRAM_TEMPORARY &&
++          old->src[0].index >= 0 && old->src[0].index < this->next_temp) {
++         src_temp_refs[old->src[0].index]--;
++      } else if (old->src[0].file == PROGRAM_OUTPUT) {
++         src_out_refs--;
++      }
++      acp[slot] = NULL;
++      int pos = acp_pos[slot];
++      int last_slot = acp_active[--num_active];
++      if (pos != num_active) {
++         acp_active[pos] = last_slot;
++         acp_pos[last_slot] = pos;
++      }
++   };
++
++   auto clear_all = [&]() {
++      for (int k = 0; k < num_active; k++) {
++         int slot = acp_active[k];
++         glsl_to_tgsi_instruction *old = acp[slot];
++         if (old->src[0].file == PROGRAM_TEMPORARY &&
++             old->src[0].index >= 0 && old->src[0].index < this->next_temp) {
++            src_temp_refs[old->src[0].index]--;
++         }
++         acp[slot] = NULL;
++      }
++      num_active = 0;
++      src_out_refs = 0;
++   };
++
+    foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
+       assert(inst->dst[0].file != PROGRAM_TEMPORARY
+              || inst->dst[0].index < this->next_temp);
+@@ -5215,7 +5255,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+       case TGSI_OPCODE_BGNLOOP:
+       case TGSI_OPCODE_ENDLOOP:
+          /* End of a basic block, clear the ACP entirely. */
+-         memset(acp, 0, sizeof(*acp) * this->next_temp * 4);
++         clear_all();
+          break;
+ 
+       case TGSI_OPCODE_IF:
+@@ -5228,14 +5268,10 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+          /* Clear all channels written inside the block from the ACP, but
+           * leaving those that were not touched.
+           */
+-         for (int r = 0; r < this->next_temp; r++) {
+-            for (int c = 0; c < 4; c++) {
+-               if (!acp[4 * r + c])
+-                  continue;
+-
+-               if (acp_level[4 * r + c] >= level)
+-                  acp[4 * r + c] = NULL;
+-            }
++         for (int k = num_active - 1; k >= 0; k--) {
++            int slot = acp_active[k];
++            if (acp_level[slot] >= level)
++               clear_slot(slot);
+          }
+          if (inst->op == TGSI_OPCODE_ENDIF)
+             --level;
+@@ -5250,19 +5286,17 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+                /* Any temporary might be written, so no copy propagation
+                 * across this instruction.
+                 */
+-               memset(acp, 0, sizeof(*acp) * this->next_temp * 4);
++               clear_all();
+             } else if (inst->dst[d].file == PROGRAM_OUTPUT &&
+                        inst->dst[d].reladdr) {
+                /* Any output might be written, so no copy propagation
+                 * from outputs across this instruction.
+                 */
+-               for (int r = 0; r < this->next_temp; r++) {
+-                  for (int c = 0; c < 4; c++) {
+-                     if (!acp[4 * r + c])
+-                        continue;
+-
+-                     if (acp[4 * r + c]->src[0].file == PROGRAM_OUTPUT)
+-                        acp[4 * r + c] = NULL;
++               if (src_out_refs > 0) {
++                  for (int k = num_active - 1; k >= 0; k--) {
++                     int slot = acp_active[k];
++                     if (acp[slot]->src[0].file == PROGRAM_OUTPUT)
++                        clear_slot(slot);
+                   }
+                }
+             } else if (inst->dst[d].file == PROGRAM_TEMPORARY ||
+@@ -5271,22 +5305,31 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+                if (inst->dst[d].file == PROGRAM_TEMPORARY) {
+                   for (int c = 0; c < 4; c++) {
+                      if (inst->dst[d].writemask & (1 << c))
+-                        acp[4 * inst->dst[d].index + c] = NULL;
++                        clear_slot(4 * inst->dst[d].index + c);
+                   }
+                }
+ 
+                /* Clear where it's used as src. */
+-               for (int r = 0; r < this->next_temp; r++) {
+-                  for (int c = 0; c < 4; c++) {
+-                     if (!acp[4 * r + c])
+-                        continue;
++               bool need_src_scan = false;
++               if (inst->dst[d].file == PROGRAM_TEMPORARY) {
++                  need_src_scan = inst->dst[d].index < 0 ||
++                                  inst->dst[d].index >= this->next_temp ||
++                                  src_temp_refs[inst->dst[d].index] > 0;
++               } else {
++                  need_src_scan = src_out_refs > 0;
++               }
+ 
+-                     int src_chan = GET_SWZ(acp[4 * r + c]->src[0].swizzle, c);
++               if (need_src_scan) {
++                  for (int k = num_active - 1; k >= 0; k--) {
++                     int slot = acp_active[k];
++                     int c = slot & 3;
++                     glsl_to_tgsi_instruction *entry = acp[slot];
++                     int src_chan = GET_SWZ(entry->src[0].swizzle, c);
+ 
+-                     if (acp[4 * r + c]->src[0].file == inst->dst[d].file &&
+-                         acp[4 * r + c]->src[0].index == inst->dst[d].index &&
++                     if (entry->src[0].file == inst->dst[d].file &&
++                         entry->src[0].index == inst->dst[d].index &&
+                          inst->dst[d].writemask & (1 << src_chan)) {
+-                        acp[4 * r + c] = NULL;
++                        clear_slot(slot);
+                      }
+                   }
+                }
+@@ -5312,13 +5355,27 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+           !inst->src[0].abs) {
+          for (int i = 0; i < 4; i++) {
+             if (inst->dst[0].writemask & (1 << i)) {
+-               acp[4 * inst->dst[0].index + i] = inst;
+-               acp_level[4 * inst->dst[0].index + i] = level;
++               int slot = 4 * inst->dst[0].index + i;
++               if (acp[slot])
++                  clear_slot(slot);
++               acp[slot] = inst;
++               acp_level[slot] = level;
++               acp_pos[slot] = num_active;
++               acp_active[num_active++] = slot;
++               if (inst->src[0].file == PROGRAM_TEMPORARY &&
++                   inst->src[0].index >= 0 && inst->src[0].index < this->next_temp) {
++                  src_temp_refs[inst->src[0].index]++;
++               } else if (inst->src[0].file == PROGRAM_OUTPUT) {
++                  src_out_refs++;
++               }
+             }
+          }
+       }
+    }
+ 
++   ralloc_free(src_temp_refs);
++   ralloc_free(acp_pos);
++   ralloc_free(acp_active);
+    ralloc_free(acp_level);
+    ralloc_free(acp);
+ }
 diff --git a/mesa-imported/tgsi/tgsi_info.c b/mesa-imported/tgsi/tgsi_info.c
+index d249b95..144543d 100644
 --- a/mesa-imported/tgsi/tgsi_info.c
 +++ b/mesa-imported/tgsi/tgsi_info.c
-@@ -53,18 +53,9 @@
+@@ -53,18 +53,9 @@ static const struct tgsi_opcode_info opcode_info[TGSI_OPCODE_LAST] =
  const struct tgsi_opcode_info *
  tgsi_get_opcode_info(enum tgsi_opcode opcode)
  {
@@ -116,10 +1054,341 @@ diff --git a/mesa-imported/tgsi/tgsi_info.c b/mesa-imported/tgsi/tgsi_info.c
     
     if (opcode < TGSI_OPCODE_LAST)
        return &opcode_info[opcode];
+diff --git a/mesa-imported/util/ralloc.c b/mesa-imported/util/ralloc.c
+index fc35661..7a4fe08 100644
+--- a/mesa-imported/util/ralloc.c
++++ b/mesa-imported/util/ralloc.c
+@@ -76,10 +76,164 @@ struct
+    struct ralloc_header *next;
+ 
+    void (*destructor)(void *);
++
++   /* Thread-local arena metadata (fits in trailing LP64 padding in release). */
++   uint32_t alloc_size;
++   uint32_t arena_flag;
+ };
+ 
+ typedef struct ralloc_header ralloc_header;
+ 
++#if defined(_MSC_VER)
++#define UAM_RALLOC_TLS __declspec(thread)
++#else
++#define UAM_RALLOC_TLS __thread
++#endif
++
++#define UAM_RALLOC_CHUNK_SIZE (256u * 1024u)
++#define UAM_RALLOC_LARGE_THRESHOLD (64u * 1024u)
++#define UAM_RALLOC_MAX_RETAINED_CHUNKS 4u
++#define UAM_RALLOC_ALIGN (sizeof(void *) >= 8 ? 16u : 8u)
++#define UAM_RALLOC_FLAG_FROM_ARENA 1u
++#define UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR 2u
++
++static inline void
++uam_ralloc_mark_ancestors_heap_or_dtor(ralloc_header *info)
++{
++   while (info != NULL && !(info->arena_flag & UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR)) {
++      info->arena_flag |= UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR;
++      info = info->parent;
++   }
++}
++
++typedef struct uam_ralloc_chunk {
++   struct uam_ralloc_chunk *next;
++   size_t used;
++   size_t cap;
++   size_t _pad;
++} uam_ralloc_chunk;
++
++typedef struct uam_ralloc_tls_arena {
++   uam_ralloc_chunk *active;
++   uam_ralloc_chunk *recycled;
++   unsigned active_depth;
++   unsigned suspend_depth;
++   unsigned retained_count;
++} uam_ralloc_tls_arena;
++
++static UAM_RALLOC_TLS uam_ralloc_tls_arena uam_tls_arena;
++
++static inline bool
++uam_ralloc_arena_is_active(void)
++{
++   return uam_tls_arena.active_depth > 0u && uam_tls_arena.suspend_depth == 0u;
++}
++
++static inline size_t
++uam_ralloc_align_up(size_t n)
++{
++   return (n + (UAM_RALLOC_ALIGN - 1u)) & ~(size_t)(UAM_RALLOC_ALIGN - 1u);
++}
++
++static void *
++uam_ralloc_arena_alloc(size_t total_size)
++{
++   size_t aligned = uam_ralloc_align_up(total_size);
++   uam_ralloc_chunk *c = uam_tls_arena.active;
++
++   if (likely(c != NULL && c->used + aligned <= c->cap)) {
++      void *ptr = (char *)(c + 1) + c->used;
++      c->used += aligned;
++      return ptr;
++   }
++
++   if (uam_tls_arena.recycled != NULL) {
++      c = uam_tls_arena.recycled;
++      uam_tls_arena.recycled = c->next;
++      uam_tls_arena.retained_count--;
++   } else {
++      c = (uam_ralloc_chunk *)malloc(sizeof(uam_ralloc_chunk) +
++                                     UAM_RALLOC_CHUNK_SIZE);
++      if (unlikely(c == NULL))
++         return NULL;
++      c->cap = UAM_RALLOC_CHUNK_SIZE;
++   }
++
++   c->used = aligned;
++   c->next = uam_tls_arena.active;
++   uam_tls_arena.active = c;
++   return (char *)(c + 1);
++}
++
++void
++uam_ralloc_arena_enter(void)
++{
++   uam_tls_arena.active_depth++;
++}
++
++void
++uam_ralloc_arena_leave(void)
++{
++   uam_ralloc_chunk *c;
++
++   if (uam_tls_arena.active_depth == 0u)
++      return;
++   if (--uam_tls_arena.active_depth > 0u)
++      return;
++
++   c = uam_tls_arena.active;
++   uam_tls_arena.active = NULL;
++   while (c != NULL) {
++      uam_ralloc_chunk *next = c->next;
++      if (uam_tls_arena.retained_count < UAM_RALLOC_MAX_RETAINED_CHUNKS) {
++         c->used = 0;
++         c->next = uam_tls_arena.recycled;
++         uam_tls_arena.recycled = c;
++         uam_tls_arena.retained_count++;
++      } else {
++         free(c);
++      }
++      c = next;
++   }
++}
++
++void
++uam_ralloc_arena_suspend(void)
++{
++   uam_tls_arena.suspend_depth++;
++}
++
++void
++uam_ralloc_arena_resume(void)
++{
++   if (uam_tls_arena.suspend_depth > 0u)
++      uam_tls_arena.suspend_depth--;
++}
++
++void
++uam_ralloc_arena_thread_destroy(void)
++{
++   uam_ralloc_chunk *c = uam_tls_arena.active;
++   uam_tls_arena.active = NULL;
++   while (c != NULL) {
++      uam_ralloc_chunk *next = c->next;
++      free(c);
++      c = next;
++   }
++
++   c = uam_tls_arena.recycled;
++   uam_tls_arena.recycled = NULL;
++   uam_tls_arena.retained_count = 0u;
++   while (c != NULL) {
++      uam_ralloc_chunk *next = c->next;
++      free(c);
++      c = next;
++   }
++
++   uam_tls_arena.active_depth = 0u;
++   uam_tls_arena.suspend_depth = 0u;
++}
++
+ static void unlink_block(ralloc_header *info);
+ static void unsafe_free(ralloc_header *info);
+ 
+@@ -104,6 +258,9 @@ add_child(ralloc_header *parent, ralloc_header *info)
+ 
+       if (info->next != NULL)
+ 	 info->next->prev = info;
++
++      if (info->arena_flag & UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR)
++         uam_ralloc_mark_ancestors_heap_or_dtor(parent);
+    }
+ }
+ 
+@@ -116,10 +273,20 @@ ralloc_context(const void *ctx)
+ void *
+ ralloc_size(const void *ctx, size_t size)
+ {
+-   void *block = malloc(size + sizeof(ralloc_header));
++   void *block;
++   uint32_t from_arena = 0u;
+    ralloc_header *info;
+    ralloc_header *parent;
+ 
++   if (likely(uam_ralloc_arena_is_active() &&
++              size <= UAM_RALLOC_LARGE_THRESHOLD)) {
++      block = uam_ralloc_arena_alloc(size + sizeof(ralloc_header));
++      if (likely(block != NULL))
++         from_arena = 1u;
++   } else {
++      block = malloc(size + sizeof(ralloc_header));
++   }
++
+    if (unlikely(block == NULL))
+       return NULL;
+ 
+@@ -133,6 +300,9 @@ ralloc_size(const void *ctx, size_t size)
+    info->prev = NULL;
+    info->next = NULL;
+    info->destructor = NULL;
++   info->alloc_size = from_arena ? (uint32_t) size : 0u;
++   info->arena_flag = from_arena ? UAM_RALLOC_FLAG_FROM_ARENA
++                                 : UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR;
+ 
+    parent = ctx != NULL ? get_header(ctx) : NULL;
+ 
+@@ -163,10 +333,55 @@ resize(void *ptr, size_t size)
+    ralloc_header *child, *old, *info;
+ 
+    old = get_header(ptr);
+-   info = realloc(old, size + sizeof(ralloc_header));
++   if (old->arena_flag & UAM_RALLOC_FLAG_FROM_ARENA) {
++      if (size <= (size_t) old->alloc_size)
++         return ptr;
+ 
+-   if (info == NULL)
+-      return NULL;
++      /* Grow in place if old is at the tail of the current bump chunk. */
++      if (uam_ralloc_arena_is_active() &&
++          size <= UAM_RALLOC_LARGE_THRESHOLD &&
++          uam_tls_arena.active != NULL) {
++         uam_ralloc_chunk *c = uam_tls_arena.active;
++         size_t old_aligned =
++            uam_ralloc_align_up((size_t) old->alloc_size + sizeof(ralloc_header));
++         if ((char *) old + old_aligned == (char *)(c + 1) + c->used) {
++            size_t new_aligned =
++               uam_ralloc_align_up(size + sizeof(ralloc_header));
++            size_t extra = new_aligned - old_aligned;
++            if (c->used + extra <= c->cap) {
++               c->used += extra;
++               old->alloc_size = (uint32_t) size;
++               return ptr;
++            }
++         }
++      }
++
++      {
++         uint32_t new_from_arena = 0u;
++         if (uam_ralloc_arena_is_active() &&
++             size <= UAM_RALLOC_LARGE_THRESHOLD) {
++            info = (ralloc_header *) uam_ralloc_arena_alloc(
++               size + sizeof(ralloc_header));
++            if (likely(info != NULL))
++               new_from_arena = 1u;
++         } else {
++            info = (ralloc_header *) malloc(size + sizeof(ralloc_header));
++         }
++         if (unlikely(info == NULL))
++            return NULL;
++         memcpy(info, old, sizeof(ralloc_header) + (size_t) old->alloc_size);
++         info->alloc_size = new_from_arena ? (uint32_t) size : 0u;
++         info->arena_flag = (old->arena_flag & UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR) |
++            (new_from_arena ? UAM_RALLOC_FLAG_FROM_ARENA
++                            : UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR);
++         if (!new_from_arena && info->parent != NULL)
++            uam_ralloc_mark_ancestors_heap_or_dtor(info->parent);
++      }
++   } else {
++      info = realloc(old, size + sizeof(ralloc_header));
++      if (info == NULL)
++         return NULL;
++   }
+ 
+    /* Update parent and sibling's links to the reallocated node. */
+    if (info != old && info->parent != NULL) {
+@@ -259,6 +474,12 @@ unlink_block(ralloc_header *info)
+ static void
+ unsafe_free(ralloc_header *info)
+ {
++   /* Fast path: arena subtree with no destructors and no heap children. */
++   if ((info->arena_flag &
++        (UAM_RALLOC_FLAG_FROM_ARENA | UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR)) ==
++       UAM_RALLOC_FLAG_FROM_ARENA)
++      return;
++
+    /* Recursively free any children...don't waste time unlinking them. */
+    ralloc_header *temp;
+    while (info->child != NULL) {
+@@ -271,7 +492,8 @@ unsafe_free(ralloc_header *info)
+    if (info->destructor != NULL)
+       info->destructor(PTR_FROM_HEADER(info));
+ 
+-   free(info);
++   if (!(info->arena_flag & UAM_RALLOC_FLAG_FROM_ARENA))
++      free(info);
+ }
+ 
+ void
+@@ -317,6 +539,9 @@ ralloc_adopt(const void *new_ctx, void *old_ctx)
+       child->next->prev = child;
+    new_info->child = old_info->child;
+    old_info->child = NULL;
++
++   if (old_info->arena_flag & UAM_RALLOC_FLAG_HAS_HEAP_OR_DTOR)
++      uam_ralloc_mark_ancestors_heap_or_dtor(new_info);
+ }
+ 
+ void *
+@@ -336,6 +561,8 @@ ralloc_set_destructor(const void *ptr, void(*destructor)(void *))
+ {
+    ralloc_header *info = get_header(ptr);
+    info->destructor = destructor;
++   if (destructor != NULL)
++      uam_ralloc_mark_ancestors_heap_or_dtor(info);
+ }
+ 
+ char *
+diff --git a/mesa-imported/util/ralloc.h b/mesa-imported/util/ralloc.h
+index 05ae8f8..4a7793d 100644
+--- a/mesa-imported/util/ralloc.h
++++ b/mesa-imported/util/ralloc.h
+@@ -535,6 +535,13 @@ bool linear_vasprintf_rewrite_tail(void *parent, char **str, size_t *start,
+                                    const char *fmt, va_list args);
+ bool linear_strcat(void *parent, char **dest, const char *str);
+ 
++/* Thread-local bump arena for short-lived ralloc trees (e.g. uam_compile_dksh). */
++void uam_ralloc_arena_enter(void);
++void uam_ralloc_arena_leave(void);
++void uam_ralloc_arena_suspend(void);
++void uam_ralloc_arena_resume(void);
++void uam_ralloc_arena_thread_destroy(void);
++
+ #ifdef __cplusplus
+ } /* end of extern "C" */
+ #endif
 diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
+index 97c0261..ed89ab9 100644
 --- a/source/compiler_iface.cpp
 +++ b/source/compiler_iface.cpp
-@@ -286,7 +286,6 @@
+@@ -286,7 +286,6 @@ DekoCompiler::~DekoCompiler()
  	if (m_glsl)
  		glsl_program_free(m_glsl);
  
@@ -128,9 +1397,10 @@ diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
  
  bool DekoCompiler::CompileGlsl(const char* glsl)
 diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
+index 5e940ca..c39e254 100644
 --- a/source/glsl_frontend.cpp
 +++ b/source/glsl_frontend.cpp
-@@ -27,6 +27,8 @@
+@@ -27,6 +27,8 @@ extern "C"
  }
  
  #include "glsl_frontend.h"
@@ -139,7 +1409,7 @@ diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
  
  class dead_variable_visitor : public ir_hierarchical_visitor {
  public:
-@@ -328,10 +330,20 @@
+@@ -328,10 +330,20 @@ initialize_context(struct gl_context *ctx, gl_api api)
  }
  
  static struct gl_context gl_ctx;
@@ -162,10 +1432,47 @@ diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
  
  void glsl_frontend_exit()
 diff --git a/source/uam_api.cpp b/source/uam_api.cpp
+index b768cc6..bc7c265 100644
 --- a/source/uam_api.cpp
 +++ b/source/uam_api.cpp
-@@ -5,12 +5,7 @@
+@@ -1,20 +1,48 @@
+ #include "uam_api.h"
+ #include "compiler_iface.h"
++#include "util/ralloc.h"
  
+ #include <cstdlib>
+ 
++namespace nv50_ir {
++void uam_nv50_pools_enter();
++void uam_nv50_pools_leave();
++void uam_nv50_pools_thread_destroy();
++}
++
++namespace {
++struct UamThreadArenaOwner {
++	~UamThreadArenaOwner()
++	{
++		nv50_ir::uam_nv50_pools_thread_destroy();
++		uam_ralloc_arena_thread_destroy();
++	}
++};
++
++struct UamThreadArenaScope {
++	UamThreadArenaScope()
++	{
++		static thread_local UamThreadArenaOwner s_owner;
++		(void)&s_owner;
++		uam_ralloc_arena_enter();
++		nv50_ir::uam_nv50_pools_enter();
++	}
++	~UamThreadArenaScope()
++	{
++		nv50_ir::uam_nv50_pools_leave();
++		uam_ralloc_arena_leave();
++	}
++};
++}
++
  extern "C" int uam_compile_dksh(int stage, const char* glsl, void** out_dksh, size_t* out_size)
  {
 -	static bool s_initialised = false;
@@ -178,10 +1485,16 @@ diff --git a/source/uam_api.cpp b/source/uam_api.cpp
  	if (out_dksh == NULL || out_size == NULL || glsl == NULL || stage < 0 || stage > pipeline_stage_compute)
  		return 0;
  	*out_dksh = NULL;
+ 	*out_size = 0;
++	UamThreadArenaScope arena_scope;
+ 	DekoCompiler compiler{static_cast<pipeline_stage>(stage)};
+ 	if (!compiler.CompileGlsl(glsl))
+ 		return 0;
 diff --git a/source/uam_api.h b/source/uam_api.h
+index 96def4e..5ea5d48 100644
 --- a/source/uam_api.h
 +++ b/source/uam_api.h
-@@ -8,8 +8,8 @@
+@@ -8,8 +8,8 @@ extern "C" {
  #endif
  // stage: 0 vertex, 1 tess control, 2 tess evaluation, 3 geometry,
  // 4 fragment, 5 compute (UAM's pipeline_stage). On success returns 1 and a

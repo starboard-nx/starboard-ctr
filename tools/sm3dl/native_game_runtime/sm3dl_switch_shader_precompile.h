@@ -388,6 +388,11 @@ bool WriteDeko3dShaderPack(const std::filesystem::path& packPath,
                            std::vector<CompiledShaderBlob> entries,
                            size_t* writtenCount = nullptr,
                            std::string* error = nullptr);
+bool WriteDeko3dShaderPack(const std::filesystem::path& packPath,
+                           std::vector<CompiledShaderBlob> entries,
+                           size_t* writtenCount,
+                           std::string* error,
+                           const std::function<bool()>& yieldBetweenChunks);
 
 // Loads valid records from a resumable partial precompile log (.part).
 // Truncated trailing records are ignored cleanly so interrupted boots resume.

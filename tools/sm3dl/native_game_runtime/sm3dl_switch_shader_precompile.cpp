@@ -27,10 +27,13 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if !defined(_WIN32)
+#include <dirent.h>
+#endif
+
 #if defined(__SWITCH__)
 #include "starboard_title_hooks.h"
 #include "starboard_title_identity.h"
-#include <dirent.h>
 #include <sys/stat.h>
 #include <switch.h>
 #endif
@@ -571,6 +574,7 @@ struct RegBucket {
     uint8_t ColorFormat = 0U;
     bool DepthWriteEnabled = true;
     bool ExtraSeeded = false;
+    bool ExtraEmitExplicitDepth = false;
 };
 
 class UniqueRegCollector {
@@ -587,6 +591,7 @@ class UniqueRegCollector {
             (static_cast<uint32_t>(colorFormat) << 16U) |
             (depthWriteEnabled ? (1U << 24U) : 0U);
         h ^= static_cast<uint64_t>(metaWord) * 0x9E3779B97F4A7C15ULL;
+        const bool extraEmitExplicitDepth = extraSeeded && emitExplicitDepth;
         auto& bucket = mBuckets[h];
         for (size_t idx : bucket) {
             auto& existing = mItems[idx];
@@ -598,13 +603,15 @@ class UniqueRegCollector {
                 existing.Weight += weight;
                 existing.EmitExplicitDepth = existing.EmitExplicitDepth || emitExplicitDepth;
                 existing.ExtraSeeded = existing.ExtraSeeded || extraSeeded;
+                existing.ExtraEmitExplicitDepth =
+                    existing.ExtraEmitExplicitDepth || extraEmitExplicitDepth;
                 return;
             }
         }
         const size_t next = mItems.size();
         mItems.push_back({std::move(regs), weight, emitExplicitDepth,
                           tex0Type, colorWriteMask, colorFormat, depthWriteEnabled,
-                          extraSeeded});
+                          extraSeeded, extraEmitExplicitDepth});
         bucket.push_back(next);
     }
 
@@ -1650,7 +1657,7 @@ void CollectCodeBinFragmentRegs(std::span<const uint8_t> codeBytes,
             variants.push_back(std::move(v2));
         }
         for (const auto& v : variants) {
-            for (uint32_t e0 : {0U, 5U, 0x100U}) {
+            for (uint32_t e0 : {0U, 0x100U}) {
                 for (uint32_t atVal : {0U, 0x51U, 0x61U}) {
                     RegMap r = v;
                     SetReg(r, 0x0E0U, e0);
@@ -1702,7 +1709,7 @@ void CollectCodeBinFragmentRegs(std::span<const uint8_t> codeBytes,
         miiTemplates.push_back({std::move(r), 0U, {0U}, std::move(modes)});
     }
     for (const auto& tmpl : miiTemplates) {
-        for (uint32_t e0Low : {0U, 5U}) {
+        for (uint32_t e0Low : {0U}) {
             for (uint32_t atVal : tmpl.AlphaTests) {
                 for (uint32_t lmode : tmpl.LightModes) {
                     for (uint32_t d0Abs : {0U, 2U}) {
@@ -1982,8 +1989,10 @@ void RunParallelWorkerLoop(unsigned workers, WorkerFn&& fn) {
         ctxs[w] = {&fn, w};
         const int idealCore = static_cast<int>(w % 3U);
         if (R_SUCCEEDED(threadCreate(&threads[w], entry, &ctxs[w], nullptr,
-                                     512U << 10, 0x2C, idealCore))) {
-            (void)svcSetThreadCoreMask(threads[w].handle, idealCore, 0x7);
+                                     512U << 10, 0x2D, idealCore))) {
+            if (R_FAILED(svcSetThreadCoreMask(threads[w].handle, idealCore, 1U << idealCore))) {
+                (void)svcSetThreadCoreMask(threads[w].handle, idealCore, 0x7U);
+            }
             if (R_SUCCEEDED(threadStart(&threads[w]))) {
                 started[w] = true;
             } else {
@@ -3638,11 +3647,11 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     // overlays with non-default viewport depth offsets/ranges (e.g. polygon
     // offset, decals, or 2D UI draws with ZBuffering disabled), which triggers
     // the explicit `gl_FragDepth` specialized shader form in addition to
-    // fixed-function raster depth. Emit both depth variants when BCH/FLYT/CMB
-    // content is present (or extra fragment states are seeded) while keeping
-    // pure CGFX/NW4C packs unchanged.
-    const bool emitExplicitDepth =
-        sawBch || sawFlyt || sawCmb || stats.ExtraFragmentStatesSeeded > 0U;
+    // fixed-function raster depth. Emit explicit depth for all qualifying
+    // buckets when BCH/FLYT/CMB content is present, and strictly per-bucket
+    // for extra-seeded states with EmitExplicitDepth enabled on pure CGFX/NW4C
+    // titles so seeding extra_fragment_states.txt does not double CGFX jobs.
+    const bool titleNeedsExplicitDepth = sawBch || sawFlyt || sawCmb;
     const auto& items = fragRegs.Items();
     struct TranslatedVariant {
         uint64_t Key = 0U;
@@ -3733,7 +3742,8 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             (void)tryEmitVariant(altAlphaMaskState, bucket.Weight);
         }
 
-        if (emitExplicitDepth && bucket.EmitExplicitDepth) {
+        if ((titleNeedsExplicitDepth && bucket.EmitExplicitDepth) ||
+            bucket.ExtraEmitExplicitDepth) {
             // NearPlane=1.0F with DepthRange=-1.0F yields farZ=2.0F (>1.0F),
             // which intentionally selects the out-of-range explicit gl_FragDepth
             // form even when v9 in-range viewport depth folding is active.
@@ -3792,7 +3802,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     }
 
     std::unordered_map<uint64_t, size_t> fragKeyToIndex;
-    fragKeyToIndex.reserve(emitExplicitDepth ? items.size() * 2U : items.size());
+    fragKeyToIndex.reserve(titleNeedsExplicitDepth ? items.size() * 2U : items.size());
     auto pushFragJob = [&](uint64_t key, uint32_t weight, std::string&& source, bool hotSeeded) {
         const auto existing = fragKeyToIndex.find(key);
         if (existing != fragKeyToIndex.end()) {
@@ -3909,36 +3919,69 @@ bool WriteDeko3dShaderPackInternal(const std::filesystem::path& packPath,
             if (error != nullptr) *error = "could not open temp shader pack for write";
             return false;
         }
-        const uint32_t header[4] = {Fast::Deko3d::kShaderPackMagic, Fast::Deko3d::kShaderPackVersion, count, 0U};
-        out.write(reinterpret_cast<const char*>(header), sizeof(header));
-        if (!table.empty()) {
-            out.write(reinterpret_cast<const char*>(table.data()),
-                      static_cast<std::streamsize>(table.size() * sizeof(Fast::Deko3d::ShaderPackEntry)));
-        }
+        constexpr size_t kFastChunkBytes = 2U << 20;
         constexpr size_t kWriteYieldBytes = 256U << 10;
-        size_t bytesSinceYield = 0U;
-        for (const auto& item : valid) {
-            out.write(reinterpret_cast<const char*>(item.Dksh.data()),
-                      static_cast<std::streamsize>(item.Dksh.size()));
-            if (yieldBetweenChunks) {
-                bytesSinceYield += item.Dksh.size();
-                if (bytesSinceYield >= kWriteYieldBytes) {
-                    bytesSinceYield = 0U;
-                    if (!yieldBetweenChunks()) {
-                        out.close();
-                        std::error_code rmEc;
-                        std::filesystem::remove(tmpPath, rmEc);
-                        if (error != nullptr) *error = "cancelled";
-                        return false;
-                    }
-                }
+        const size_t flushThreshold = yieldBetweenChunks ? kWriteYieldBytes : kFastChunkBytes;
+        std::vector<uint8_t> writeBuf;
+        writeBuf.reserve(flushThreshold + (64U << 10));
+        bool cancelled = false;
+        auto flushBuf = [&]() -> bool {
+            if (writeBuf.empty()) return true;
+            out.write(reinterpret_cast<const char*>(writeBuf.data()),
+                      static_cast<std::streamsize>(writeBuf.size()));
+            writeBuf.clear();
+            if (!out) return false;
+            if (yieldBetweenChunks && !yieldBetweenChunks()) {
+                out.close();
+                std::error_code rmEc;
+                std::filesystem::remove(tmpPath, rmEc);
+                if (error != nullptr) *error = "cancelled";
+                cancelled = true;
+                return false;
             }
+            return true;
+        };
+        auto appendBytes = [&](const void* data, size_t len) -> bool {
+            if (len == 0U) return true;
+            const auto* src = static_cast<const uint8_t*>(data);
+            if (writeBuf.size() + len > flushThreshold && !writeBuf.empty()) {
+                if (!flushBuf()) return false;
+            }
+            if (len >= flushThreshold) {
+                out.write(reinterpret_cast<const char*>(src), static_cast<std::streamsize>(len));
+                if (!out) return false;
+                if (yieldBetweenChunks && !yieldBetweenChunks()) {
+                    out.close();
+                    std::error_code rmEc;
+                    std::filesystem::remove(tmpPath, rmEc);
+                    if (error != nullptr) *error = "cancelled";
+                    cancelled = true;
+                    return false;
+                }
+                return true;
+            }
+            writeBuf.insert(writeBuf.end(), src, src + len);
+            return true;
+        };
+        const uint32_t header[4] = {Fast::Deko3d::kShaderPackMagic, Fast::Deko3d::kShaderPackVersion, count, 0U};
+        bool writeOk = appendBytes(header, sizeof(header));
+        if (writeOk && !table.empty()) {
+            writeOk = appendBytes(table.data(), table.size() * sizeof(Fast::Deko3d::ShaderPackEntry));
         }
-        out.close();
-        if (!out) {
+        for (const auto& item : valid) {
+            if (!writeOk) break;
+            writeOk = appendBytes(item.Dksh.data(), item.Dksh.size());
+        }
+        if (writeOk) {
+            writeOk = flushBuf();
+        }
+        if (out.is_open()) {
+            out.close();
+        }
+        if (!writeOk || (!cancelled && !out)) {
             std::error_code rmEc;
             std::filesystem::remove(tmpPath, rmEc);
-            if (error != nullptr) *error = "short write on temp shader pack";
+            if (error != nullptr && !cancelled) *error = "short write on temp shader pack";
             return false;
         }
     }
@@ -3956,6 +3999,14 @@ bool WriteDeko3dShaderPack(const std::filesystem::path& packPath,
                            size_t* writtenCount,
                            std::string* error) {
     return WriteDeko3dShaderPackInternal(packPath, std::move(entries), writtenCount, error, {});
+}
+
+bool WriteDeko3dShaderPack(const std::filesystem::path& packPath,
+                           std::vector<CompiledShaderBlob> entries,
+                           size_t* writtenCount,
+                           std::string* error,
+                           const std::function<bool()>& yieldBetweenChunks) {
+    return WriteDeko3dShaderPackInternal(packPath, std::move(entries), writtenCount, error, yieldBetweenChunks);
 }
 
 size_t LoadPartialPrecompileLog(const std::filesystem::path& partPath,
@@ -4002,20 +4053,33 @@ bool AppendPartialPrecompileLog(const std::filesystem::path& partPath,
     std::filesystem::create_directories(partPath.parent_path(), ec);
     const bool exists = std::filesystem::is_regular_file(partPath, ec) &&
                         std::filesystem::file_size(partPath, ec) >= 8U;
-    std::ofstream out(partPath, std::ios::binary | std::ios::app);
-    if (!out) return false;
+    size_t totalBytes = exists ? 0U : 8U;
+    for (const auto& item : entries) {
+        totalBytes += sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t) + item.Dksh.size();
+    }
+    std::vector<uint8_t> buf;
+    buf.reserve(totalBytes);
+    auto appendRaw = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    };
     if (!exists) {
         const uint32_t header[2] = {kPartialLogMagic, kPartialLogVersion};
-        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        appendRaw(header, sizeof(header));
     }
     for (const auto& item : entries) {
         const uint32_t stage = static_cast<uint32_t>(item.Stage);
         const uint32_t size = static_cast<uint32_t>(item.Dksh.size());
-        out.write(reinterpret_cast<const char*>(&item.Key), sizeof(item.Key));
-        out.write(reinterpret_cast<const char*>(&stage), sizeof(stage));
-        out.write(reinterpret_cast<const char*>(&size), sizeof(size));
-        out.write(reinterpret_cast<const char*>(item.Dksh.data()), static_cast<std::streamsize>(size));
+        appendRaw(&item.Key, sizeof(item.Key));
+        appendRaw(&stage, sizeof(stage));
+        appendRaw(&size, sizeof(size));
+        if (size != 0U) {
+            appendRaw(item.Dksh.data(), size);
+        }
     }
+    std::ofstream out(partPath, std::ios::binary | std::ios::app);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     out.flush();
     return static_cast<bool>(out);
 }
@@ -4872,6 +4936,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     }
 
     const ScopedSwitchFastLoadBoost boostGuard(true);
+    (void)ReassertSwitchFastLoadBoostIfHeld();
 
     const auto totalStart = std::chrono::steady_clock::now();
     const bool isUpdatePass = updatingExistingPack || bootBudget.IsUpdate;
@@ -4949,19 +5014,35 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             s->Done->store(true, std::memory_order_release);
         };
         Thread scanThread{};
-        if (R_SUCCEEDED(threadCreate(&scanThread, scanEntry, &scanCtx, nullptr, 4U << 20, 0x2C, -2)) &&
-            R_SUCCEEDED(svcSetThreadCoreMask(scanThread.handle, -1, 0x7)) &&
-            R_SUCCEEDED(threadStart(&scanThread))) {
+        const bool scanCreated =
+            R_SUCCEEDED(threadCreate(&scanThread, scanEntry, &scanCtx, nullptr, 4U << 20, 0x2D, 0));
+        bool scanStarted = false;
+        if (scanCreated) {
+            if (R_FAILED(svcSetThreadCoreMask(scanThread.handle, 0, 1U << 0))) {
+                (void)svcSetThreadCoreMask(scanThread.handle, 0, 0x7U);
+            }
+            scanStarted = R_SUCCEEDED(threadStart(&scanThread));
+        }
+        if (scanStarted) {
+            auto lastFastLoadRefresh = std::chrono::steady_clock::now();
             while (!scanDone.load(std::memory_order_acquire)) {
                 if (!appletMainLoop()) {
                     scanCancel.store(true, std::memory_order_release);
                     break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if ((now - lastFastLoadRefresh) >= std::chrono::seconds(1)) {
+                    lastFastLoadRefresh = now;
+                    (void)ReassertSwitchFastLoadBoostIfHeld();
                 }
                 svcSleepThread(25'000'000ULL);
             }
             threadWaitForExit(&scanThread);
             threadClose(&scanThread);
         } else {
+            if (scanCreated) {
+                threadClose(&scanThread);
+            }
             scanEntry(&scanCtx);
         }
     }
@@ -5031,19 +5112,47 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         if (compilerId != nullptr && compilerId[0] != '\0') {
             (void)Fast::Deko3d::ResetCompiledCacheForCompiler(compiledDir, compilerId);
         }
+        std::unordered_map<uint64_t, Fast::Deko3d::ShaderStage> wantedStageByKey;
+        wantedStageByKey.reserve(jobs.size());
         for (const auto& job : jobs) {
-            if (readyKeys.count(job.Key) != 0U) continue;
-            char name[32];
-            std::snprintf(name, sizeof(name), "%016llx.dksh", static_cast<unsigned long long>(job.Key));
-            const std::filesystem::path existingPath = compiledDir / name;
-            std::vector<uint8_t> bytes;
-            if (ReadFileBytes(existingPath, bytes)) {
-                const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(bytes);
-                if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
-                    readyKeys.insert(job.Key);
-                    compiled.push_back({job.Stage, job.Key, std::move(bytes)});
-                }
+            if (readyKeys.count(job.Key) == 0U) {
+                wantedStageByKey.emplace(job.Key, job.Stage);
             }
+        }
+        if (!wantedStageByKey.empty()) {
+            auto tryLoadCandidate = [&](std::string_view fileName) {
+                uint64_t key = 0U;
+                if (!Fast::Deko3d::ParseCompiledStageFileKey(fileName, key)) {
+                    return;
+                }
+                const auto it = wantedStageByKey.find(key);
+                if (it == wantedStageByKey.end() || readyKeys.count(key) != 0U) {
+                    return;
+                }
+                std::vector<uint8_t> bytes;
+                if (ReadFileBytes(compiledDir / std::string(fileName), bytes)) {
+                    const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(bytes);
+                    if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
+                        readyKeys.insert(key);
+                        compiled.push_back({it->second, key, std::move(bytes)});
+                    }
+                }
+            };
+#if !defined(_WIN32)
+            if (DIR* dir = ::opendir(compiledDir.c_str())) {
+                while (const dirent* ent = ::readdir(dir)) {
+                    const char* rawName = ent->d_name;
+                    if (rawName != nullptr && rawName[0] != '\0') {
+                        tryLoadCandidate(rawName);
+                    }
+                }
+                ::closedir(dir);
+            }
+#else
+            for (std::filesystem::directory_iterator it(compiledDir, ec), end; !ec && it != end; it.increment(ec)) {
+                tryLoadCandidate(it->path().filename().string());
+            }
+#endif
         }
     }
 
@@ -5198,8 +5307,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         for (size_t w = 0U; w < targetWorkers; ++w) {
             const int idealCore = static_cast<int>(w % 3U);
             if (R_SUCCEEDED(threadCreate(&workers[w], workerEntry, &ctx, nullptr,
-                                         4U << 20, 0x2C, idealCore))) {
-                (void)svcSetThreadCoreMask(workers[w].handle, -1, 0x7);
+                                         4U << 20, 0x2D, idealCore))) {
+                if (R_FAILED(svcSetThreadCoreMask(workers[w].handle, idealCore, 1U << idealCore))) {
+                    (void)svcSetThreadCoreMask(workers[w].handle, idealCore, 0x7U);
+                }
                 ctx.RemainingWorkers.fetch_add(1U, std::memory_order_acq_rel);
                 if (R_SUCCEEDED(threadStart(&workers[w]))) {
                     started[w] = true;
@@ -5306,12 +5417,17 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         };
 
         auto lastUiUpdate = ctx.CompileStart - std::chrono::milliseconds(200);
+        auto lastFastLoadRefresh = ctx.CompileStart;
         while (ctx.RemainingWorkers.load(std::memory_order_acquire) > 0U) {
             if (!appletMainLoop()) {
                 ctx.Cancel.store(true, std::memory_order_release);
                 break;
             }
             const auto now = std::chrono::steady_clock::now();
+            if ((now - lastFastLoadRefresh) >= std::chrono::seconds(1)) {
+                lastFastLoadRefresh = now;
+                (void)ReassertSwitchFastLoadBoostIfHeld();
+            }
             if ((now - lastUiUpdate) >= std::chrono::milliseconds(100)) {
                 lastUiUpdate = now;
                 updateLoadingProgress(false);

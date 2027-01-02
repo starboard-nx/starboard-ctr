@@ -382,6 +382,29 @@ int main() {
         Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive() &&
                     Sm3dlNativeGame::SwitchFastLoadReleaseCount() == relBefore + 1U,
                 "second EndSwitchBootFastLoad was not idempotent");
+
+        // Wave H6B-1: ReassertSwitchFastLoadBoostIfHeld returns false when unheld,
+        // true while a ScopedSwitchFastLoadBoost lease is held, and false after release.
+        Require(!Sm3dlNativeGame::ReassertSwitchFastLoadBoostIfHeld(),
+                "ReassertSwitchFastLoadBoostIfHeld must return false when unheld");
+        {
+            const Sm3dlNativeGame::ScopedSwitchFastLoadBoost scopedGuard(true);
+            Require(Sm3dlNativeGame::IsSwitchFastLoadBoostActive(),
+                    "ScopedSwitchFastLoadBoost must activate FastLoad");
+            Require(Sm3dlNativeGame::ReassertSwitchFastLoadBoostIfHeld(),
+                    "ReassertSwitchFastLoadBoostIfHeld must return true while held");
+            {
+                const Sm3dlNativeGame::ScopedSwitchFastLoadBoost nestedGuard(true);
+                Require(Sm3dlNativeGame::ReassertSwitchFastLoadBoostIfHeld(),
+                        "ReassertSwitchFastLoadBoostIfHeld must return true while nested");
+            }
+            Require(Sm3dlNativeGame::ReassertSwitchFastLoadBoostIfHeld(),
+                    "ReassertSwitchFastLoadBoostIfHeld must stay true after inner release");
+        }
+        Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive(),
+                "ScopedSwitchFastLoadBoost must deactivate after outer release");
+        Require(!Sm3dlNativeGame::ReassertSwitchFastLoadBoostIfHeld(),
+                "ReassertSwitchFastLoadBoostIfHeld must return false after release");
     }
 
     std::cout << "sm3dl_native_load_boost_tests: ok\n";

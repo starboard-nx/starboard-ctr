@@ -906,6 +906,10 @@ int main(int argc, char** argv) {
                 if (R_SUCCEEDED(result)) {
                     Sm3dlNativeGame::SetLastAppliedSwitchApmConfig(startupCfg);
                 }
+                // The profile change above drops the CPU back to the profile
+                // clock even while bootFastLoadGuard holds a FastLoad lease;
+                // restore FastLoad so boot and shader precompile keep 1785 MHz.
+                (void)Sm3dlNativeGame::ReassertSwitchFastLoadBoostIfHeld();
             }
             std::fprintf(stderr,
                          "SM3DL_APM_PERF handheld startup gpu=%s ram=%s profile=0x%08x result=0x%x\n",

@@ -120,6 +120,21 @@ inline void ReleaseSwitchFastLoadBoost() noexcept {
     }
 }
 
+// Re-asserts Horizon FastLoad strictly under SwitchFastLoadMutex ONLY while at
+// least one lease is active (never racing ReleaseSwitchFastLoadBoost()). An APM
+// performance-configuration change made while a lease is held drops the CPU
+// back to the profile clock; calling this afterwards restores FastLoad.
+inline bool ReassertSwitchFastLoadBoostIfHeld() noexcept {
+    std::scoped_lock lock(Detail::SwitchFastLoadMutex());
+    if (!Detail::SwitchFastLoadTracker().Active()) {
+        return false;
+    }
+#if defined(__SWITCH__)
+    (void)appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+#endif
+    return true;
+}
+
 inline void BeginSwitchBootFastLoad(bool enabled) noexcept {
     if (!enabled) {
         return;
